@@ -187,7 +187,7 @@ impl ConfigManager {
     }
 
     /// Save configuration to client cache path
-    pub fn save_config(config: &Value, path: &PathBuf) -> anyhow::Result<()> {
+    pub fn save_config(config: &Value, path: &Path) -> anyhow::Result<()> {
         let content = serde_json::to_string_pretty(config)?;
         fs::write(path, content)?;
         info!("Saved sing-box configuration to {:?}", path);

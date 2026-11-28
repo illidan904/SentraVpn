@@ -622,7 +622,7 @@ impl VpnManager {
         }
 
         if let Some(ref dns_addr) = custom_dns_for_ovpn {
-            if let Some(ovpn_str) = config_val.get_mut("ovpn_config").and_then(|o| o.as_str()) {
+            if let Some(ovpn_str) = config_val.get("ovpn_config").and_then(|o| o.as_str()) {
                 let mut new_ovpn = ovpn_str.to_string();
                 if !dns_addr.starts_with("http") {
                     new_ovpn.push_str(&format!("\ndhcp-option DNS {}\n", dns_addr));
@@ -1019,6 +1019,13 @@ impl VpnManager {
         #[cfg(target_os = "android")]
         {
             use tauri_plugin_sentra_vpn::SentraVpnPluginExt;
+            let _ = (
+                &candidate_singbox_path,
+                &last_good_singbox_path,
+                candidate_staged,
+                &ovpn_path,
+                &auth_path,
+            );
             info!("Android platform: Invoking native SentraVpnPlugin...");
             TelemetryService::emit_log(
                 &app_handle,
@@ -1129,14 +1136,14 @@ impl VpnManager {
                             state.status = ConnectionStatus::Disconnected;
                             state.logs.push(format!("[ERROR] [Auto-Rollback] {}", err_detail));
                         }
-                        TelemetryService::emit_status_change(&app_handle, "Disconnected", &mode, Some(err_detail));
+                        TelemetryService::emit_status_change(&app_handle, "Disconnected", &mode, Some(err_detail.as_str()));
                         return Err(err_detail.clone());
                     }
                 } else {
                     (candidate_singbox_path.clone(), true)
                 };
 
-                let spawn_singbox = |cfg_path: &PathBuf| -> std::io::Result<std::process::Child> {
+                let spawn_singbox = |cfg_path: &PathBuf| -> std::io::Result<Child> {
                     let mut command = Command::new(&bin_path);
                     command.arg("run").arg("-c").arg(cfg_path);
                     command.stdout(Stdio::piped());
@@ -1282,8 +1289,10 @@ impl VpnManager {
                                     app_handle.clone(),
                                     Arc::clone(&self.is_running),
                                 );
-                                let mut child_lock = self.child_process.lock().await;
-                                *child_lock = Some(rb_child);
+                                {
+                                    let mut child_lock = self.child_process.lock().await;
+                                    *child_lock = Some(rb_child);
+                                }
                                 rolled_back = true;
                                 {
                                     let mut state = app_state.lock().await;

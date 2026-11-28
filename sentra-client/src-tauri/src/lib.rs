@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod commands;
+pub mod config_manager;
 pub mod error;
 pub mod error_reporter;
 pub mod local_proxy;
@@ -10,7 +11,7 @@ pub mod telemetry;
 pub mod vpn_manager;
 
 use auth::AuthManager;
-use state::{AppState, ClientState, ConnectionStatus};
+use state::{AppState, ClientState};
 use std::sync::Arc;
 use tauri::Manager;
 use tokio::sync::Mutex;
@@ -54,7 +55,8 @@ fn setup_desktop_tray(
                         let s = state.lock().await;
                         matches!(
                             s.status,
-                            ConnectionStatus::Connected | ConnectionStatus::Connecting
+                            state::ConnectionStatus::Connected
+                                | state::ConnectionStatus::Connecting
                         )
                     };
                     if is_active {
@@ -231,7 +233,8 @@ pub fn run() {
                         let s = state.lock().await;
                         matches!(
                             s.status,
-                            ConnectionStatus::Connected | ConnectionStatus::Connecting
+                            state::ConnectionStatus::Connected
+                                | state::ConnectionStatus::Connecting
                         )
                     });
 
