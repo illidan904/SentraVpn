@@ -36,28 +36,15 @@ export async function ensureSchemaColumns(db: D1Database): Promise<void> {
   if (ensuredDbs.has(db)) return;
 
   try {
-    await db
-      .prepare(
-        `CREATE TABLE IF NOT EXISTS support_sessions (
-          id                      INTEGER PRIMARY KEY AUTOINCREMENT,
-          user_id                 INTEGER NOT NULL,
-          topic_thread_id         INTEGER,
-          message_count           INTEGER NOT NULL DEFAULT 0,
-          last_user_message_id    INTEGER,
-          status                  TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open', 'closed')),
-          created_at              TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-          updated_at              TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-        )`
-      )
-      .run();
-
-    // Reconcile optional columns if an older partial table already existed
+    // 1. Ensure `support_sessions` table, columns, and indexes exist without unnecessary DDL writes
+    let supportTableExists = false;
     try {
       const info = await db
         .prepare(`SELECT name FROM pragma_table_info('support_sessions')`)
         .all<{ name: string }>();
       const cols = new Set((info.results || []).map((r) => String(r.name)));
       if (cols.size > 0) {
+        supportTableExists = true;
         if (!cols.has('topic_thread_id')) {
           await db.prepare(`ALTER TABLE support_sessions ADD COLUMN topic_thread_id INTEGER`).run();
         }
@@ -81,36 +68,59 @@ export async function ensureSchemaColumns(db: D1Database): Promise<void> {
       // pragma_table_info or column reconciliation is best-effort
     }
 
-    await db
-      .prepare(
-        `CREATE INDEX IF NOT EXISTS idx_support_sessions_user_status ON support_sessions(user_id, status)`
-      )
-      .run();
-    await db
-      .prepare(
-        `CREATE INDEX IF NOT EXISTS idx_support_sessions_topic_status ON support_sessions(topic_thread_id, status)`
-      )
-      .run();
+    if (!supportTableExists) {
+      await db
+        .prepare(
+          `CREATE TABLE IF NOT EXISTS support_sessions (
+            id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id                 INTEGER NOT NULL,
+            topic_thread_id         INTEGER,
+            message_count           INTEGER NOT NULL DEFAULT 0,
+            last_user_message_id    INTEGER,
+            status                  TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open', 'closed')),
+            created_at              TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at              TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+          )`
+        )
+        .run();
+    }
 
-    // Also ensure `app_release_files` table & required columns exist for instant Telegram file_id downloads
-    await db
-      .prepare(
-        `CREATE TABLE IF NOT EXISTS app_release_files (
-          platform                TEXT PRIMARY KEY CHECK(platform IN ('android', 'windows')),
-          version                 TEXT NOT NULL,
-          github_url              TEXT NOT NULL,
-          telegram_file_id        TEXT,
-          updated_at              DATETIME DEFAULT CURRENT_TIMESTAMP
-        )`
-      )
-      .run();
+    let existingSupportIndexes = new Set<string>();
+    try {
+      const idxRes = await db
+        .prepare(
+          `SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'support_sessions'`
+        )
+        .all<{ name: string }>();
+      existingSupportIndexes = new Set((idxRes.results || []).map((r) => String(r.name)));
+    } catch {
+      // Fallback to CREATE INDEX IF NOT EXISTS below
+    }
 
+    if (!existingSupportIndexes.has('idx_support_sessions_user_status')) {
+      await db
+        .prepare(
+          `CREATE INDEX IF NOT EXISTS idx_support_sessions_user_status ON support_sessions(user_id, status)`
+        )
+        .run();
+    }
+    if (!existingSupportIndexes.has('idx_support_sessions_topic_status')) {
+      await db
+        .prepare(
+          `CREATE INDEX IF NOT EXISTS idx_support_sessions_topic_status ON support_sessions(topic_thread_id, status)`
+        )
+        .run();
+    }
+
+    // 2. Ensure `app_release_files` table & required columns exist for instant Telegram file_id downloads
+    let releaseTableExists = false;
     try {
       const relInfo = await db
         .prepare(`SELECT name FROM pragma_table_info('app_release_files')`)
         .all<{ name: string }>();
       const relCols = new Set((relInfo.results || []).map((r) => String(r.name)));
       if (relCols.size > 0) {
+        releaseTableExists = true;
         if (!relCols.has('version')) {
           await db.prepare(`ALTER TABLE app_release_files ADD COLUMN version TEXT NOT NULL DEFAULT 'latest'`).run();
         }
@@ -128,7 +138,21 @@ export async function ensureSchemaColumns(db: D1Database): Promise<void> {
       // Best-effort column reconciliation
     }
 
-    // Also ensure `subscriptions.account_rev` exists for O(1) ETag / 304 Not Modified sync
+    if (!releaseTableExists) {
+      await db
+        .prepare(
+          `CREATE TABLE IF NOT EXISTS app_release_files (
+            platform                TEXT PRIMARY KEY CHECK(platform IN ('android', 'windows')),
+            version                 TEXT NOT NULL,
+            github_url              TEXT NOT NULL,
+            telegram_file_id        TEXT,
+            updated_at              DATETIME DEFAULT CURRENT_TIMESTAMP
+          )`
+        )
+        .run();
+    }
+
+    // 3. Ensure `subscriptions.account_rev` exists for O(1) ETag / 304 Not Modified sync
     try {
       const subInfo = await db
         .prepare(`SELECT name FROM pragma_table_info('subscriptions')`)
@@ -138,6 +162,28 @@ export async function ensureSchemaColumns(db: D1Database): Promise<void> {
         await db
           .prepare(`ALTER TABLE subscriptions ADD COLUMN account_rev INTEGER NOT NULL DEFAULT 1`)
           .run();
+      }
+    } catch {
+      // Best-effort column reconciliation
+    }
+
+    // 4. Ensure `donated_outbounds.compiled_outbound_json` and `validation_error` exist
+    try {
+      const donatedInfo = await db
+        .prepare(`SELECT name FROM pragma_table_info('donated_outbounds')`)
+        .all<{ name: string }>();
+      const donatedCols = new Set((donatedInfo.results || []).map((r) => String(r.name)));
+      if (donatedCols.size > 0) {
+        if (!donatedCols.has('compiled_outbound_json')) {
+          await db
+            .prepare(`ALTER TABLE donated_outbounds ADD COLUMN compiled_outbound_json TEXT`)
+            .run();
+        }
+        if (!donatedCols.has('validation_error')) {
+          await db
+            .prepare(`ALTER TABLE donated_outbounds ADD COLUMN validation_error TEXT`)
+            .run();
+        }
       }
     } catch {
       // Best-effort column reconciliation

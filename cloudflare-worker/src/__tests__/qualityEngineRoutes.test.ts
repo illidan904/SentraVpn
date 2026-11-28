@@ -339,3 +339,62 @@ test('GET /api/v1/nodes/active catches unexpected D1 errors and returns structur
   assert.match(body.error, /database is locked/);
 });
 
+test('GET /api/v1/nodes/active auto-adds missing compiled_outbound_json and validation_error via ensureSchemaColumns on pre-004 donated_outbounds', async () => {
+  const { db, sqlite } = createSqliteD1Adapter('../../migrations/0001_initial_schema.sql');
+
+  try {
+    // Simulate post-003 DB where subscription_sources.status exists, but 004_precompiled_outbounds.sql was not applied yet
+    sqlite.exec(`ALTER TABLE subscription_sources ADD COLUMN status TEXT NOT NULL DEFAULT 'active';`);
+    sqlite
+      .prepare(
+        `INSERT INTO donated_outbounds (
+           tag, protocol, server_address, server_port, config_json,
+           status, fail_count, fingerprint_sha256, is_official, country_code
+         ) VALUES (
+           'Pre004-DE', 'vless', '198.51.100.71', 443,
+           '{"type":"vless","tag":"Pre004-DE","server":"198.51.100.71","server_port":443}',
+           'active', 0, 'fp_pre004_de', 1, 'DE'
+         )`
+      )
+      .run();
+
+    const colsBefore = (
+      sqlite.prepare(`SELECT name FROM pragma_table_info('donated_outbounds')`).all() as Array<{ name: string }>
+    ).map((c) => c.name);
+    assert.equal(colsBefore.includes('compiled_outbound_json'), false);
+    assert.equal(colsBefore.includes('validation_error'), false);
+
+    const resp = await routeRequest(
+      new Request('https://sentra-core.kziepr.workers.dev/api/v1/nodes/active', {
+        method: 'GET',
+        headers: { 'X-Quality-Secret': 'qe_super_secret_123' },
+      }),
+      {
+        DB: db,
+        QUALITY_ENGINE_SECRET: 'qe_super_secret_123',
+      } as Env
+    );
+
+    assert.equal(resp.status, 200);
+    const body = (await resp.json()) as {
+      ok: boolean;
+      success: boolean;
+      schema_fallback: boolean;
+      nodes: Array<{ tag: string; compiled_outbound_json: string | null }>;
+    };
+    assert.equal(body.ok, true);
+    assert.equal(body.success, true);
+    assert.equal(body.schema_fallback, false);
+    assert.equal(body.nodes.length, 1);
+    assert.equal(body.nodes[0].tag, 'Pre004-DE');
+
+    const colsAfter = (
+      sqlite.prepare(`SELECT name FROM pragma_table_info('donated_outbounds')`).all() as Array<{ name: string }>
+    ).map((c) => c.name);
+    assert.equal(colsAfter.includes('compiled_outbound_json'), true);
+    assert.equal(colsAfter.includes('validation_error'), true);
+  } finally {
+    sqlite.close();
+  }
+});
+

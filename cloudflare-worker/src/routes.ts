@@ -476,6 +476,7 @@ export async function routeRequest(
       ctx,
       producer: async () => {
         try {
+          await ensureSchemaColumns(env.DB);
           let nodeRows: DonatedOutboundRow[] = [];
           let subSourceRows: SubscriptionSourceRow[] = [];
           let schemaFallbackUsed = false;
@@ -656,6 +657,7 @@ export async function routeRequest(
     }
 
     try {
+      await ensureSchemaColumns(env.DB);
 
     const nodeIds = Array.from(
       new Set(
@@ -2687,6 +2689,8 @@ export async function routeRequest(
     const status = isAdmin && path.endsWith('/add') ? 'active' : 'pending';
     const isOfficial = isAdmin && path.endsWith('/add') ? 1 : 0;
     const label = String(body.name || parsed.tag || 'Community Node').trim().slice(0, 64);
+
+    await ensureSchemaColumns(env.DB);
 
     const insertRes = await env.DB.prepare(
       `INSERT INTO donated_outbounds (
