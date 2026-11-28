@@ -28,6 +28,7 @@ export interface BootstrapSubscription {
   tier: string;
   plan_tier?: 'free' | 'pro' | 'flow_plus' | string;
   connect_code?: string | null;
+  account_rev?: number;
   token: string;
   status: string;
   upload_bytes: number;

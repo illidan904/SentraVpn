@@ -55,6 +55,7 @@ import {
   executeD1Batch,
   getCachedActiveNodesPool,
   getCachedHasActiveGaming,
+  invalidateAppReleaseVersionsCache,
   invalidateNodesCache,
 } from './workerCache.ts';
 import type { AppReleaseFileRow, Env, SubscriptionRow, UserRow } from './types.ts';
@@ -584,6 +585,7 @@ async function saveTelegramReleaseFile(
     .bind(params.platform, version, githubUrl, params.fileId)
     .run();
 
+  invalidateAppReleaseVersionsCache(env.DB);
   await invalidateEdgeVersionCache();
 
   return {
@@ -736,10 +738,16 @@ async function ensureTelegramUserAndSubscription(
   } else if (!sub.connect_code) {
     const connectCode = await generateUniqueConnectCode(db);
     await db
-      .prepare('UPDATE subscriptions SET connect_code = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+      .prepare(
+        'UPDATE subscriptions SET connect_code = ?, account_rev = COALESCE(account_rev, 1) + 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?'
+      )
       .bind(connectCode, sub.id)
       .run();
-    sub = { ...sub, connect_code: connectCode };
+    sub = {
+      ...sub,
+      connect_code: connectCode,
+      account_rev: Number(sub.account_rev ?? 1) + 1,
+    };
   }
 
   return { user, sub, isNewUser };
@@ -1927,10 +1935,13 @@ async function ensureSubscriptionConnectCode(
   }
   const code = await generateUniqueConnectCode(db);
   await db
-    .prepare('UPDATE subscriptions SET connect_code = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+    .prepare(
+      'UPDATE subscriptions SET connect_code = ?, account_rev = COALESCE(account_rev, 1) + 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?'
+    )
     .bind(code, sub.id)
     .run();
   sub.connect_code = code;
+  sub.account_rev = Number(sub.account_rev ?? 1) + 1;
   return code;
 }
 
@@ -2581,6 +2592,7 @@ async function handleCallbackQuery(
                WHEN COALESCE(special_quota_bytes, 0) < ? THEN ?
                ELSE special_quota_bytes
              END,
+             account_rev = COALESCE(account_rev, 1) + 1,
              updated_at = CURRENT_TIMESTAMP
          WHERE id = ? AND COALESCE(has_used_special_trial, 0) = 0`
       )
@@ -2619,7 +2631,7 @@ async function handleCallbackQuery(
 
       sub.has_used_special_trial = 1;
       sub.special_quota_bytes = Math.max(Number(sub.special_quota_bytes || 0), SPECIAL_TRIAL_BYTES);
-      await bumpSubscriptionAccountRev(env.DB, sub.id);
+      sub.account_rev = Number(sub.account_rev ?? 1) + 1;
 
       const notice = hasSpecialServers
         ? '🎁 <b>تست رایگان ۱ گیگابایتی بخش ویژه (آیپی ثابت + گیمینگ) با موفقیت برای حساب شما فعال شد!</b>\n\nهم‌اکنون می‌توانید با کد ۸ رقمی خود داخل اپلیکیشن SentraVPN از حالت‌های آیپی ثابت و گیمینگ استفاده کنید.'
@@ -3024,7 +3036,9 @@ async function handleCallbackQuery(
                 `UPDATE subscriptions
                  SET tier = ?, plan_tier = ?, traffic_limit_bytes = ?,
                      special_quota_bytes = ?, special_used_bytes = 0,
-                     status = 'active', expires_at = ?, updated_at = CURRENT_TIMESTAMP
+                     status = 'active', expires_at = ?,
+                     account_rev = COALESCE(account_rev, 1) + 1,
+                     updated_at = CURRENT_TIMESTAMP
                  WHERE id = ?`
               ).bind(
                 targetTier,
@@ -3037,9 +3051,6 @@ async function handleCallbackQuery(
             );
           }
           await executeD1Batch(env.DB, approveBatch);
-          if (userSub) {
-            await bumpSubscriptionAccountRev(env.DB, userSub.id);
-          }
 
           if (donRow.telegram_id) {
             await tgSendMessage(
@@ -3109,12 +3120,13 @@ async function handleCallbackQuery(
           `UPDATE subscriptions
            SET tier = ?, plan_tier = ?, traffic_limit_bytes = ?,
                special_quota_bytes = ?, special_used_bytes = 0,
-               status = 'active', updated_at = CURRENT_TIMESTAMP
+               status = 'active',
+               account_rev = COALESCE(account_rev, 1) + 1,
+               updated_at = CURRENT_TIMESTAMP
            WHERE id = ?`
         )
           .bind(cfg.tier, cfg.planTier, cfg.limitBytes, cfg.specialQuotaBytes, subId)
           .run();
-        await bumpSubscriptionAccountRev(env.DB, subId);
         const view = await buildAdminSubscriptionDetailView(env, subId);
         if (view) {
           await sendOrEditView(env, chatId, messageId, view);
@@ -3133,12 +3145,13 @@ async function handleCallbackQuery(
           const nextExpires = new Date(baseMs + 30 * 24 * 60 * 60 * 1000).toISOString();
           await env.DB.prepare(
             `UPDATE subscriptions
-             SET expires_at = ?, status = 'active', updated_at = CURRENT_TIMESTAMP
+             SET expires_at = ?, status = 'active',
+                 account_rev = COALESCE(account_rev, 1) + 1,
+                 updated_at = CURRENT_TIMESTAMP
              WHERE id = ?`
           )
             .bind(nextExpires, subId)
             .run();
-          await bumpSubscriptionAccountRev(env.DB, subId);
         }
         const view = await buildAdminSubscriptionDetailView(env, subId);
         if (view) {
@@ -3156,12 +3169,12 @@ async function handleCallbackQuery(
                web_used_bytes = 0, download_used_bytes = 0, special_used_bytes = 0,
                web_browsing_used_mb = 0, download_used_mb = 0, static_ip_used_mb = 0,
                status = 'active', last_quota_reset = CURRENT_TIMESTAMP,
+               account_rev = COALESCE(account_rev, 1) + 1,
                updated_at = CURRENT_TIMESTAMP
            WHERE id = ?`
         )
           .bind(subId)
           .run();
-        await bumpSubscriptionAccountRev(env.DB, subId);
         const view = await buildAdminSubscriptionDetailView(env, subId);
         if (view) {
           await sendOrEditView(env, chatId, messageId, view);
@@ -3178,11 +3191,10 @@ async function handleCallbackQuery(
         if (current) {
           const nextStatus = current.status === 'active' ? 'disabled' : 'active';
           await env.DB.prepare(
-            'UPDATE subscriptions SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?'
+            'UPDATE subscriptions SET status = ?, account_rev = COALESCE(account_rev, 1) + 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?'
           )
             .bind(nextStatus, subId)
             .run();
-          await bumpSubscriptionAccountRev(env.DB, subId);
         }
         const view = await buildAdminSubscriptionDetailView(env, subId);
         if (view) {
@@ -4040,6 +4052,9 @@ async function handleTextMessage(
           const refreshed = await getUserAndSubByTelegramId(env.DB, telegramId);
           targetUser = refreshed?.user ?? null;
           targetSub = refreshed?.sub ?? null;
+          if (targetSub) {
+            await bumpSubscriptionAccountRev(env.DB, targetSub.id);
+          }
         } else {
           const userUuid = crypto.randomUUID();
           await env.DB.prepare(
@@ -4208,6 +4223,10 @@ async function handleTextMessage(
         )
           .bind(user.id)
           .first<SubscriptionRow>();
+
+        if (linkedSub) {
+          await bumpSubscriptionAccountRev(env.DB, linkedSub.id);
+        }
 
         if (!linkedSub) {
           const token = generateSubscriptionToken();

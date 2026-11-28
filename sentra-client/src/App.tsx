@@ -87,6 +87,7 @@ import {
   donateOutboundToServer,
   fetchBootstrap,
   fetchMyDonations,
+  fetchUnifiedBootstrap,
   getBatteryOptimizationStatusNative,
   isTauriRuntime,
   loadPersonalConfigs,
@@ -406,15 +407,19 @@ export const App: React.FC = () => {
         }
         setSyncError(null);
 
-        // Reflect live account/subscription updates (e.g. Telegram upgrades or account linking)
+        // Reflect live account/subscription updates (e.g. Telegram upgrades, plan_tier changes, or account linking)
         setSession((prev) => {
           if (!prev || prev.subscription_token !== activeSession.subscription_token) return prev;
           const nextUsername = data.user?.username || data.user?.first_name || prev.username;
           const nextTier = data.subscription?.tier || prev.tier;
+          const nextPlanTier = data.subscription?.plan_tier ?? prev.plan_tier;
+          const nextConnectCode = data.subscription?.connect_code ?? prev.connect_code;
           const nextExpires = data.subscription?.expires_at ?? prev.expires_at;
           if (
             nextUsername === prev.username &&
             nextTier === prev.tier &&
+            nextPlanTier === prev.plan_tier &&
+            nextConnectCode === prev.connect_code &&
             nextExpires === prev.expires_at
           ) {
             return prev;
@@ -423,6 +428,8 @@ export const App: React.FC = () => {
             ...prev,
             username: nextUsername,
             tier: nextTier,
+            plan_tier: nextPlanTier,
+            connect_code: nextConnectCode,
             expires_at: nextExpires,
           };
         });
@@ -765,6 +772,22 @@ export const App: React.FC = () => {
           void loadDonations(restored);
         }
       } else {
+        if (typeof navigator === 'undefined' || navigator.onLine) {
+          void fetchUnifiedBootstrap(null, null)
+            .then((guestRes) => {
+              if (cancelled) return;
+              const healthy = guestRes.data.healthy_count ?? guestRes.data.servers?.online_nodes ?? 0;
+              pushLog(
+                'SYNC',
+                guestRes.notModified
+                  ? `Guest bootstrap cache validated (304 Not Modified · ${healthy} healthy nodes).`
+                  : `Guest bootstrap synced (${healthy} healthy nodes · rev ${guestRes.data.nodes_rev || 'n/a'}).`
+              );
+            })
+            .catch(() => {
+              // Non-blocking pre-login sync
+            });
+        }
         const minSplashDelay =
           skipSplash || (typeof navigator !== 'undefined' && !navigator.onLine)
             ? Promise.resolve()

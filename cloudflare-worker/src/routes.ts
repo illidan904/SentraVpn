@@ -71,10 +71,12 @@ import {
   executeD1Batch,
   extractClientIp,
   getCachedActiveNodesPool,
+  getCachedAppReleaseVersions,
   getCachedCompiledSingbox,
   getCachedHasActiveGaming,
   getCachedLocations,
   getCachedPrecompiledPlanConfig,
+  invalidateAppReleaseVersionsCache,
   invalidateNodesCache,
   matchesIfNoneMatch,
 } from './workerCache.ts';
@@ -1357,6 +1359,7 @@ export async function routeRequest(
       .bind(platformRaw, version, parsedUrl.toString(), telegramFileId)
       .run();
 
+    invalidateAppReleaseVersionsCache(env.DB);
     await invalidateEdgeVersionCache(request);
 
     return jsonResponse({
@@ -1937,11 +1940,15 @@ export async function routeRequest(
     if (!sub.connect_code) {
       const generatedCode = await generateUniqueConnectCode(env.DB);
       await env.DB.prepare(
-        'UPDATE subscriptions SET connect_code = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?'
+        'UPDATE subscriptions SET connect_code = ?, account_rev = COALESCE(account_rev, 1) + 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?'
       )
         .bind(generatedCode, sub.id)
         .run();
-      sub = { ...sub, connect_code: generatedCode };
+      sub = {
+        ...sub,
+        connect_code: generatedCode,
+        account_rev: Number(sub.account_rev ?? 1) + 1,
+      };
     }
 
     const planTier = resolvePlanTier(sub);
@@ -2898,10 +2905,12 @@ export async function routeRequest(
   }
 
   // 20b. Unified Ecosystem Bootstrap (GET /api/v1/bootstrap)
-  // Single source of truth for both Telegram Mini App (`X-Telegram-Init-Data` / `Authorization: tma ...`)
-  // and SentraVPN Clients (`Authorization: Bearer ...` / `X-Subscription-Token` / `X-Connect-Code`).
-  // Returns instant `304 Not Modified` (`X-Sentra-Cache: HIT-304`) when `If-None-Match` matches
-  // `W/"<nodes_rev>-<account_rev>-<app_version>-<plan_tier>-<status>"`.
+  // Dual-mode single source of truth for Guest requests (no auth), Telegram Mini App
+  // (`X-Telegram-Init-Data` / `Authorization: tma ...`), and SentraVPN Clients
+  // (`Authorization: Bearer ...` / `X-Subscription-Token` / `X-Connect-Code` / `?code=`).
+  // Returns instant `304 Not Modified` (`X-Sentra-Cache: HIT-304`) when `If-None-Match` matches:
+  //   - Guest: W/"pub-<nodes_rev>-<app_version>"
+  //   - User:  W/"usr-<nodes_rev>-<account_rev>-<app_version>"
   if (method === 'GET' && path === '/api/v1/bootstrap') {
     const authHeader = (request.headers.get('Authorization') || '').trim();
     const tmaHeader = authHeader.toLowerCase().startsWith('tma ')
@@ -2911,11 +2920,15 @@ export async function routeRequest(
     const clientToken = extractAuthToken(request);
     const connectCode =
       (request.headers.get('X-Connect-Code') || '').trim() ||
+      (url.searchParams.get('code') || '').trim() ||
       (url.searchParams.get('connect_code') || '').trim();
+    const platformParam = (url.searchParams.get('platform') || '').trim().toLowerCase();
+    const normalizedPlatform: 'android' | 'windows' | null =
+      platformParam === 'android' || platformParam === 'windows' ? platformParam : null;
 
-    let authSource: 'telegram_miniapp' | 'client_token' | 'connect_code' = 'client_token';
-    let user: UserRow;
-    let sub: SubscriptionRow;
+    let authSource: 'guest' | 'telegram_miniapp' | 'client_token' | 'connect_code' = 'guest';
+    let user: UserRow | null = null;
+    let sub: SubscriptionRow | null = null;
     let isNewUser = false;
     let telegramUsername: string | null = null;
 
@@ -2959,59 +2972,144 @@ export async function routeRequest(
       user = found.user;
       sub = found.sub;
       authSource = 'connect_code';
-    } else {
-      return errorResponse(
-        401,
-        'احراز هویت ارسال نشده است (initData تلگرام، توکن اشتراک یا کد اتصال الزامی است).',
-        'MISSING_AUTH'
-      );
     }
 
     const { snapshot, source: snapshotSource } = await getOrBuildNodesSnapshot(env, request, ctx);
-    const planTier = resolvePlanTier(sub);
-    const accountRev = Number(sub.account_rev ?? 1);
 
-    const baseReleaseUrl = 'https://github.com/parsa904/SentraVpn/releases/latest';
-    const baseDownloadUrl = `${baseReleaseUrl}/download`;
-    let androidUrl = `${baseDownloadUrl}/SentraVPN-Android-Universal.apk`;
-    let windowsUrl = `${baseDownloadUrl}/SentraVPN-Windows-Setup-x64.exe`;
-    let androidVersion = '1.0.0';
-    let windowsVersion = '1.0.0';
-    try {
-      const relRows = await env.DB.prepare(
-        'SELECT platform, version, github_url FROM app_release_files'
-      ).all<{ platform: string; version: string; github_url: string }>();
-      for (const r of relRows.results || []) {
-        if (r.platform === 'android') {
-          if (r.github_url) androidUrl = r.github_url;
-          if (r.version) androidVersion = r.version;
-        } else if (r.platform === 'windows') {
-          if (r.github_url) windowsUrl = r.github_url;
-          if (r.version) windowsVersion = r.version;
-        }
-      }
-    } catch {
-      // Fallback defaults already set
-    }
-    const appVersion =
+    const {
+      baseReleaseUrl,
+      baseDownloadUrl,
+      androidUrl,
+      windowsUrl,
+      androidVersion,
+      windowsVersion,
+    } = await getCachedAppReleaseVersions(env.DB);
+    const fallbackAppVersion =
       androidVersion !== '1.0.0'
         ? androidVersion
         : windowsVersion !== '1.0.0'
         ? windowsVersion
         : '1.0.0';
+    const appVersion =
+      normalizedPlatform === 'android'
+        ? androidVersion
+        : normalizedPlatform === 'windows'
+        ? windowsVersion
+        : fallbackAppVersion;
 
-    const etag = buildRevisionEtag([
-      snapshot.nodes_rev,
-      accountRev,
-      appVersion,
-      planTier,
-      sub.status,
-    ]);
+    const windowsPortableZip = `${baseDownloadUrl}/SentraVPN-Windows-Portable-x64.zip`;
+    const latestApp =
+      normalizedPlatform === 'android'
+        ? {
+            platform: 'android' as const,
+            version: androidVersion,
+            download_url: androidUrl,
+            release_url: baseReleaseUrl,
+          }
+        : normalizedPlatform === 'windows'
+        ? {
+            platform: 'windows' as const,
+            version: windowsVersion,
+            download_url: windowsUrl,
+            portable_zip_url: windowsPortableZip,
+            release_url: baseReleaseUrl,
+          }
+        : {
+            platform: 'all' as const,
+            version: fallbackAppVersion,
+            download_url: baseReleaseUrl,
+            release_url: baseReleaseUrl,
+            android: {
+              version: androidVersion,
+              download_url: androidUrl,
+            },
+            windows: {
+              version: windowsVersion,
+              download_url: windowsUrl,
+              portable_zip_url: windowsPortableZip,
+            },
+          };
+
+    const isAuthenticated = Boolean(user && sub);
+    const accountRev = sub ? Number(sub.account_rev ?? 1) : 0;
+    const etag = isAuthenticated
+      ? buildRevisionEtag(['usr', snapshot.nodes_rev, accountRev, appVersion])
+      : buildRevisionEtag(['pub', snapshot.nodes_rev, appVersion]);
+    const cacheControl = isAuthenticated
+      ? 'private, max-age=60, must-revalidate'
+      : 'public, max-age=60, must-revalidate';
 
     if (matchesWeakEtag(request.headers.get('If-None-Match'), etag)) {
-      return buildNotModifiedResponse(etag, 'private, max-age=60, must-revalidate');
+      return buildNotModifiedResponse(etag, cacheControl);
     }
 
+    let notice: string | null = null;
+    if (env.SENTRA_KV) {
+      try {
+        const rawNotice = await env.SENTRA_KV.get('SENTRA_SYSTEM_NOTICE');
+        if (typeof rawNotice === 'string' && rawNotice.trim()) {
+          notice = rawNotice.trim();
+        }
+      } catch {
+        notice = null;
+      }
+    }
+
+    const serversPayload = {
+      online_nodes: snapshot.healthy_count,
+      healthy_count: snapshot.healthy_count,
+      countries_count: snapshot.countries_count,
+      has_active_gaming: snapshot.has_active_gaming,
+      locations: snapshot.locations,
+      checked_at: snapshot.updated_at,
+    };
+    const downloadsPayload = {
+      latest_version: fallbackAppVersion,
+      release_url: baseReleaseUrl,
+      android_apk: androidUrl,
+      android_version: androidVersion,
+      windows_exe: windowsUrl,
+      windows_version: windowsVersion,
+      windows_portable_zip: windowsPortableZip,
+    };
+
+    if (!user || !sub) {
+      return jsonResponse(
+        {
+          success: true,
+          auth_source: 'guest',
+          nodes_rev: snapshot.nodes_rev,
+          healthy_count: snapshot.healthy_count,
+          latest_app: latestApp,
+          notice,
+          account: null,
+          sync: {
+            nodes_rev: snapshot.nodes_rev,
+            account_rev: null,
+            app_version: appVersion,
+            etag,
+            snapshot_source: snapshotSource,
+            updated_at: snapshot.updated_at,
+          },
+          servers: serversPayload,
+          downloads: downloadsPayload,
+        },
+        200,
+        {
+          ETag: etag,
+          'Cache-Control': cacheControl,
+          'X-Sentra-Cache': snapshotSource.toUpperCase(),
+        }
+      );
+    }
+
+    const planTier = resolvePlanTier(sub);
+    const planLabel =
+      planTier === 'flow_plus'
+        ? 'Flow+'
+        : planTier === 'pro'
+        ? 'Pro'
+        : 'Free';
     const freeQuotas = await getFreeQuotaSettings(env.DB, env.SENTRA_KV);
     const webUsedBytes = getEffectiveWebUsedBytes(sub);
     const downloadUsedBytes = getEffectiveDownloadUsedBytes(sub);
@@ -3032,11 +3130,60 @@ export async function routeRequest(
       ? `https://t.me/${botUsername}?start=ref_${user.telegram_id}`
       : `https://t.me/${botUsername}`;
 
+    const userPayload = {
+      id: user.id,
+      user_uuid: user.user_uuid,
+      telegram_id: user.telegram_id ?? null,
+      first_name: user.first_name,
+      last_name: user.last_name || '',
+      telegram_username: telegramUsername,
+      username: user.username || null,
+      email: user.email || null,
+      has_password: Boolean(user.password_hash),
+      role: user.role,
+    };
+    const trafficPayload = {
+      web: {
+        used_bytes: webUsedBytes,
+        limit_bytes: webLimitBytes,
+        unlimited: isUnlimitedGeneral,
+      },
+      download: {
+        used_bytes: downloadUsedBytes,
+        limit_bytes: downloadLimitBytes,
+        unlimited: isUnlimitedGeneral,
+      },
+      special: {
+        used_bytes: specialUsedBytes,
+        limit_bytes: specialQuotaBytes,
+        unlimited: false,
+      },
+    };
+    const accountPayload = {
+      account_rev: accountRev,
+      tier: sub.tier,
+      plan_tier: planTier,
+      plan_label: planLabel,
+      status: sub.status,
+      is_active: sub.status === 'active' && user.status === 'active',
+      connect_code: sub.connect_code,
+      expires_at: sub.expires_at,
+      max_concurrent_devices: Number(sub.max_concurrent_devices || 2),
+      has_used_special_trial: Number(sub.has_used_special_trial || 0) === 1,
+      user: userPayload,
+      usage: trafficPayload,
+    };
+
     return jsonResponse(
       {
         success: true,
         auth_source: authSource,
         is_new_user: isNewUser,
+        nodes_rev: snapshot.nodes_rev,
+        healthy_count: snapshot.healthy_count,
+        latest_app: latestApp,
+        notice,
+        account: accountPayload,
         sync: {
           nodes_rev: snapshot.nodes_rev,
           account_rev: accountRev,
@@ -3045,27 +3192,11 @@ export async function routeRequest(
           snapshot_source: snapshotSource,
           updated_at: snapshot.updated_at,
         },
-        user: {
-          id: user.id,
-          user_uuid: user.user_uuid,
-          telegram_id: user.telegram_id ?? null,
-          first_name: user.first_name,
-          last_name: user.last_name || '',
-          telegram_username: telegramUsername,
-          username: user.username || null,
-          email: user.email || null,
-          has_password: Boolean(user.password_hash),
-          role: user.role,
-        },
+        user: userPayload,
         subscription: {
           tier: sub.tier,
           plan_tier: planTier,
-          plan_label:
-            planTier === 'flow_plus'
-              ? 'Flow+'
-              : planTier === 'pro'
-              ? 'Pro'
-              : 'Free',
+          plan_label: planLabel,
           status: sub.status,
           connect_code: sub.connect_code,
           account_rev: accountRev,
@@ -3073,30 +3204,8 @@ export async function routeRequest(
           max_concurrent_devices: Number(sub.max_concurrent_devices || 2),
           has_used_special_trial: Number(sub.has_used_special_trial || 0) === 1,
         },
-        traffic: {
-          web: {
-            used_bytes: webUsedBytes,
-            limit_bytes: webLimitBytes,
-            unlimited: isUnlimitedGeneral,
-          },
-          download: {
-            used_bytes: downloadUsedBytes,
-            limit_bytes: downloadLimitBytes,
-            unlimited: isUnlimitedGeneral,
-          },
-          special: {
-            used_bytes: specialUsedBytes,
-            limit_bytes: specialQuotaBytes,
-            unlimited: false,
-          },
-        },
-        servers: {
-          online_nodes: snapshot.healthy_count,
-          countries_count: snapshot.countries_count,
-          has_active_gaming: snapshot.has_active_gaming,
-          locations: snapshot.locations,
-          checked_at: snapshot.updated_at,
-        },
+        traffic: trafficPayload,
+        servers: serversPayload,
         nodes_snapshot: {
           nodes_rev: snapshot.nodes_rev,
           updated_at: snapshot.updated_at,
@@ -3105,15 +3214,7 @@ export async function routeRequest(
           nodes: tierSelection.bundle.nodes,
           singbox_config: tierSelection.bundle.singbox_config,
         },
-        downloads: {
-          latest_version: appVersion,
-          release_url: baseReleaseUrl,
-          android_apk: androidUrl,
-          android_version: androidVersion,
-          windows_exe: windowsUrl,
-          windows_version: windowsVersion,
-          windows_portable_zip: `${baseDownloadUrl}/SentraVPN-Windows-Portable-x64.zip`,
-        },
+        downloads: downloadsPayload,
         referral: {
           bot_username: botUsername,
           invite_link: referralLink,
@@ -3122,7 +3223,7 @@ export async function routeRequest(
       200,
       {
         ETag: etag,
-        'Cache-Control': 'private, max-age=60, must-revalidate',
+        'Cache-Control': cacheControl,
         'X-Sentra-Cache': snapshotSource.toUpperCase(),
       }
     );

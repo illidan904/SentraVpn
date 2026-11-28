@@ -19,9 +19,17 @@ import {
 import type { BatteryOptimizationStatus } from '../utils/reconnectPolicy';
 import {
   clearOfflineConfigCache,
+  loadCachedBootstrapSnapshot,
   loadCachedSingboxConfig,
   saveCachedSingboxConfig,
 } from '../utils/offlineCache';
+import {
+  buildBootstrapSyncHeaders,
+  clearBootstrapSyncCache,
+  decideBootstrapSyncActions,
+  loadBootstrapSyncCache,
+  saveBootstrapSyncCache,
+} from '../utils/clientSync';
 import {
   extractSingboxConfig,
   translateNetworkErrorToPersian,
@@ -658,6 +666,8 @@ export async function loginWithOtpCode(code: string): Promise<PersistedSession> 
 
 interface CachedEtagEntry<T> {
   etag: string | null;
+  nodesRev?: string | null;
+  accountRev?: number | null;
   data: T;
 }
 
@@ -666,16 +676,56 @@ const unifiedBootstrapEtagCache = new Map<string, CachedEtagEntry<UnifiedBootstr
 
 export interface UnifiedBootstrapResponse {
   success: boolean;
-  auth_source?: 'telegram_miniapp' | 'client_token' | 'connect_code';
+  auth_source?: 'guest' | 'telegram_miniapp' | 'client_token' | 'connect_code';
+  nodes_rev?: string;
+  healthy_count?: number;
+  latest_app?: {
+    platform: 'android' | 'windows' | 'all';
+    version: string;
+    download_url: string;
+    release_url: string;
+    portable_zip_url?: string;
+    android?: { version: string; download_url: string };
+    windows?: { version: string; download_url: string; portable_zip_url: string };
+  };
+  notice?: string | null;
+  account?: {
+    account_rev: number;
+    tier: string;
+    plan_tier: 'free' | 'pro' | 'flow_plus';
+    plan_label: string;
+    status: string;
+    is_active?: boolean;
+    connect_code: string | null;
+    expires_at: string;
+    max_concurrent_devices: number;
+    has_used_special_trial: boolean;
+    user: {
+      id: number;
+      user_uuid: string;
+      telegram_id: number | null;
+      first_name: string;
+      last_name: string;
+      username: string | null;
+      email: string | null;
+      has_password: boolean;
+      role: string;
+    };
+    usage: {
+      web: { used_bytes: number; limit_bytes: number; unlimited: boolean };
+      download: { used_bytes: number; limit_bytes: number; unlimited: boolean };
+      special: { used_bytes: number; limit_bytes: number; unlimited: boolean };
+    };
+  } | null;
   sync: {
     nodes_rev: string;
-    account_rev: number;
+    account_rev: number | null;
     app_version: string;
     etag: string;
     snapshot_source: string;
     updated_at: string;
   };
-  user: {
+  user?: {
     id: number;
     user_uuid: string;
     telegram_id: number | null;
@@ -686,7 +736,7 @@ export interface UnifiedBootstrapResponse {
     has_password: boolean;
     role: string;
   };
-  subscription: {
+  subscription?: {
     tier: string;
     plan_tier: 'free' | 'pro' | 'flow_plus';
     plan_label: string;
@@ -697,18 +747,19 @@ export interface UnifiedBootstrapResponse {
     max_concurrent_devices: number;
     has_used_special_trial: boolean;
   };
-  traffic: {
+  traffic?: {
     web: { used_bytes: number; limit_bytes: number; unlimited: boolean };
     download: { used_bytes: number; limit_bytes: number; unlimited: boolean };
     special: { used_bytes: number; limit_bytes: number; unlimited: boolean };
   };
   servers: {
     online_nodes: number;
+    healthy_count?: number;
     countries_count: number;
     has_active_gaming: boolean;
     checked_at: string;
   };
-  nodes_snapshot: {
+  nodes_snapshot?: {
     nodes_rev: string;
     updated_at: string;
     tier: 'free' | 'pro' | 'special';
@@ -731,6 +782,7 @@ export async function logoutSession(): Promise<void> {
   const previous = loadLocalSession();
   clientBootstrapEtagCache.clear();
   unifiedBootstrapEtagCache.clear();
+  clearBootstrapSyncCache();
   saveLocalSession(null);
   await saveAndroidEncryptedSession(null);
   await clearOfflineConfigCache(previous?.subscription_token ?? null);
@@ -743,35 +795,98 @@ export async function logoutSession(): Promise<void> {
   }
 }
 
+function extractUnifiedNodesRev(payload: UnifiedBootstrapResponse | null | undefined): string | null {
+  const rev = payload?.nodes_rev || payload?.sync?.nodes_rev || payload?.nodes_snapshot?.nodes_rev;
+  return typeof rev === 'string' && rev.trim() ? rev.trim() : null;
+}
+
+function extractUnifiedAccountRev(
+  payload: UnifiedBootstrapResponse | null | undefined
+): number | null {
+  const raw =
+    payload?.account?.account_rev ??
+    payload?.sync?.account_rev ??
+    payload?.subscription?.account_rev ??
+    null;
+  return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : null;
+}
+
 export async function fetchUnifiedBootstrap(
-  token: string,
-  connectCode?: string | null
-): Promise<{ data: UnifiedBootstrapResponse; notModified: boolean; etag: string | null }> {
-  const cacheKey = token ? `tok:${token}` : `code:${(connectCode || '').trim()}`;
-  const cached = unifiedBootstrapEtagCache.get(cacheKey) || null;
-  const headers: Record<string, string> = {
-    'X-Device-Id': getOrCreateWebDeviceId(),
-  };
-  if (token) {
-    headers['X-Subscription-Token'] = token;
-  } else if (connectCode) {
-    headers['X-Connect-Code'] = connectCode.trim();
+  token?: string | null,
+  connectCode?: string | null,
+  platform?: 'android' | 'windows'
+): Promise<{
+  data: UnifiedBootstrapResponse;
+  notModified: boolean;
+  nodesChanged: boolean;
+  accountChanged: boolean;
+  accountRev: number | null;
+  etag: string | null;
+}> {
+  const cleanToken = (token || '').trim();
+  const cleanCode = (connectCode || '').trim();
+  const cacheKey = cleanToken
+    ? `tok:${cleanToken}:${platform || 'all'}`
+    : cleanCode
+    ? `code:${cleanCode}:${platform || 'all'}`
+    : `guest:${platform || 'all'}`;
+
+  let cached = unifiedBootstrapEtagCache.get(cacheKey) || null;
+  if (!cached) {
+    const persisted = loadBootstrapSyncCache<UnifiedBootstrapResponse>(cacheKey);
+    if (persisted) {
+      cached = {
+        etag: persisted.etag,
+        nodesRev: persisted.nodesRev,
+        accountRev: persisted.accountRev,
+        data: persisted.data,
+      };
+      unifiedBootstrapEtagCache.set(cacheKey, cached);
+    }
   }
 
+  const queryPath = platform
+    ? `/api/v1/bootstrap?platform=${encodeURIComponent(platform)}`
+    : '/api/v1/bootstrap';
+  const headers = buildBootstrapSyncHeaders({
+    token: cleanToken || null,
+    connectCode: cleanCode || null,
+    deviceId: getOrCreateWebDeviceId(),
+  });
+
   const res = await fetchBackendConfigWithEtag(
-    '/api/v1/bootstrap',
+    queryPath,
     { method: 'GET', headers },
     cached?.etag ?? null
   );
 
   if (res.notModified && cached) {
-    return { data: cached.data, notModified: true, etag: res.etag ?? cached.etag };
+    const nextEtag = res.etag ?? cached.etag;
+    const cachedAccountRev = cached.accountRev ?? extractUnifiedAccountRev(cached.data);
+    if (nextEtag !== cached.etag) {
+      const updated = { ...cached, etag: nextEtag, accountRev: cachedAccountRev };
+      unifiedBootstrapEtagCache.set(cacheKey, updated);
+      saveBootstrapSyncCache(cacheKey, {
+        etag: nextEtag,
+        nodesRev: updated.nodesRev ?? extractUnifiedNodesRev(updated.data),
+        accountRev: cachedAccountRev,
+        data: updated.data,
+      });
+    }
+    return {
+      data: cached.data,
+      notModified: true,
+      nodesChanged: false,
+      accountChanged: false,
+      accountRev: cachedAccountRev,
+      etag: nextEtag,
+    };
   }
 
   if (res.notModified) {
     // Fallback if server returned 304 without local cache
     const fresh = await fetchBackendConfigWithEtag(
-      '/api/v1/bootstrap',
+      queryPath,
       { method: 'GET', headers },
       null
     );
@@ -779,21 +894,195 @@ export async function fetchUnifiedBootstrap(
       throw new Error('پاسخ نامعتبر از سرور دریافت شد.');
     }
     const parsed = fresh.data as unknown as UnifiedBootstrapResponse;
-    unifiedBootstrapEtagCache.set(cacheKey, { etag: fresh.etag, data: parsed });
-    return { data: parsed, notModified: false, etag: fresh.etag };
+    const nextNodesRev = extractUnifiedNodesRev(parsed);
+    const nextAccountRev = extractUnifiedAccountRev(parsed);
+    const nextEtag = fresh.etag ?? parsed.sync?.etag ?? null;
+    unifiedBootstrapEtagCache.set(cacheKey, {
+      etag: nextEtag,
+      nodesRev: nextNodesRev,
+      accountRev: nextAccountRev,
+      data: parsed,
+    });
+    saveBootstrapSyncCache(cacheKey, {
+      etag: nextEtag,
+      nodesRev: nextNodesRev,
+      accountRev: nextAccountRev,
+      data: parsed,
+    });
+    return {
+      data: parsed,
+      notModified: false,
+      nodesChanged: true,
+      accountChanged: nextAccountRev !== null,
+      accountRev: nextAccountRev,
+      etag: nextEtag,
+    };
   }
 
   const parsed = res.data as unknown as UnifiedBootstrapResponse;
-  unifiedBootstrapEtagCache.set(cacheKey, { etag: res.etag, data: parsed });
-  return { data: parsed, notModified: false, etag: res.etag };
+  const previousNodesRev = cached?.nodesRev ?? extractUnifiedNodesRev(cached?.data);
+  const nextNodesRev = extractUnifiedNodesRev(parsed);
+  const previousAccountRev = cached?.accountRev ?? extractUnifiedAccountRev(cached?.data);
+  const nextAccountRev = extractUnifiedAccountRev(parsed);
+  const actions = decideBootstrapSyncActions({
+    status: 200,
+    previousNodesRev,
+    nextNodesRev,
+    previousAccountRev,
+    nextAccountRev,
+    hasCachedNodes: Boolean(cached),
+  });
+  const nextEtag = res.etag ?? parsed.sync?.etag ?? null;
+  unifiedBootstrapEtagCache.set(cacheKey, {
+    etag: nextEtag,
+    nodesRev: nextNodesRev,
+    accountRev: nextAccountRev,
+    data: parsed,
+  });
+  saveBootstrapSyncCache(cacheKey, {
+    etag: nextEtag,
+    nodesRev: nextNodesRev,
+    accountRev: nextAccountRev,
+    data: parsed,
+  });
+  return {
+    data: parsed,
+    notModified: false,
+    nodesChanged: actions.shouldDownloadNodes,
+    accountChanged: actions.shouldRefreshAccount,
+    accountRev: nextAccountRev,
+    etag: nextEtag,
+  };
+}
+
+function mergeUnifiedMetadataIntoBootstrap(
+  base: BootstrapResponse,
+  unified: UnifiedBootstrapResponse
+): BootstrapResponse {
+  const acct = unified.account;
+  const sub = unified.subscription;
+  const traffic = acct?.usage || unified.traffic;
+  const usr = acct?.user || unified.user;
+  const nextAccountRev = extractUnifiedAccountRev(unified);
+  const nextPlanTier = acct?.plan_tier || sub?.plan_tier || base.subscription.plan_tier || 'free';
+  const nextExpiresAt = acct?.expires_at || sub?.expires_at || base.subscription.expires_at;
+  const expiresMs = Date.parse(nextExpiresAt);
+  const nextRemainingDays = Number.isFinite(expiresMs)
+    ? Math.max(0, Math.ceil((expiresMs - Date.now()) / (24 * 60 * 60 * 1000)))
+    : base.subscription.remaining_days;
+
+  const MIB = 1024 * 1024;
+  const updatedModes = traffic
+    ? base.modes.map((mode) => {
+        if (mode.id === 'web_browsing') {
+          const usedMb = Math.round(traffic.web.used_bytes / MIB);
+          const limitMb = traffic.web.unlimited ? 0 : Math.round(traffic.web.limit_bytes / MIB);
+          const remainingMb = traffic.web.unlimited ? 0 : Math.max(0, limitMb - usedMb);
+          return {
+            ...mode,
+            status: !traffic.web.unlimited && limitMb > 0 && usedMb >= limitMb ? 'depleted' : 'active',
+            daily_limit_mb: limitMb,
+            used_today_mb: usedMb,
+            remaining_today_mb: remainingMb,
+          };
+        }
+        if (mode.id === 'download') {
+          const usedMb = Math.round(traffic.download.used_bytes / MIB);
+          const limitMb = traffic.download.unlimited
+            ? 0
+            : Math.round(traffic.download.limit_bytes / MIB);
+          const remainingMb = traffic.download.unlimited ? 0 : Math.max(0, limitMb - usedMb);
+          return {
+            ...mode,
+            status:
+              !traffic.download.unlimited && limitMb > 0 && usedMb >= limitMb ? 'depleted' : 'active',
+            daily_limit_mb: limitMb,
+            used_today_mb: usedMb,
+            remaining_today_mb: remainingMb,
+          };
+        }
+        if (mode.id === 'static_ip' || mode.id === 'gaming') {
+          const usedMb = Math.round(traffic.special.used_bytes / MIB);
+          const limitMb = Math.round(traffic.special.limit_bytes / MIB);
+          const remainingMb = Math.max(0, limitMb - usedMb);
+          const nextStatus =
+            mode.id === 'gaming' && mode.status === 'coming_soon'
+              ? 'coming_soon'
+              : limitMb <= 0 && nextPlanTier === 'free'
+              ? 'locked'
+              : limitMb > 0 && usedMb >= limitMb
+              ? 'depleted'
+              : 'active';
+          return {
+            ...mode,
+            status: nextStatus,
+            daily_limit_mb: limitMb,
+            used_today_mb: usedMb,
+            remaining_today_mb: remainingMb,
+          };
+        }
+        return mode;
+      })
+    : base.modes;
+
+  return {
+    ...base,
+    server_time: unified.sync?.updated_at || base.server_time,
+    user: usr
+      ? {
+          ...base.user,
+          username: usr.username ?? base.user.username,
+          first_name: usr.first_name ?? base.user.first_name,
+          telegram_id: usr.telegram_id ?? base.user.telegram_id,
+          role: usr.role || base.user.role,
+          status:
+            acct?.is_active === false ? 'disabled' : base.user.status,
+        }
+      : base.user,
+    subscription:
+      acct || sub
+        ? {
+            ...base.subscription,
+            tier: acct?.tier || sub?.tier || base.subscription.tier,
+            plan_tier: nextPlanTier,
+            connect_code:
+              acct?.connect_code ?? sub?.connect_code ?? base.subscription.connect_code,
+            account_rev: nextAccountRev ?? base.subscription.account_rev,
+            status: acct?.status || sub?.status || base.subscription.status,
+            expires_at: nextExpiresAt,
+            remaining_days: nextRemainingDays,
+            max_concurrent_devices:
+              acct?.max_concurrent_devices ??
+              sub?.max_concurrent_devices ??
+              base.subscription.max_concurrent_devices,
+            has_used_special_trial:
+              acct?.has_used_special_trial ??
+              sub?.has_used_special_trial ??
+              base.subscription.has_used_special_trial,
+            ...(traffic
+              ? {
+                  web_used_bytes: traffic.web.used_bytes,
+                  download_used_bytes: traffic.download.used_bytes,
+                  special_used_bytes: traffic.special.used_bytes,
+                  special_quota_bytes: traffic.special.limit_bytes,
+                  web_browsing_used_mb: Math.round(traffic.web.used_bytes / MIB),
+                  download_used_mb: Math.round(traffic.download.used_bytes / MIB),
+                  static_ip_used_mb: Math.round(traffic.special.used_bytes / MIB),
+                }
+              : {}),
+          }
+        : base.subscription,
+    modes: updatedModes,
+  };
 }
 
 export async function fetchBootstrap(token: string): Promise<BootstrapResponse> {
   let raw: BootstrapResponse;
   const webDeviceId = getOrCreateWebDeviceId();
   const cachedEntry = clientBootstrapEtagCache.get(token) || null;
+  const persistedOfflineBootstrap = cachedEntry?.data || loadCachedBootstrapSnapshot(token)?.data || null;
 
-  const fetchHttpWithEtag = async (): Promise<BootstrapResponse> => {
+  const fetchFullClientBootstrapHttp = async (bypassClientEtag = false): Promise<BootstrapResponse> => {
     const res = await fetchBackendConfigWithEtag(
       '/api/v1/client/bootstrap',
       {
@@ -803,10 +1092,13 @@ export async function fetchBootstrap(token: string): Promise<BootstrapResponse> 
           'X-Device-Id': webDeviceId,
         },
       },
-      cachedEntry?.etag ?? null
+      bypassClientEtag ? null : cachedEntry?.etag ?? null
     );
     if (res.notModified && cachedEntry) {
       return cachedEntry.data;
+    }
+    if (res.notModified && persistedOfflineBootstrap) {
+      return persistedOfflineBootstrap;
     }
     if (res.notModified) {
       const fresh = await fetchBackendJson<BootstrapResponse>('/api/v1/client/bootstrap', {
@@ -821,6 +1113,60 @@ export async function fetchBootstrap(token: string): Promise<BootstrapResponse> 
     const parsed = res.data as unknown as BootstrapResponse;
     clientBootstrapEtagCache.set(token, { etag: res.etag, data: parsed });
     return parsed;
+  };
+
+  const fetchHttpWithEtag = async (): Promise<BootstrapResponse> => {
+    const persistedSession = loadLocalSession();
+    let shouldBypassClientEtag = false;
+    try {
+      const unified = await fetchUnifiedBootstrap(token, persistedSession?.connect_code ?? null);
+      const hasCachedNodes = Boolean(
+        persistedOfflineBootstrap && persistedOfflineBootstrap.outbounds.length > 0
+      );
+
+      // 304 Not Modified: reuse local cache with zero extra downloads or processing
+      if (unified.notModified && persistedOfflineBootstrap) {
+        clientBootstrapEtagCache.set(token, {
+          etag: cachedEntry?.etag ?? null,
+          data: persistedOfflineBootstrap,
+        });
+        return persistedOfflineBootstrap;
+      }
+
+      const nextPlanTier =
+        unified.data.account?.plan_tier || unified.data.subscription?.plan_tier || null;
+      const prevPlanTier = persistedOfflineBootstrap?.subscription?.plan_tier || null;
+      const planTierChanged = Boolean(nextPlanTier && prevPlanTier && nextPlanTier !== prevPlanTier);
+
+      // 200 OK with unchanged nodes_rev & same plan_tier: immediately apply updated account_rev metadata (plan limits, quotas, profile) without re-downloading node list
+      if (
+        !unified.notModified &&
+        !unified.nodesChanged &&
+        !planTierChanged &&
+        hasCachedNodes &&
+        persistedOfflineBootstrap
+      ) {
+        const merged = mergeUnifiedMetadataIntoBootstrap(persistedOfflineBootstrap, unified.data);
+        clientBootstrapEtagCache.set(token, {
+          etag: cachedEntry?.etag ?? null,
+          data: merged,
+        });
+        return merged;
+      }
+
+      // If nodes_rev changed or account plan tier changed (e.g. Free -> Pro/Flow+), bypass stale client ETag to get fresh plan limits & tier servers immediately
+      if (unified.nodesChanged || unified.accountChanged || planTierChanged) {
+        shouldBypassClientEtag = true;
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith('AUTH_EXPIRED:')) {
+        throw err;
+      }
+      // Fall through to full /api/v1/client/bootstrap if /api/v1/bootstrap is unavailable
+    }
+
+    return await fetchFullClientBootstrapHttp(shouldBypassClientEtag);
   };
 
   if (isTauriRuntime()) {

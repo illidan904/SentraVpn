@@ -41,10 +41,19 @@ interface CompiledSingboxEntry {
   json: string;
 }
 
+export interface CachedAppReleaseVersions {
+  androidUrl: string;
+  windowsUrl: string;
+  androidVersion: string;
+  windowsVersion: string;
+  expiresAtMs: number;
+}
+
 interface IsolateCacheStore {
   lastPoolVersion: string;
   compiledSingbox: Map<string, CompiledSingboxEntry>;
   compiledV2Ray: Map<string, string>;
+  appReleases: CachedAppReleaseVersions | null;
 }
 
 function createEmptyStore(): IsolateCacheStore {
@@ -52,6 +61,7 @@ function createEmptyStore(): IsolateCacheStore {
     lastPoolVersion: '',
     compiledSingbox: new Map(),
     compiledV2Ray: new Map(),
+    appReleases: null,
   };
 }
 
@@ -472,6 +482,81 @@ export async function invalidateSystemSettingsCache(
   kv?: KVNamespace
 ): Promise<void> {
   await invalidateSystemSettingsKvCache(db, kv);
+}
+
+const APP_RELEASES_CACHE_TTL_MS = 60_000;
+
+export async function getCachedAppReleaseVersions(
+  db: D1Database,
+  nowMs: number = Date.now()
+): Promise<{
+  baseReleaseUrl: string;
+  baseDownloadUrl: string;
+  androidUrl: string;
+  windowsUrl: string;
+  androidVersion: string;
+  windowsVersion: string;
+}> {
+  const baseReleaseUrl = 'https://github.com/parsa904/SentraVpn/releases/latest';
+  const baseDownloadUrl = `${baseReleaseUrl}/download`;
+  const store = getStore(db);
+
+  if (store.appReleases && nowMs < store.appReleases.expiresAtMs) {
+    return {
+      baseReleaseUrl,
+      baseDownloadUrl,
+      androidUrl: store.appReleases.androidUrl,
+      windowsUrl: store.appReleases.windowsUrl,
+      androidVersion: store.appReleases.androidVersion,
+      windowsVersion: store.appReleases.windowsVersion,
+    };
+  }
+
+  let androidUrl = `${baseDownloadUrl}/SentraVPN-Android-Universal.apk`;
+  let windowsUrl = `${baseDownloadUrl}/SentraVPN-Windows-Setup-x64.exe`;
+  let androidVersion = '1.0.0';
+  let windowsVersion = '1.0.0';
+
+  try {
+    const relRows = await db
+      .prepare('SELECT platform, version, github_url FROM app_release_files')
+      .all<{ platform: string; version: string; github_url: string }>();
+    for (const r of relRows.results || []) {
+      if (r.platform === 'android') {
+        if (r.github_url) androidUrl = r.github_url;
+        if (r.version) androidVersion = r.version;
+      } else if (r.platform === 'windows') {
+        if (r.github_url) windowsUrl = r.github_url;
+        if (r.version) windowsVersion = r.version;
+      }
+    }
+  } catch {
+    // Fallback defaults already set
+  }
+
+  store.appReleases = {
+    androidUrl,
+    windowsUrl,
+    androidVersion,
+    windowsVersion,
+    expiresAtMs: nowMs + APP_RELEASES_CACHE_TTL_MS,
+  };
+
+  return {
+    baseReleaseUrl,
+    baseDownloadUrl,
+    androidUrl,
+    windowsUrl,
+    androidVersion,
+    windowsVersion,
+  };
+}
+
+export function invalidateAppReleaseVersionsCache(db?: D1Database): void {
+  if (db) {
+    getStore(db).appReleases = null;
+  }
+  globalIsolateStore.appReleases = null;
 }
 
 /**

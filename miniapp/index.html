@@ -205,6 +205,18 @@
     ></div>
 
     <main class="max-w-4xl mx-auto px-4 pt-5 space-y-5">
+      <!-- System Notice Banner (populated from GET /api/v1/bootstrap `notice`) -->
+      <section
+        id="system-notice-banner"
+        class="hidden surface rounded-2xl px-4 py-3 flex items-start gap-3 text-xs leading-relaxed"
+        style="border-color: rgba(14, 165, 233, 0.35); background-color: var(--accent-soft);"
+        role="region"
+        aria-label="اطلاعیه سیستم"
+      >
+        <span class="font-bold shrink-0" style="color: var(--accent);">اطلاعیه:</span>
+        <p id="system-notice-text" class="min-w-0 break-words" style="color: var(--text-primary);"></p>
+      </section>
+
       <!-- State Banner (Loading / Error / Outside Telegram Notice) -->
       <section
         id="state-panel"
@@ -601,8 +613,66 @@
         }
 
         const API_BASE = resolveApiBase();
-        let currentProfile = null;
-        let lastBootstrapEtag = null;
+        const STORAGE_ETAG_KEY = 'sentra_miniapp_bootstrap_etag_v1';
+        const STORAGE_ACCOUNT_REV_KEY = 'sentra_miniapp_account_rev_v1';
+        const STORAGE_PAYLOAD_KEY = 'sentra_miniapp_bootstrap_payload_v1';
+        const STORAGE_GUEST_ETAG_KEY = 'sentra_miniapp_guest_etag_v1';
+        const STORAGE_GUEST_PAYLOAD_KEY = 'sentra_miniapp_guest_payload_v1';
+
+        function readStoredJson(key) {
+          try {
+            const raw = window.localStorage.getItem(key);
+            return raw ? JSON.parse(raw) : null;
+          } catch (_) {
+            return null;
+          }
+        }
+
+        function readStoredString(key) {
+          try {
+            const raw = window.localStorage.getItem(key);
+            return raw && raw.trim() ? raw.trim() : null;
+          } catch (_) {
+            return null;
+          }
+        }
+
+        function readStoredNumber(key) {
+          try {
+            const raw = window.localStorage.getItem(key);
+            const parsed = raw ? Number(raw) : NaN;
+            return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : null;
+          } catch (_) {
+            return null;
+          }
+        }
+
+        function writeStoredValue(key, val) {
+          try {
+            if (val === null || val === undefined || val === '') {
+              window.localStorage.removeItem(key);
+            } else {
+              window.localStorage.setItem(key, typeof val === 'string' ? val : JSON.stringify(val));
+            }
+          } catch (_) {}
+        }
+
+        function extractAccountRev(payload) {
+          if (!payload || typeof payload !== 'object') return null;
+          const raw =
+            (payload.account && payload.account.account_rev) ||
+            (payload.sync && payload.sync.account_rev) ||
+            (payload.subscription && payload.subscription.account_rev) ||
+            null;
+          const num = Number(raw);
+          return Number.isFinite(num) && num > 0 ? Math.floor(num) : null;
+        }
+
+        let currentProfile = readStoredJson(STORAGE_PAYLOAD_KEY);
+        let lastBootstrapEtag = readStoredString(STORAGE_ETAG_KEY);
+        let lastAccountRev = readStoredNumber(STORAGE_ACCOUNT_REV_KEY) || extractAccountRev(currentProfile);
+        let currentGuestBootstrap = readStoredJson(STORAGE_GUEST_PAYLOAD_KEY);
+        let lastGuestEtag = readStoredString(STORAGE_GUEST_ETAG_KEY);
         let toastTimer = null;
 
         // DOM references
@@ -614,6 +684,8 @@
           btnRefresh: document.getElementById('btn-refresh'),
           refreshIcon: document.getElementById('refresh-icon'),
           toast: document.getElementById('toast'),
+          noticeBanner: document.getElementById('system-notice-banner'),
+          noticeText: document.getElementById('system-notice-text'),
           statePanel: document.getElementById('state-panel'),
           stateSpinner: document.getElementById('state-spinner'),
           stateTitle: document.getElementById('state-title'),
@@ -776,10 +848,31 @@
           }
         }
 
+        function renderNotice(noticeValue) {
+          let text = '';
+          if (typeof noticeValue === 'string') {
+            text = noticeValue.trim();
+          } else if (noticeValue && typeof noticeValue === 'object') {
+            text = String(noticeValue.message || noticeValue.text || '').trim();
+          }
+          if (text) {
+            el.noticeText.textContent = text;
+            el.noticeBanner.classList.remove('hidden');
+          } else {
+            el.noticeText.textContent = '';
+            el.noticeBanner.classList.add('hidden');
+          }
+        }
+
         function renderProfile(data) {
           currentProfile = data;
+          renderNotice(data.notice);
 
-          const fullName = [data.user.first_name, data.user.last_name].filter(Boolean).join(' ').trim() || 'کاربر SentraVPN';
+          const userObj = (data.account && data.account.user) || data.user || {};
+          const subObj = data.account || data.subscription || {};
+          const trafficObj = (data.account && data.account.usage) || data.traffic || {};
+
+          const fullName = [userObj.first_name, userObj.last_name].filter(Boolean).join(' ').trim() || 'کاربر SentraVPN';
           const initial = fullName.slice(0, 1).toUpperCase();
           const statusMap = {
             active: 'فعال',
@@ -787,20 +880,24 @@
             depleted: 'اتمام حجم',
             disabled: 'غیرفعال',
           };
-          const statusFa = statusMap[data.subscription.status] || data.subscription.status;
+          const statusFa = statusMap[subObj.status] || subObj.status || 'فعال';
 
           el.avatar.textContent = initial;
           el.headerName.textContent = fullName;
-          el.headerPlan.textContent = 'پلن ' + data.subscription.plan_label;
+          el.headerPlan.textContent = 'پلن ' + (subObj.plan_label || subObj.tier || 'Free');
           el.headerStatus.textContent = statusFa;
 
-          el.connectCode.textContent = formatConnectCode(data.subscription.connect_code);
-          el.subDevices.textContent = (data.subscription.max_concurrent_devices || 2) + ' دستگاه هم‌زمان';
-          el.subExpires.textContent = data.subscription.expires_at
-            ? 'انقضا ' + String(data.subscription.expires_at).slice(0, 10)
+          el.connectCode.textContent = formatConnectCode(subObj.connect_code);
+          el.subDevices.textContent = (subObj.max_concurrent_devices || 2) + ' دستگاه هم‌زمان';
+          el.subExpires.textContent = subObj.expires_at
+            ? 'انقضا ' + String(subObj.expires_at).slice(0, 10)
             : 'بدون محدودیت';
 
-          const onlineNodes = Number(data.servers && data.servers.online_nodes) || 0;
+          const onlineNodes = Number(
+            data.healthy_count !== undefined && data.healthy_count !== null
+              ? data.healthy_count
+              : data.servers && data.servers.online_nodes
+          ) || 0;
           const countriesCount = Number(data.servers && data.servers.countries_count) || 0;
           el.onlineNodes.textContent = String(onlineNodes);
           el.serverLiveLabel.textContent = onlineNodes > 0 ? 'آنلاین' : 'در حال بروزرسانی';
@@ -809,13 +906,13 @@
               ? 'آماده اتصال در ' + countriesCount + ' موقعیت جغرافیایی فعال'
               : 'پایش خودکار سلامت سرورها فعال است';
 
-          el.summaryPlanTier.textContent = data.subscription.plan_label + ' (' + statusFa + ')';
-          el.summaryWebUsername.textContent = data.user.username ? data.user.username : 'تنظیم نشده';
-          el.summaryTgId.textContent = String(data.user.telegram_id);
+          el.summaryPlanTier.textContent = (subObj.plan_label || subObj.tier || 'Free') + ' (' + statusFa + ')';
+          el.summaryWebUsername.textContent = userObj.username ? userObj.username : 'تنظیم نشده';
+          el.summaryTgId.textContent = String(userObj.telegram_id || '-');
 
-          updateProgressBar(el.trafficWebText, el.trafficWebBar, data.traffic.web, false);
-          updateProgressBar(el.trafficDlText, el.trafficDlBar, data.traffic.download, false);
-          updateProgressBar(el.trafficSpecialText, el.trafficSpecialBar, data.traffic.special, true);
+          updateProgressBar(el.trafficWebText, el.trafficWebBar, trafficObj.web, false);
+          updateProgressBar(el.trafficDlText, el.trafficDlBar, trafficObj.download, false);
+          updateProgressBar(el.trafficSpecialText, el.trafficSpecialBar, trafficObj.special, true);
 
           if (data.downloads) {
             if (isSafeHttpsUrl(data.downloads.android_apk)) {
@@ -843,22 +940,74 @@
           el.dashboard.classList.remove('hidden');
         }
 
+        async function loadGuestBootstrap() {
+          try {
+            const headers = {};
+            if (lastGuestEtag && currentGuestBootstrap) {
+              headers['If-None-Match'] = lastGuestEtag;
+            }
+            const resp = await fetch(API_BASE + '/api/v1/bootstrap', {
+              method: 'GET',
+              headers,
+            });
+            let data = currentGuestBootstrap;
+            if (resp.status === 304 && currentGuestBootstrap) {
+              const refreshedEtag = resp.headers.get('ETag');
+              if (refreshedEtag) {
+                lastGuestEtag = refreshedEtag;
+                writeStoredValue(STORAGE_GUEST_ETAG_KEY, refreshedEtag);
+              }
+            } else if (resp.ok) {
+              const parsed = await resp.json().catch(() => null);
+              if (parsed && parsed.success) {
+                data = parsed;
+                currentGuestBootstrap = parsed;
+                const nextEtag = resp.headers.get('ETag') || (parsed.sync && parsed.sync.etag) || null;
+                if (nextEtag) {
+                  lastGuestEtag = nextEtag;
+                  writeStoredValue(STORAGE_GUEST_ETAG_KEY, nextEtag);
+                }
+                writeStoredValue(STORAGE_GUEST_PAYLOAD_KEY, parsed);
+              }
+            }
+            if (data) {
+              renderNotice(data.notice);
+              const healthy = Number(
+                data.healthy_count !== undefined && data.healthy_count !== null
+                  ? data.healthy_count
+                  : data.servers && data.servers.online_nodes
+              ) || 0;
+              el.headerStatus.textContent = healthy + ' سرور سالم آنلاین';
+              el.stateDesc.textContent =
+                'هم‌اکنون ' +
+                healthy +
+                ' سرور سالم و آماده اتصال در شبکه SentraVPN فعال است. برای مشاهده کد اتصال ۸ رقمی، این صفحه را از داخل ربات تلگرام باز کنید.';
+            }
+          } catch (_) {
+            // Keep default outside-Telegram notice on network failure
+          }
+        }
+
         async function loadProfile(isManualRefresh) {
           const initData = tg && typeof tg.initData === 'string' ? tg.initData.trim() : '';
           if (!initData) {
-            el.headerPlan.textContent = 'نیازمند ورود از تلگرام';
-            el.headerStatus.textContent = 'نشست یافت نشد';
+            el.headerPlan.textContent = 'حالت مهمان';
+            el.headerStatus.textContent = 'در حال بررسی سرورها...';
             showState(
               'error',
               'لطفاً این صفحه را از داخل ربات تلگرام باز کنید',
               'برای حفظ امنیت حساب شما، احراز هویت مینی‌اپ تنها با امضای رسمی تلگرام (initData) انجام می‌شود.'
             );
+            await loadGuestBootstrap();
             return;
           }
 
           if (isManualRefresh) {
             el.refreshIcon.classList.add('is-spinning');
             triggerHaptic('light');
+          } else if (currentProfile && currentProfile.user && currentProfile.subscription) {
+            // Instant 0ms paint from localStorage cache while validating ETag in background
+            renderProfile(currentProfile);
           } else {
             showState(
               'loading',
@@ -883,7 +1032,11 @@
             // 304 Not Modified: keep rendered state intact with zero extra parsing
             if (resp.status === 304 && currentProfile) {
               const refreshedEtag = resp.headers.get('ETag');
-              if (refreshedEtag) lastBootstrapEtag = refreshedEtag;
+              if (refreshedEtag) {
+                lastBootstrapEtag = refreshedEtag;
+                writeStoredValue(STORAGE_ETAG_KEY, refreshedEtag);
+              }
+              renderProfile(currentProfile);
               if (isManualRefresh) {
                 triggerHaptic('success');
                 showToast('اطلاعات حساب شما کاملاً به‌روز است');
@@ -908,19 +1061,34 @@
               throw new Error(payload.error || 'خطا در دریافت اطلاعات از سرور (' + resp.status + ')');
             }
 
-            const nextEtag = resp.headers.get('ETag');
+            const nextEtag = resp.headers.get('ETag') || (payload.sync && payload.sync.etag) || null;
+            const nextAccountRev = extractAccountRev(payload);
+            const accountRevChanged =
+              nextAccountRev !== null &&
+              lastAccountRev !== null &&
+              nextAccountRev !== lastAccountRev;
             if (nextEtag) {
               lastBootstrapEtag = nextEtag;
+              writeStoredValue(STORAGE_ETAG_KEY, nextEtag);
             }
+            if (nextAccountRev !== null) {
+              lastAccountRev = nextAccountRev;
+              writeStoredValue(STORAGE_ACCOUNT_REV_KEY, String(nextAccountRev));
+            }
+            writeStoredValue(STORAGE_PAYLOAD_KEY, payload);
             renderProfile(payload);
             if (isManualRefresh) {
               triggerHaptic('success');
               showToast('اطلاعات حساب بروزرسانی شد');
+            } else if (accountRevChanged) {
+              triggerHaptic('success');
+              showToast('وضعیت پلن و حجم حساب شما به‌روزرسانی شد');
             }
           } catch (err) {
             triggerHaptic('error');
             const msg = err instanceof Error ? err.message : 'ارتباط با سرور برقرار نشد.';
-            if (isManualRefresh && currentProfile) {
+            if (currentProfile && currentProfile.user && currentProfile.subscription) {
+              renderProfile(currentProfile);
               showToast(msg);
             } else {
               showState('error', 'خطا در بارگذاری پنل کاربری', msg);
@@ -1060,12 +1228,18 @@
 
             triggerHaptic('success');
             lastBootstrapEtag = null;
+            writeStoredValue(STORAGE_ETAG_KEY, null);
+            if (payload.account_rev) {
+              lastAccountRev = Number(payload.account_rev) || lastAccountRev;
+              writeStoredValue(STORAGE_ACCOUNT_REV_KEY, String(lastAccountRev));
+            }
             el.inputPassword.value = '';
             el.inputConfirm.value = '';
             el.summaryWebUsername.textContent = payload.username || username;
             if (currentProfile && currentProfile.user) {
               currentProfile.user.username = payload.username || username;
               currentProfile.user.has_password = true;
+              writeStoredValue(STORAGE_PAYLOAD_KEY, currentProfile);
             }
             el.credsHeading.textContent = 'تغییر نام کاربری و رمز عبور نرم‌افزار';
             setFeedback(payload.message || 'نام کاربری و رمز عبور با موفقیت ذخیره شد.', false);
@@ -1091,6 +1265,11 @@
         }
         applyTelegramTheme();
         loadProfile(false);
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState === 'visible') {
+            loadProfile(false);
+          }
+        });
       })();
     </script>
   </body>

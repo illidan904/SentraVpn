@@ -556,3 +556,131 @@ test('Legacy subscriptions table without account_rev auto-heals via ensureSchema
     d1.sqlite.close();
   }
 });
+
+test('GET /api/v1/bootstrap guest mode (no code/token) returns 200 with account: null, pub ETag, notice & 304 on If-None-Match', async () => {
+  resetAllWorkerCachesForTests();
+  resetEdgeOriginForTests();
+  const d1 = new InstrumentedD1();
+  const kv = new MockKv();
+  const edge = new InMemoryEdgeCache();
+  setEdgeCacheOverrideForTests(edge as unknown as Cache);
+  seedFixture(d1.sqlite);
+
+  d1.sqlite
+    .prepare(
+      `INSERT INTO app_release_files (platform, version, github_url)
+       VALUES ('android', 'v2.9.0', 'https://github.com/parsa904/SentraVpn/releases/download/v2.9.0/SentraVPN-Android-Universal.apk')`
+    )
+    .run();
+  await kv.put('SENTRA_SYSTEM_NOTICE', 'آپدیت جدید سرورها فعال شد');
+
+  const env: Env = {
+    DB: d1 as unknown as D1Database,
+    SENTRA_KV: kv as unknown as KVNamespace,
+  };
+
+  try {
+    // 1. Guest request with no code/token/initData returns 200 OK and account: null
+    const guestResp1 = await routeRequest(
+      new Request('https://sentra-core.kziepr.workers.dev/api/v1/bootstrap?platform=android', {
+        method: 'GET',
+      }),
+      env
+    );
+    assert.equal(guestResp1.status, 200);
+    const guestEtag = guestResp1.headers.get('ETag');
+    assert.ok(guestEtag && guestEtag.startsWith('W/"pub-'), `Expected pub ETag, got ${guestEtag}`);
+
+    const guestBody = (await guestResp1.json()) as any;
+    assert.equal(guestBody.success, true);
+    assert.equal(guestBody.auth_source, 'guest');
+    assert.equal(guestBody.account, null);
+    assert.equal(guestBody.healthy_count, 1);
+    assert.ok(typeof guestBody.nodes_rev === 'string' && guestBody.nodes_rev.length >= 6);
+    assert.equal(guestBody.notice, 'آپدیت جدید سرورها فعال شد');
+    assert.equal(guestBody.latest_app.platform, 'android');
+    assert.equal(guestBody.latest_app.version, 'v2.9.0');
+
+    // 2. Re-sending with matching If-None-Match returns 304 Not Modified with 0 D1 reads
+    d1.resetCounters();
+    const guestResp2 = await routeRequest(
+      new Request('https://sentra-core.kziepr.workers.dev/api/v1/bootstrap?platform=android', {
+        method: 'GET',
+        headers: { 'If-None-Match': guestEtag! },
+      }),
+      env
+    );
+    assert.equal(guestResp2.status, 304);
+    assert.equal(guestResp2.headers.get('ETag'), guestEtag);
+    assert.equal(guestResp2.headers.get('X-Sentra-Cache'), 'HIT-304');
+    assert.equal(d1.readCount, 0, `Expected 0 D1 reads on guest 304, got ${d1.readCount}`);
+    assert.equal(await guestResp2.text(), '');
+
+    // 3. Authenticated request with ?code= returns usr ETag and full account object
+    const userResp = await routeRequest(
+      new Request('https://sentra-core.kziepr.workers.dev/api/v1/bootstrap?code=44556677&platform=android', {
+        method: 'GET',
+      }),
+      env
+    );
+    assert.equal(userResp.status, 200);
+    const userEtag = userResp.headers.get('ETag');
+    assert.ok(userEtag && userEtag.startsWith('W/"usr-'), `Expected usr ETag, got ${userEtag}`);
+    assert.notEqual(userEtag, guestEtag);
+    const userBody = (await userResp.json()) as any;
+    assert.equal(userBody.auth_source, 'connect_code');
+    assert.ok(userBody.account);
+    assert.equal(userBody.account.account_rev, 1);
+    assert.equal(userBody.account.plan_tier, 'pro');
+    assert.equal(userBody.account.is_active, true);
+    assert.equal(userBody.notice, 'آپدیت جدید سرورها فعال شد');
+
+    // 4. Repeat authenticated request with matching If-None-Match -> 304 Not Modified
+    const userResp304 = await routeRequest(
+      new Request('https://sentra-core.kziepr.workers.dev/api/v1/bootstrap?code=44556677&platform=android', {
+        method: 'GET',
+        headers: { 'If-None-Match': userEtag! },
+      }),
+      env
+    );
+    assert.equal(userResp304.status, 304);
+    assert.equal(userResp304.headers.get('X-Sentra-Cache'), 'HIT-304');
+    assert.equal(await userResp304.text(), '');
+
+    // 5. Upgrading the user's plan in D1 (as Telegram admin does) bumps account_rev,
+    //    invalidates the previous ETag (no longer 304), and returns updated plan_tier
+    d1.sqlite
+      .prepare(
+        `UPDATE subscriptions
+         SET tier = 'Sentra Flow+', plan_tier = 'flow_plus',
+             special_quota_bytes = 53687091200,
+             account_rev = COALESCE(account_rev, 1) + 1,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = 1`
+      )
+      .run();
+
+    const upgradedResp = await routeRequest(
+      new Request('https://sentra-core.kziepr.workers.dev/api/v1/bootstrap?code=44556677&platform=android', {
+        method: 'GET',
+        headers: { 'If-None-Match': userEtag! },
+      }),
+      env
+    );
+    assert.equal(upgradedResp.status, 200);
+    const upgradedEtag = upgradedResp.headers.get('ETag');
+    assert.ok(upgradedEtag && upgradedEtag.startsWith('W/"usr-'));
+    assert.notEqual(upgradedEtag, userEtag);
+    const upgradedBody = (await upgradedResp.json()) as any;
+    assert.equal(upgradedBody.account.account_rev, 2);
+    assert.equal(upgradedBody.account.plan_tier, 'flow_plus');
+    assert.equal(upgradedBody.subscription.plan_tier, 'flow_plus');
+    assert.equal(upgradedBody.sync.account_rev, 2);
+  } finally {
+    clearSnapshotRamCacheForTests(env.DB);
+    setEdgeCacheOverrideForTests(undefined);
+    d1.sqlite.close();
+  }
+});
+
+

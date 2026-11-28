@@ -264,10 +264,13 @@ export async function ensureMiniAppUserAndSubscription(
   if (!sub.connect_code || !/^\d{8}$/.test(sub.connect_code)) {
     const connectCode = await generateUniqueConnectCode(db);
     await db
-      .prepare('UPDATE subscriptions SET connect_code = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+      .prepare(
+        'UPDATE subscriptions SET connect_code = ?, account_rev = COALESCE(account_rev, 1) + 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?'
+      )
       .bind(connectCode, sub.id)
       .run();
     sub.connect_code = connectCode;
+    sub.account_rev = Number(sub.account_rev ?? 1) + 1;
   }
 
   return { user, sub, isNewUser };

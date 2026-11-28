@@ -157,3 +157,222 @@ export function normalizeRemoteClientState(raw: unknown): SyncedClientState | nu
     updated_at: typeof obj.updated_at === 'string' && obj.updated_at.trim() ? obj.updated_at : null,
   };
 }
+
+export const BOOTSTRAP_SYNC_CACHE_PREFIX = 'sentra_bootstrap_sync_v1_';
+
+export interface BootstrapSyncCacheEntry<T = unknown> {
+  etag: string | null;
+  nodesRev: string | null;
+  accountRev: number | null;
+  data: T;
+  updatedAt: string;
+}
+
+type StorageLike = Pick<Storage, 'getItem' | 'setItem' | 'removeItem' | 'length' | 'key'>;
+
+function resolveSyncStorage(storage?: StorageLike): StorageLike | null {
+  if (storage) return storage;
+  if (typeof localStorage === 'undefined') return null;
+  return localStorage;
+}
+
+function hashBootstrapScopeKey(rawKey: string): string {
+  const input = (rawKey || 'guest').trim();
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b1;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= ch + i;
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+export function buildBootstrapSyncStorageKey(scopeKey: string): string {
+  return `${BOOTSTRAP_SYNC_CACHE_PREFIX}${hashBootstrapScopeKey(scopeKey)}`;
+}
+
+export function loadBootstrapSyncCache<T>(
+  scopeKey: string,
+  storage?: StorageLike
+): BootstrapSyncCacheEntry<T> | null {
+  const store = resolveSyncStorage(storage);
+  if (!store) return null;
+  try {
+    const raw = store.getItem(buildBootstrapSyncStorageKey(scopeKey));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<BootstrapSyncCacheEntry<T>>;
+    if (!parsed || typeof parsed !== 'object' || parsed.data === undefined) {
+      return null;
+    }
+    const parsedAccountRev =
+      typeof parsed.accountRev === 'number' && Number.isFinite(parsed.accountRev) && parsed.accountRev > 0
+        ? Math.floor(parsed.accountRev)
+        : null;
+    return {
+      etag: typeof parsed.etag === 'string' && parsed.etag.trim() ? parsed.etag.trim() : null,
+      nodesRev:
+        typeof parsed.nodesRev === 'string' && parsed.nodesRev.trim()
+          ? parsed.nodesRev.trim()
+          : null,
+      accountRev: parsedAccountRev,
+      data: parsed.data,
+      updatedAt:
+        typeof parsed.updatedAt === 'string' && parsed.updatedAt
+          ? parsed.updatedAt
+          : new Date().toISOString(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function saveBootstrapSyncCache<T>(
+  scopeKey: string,
+  entry: Omit<BootstrapSyncCacheEntry<T>, 'updatedAt' | 'accountRev'> & {
+    accountRev?: number | null;
+    updatedAt?: string;
+  },
+  storage?: StorageLike
+): BootstrapSyncCacheEntry<T> {
+  const normalizedAccountRev =
+    typeof entry.accountRev === 'number' && Number.isFinite(entry.accountRev) && entry.accountRev > 0
+      ? Math.floor(entry.accountRev)
+      : null;
+  const normalized: BootstrapSyncCacheEntry<T> = {
+    etag: entry.etag && entry.etag.trim() ? entry.etag.trim() : null,
+    nodesRev: entry.nodesRev && entry.nodesRev.trim() ? entry.nodesRev.trim() : null,
+    accountRev: normalizedAccountRev,
+    data: entry.data,
+    updatedAt: entry.updatedAt || new Date().toISOString(),
+  };
+  const store = resolveSyncStorage(storage);
+  if (store) {
+    try {
+      store.setItem(buildBootstrapSyncStorageKey(scopeKey), JSON.stringify(normalized));
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+  return normalized;
+}
+
+export function clearBootstrapSyncCache(scopeKey?: string | null, storage?: StorageLike): void {
+  const store = resolveSyncStorage(storage);
+  if (!store) return;
+  try {
+    if (scopeKey && scopeKey.trim()) {
+      store.removeItem(buildBootstrapSyncStorageKey(scopeKey));
+      return;
+    }
+    const keys: string[] = [];
+    for (let i = 0; i < store.length; i += 1) {
+      const k = store.key(i);
+      if (k && k.startsWith(BOOTSTRAP_SYNC_CACHE_PREFIX)) {
+        keys.push(k);
+      }
+    }
+    for (const k of keys) {
+      store.removeItem(k);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function hasNodesRevChanged(
+  previousNodesRev: string | null | undefined,
+  nextNodesRev: string | null | undefined
+): boolean {
+  const next = typeof nextNodesRev === 'string' ? nextNodesRev.trim() : '';
+  if (!next) return false;
+  const prev = typeof previousNodesRev === 'string' ? previousNodesRev.trim() : '';
+  if (!prev) return true;
+  return prev !== next;
+}
+
+export function hasAccountRevChanged(
+  previousAccountRev: number | null | undefined,
+  nextAccountRev: number | null | undefined
+): boolean {
+  const next =
+    typeof nextAccountRev === 'number' && Number.isFinite(nextAccountRev) && nextAccountRev > 0
+      ? Math.floor(nextAccountRev)
+      : null;
+  if (next === null) return false;
+  const prev =
+    typeof previousAccountRev === 'number' &&
+    Number.isFinite(previousAccountRev) &&
+    previousAccountRev > 0
+      ? Math.floor(previousAccountRev)
+      : null;
+  if (prev === null) return true;
+  return prev !== next;
+}
+
+export function decideBootstrapNodeRefresh(params: {
+  status: 200 | 304;
+  previousNodesRev: string | null | undefined;
+  nextNodesRev: string | null | undefined;
+  hasCachedNodes: boolean;
+}): { useLocalCache: boolean; shouldDownloadNodes: boolean } {
+  if (params.status === 304) {
+    return { useLocalCache: true, shouldDownloadNodes: false };
+  }
+  const changed = hasNodesRevChanged(params.previousNodesRev, params.nextNodesRev);
+  return {
+    useLocalCache: false,
+    shouldDownloadNodes: !params.hasCachedNodes || changed,
+  };
+}
+
+export function decideBootstrapSyncActions(params: {
+  status: 200 | 304;
+  previousNodesRev: string | null | undefined;
+  nextNodesRev: string | null | undefined;
+  previousAccountRev: number | null | undefined;
+  nextAccountRev: number | null | undefined;
+  hasCachedNodes: boolean;
+}): {
+  useLocalCache: boolean;
+  shouldRefreshAccount: boolean;
+  shouldDownloadNodes: boolean;
+} {
+  if (params.status === 304) {
+    return {
+      useLocalCache: true,
+      shouldRefreshAccount: false,
+      shouldDownloadNodes: false,
+    };
+  }
+  return {
+    useLocalCache: false,
+    shouldRefreshAccount: hasAccountRevChanged(params.previousAccountRev, params.nextAccountRev),
+    shouldDownloadNodes:
+      !params.hasCachedNodes || hasNodesRevChanged(params.previousNodesRev, params.nextNodesRev),
+  };
+}
+
+export function buildBootstrapSyncHeaders(params: {
+  etag?: string | null;
+  token?: string | null;
+  connectCode?: string | null;
+  deviceId?: string | null;
+}): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (params.deviceId && params.deviceId.trim()) {
+    headers['X-Device-Id'] = params.deviceId.trim();
+  }
+  if (params.token && params.token.trim()) {
+    headers['X-Subscription-Token'] = params.token.trim();
+  } else if (params.connectCode && params.connectCode.trim()) {
+    headers['X-Connect-Code'] = params.connectCode.trim();
+  }
+  if (params.etag && params.etag.trim()) {
+    headers['If-None-Match'] = params.etag.trim();
+  }
+  return headers;
+}
+
