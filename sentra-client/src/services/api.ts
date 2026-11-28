@@ -16,7 +16,12 @@ import {
   parseAuthSessionResponse,
   type RawAuthApiResponse,
 } from '../utils/proxyParser';
-import type { BatteryOptimizationStatus } from '../utils/reconnectPolicy';
+import {
+  markNodeFailureReported,
+  parseServerNodeId,
+  shouldReportNodeFailure,
+  type BatteryOptimizationStatus,
+} from '../utils/reconnectPolicy';
 import {
   clearOfflineConfigCache,
   loadCachedBootstrapSnapshot,
@@ -1508,6 +1513,84 @@ export async function reconnectVpnNative(reason: 'network_switch' | 'device_wake
     });
     throw err;
   }
+}
+
+/**
+ * Fire-and-forget lightweight telemetry when a node times out or fails handshake.
+ * Enforces a local 15-minute cooldown per nodeId so retries never spam the Worker,
+ * and silently swallows all errors so users are never interrupted.
+ */
+export function reportNodeFailure(
+  nodeId: string | number,
+  errorCode: string,
+  options?: {
+    latencyMs?: number;
+    networkType?: string;
+    connectCode?: string | null;
+  }
+): Promise<boolean> {
+  const numericId = parseServerNodeId(nodeId);
+  const sanitizedCode = String(errorCode || '')
+    .trim()
+    .replace(/[^A-Za-z0-9_.:-]/g, '')
+    .slice(0, 64);
+
+  if (numericId === null || !sanitizedCode) {
+    return Promise.resolve(false);
+  }
+  if (!shouldReportNodeFailure(numericId)) {
+    return Promise.resolve(false);
+  }
+
+  // Record cooldown immediately before async dispatch to coalesce concurrent retries
+  markNodeFailureReported(numericId);
+
+  const persisted = loadLocalSession();
+  const effectiveConnectCode = options?.connectCode ?? persisted?.connect_code ?? null;
+  const navConn =
+    typeof navigator !== 'undefined'
+      ? (navigator as Navigator & { connection?: { type?: string; effectiveType?: string } }).connection
+      : undefined;
+  const networkType =
+    (options?.networkType || navConn?.type || navConn?.effectiveType || '').trim().slice(0, 32) ||
+    undefined;
+
+  const payload: Record<string, unknown> = {
+    node_id: numericId,
+    error_code: sanitizedCode,
+  };
+  if (typeof options?.latencyMs === 'number' && Number.isFinite(options.latencyMs) && options.latencyMs >= 0) {
+    payload.latency_ms = Math.round(options.latencyMs);
+  }
+  if (networkType) {
+    payload.network_type = networkType;
+  }
+
+  const baseUrl = getActiveBackendUrls()[0] ?? '';
+  const url = baseUrl ? `${baseUrl.replace(/\/$/, '')}/api/v1/telemetry/node-report` : '/api/v1/telemetry/node-report';
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 4000);
+
+  return fetch(url, {
+    method: 'POST',
+    keepalive: true,
+    signal: controller.signal,
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Sentra-Client': SENTRA_CLIENT_HEADER_VALUE,
+      ...(effectiveConnectCode ? { 'X-Connect-Code': effectiveConnectCode } : {}),
+      ...(persisted?.subscription_token
+        ? { 'X-Subscription-Token': persisted.subscription_token }
+        : {}),
+    },
+    body: JSON.stringify(payload),
+  })
+    .then((res) => res.ok || res.status === 202)
+    .catch(() => false)
+    .finally(() => {
+      clearTimeout(timer);
+    });
 }
 
 export async function getBatteryOptimizationStatusNative(): Promise<BatteryOptimizationStatus> {

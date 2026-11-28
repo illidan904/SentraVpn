@@ -52,6 +52,7 @@ import {
   type ReconnectReason,
   RECONNECT_DEBOUNCE_MS,
   buildNetworkFingerprint,
+  classifyNodeConnectionError,
   detectSleepWakeJump,
   getInitialAutoReconnect,
   getInitialBatteryWarningDismissed,
@@ -97,6 +98,7 @@ import {
   pushClientSyncState,
   reconnectVpnNative,
   removeUserDevice,
+  reportNodeFailure,
   requestTelegramLinkCode,
   restorePersistedSession,
   savePersonalConfigs,
@@ -1041,6 +1043,13 @@ export const App: React.FC = () => {
             if (!userWantsConnectedRef.current) return;
             const msg =
               err instanceof Error ? err.message : t(langRef.current, 'reconnectFailedToast');
+            const currentNode = activeServerRef.current;
+            const errCode = classifyNodeConnectionError(err);
+            if (currentNode?.kind === 'server' && errCode) {
+              void reportNodeFailure(currentNode.id, errCode, {
+                latencyMs: currentNode.latency_ms ?? undefined,
+              });
+            }
             setConnectionStatus('error');
             setConnectionError(msg);
             pushLog('WARN', `[AutoReconnect] ${msg}`);
@@ -1142,6 +1151,15 @@ export const App: React.FC = () => {
         }
         if (errorMsg) {
           setConnectionError(errorMsg);
+          if (status === 'error') {
+            const currentNode = activeServerRef.current;
+            const errCode = classifyNodeConnectionError(errorMsg);
+            if (currentNode?.kind === 'server' && errCode) {
+              void reportNodeFailure(currentNode.id, errCode, {
+                latencyMs: currentNode.latency_ms ?? undefined,
+              });
+            }
+          }
         } else if (status === 'connected' || status === 'disconnected') {
           setConnectionError(null);
         }
@@ -1613,6 +1631,12 @@ export const App: React.FC = () => {
       pushLog('INFO', `Connected securely to ${targetServer.name}.`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : t(lang, 'connectFailed');
+      const errCode = classifyNodeConnectionError(err);
+      if (targetServer.kind === 'server' && errCode) {
+        void reportNodeFailure(targetServer.id, errCode, {
+          latencyMs: targetServer.latency_ms ?? undefined,
+        });
+      }
       userWantsConnectedRef.current = false;
       setConnectionStatus('error');
       setConnectionError(msg);

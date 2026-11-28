@@ -448,3 +448,77 @@ export function selectSnapshotTierForPlan(
   }
   return { tierKey: 'free', bundle: snapshot.tiers.free };
 }
+
+export interface CircuitBreakerInput {
+  isHealthy: boolean;
+  currentConsecutiveFailures: number;
+  currentClientFailReports?: number;
+  rawScore: number;
+  existingScoreHistoryJson?: string | null;
+  nowMs?: number;
+}
+
+export interface CircuitBreakerTransition {
+  consecutiveFailures: number;
+  quarantineUntil: string | null;
+  scoreHistory: number[];
+  scoreHistoryJson: string;
+  averageScore: number;
+  clientFailReports: number;
+  shouldDeactivate: boolean;
+}
+
+const CIRCUIT_BREAKER_QUARANTINE_MS = 2 * 60 * 60 * 1000;
+
+export function computeCircuitBreakerTransition(
+  input: CircuitBreakerInput
+): CircuitBreakerTransition {
+  const nowMs = typeof input.nowMs === 'number' && Number.isFinite(input.nowMs) ? input.nowMs : Date.now();
+  const clampedScore = Math.max(0, Math.min(100, Math.round(Number(input.rawScore) || 0)));
+
+  let previousScores: number[] = [];
+  if (typeof input.existingScoreHistoryJson === 'string' && input.existingScoreHistoryJson.trim()) {
+    try {
+      const parsed = JSON.parse(input.existingScoreHistoryJson);
+      if (Array.isArray(parsed)) {
+        previousScores = parsed
+          .map((v) => Number(v))
+          .filter((v) => Number.isFinite(v))
+          .map((v) => Math.max(0, Math.min(100, Math.round(v))));
+      }
+    } catch {
+      previousScores = [];
+    }
+  }
+
+  const scoreHistory = [clampedScore, ...previousScores].slice(0, 3);
+  const averageScore = Math.round(
+    scoreHistory.reduce((acc, value) => acc + value, 0) / Math.max(1, scoreHistory.length)
+  );
+
+  if (input.isHealthy) {
+    return {
+      consecutiveFailures: 0,
+      quarantineUntil: null,
+      scoreHistory,
+      scoreHistoryJson: JSON.stringify(scoreHistory),
+      averageScore,
+      clientFailReports: 0,
+      shouldDeactivate: false,
+    };
+  }
+
+  const consecutiveFailures = Math.max(0, Math.floor(Number(input.currentConsecutiveFailures) || 0)) + 1;
+  const quarantineUntil =
+    consecutiveFailures >= 3 ? new Date(nowMs + CIRCUIT_BREAKER_QUARANTINE_MS).toISOString() : null;
+
+  return {
+    consecutiveFailures,
+    quarantineUntil,
+    scoreHistory,
+    scoreHistoryJson: JSON.stringify(scoreHistory),
+    averageScore,
+    clientFailReports: Math.max(0, Math.floor(Number(input.currentClientFailReports) || 0)),
+    shouldDeactivate: consecutiveFailures >= 5,
+  };
+}

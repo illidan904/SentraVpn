@@ -126,3 +126,43 @@ test('shouldShowBatteryOptimizationWarning triggers only on optimized Android wi
     false
   );
 });
+
+test('Phase 3 node failure reporting enforces 15-minute local cooldown, parses server IDs, and classifies connection errors', async () => {
+  const {
+    NODE_FAILURE_REPORT_COOLDOWN_MS,
+    classifyNodeConnectionError,
+    markNodeFailureReported,
+    parseServerNodeId,
+    resetNodeFailureCooldownsForTests,
+    shouldReportNodeFailure,
+  } = await import('./reconnectPolicy');
+
+  resetNodeFailureCooldownsForTests();
+
+  assert.equal(parseServerNodeId('donated_42'), 42);
+  assert.equal(parseServerNodeId('105'), 105);
+  assert.equal(parseServerNodeId(7), 7);
+  assert.equal(parseServerNodeId('personal_abc123'), null);
+  assert.equal(parseServerNodeId('invalid'), null);
+
+  assert.equal(classifyNodeConnectionError(new Error('TLS handshake failed')), 'HANDSHAKE_FAILED');
+  assert.equal(classifyNodeConnectionError(new Error('TCP dial timeout')), 'CONNECT_TIMEOUT');
+  assert.equal(classifyNodeConnectionError(new Error('AUTH_EXPIRED:expired')), null);
+  assert.equal(
+    classifyNodeConnectionError(new Error('تونل بومی VPN فقط در نسخه نصبی ویندوز یا اندروید اپلیکیشن Sentra Connect در دسترس است.')),
+    null
+  );
+
+  const t0 = 1_750_000_000_000;
+  assert.equal(shouldReportNodeFailure('donated_42', t0), true);
+  markNodeFailureReported('donated_42', t0);
+
+  // Blocked inside 15-minute window
+  assert.equal(shouldReportNodeFailure('donated_42', t0 + 60_000), false);
+  assert.equal(shouldReportNodeFailure(42, t0 + NODE_FAILURE_REPORT_COOLDOWN_MS - 1), false);
+  // Different node is unaffected
+  assert.equal(shouldReportNodeFailure('donated_99', t0 + 60_000), true);
+  // Allowed again after 15 minutes
+  assert.equal(shouldReportNodeFailure('donated_42', t0 + NODE_FAILURE_REPORT_COOLDOWN_MS), true);
+});
+

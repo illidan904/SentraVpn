@@ -184,9 +184,11 @@ export async function getCachedActiveNodesPool(
                 latency_ms, speed_mbps, assigned_tier, health_score, status, fail_count,
                 raw_link, fingerprint_sha256, is_official, label, country_code, country_name,
                 allow_web, allow_download, allow_gaming, allow_static_ip,
-                gemini_ok, trading_safe, speed_score, jitter_ms, allocation_mode
+                gemini_ok, trading_safe, speed_score, jitter_ms, allocation_mode,
+                consecutive_failures, quarantine_until, score_history_json, client_fail_reports
          FROM donated_outbounds
          WHERE status = 'active'
+           AND (quarantine_until IS NULL OR datetime(quarantine_until) <= datetime('now'))
          ORDER BY is_official DESC, health_score DESC, speed_score DESC, latency_ms ASC
          LIMIT 200`
       );
@@ -603,7 +605,7 @@ export function matchesIfNoneMatch(
 // ============================================================================
 // In-Memory Per-IP Public Endpoint Rate Limiter (Zero D1 Reads / Writes)
 // ============================================================================
-type RateLimitBucket = 'sub' | 'logs';
+type RateLimitBucket = 'sub' | 'logs' | 'node_report';
 
 interface IpWindowEntry {
   windowStartMs: number;
@@ -613,6 +615,7 @@ interface IpWindowEntry {
 const RATE_LIMIT_CONFIG: Record<RateLimitBucket, { maxRequests: number; windowMs: number }> = {
   sub: { maxRequests: 30, windowMs: 60_000 },
   logs: { maxRequests: 15, windowMs: 60_000 },
+  node_report: { maxRequests: 20, windowMs: 60_000 },
 };
 
 const ipRateLimitStore = new Map<string, IpWindowEntry>();

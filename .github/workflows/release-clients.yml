@@ -306,39 +306,88 @@ jobs:
           set -euo pipefail
           echo "Bundle sing-box native Android binaries" > "$STEP_TRACKER_FILE"
           JNI_BASE="sentra-client/src-tauri/gen/android/app/src/main/jniLibs"
-          mkdir -p "$JNI_BASE/arm64-v8a" "$JNI_BASE/armeabi-v7a" "$JNI_BASE/x86_64"
+          SIDECAR_DIR="sentra-client/src-tauri/binaries"
+          mkdir -p "$JNI_BASE/arm64-v8a" "$JNI_BASE/armeabi-v7a" "$JNI_BASE/x86_64" "$SIDECAR_DIR"
 
-          LATEST_TAG=$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" \
+          LATEST_TAG=$(curl -fsSL --retry 3 --retry-delay 2 \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "User-Agent: SentraVPN-Release" \
             "https://api.github.com/repos/SagerNet/sing-box/releases/latest" \
-            | node -e 'const d = JSON.parse(require("fs").readFileSync(0, "utf8")); console.log((d.tag_name || "").replace(/^v/, ""));' || true)
+            | node -e 'try { const d = JSON.parse(require("fs").readFileSync(0, "utf8")); console.log((d.tag_name || "").replace(/^v/, "")); } catch {}' || true)
           SB_VER="${LATEST_TAG:-$SINGBOX_FALLBACK_VERSION}"
-          echo "Using sing-box version: ${SB_VER}" | tee -a "$BUILD_LOG_FILE"
+          echo "Resolved sing-box version: ${SB_VER} (fallback: ${SINGBOX_FALLBACK_VERSION})" | tee -a "$BUILD_LOG_FILE"
+
+          download_arch_version() {
+            local ver="$1"
+            local sb_arch="$2"
+            local out_tar="$3"
+            local urls=(
+              "https://github.com/SagerNet/sing-box/releases/download/v${ver}/sing-box-${ver}-android-${sb_arch}.tar.gz"
+              "https://github.com/SagerNet/sing-box/releases/download/v${ver}/sing-box-${ver}-linux-${sb_arch}-musl.tar.gz"
+              "https://github.com/SagerNet/sing-box/releases/download/v${ver}/sing-box-${ver}-linux-${sb_arch}.tar.gz"
+            )
+            for url in "${urls[@]}"; do
+              if curl -fsSL --retry 3 --retry-delay 2 "$url" -o "$out_tar"; then
+                echo "Downloaded ${url}"
+                return 0
+              fi
+            done
+            return 1
+          }
 
           download_arch() {
             local sb_arch="$1"
             local abi_dir="$2"
-            local url="https://github.com/SagerNet/sing-box/releases/download/v${SB_VER}/sing-box-${SB_VER}-android-${sb_arch}.tar.gz"
-            local fallback_url="https://github.com/SagerNet/sing-box/releases/download/v${SB_VER}/sing-box-${SB_VER}-linux-${sb_arch}.tar.gz"
+            local rust_triple="$3"
             local tmpdir
             tmpdir=$(mktemp -d)
-            if curl -fsSL "$url" -o "$tmpdir/sb.tar.gz" || curl -fsSL "$fallback_url" -o "$tmpdir/sb.tar.gz"; then
+            local downloaded="false"
+
+            if download_arch_version "$SB_VER" "$sb_arch" "$tmpdir/sb.tar.gz"; then
+              downloaded="true"
+            elif [ "$SB_VER" != "$SINGBOX_FALLBACK_VERSION" ] && download_arch_version "$SINGBOX_FALLBACK_VERSION" "$sb_arch" "$tmpdir/sb.tar.gz"; then
+              downloaded="true"
+            fi
+
+            if [ "$downloaded" = "true" ]; then
               tar -xzf "$tmpdir/sb.tar.gz" -C "$tmpdir"
               local bin_path
               bin_path=$(find "$tmpdir" -type f -name "sing-box" | head -n 1)
-              if [ -n "$bin_path" ]; then
+              if [ -n "$bin_path" ] && [ -s "$bin_path" ]; then
                 cp "$bin_path" "$JNI_BASE/$abi_dir/libsingbox.so"
                 chmod +x "$JNI_BASE/$abi_dir/libsingbox.so"
-                echo "Bundled sing-box for $abi_dir ($(stat -c%s "$JNI_BASE/$abi_dir/libsingbox.so") bytes)"
+                cp "$bin_path" "$SIDECAR_DIR/sing-box-${rust_triple}"
+                chmod +x "$SIDECAR_DIR/sing-box-${rust_triple}"
+                echo "Bundled sing-box for $abi_dir / $rust_triple ($(stat -c%s "$JNI_BASE/$abi_dir/libsingbox.so") bytes)"
+              else
+                echo "::error::sing-box executable missing inside archive for $abi_dir"
+                rm -rf "$tmpdir"
+                return 1
               fi
             else
-              echo "::warning::Could not download prebuilt sing-box for $abi_dir; continuing build."
+              echo "::error::Failed to download sing-box binary for $abi_dir (tried v${SB_VER} and v${SINGBOX_FALLBACK_VERSION})."
+              rm -rf "$tmpdir"
+              return 1
             fi
             rm -rf "$tmpdir"
           }
 
-          download_arch "arm64" "arm64-v8a" 2>&1 | tee -a "$BUILD_LOG_FILE"
-          download_arch "armv7" "armeabi-v7a" 2>&1 | tee -a "$BUILD_LOG_FILE"
-          download_arch "amd64" "x86_64" 2>&1 | tee -a "$BUILD_LOG_FILE"
+          download_arch "arm64" "arm64-v8a" "aarch64-linux-android" 2>&1 | tee -a "$BUILD_LOG_FILE"
+          download_arch "armv7" "armeabi-v7a" "armv7-linux-androideabi" 2>&1 | tee -a "$BUILD_LOG_FILE"
+          download_arch "amd64" "x86_64" "x86_64-linux-android" 2>&1 | tee -a "$BUILD_LOG_FILE"
+
+          for check_file in \
+            "$JNI_BASE/arm64-v8a/libsingbox.so" \
+            "$JNI_BASE/armeabi-v7a/libsingbox.so" \
+            "$JNI_BASE/x86_64/libsingbox.so" \
+            "$SIDECAR_DIR/sing-box-aarch64-linux-android" \
+            "$SIDECAR_DIR/sing-box-armv7-linux-androideabi" \
+            "$SIDECAR_DIR/sing-box-x86_64-linux-android"; do
+            if [ ! -s "$check_file" ]; then
+              echo "::error::Required Android sing-box binary missing or empty: $check_file" | tee -a "$BUILD_LOG_FILE"
+              exit 1
+            fi
+          done
 
       - name: Prepare Android release signing keystore
         shell: bash
@@ -351,27 +400,45 @@ jobs:
           set -euo pipefail
           echo "Prepare Android release signing keystore" > "$STEP_TRACKER_FILE"
           KEYSTORE_FILE="${GITHUB_WORKSPACE}/sentra-client/src-tauri/gen/android/release.keystore"
-          if [ -n "${KEYSTORE_B64:-}" ]; then
-            echo "$KEYSTORE_B64" | base64 --decode > "$KEYSTORE_FILE"
-            STORE_PASS="${KEYSTORE_PASSWORD}"
-            ALIAS="${KEY_ALIAS}"
-            KEY_PASS="${KEY_PASSWORD:-$KEYSTORE_PASSWORD}"
-            echo "Using repository secret Android release keystore."
+          KEYSTORE_PROPS="sentra-client/src-tauri/gen/android/keystore.properties"
+          USE_SECRET_KEYSTORE="false"
+
+          if [ -n "${KEYSTORE_B64:-}" ] && [ -n "${KEYSTORE_PASSWORD:-}" ] && [ -n "${KEY_ALIAS:-}" ]; then
+            if printf '%s' "$KEYSTORE_B64" | tr -d '\r\n ' | base64 --decode > "$KEYSTORE_FILE" 2>/dev/null && [ -s "$KEYSTORE_FILE" ]; then
+              STORE_PASS="${KEYSTORE_PASSWORD}"
+              ALIAS="${KEY_ALIAS}"
+              KEY_PASS="${KEY_PASSWORD:-$KEYSTORE_PASSWORD}"
+              USE_SECRET_KEYSTORE="true"
+              echo "Using repository secret Android release keystore."
+            else
+              echo "::warning::ANDROID_KEYSTORE_BASE64 could not be decoded; falling back to standard signing."
+              rm -f "$KEYSTORE_FILE"
+            fi
           else
+            echo "::notice::Android release keystore secrets are not fully configured; using standard Universal/Debug-compatible signing so installable APKs build cleanly."
+          fi
+
+          if [ "$USE_SECRET_KEYSTORE" != "true" ]; then
             STORE_PASS="sentra-release-ci-keystore"
             ALIAS="sentra"
             KEY_PASS="sentra-release-ci-keystore"
-            keytool -genkeypair -v \
+            rm -f "$KEYSTORE_FILE"
+            if keytool -genkeypair -v \
               -keystore "$KEYSTORE_FILE" \
               -storepass "$STORE_PASS" \
               -keypass "$KEY_PASS" \
               -alias "$ALIAS" \
               -keyalg RSA -keysize 2048 -validity 10000 \
-              -dname "CN=SentraVPN, OU=Mobile, O=SentraVPN, L=Global, ST=Global, C=US"
-            echo "Generated ephemeral release signing keystore (configure ANDROID_KEYSTORE_BASE64 secret for persistent signing)."
+              -dname "CN=SentraVPN, OU=Mobile, O=SentraVPN, L=Global, ST=Global, C=US" >/dev/null 2>&1; then
+              echo "Generated standard ephemeral release signing keystore (configure ANDROID_KEYSTORE_* secrets for persistent release key)."
+            else
+              echo "::warning::keytool generation failed; falling back to Gradle default debug signing config."
+              rm -f "$KEYSTORE_FILE" "$KEYSTORE_PROPS"
+              exit 0
+            fi
           fi
 
-          cat > sentra-client/src-tauri/gen/android/keystore.properties <<EOF
+          cat > "$KEYSTORE_PROPS" <<EOF
           storeFile=${KEYSTORE_FILE}
           storePassword=${STORE_PASS}
           keyAlias=${ALIAS}
@@ -558,11 +625,31 @@ jobs:
             Write-Host "Falling back to pinned sing-box version $sbVer"
           }
 
-          $zipUrl = "https://github.com/SagerNet/sing-box/releases/download/v$sbVer/sing-box-$sbVer-windows-amd64.zip"
           $zipPath = "$env:RUNNER_TEMP\sing-box-win.zip"
           $extractDir = "$env:RUNNER_TEMP\sing-box-win"
-          Write-Host "Downloading $zipUrl ..."
-          Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath
+          if (Test-Path $extractDir) { Remove-Item -Recurse -Force $extractDir }
+
+          $downloaded = $false
+          $candidateVersions = @($sbVer)
+          if ($sbVer -ne $env:SINGBOX_FALLBACK_VERSION) {
+            $candidateVersions += $env:SINGBOX_FALLBACK_VERSION
+          }
+          foreach ($ver in $candidateVersions) {
+            $zipUrl = "https://github.com/SagerNet/sing-box/releases/download/v$ver/sing-box-$ver-windows-amd64.zip"
+            Write-Host "Downloading $zipUrl ..."
+            try {
+              Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath -MaximumRedirection 5
+              $downloaded = $true
+              break
+            } catch {
+              Write-Warning "Failed to download sing-box Windows x64 v${ver}: $($_.Exception.Message)"
+            }
+          }
+          if (-not $downloaded) {
+            "Failed to download sing-box Windows x64 archive for versions: $($candidateVersions -join ', ')" | Out-File -FilePath $env:BUILD_LOG_FILE -Append -Encoding utf8
+            throw "Failed to download sing-box Windows x64 archive"
+          }
+
           Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
 
           $sbExe = Get-ChildItem -Path $extractDir -Recurse -Filter "sing-box.exe" | Select-Object -First 1
@@ -573,7 +660,11 @@ jobs:
 
           $targetSidecar = Join-Path $binDir "sing-box-x86_64-pc-windows-msvc.exe"
           Copy-Item -Path $sbExe.FullName -Destination $targetSidecar -Force
-          Write-Host "Bundled Windows sidecar: $targetSidecar ($((Get-Item $targetSidecar).Length) bytes)"
+          $sidecarLen = (Get-Item $targetSidecar).Length
+          if ($sidecarLen -le 0) {
+            throw "Bundled Windows sing-box sidecar is empty: $targetSidecar"
+          }
+          Write-Host "Bundled Windows sidecar: $targetSidecar ($sidecarLen bytes)"
 
       - name: Build Windows Setup x64 (NSIS) via Tauri v2
         working-directory: sentra-client
@@ -608,7 +699,7 @@ jobs:
 
           # 2. Portable x64 ZIP (self-contained exe + bundled sing-box.exe)
           $releaseDir = "sentra-client/src-tauri/target/x86_64-pc-windows-msvc/release"
-          $mainExe = Get-ChildItem -Path $releaseDir -Filter "*.exe" | Where-Object { $_.Name -notlike "*uninstall*" } | Select-Object -First 1
+          $mainExe = Get-ChildItem -Path $releaseDir -Filter "*.exe" | Where-Object { $_.Name -notlike "*uninstall*" -and $_.Name -notlike "sing-box*" } | Select-Object -First 1
           if (-not $mainExe) {
             "Compiled Windows executable not found in $releaseDir" | Out-File -FilePath $env:BUILD_LOG_FILE -Append -Encoding utf8
             throw "Compiled Windows executable not found in $releaseDir"
@@ -665,6 +756,11 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
 
       - name: Initialize release log tracker
         shell: bash
@@ -749,85 +845,17 @@ jobs:
         shell: bash
         env:
           RELEASE_TAG: ${{ needs.health-checks.outputs.release_tag }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_RELEASE_CHANNEL_ID: ${{ secrets.TELEGRAM_RELEASE_CHANNEL_ID || secrets.ADMIN_TELEGRAM_ID }}
-          QUALITY_ENGINE_SECRET: ${{ secrets.QUALITY_ENGINE_SECRET }}
-          SENTRA_API_BASE_URL: ${{ vars.SENTRA_API_BASE_URL || 'https://sentra-core.kziepr.workers.dev' }}
+          RELEASE_DIR: release-dist
           GITHUB_REPO: ${{ github.repository }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_RELEASE_CHANNEL_ID: ${{ secrets.TELEGRAM_RELEASE_CHANNEL_ID || secrets.ADMIN_TELEGRAM_ID || secrets.ADMIN_CHAT_ID }}
+          TELEGRAM_RELEASE_TOPIC_ID: ${{ secrets.TELEGRAM_RELEASE_TOPIC_ID }}
+          QUALITY_ENGINE_SECRET: ${{ secrets.QUALITY_ENGINE_SECRET }}
+          SENTRA_API_BASE_URL: ${{ secrets.SENTRA_WORKER_URL || vars.SENTRA_API_BASE_URL || 'https://sentra-core.kziepr.workers.dev' }}
         run: |
           set -euo pipefail
           echo "Sync release binaries & Telegram file_id to Sentra Worker" > "$STEP_TRACKER_FILE"
-          MAX_TG_BYTES=50331648 # 48 MB safe cap under Telegram's 50 MB Bot API limit
-          WORKER_BASE="${SENTRA_API_BASE_URL%/}"
-
-          if [ -z "${QUALITY_ENGINE_SECRET:-}" ]; then
-            echo "::warning::QUALITY_ENGINE_SECRET is not configured; skipping Worker /api/v1/releases/sync."
-            exit 0
-          fi
-
-          sync_platform() {
-            local platform="$1"
-            local file_path="$2"
-            local file_name="$3"
-            local github_url="https://github.com/${GITHUB_REPO}/releases/download/${RELEASE_TAG}/${file_name}"
-            local tg_file_id=""
-
-            if [ -f "$file_path" ]; then
-              local file_size
-              file_size=$(stat -c%s "$file_path")
-              echo "[ReleaseSync] ${platform}: ${file_name} (${file_size} bytes)"
-
-              if [ -n "${TELEGRAM_BOT_TOKEN:-}" ] && [ -n "${TELEGRAM_RELEASE_CHANNEL_ID:-}" ]; then
-                if [ "$file_size" -lt "$MAX_TG_BYTES" ]; then
-                  local tg_resp
-                  tg_resp=$(curl -fsS -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendDocument" \
-                    -F "chat_id=${TELEGRAM_RELEASE_CHANNEL_ID}" \
-                    -F "caption=SentraVPN ${RELEASE_TAG} (${platform})" \
-                    -F "document=@${file_path}" || true)
-                  if [ -n "$tg_resp" ]; then
-                    tg_file_id=$(node -e "
-                      try {
-                        const j = JSON.parse(process.argv[1]);
-                        if (j.ok && j.result && j.result.document && j.result.document.file_id) {
-                          process.stdout.write(j.result.document.file_id);
-                        }
-                      } catch {}
-                    " "$tg_resp")
-                  fi
-                  if [ -n "$tg_file_id" ]; then
-                    echo "[ReleaseSync] Uploaded ${platform} to Telegram (file_id captured)."
-                  else
-                    echo "::warning::Telegram sendDocument did not return a file_id for ${platform}."
-                  fi
-                else
-                  echo "::warning::${file_name} is >= 48 MB (${file_size} bytes); skipping Telegram upload and syncing GitHub URL only."
-                fi
-              else
-                echo "::warning::TELEGRAM_BOT_TOKEN or TELEGRAM_RELEASE_CHANNEL_ID not set; syncing GitHub URL without file_id."
-              fi
-            fi
-
-            local payload
-            payload=$(node -e "
-              const body = {
-                platform: process.argv[1],
-                version: process.argv[2],
-                github_url: process.argv[3],
-                telegram_file_id: process.argv[4] || null,
-              };
-              process.stdout.write(JSON.stringify(body));
-            " "$platform" "$RELEASE_TAG" "$github_url" "$tg_file_id")
-
-            curl -fsS -X POST "${WORKER_BASE}/api/v1/releases/sync" \
-              -H "Content-Type: application/json" \
-              -H "X-Quality-Secret: ${QUALITY_ENGINE_SECRET}" \
-              -d "$payload" >/dev/null && \
-              echo "[ReleaseSync] Synced ${platform} (${RELEASE_TAG}) to Worker D1." || \
-              echo "::warning::Worker /api/v1/releases/sync failed for ${platform}."
-          }
-
-          sync_platform "android" "release-dist/SentraVPN-Android-Universal.apk" "SentraVPN-Android-Universal.apk"
-          sync_platform "windows" "release-dist/SentraVPN-Windows-Setup-x64.exe" "SentraVPN-Windows-Setup-x64.exe"
+          node .github/scripts/sync-release-to-telegram.mjs 2>&1 | tee -a "$BUILD_LOG_FILE"
 
       - name: Report release-publish failure to Telegram (AI-Ready)
         if: failure()

@@ -169,6 +169,10 @@ CREATE TABLE IF NOT EXISTS donated_outbounds (
     jitter_ms               INTEGER NOT NULL DEFAULT 0,
     last_online_at          TEXT,
     allocation_mode         TEXT NOT NULL DEFAULT 'auto',
+    consecutive_failures    INTEGER NOT NULL DEFAULT 0,
+    quarantine_until        TEXT DEFAULT NULL,
+    score_history_json      TEXT NOT NULL DEFAULT '[]',
+    client_fail_reports     INTEGER NOT NULL DEFAULT 0,
     last_checked_at         TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     created_at              TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at              TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -187,6 +191,7 @@ CREATE INDEX IF NOT EXISTS idx_donated_allow_web ON donated_outbounds(allow_web)
 CREATE INDEX IF NOT EXISTS idx_donated_allow_dl ON donated_outbounds(allow_download);
 CREATE INDEX IF NOT EXISTS idx_donated_status_official_health ON donated_outbounds(status, is_official, health_score);
 CREATE INDEX IF NOT EXISTS idx_donated_status_updated_at ON donated_outbounds(status, updated_at);
+CREATE INDEX IF NOT EXISTS idx_donated_quarantine_until ON donated_outbounds(status, quarantine_until);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_donated_fingerprint ON donated_outbounds(fingerprint_sha256);
 
 -- 4.2. SUBSCRIPTION_SOURCES (Admin & Community-Submitted Subscription URLs)
