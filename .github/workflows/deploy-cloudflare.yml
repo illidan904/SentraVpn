@@ -38,7 +38,7 @@ jobs:
           cache-dependency-path: cloudflare-worker/package.json
 
       - name: Install Cloudflare Worker dependencies
-        run: npm install --no-audit --no-fund --legacy-peer-deps
+        run: npm install --no-audit --no-fund
 
       - name: Run TypeScript type check
         run: npm run typecheck
