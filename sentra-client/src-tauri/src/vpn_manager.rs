@@ -60,6 +60,19 @@ impl VpnManager {
         }
     }
 
+    #[cfg(not(target_os = "android"))]
+    fn spawn_singbox_process(bin_path: &std::path::Path, cfg_path: &std::path::Path) -> std::io::Result<Child> {
+        let mut command = Command::new(bin_path);
+        command.arg("run").arg("-c").arg(cfg_path);
+        command.stdout(Stdio::piped());
+        command.stderr(Stdio::piped());
+        #[cfg(target_os = "windows")]
+        {
+            command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
+        command.spawn()
+    }
+
     /// Return path to local crash-safe unsynced traffic persistence file
     pub fn unsynced_traffic_file() -> PathBuf {
         crate::auth::AuthManager::app_data_dir().join("unsynced_traffic.json")
@@ -1143,18 +1156,6 @@ impl VpnManager {
                     (candidate_singbox_path.clone(), true)
                 };
 
-                let spawn_singbox = |cfg_path: &PathBuf| -> std::io::Result<Child> {
-                    let mut command = Command::new(&bin_path);
-                    command.arg("run").arg("-c").arg(cfg_path);
-                    command.stdout(Stdio::piped());
-                    command.stderr(Stdio::piped());
-                    #[cfg(target_os = "windows")]
-                    {
-                        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
-                    }
-                    command.spawn()
-                };
-
                 TelemetryService::emit_log(
                     &app_handle,
                     "INFO",
@@ -1165,7 +1166,7 @@ impl VpnManager {
                     ),
                 );
 
-                match spawn_singbox(&active_config_path) {
+                match Self::spawn_singbox_process(&bin_path, &active_config_path) {
                     Ok(mut child) => {
                         TelemetryService::spawn_process_log_streamer(
                             &mut child,
@@ -1222,22 +1223,16 @@ impl VpnManager {
                                         warn!("[Auto-Rollback] {} — rolling back to last_known_good_config.json", crash_reason);
                                         let mut rolled_back = false;
                                         if last_good_clone.exists() {
-                                            let mut rb_cmd = Command::new(&bin_clone);
-                                            rb_cmd.arg("run").arg("-c").arg(&last_good_clone);
-                                            rb_cmd.stdout(Stdio::piped());
-                                            rb_cmd.stderr(Stdio::piped());
-                                            #[cfg(target_os = "windows")]
-                                            {
-                                                rb_cmd.creation_flags(0x08000000);
-                                            }
-                                            if let Ok(mut rb_child) = rb_cmd.spawn() {
+                                            if let Ok(mut rb_child) = Self::spawn_singbox_process(&bin_clone, &last_good_clone) {
                                                 TelemetryService::spawn_process_log_streamer(
                                                     &mut rb_child,
                                                     handle_clone.clone(),
                                                     Arc::clone(&running_arc),
                                                 );
-                                                let mut guard = child_arc.lock().await;
-                                                *guard = Some(rb_child);
+                                                {
+                                                    let mut guard = child_arc.lock().await;
+                                                    *guard = Some(rb_child);
+                                                }
                                                 rolled_back = true;
                                                 TelemetryService::emit_log(
                                                     &handle_clone,
@@ -1257,9 +1252,11 @@ impl VpnManager {
 
                                         if !rolled_back {
                                             running_arc.store(false, Ordering::SeqCst);
-                                            let mut state = state_arc.lock().await;
-                                            state.status = ConnectionStatus::Disconnected;
-                                            state.logs.push(format!("[ERROR] [Auto-Rollback] {}", crash_reason));
+                                            {
+                                                let mut state = state_arc.lock().await;
+                                                state.status = ConnectionStatus::Disconnected;
+                                                state.logs.push(format!("[ERROR] [Auto-Rollback] {}", crash_reason));
+                                            }
                                             TelemetryService::emit_status_change(&handle_clone, "Disconnected", &mode_clone, Some(&crash_reason));
                                         }
                                         return;
@@ -1283,7 +1280,7 @@ impl VpnManager {
                         let err_msg = format!("خطا در اجرای هسته sing-box: {}", e);
                         let mut rolled_back = false;
                         if using_candidate && last_good_singbox_path.exists() {
-                            if let Ok(mut rb_child) = spawn_singbox(&last_good_singbox_path) {
+                            if let Ok(mut rb_child) = Self::spawn_singbox_process(&bin_path, &last_good_singbox_path) {
                                 TelemetryService::spawn_process_log_streamer(
                                     &mut rb_child,
                                     app_handle.clone(),
