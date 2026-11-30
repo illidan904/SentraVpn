@@ -129,21 +129,448 @@ impl ConfigManager {
     }
 
     /// Rebuilds a sing-box configuration without any `tun` inbound, replacing it with a
-    /// local `mixed` inbound (`127.0.0.1:2080`, `set_system_proxy: true`) so connectivity
-    /// remains uninterrupted when Wintun adapter creation fails.
-    pub fn convert_config_to_system_proxy_fallback(config: &Value) -> Value {
+    /// local `mixed` inbound (`127.0.0.1:{active_proxy_port}`, `set_system_proxy: true`)
+    /// so connectivity remains uninterrupted when Wintun adapter creation fails or when
+    /// System Proxy mode is selected.
+    pub fn convert_config_to_system_proxy_fallback(
+        config: &Value,
+        active_proxy_port: u16,
+        active_clash_port: u16,
+    ) -> Value {
         let mut fallback = config.clone();
-        fallback["inbounds"] = json!([
-            {
+        Self::normalize_routing_and_dns(
+            &mut fallback,
+            "system_proxy",
+            active_proxy_port,
+            active_clash_port,
+            cfg!(target_os = "windows"),
+        );
+        fallback
+    }
+
+    /// Configures sing-box `inbounds` according to the active routing mode (`system_proxy`,
+    /// `proxy`, or `tunnel`) and dynamic `active_proxy_port`.
+    pub fn configure_routing_inbounds(
+        config: &mut Value,
+        routing_mode: &str,
+        active_proxy_port: u16,
+        is_windows: bool,
+    ) {
+        let mode_norm = routing_mode.trim().to_ascii_lowercase();
+        let port = if active_proxy_port > 0 {
+            active_proxy_port
+        } else {
+            FALLBACK_SYSTEM_PROXY_PORT
+        };
+
+        if mode_norm == "system_proxy" || mode_norm == "system proxy" {
+            config["inbounds"] = json!([
+                {
+                    "type": "mixed",
+                    "tag": "mixed-in",
+                    "listen": "127.0.0.1",
+                    "listen_port": port,
+                    "set_system_proxy": true
+                }
+            ]);
+            return;
+        }
+
+        if mode_norm == "proxy" {
+            config["inbounds"] = json!([
+                {
+                    "type": "mixed",
+                    "tag": "mixed-in",
+                    "listen": "127.0.0.1",
+                    "listen_port": port,
+                    "set_system_proxy": false
+                }
+            ]);
+            return;
+        }
+
+        // Tunnel (TUN) mode: enforce modern sing-box TUN schema with gvisor stack on Windows
+        let mut inbounds = config
+            .get("inbounds")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        let mut has_tun = false;
+        let mut has_mixed = false;
+        for ib in inbounds.iter_mut() {
+            let ib_type = ib.get("type").and_then(|t| t.as_str()).unwrap_or("");
+            if ib_type == "tun" {
+                has_tun = true;
+                ib["auto_route"] = json!(true);
+                ib["strict_route"] = json!(true);
+                if is_windows {
+                    ib["stack"] = json!("gvisor");
+                }
+                if ib.get("address").is_none() {
+                    ib["address"] = json!(["172.19.0.1/30"]);
+                }
+                if let Some(obj) = ib.as_object_mut() {
+                    obj.remove("inet4_address");
+                    obj.remove("inet6_address");
+                    obj.remove("sniff");
+                    obj.remove("sniff_override_destination");
+                }
+            } else if ib_type == "mixed" {
+                has_mixed = true;
+                ib["tag"] = json!("mixed-in");
+                ib["listen"] = json!("127.0.0.1");
+                ib["listen_port"] = json!(port);
+                ib["set_system_proxy"] = json!(false);
+            }
+        }
+
+        if !has_tun {
+            let stack = if is_windows { "gvisor" } else { "mixed" };
+            inbounds.insert(
+                0,
+                json!({
+                    "type": "tun",
+                    "tag": "tun-in",
+                    "interface_name": "sentra-tun",
+                    "address": ["172.19.0.1/30"],
+                    "mtu": 1400,
+                    "auto_route": true,
+                    "strict_route": true,
+                    "stack": stack
+                }),
+            );
+        }
+
+        if !has_mixed {
+            inbounds.push(json!({
                 "type": "mixed",
                 "tag": "mixed-in",
                 "listen": "127.0.0.1",
-                "listen_port": FALLBACK_SYSTEM_PROXY_PORT,
-                "set_system_proxy": true
+                "listen_port": port,
+                "set_system_proxy": false
+            }));
+        }
+
+        config["inbounds"] = Value::Array(inbounds);
+    }
+
+    /// Resolves the active proxy outbound tag guaranteed to exist in `config["outbounds"]`.
+    pub fn resolve_active_proxy_tag(config: &Value) -> String {
+        let Some(outbounds) = config.get("outbounds").and_then(|o| o.as_array()) else {
+            return "direct".to_string();
+        };
+
+        let existing_tags: std::collections::HashSet<&str> = outbounds
+            .iter()
+            .filter_map(|ob| ob.get("tag").and_then(|t| t.as_str()))
+            .filter(|t| !t.is_empty())
+            .collect();
+
+        let is_proxy_outbound = |tag: &str| -> bool {
+            outbounds.iter().any(|ob| {
+                let t = ob.get("tag").and_then(|v| v.as_str()).unwrap_or("");
+                let ty = ob.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                t == tag && !matches!(ty, "direct" | "block" | "dns" | "")
+            })
+        };
+
+        // 1. Respect existing route.final if it points to a real non-direct proxy outbound
+        if let Some(current_final) = config
+            .get("route")
+            .and_then(|r| r.get("final"))
+            .and_then(|f| f.as_str())
+        {
+            if existing_tags.contains(current_final) && is_proxy_outbound(current_final) {
+                return current_final.to_string();
             }
-        ]);
-        Self::sanitize_singbox_config(&mut fallback);
-        fallback
+        }
+
+        // 2. Prefer well-known active selector/urltest tags
+        for preferred in ["proxy-auto", "Sentra Select", "Sentra Auto"] {
+            if existing_tags.contains(preferred) && is_proxy_outbound(preferred) {
+                return preferred.to_string();
+            }
+        }
+
+        // 3. Fall back to any selector, urltest, or concrete proxy outbound
+        for wanted_type in ["selector", "urltest"] {
+            if let Some(tag) = outbounds.iter().find_map(|ob| {
+                let ty = ob.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                let t = ob.get("tag").and_then(|v| v.as_str()).unwrap_or("");
+                if ty == wanted_type && !t.is_empty() {
+                    Some(t.to_string())
+                } else {
+                    None
+                }
+            }) {
+                return tag;
+            }
+        }
+
+        if let Some(tag) = outbounds.iter().find_map(|ob| {
+            let ty = ob.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let t = ob.get("tag").and_then(|v| v.as_str()).unwrap_or("");
+            if !t.is_empty() && !matches!(ty, "direct" | "block" | "dns" | "") {
+                Some(t.to_string())
+            } else {
+                None
+            }
+        }) {
+            return tag;
+        }
+
+        "direct".to_string()
+    }
+
+    /// End-to-end sing-box 1.12+/1.14+ routing, inbound, DNS, and Clash API normalizer:
+    /// - Configures `inbounds` (`mixed` on `active_proxy_port` for System Proxy, or Windows `gvisor` TUN)
+    /// - Sets `route.auto_detect_interface = true` and guarantees `route.final` matches an existing active outbound
+    /// - Routes default remote DNS (`https://1.1.1.1/dns-query`) through `detour: <active_proxy_tag>`
+    ///   while preserving `dns-direct` for `default_domain_resolver` & Iranian split-tunneling
+    /// - Enables local Clash API on `127.0.0.1:{active_clash_port}` for live traffic telemetry
+    pub fn normalize_routing_and_dns(
+        config: &mut Value,
+        routing_mode: &str,
+        active_proxy_port: u16,
+        active_clash_port: u16,
+        is_windows: bool,
+    ) {
+        let mode_norm = routing_mode.trim().to_ascii_lowercase();
+        let is_proxy_mode =
+            mode_norm == "system_proxy" || mode_norm == "system proxy" || mode_norm == "proxy";
+
+        // 1. Configure inbounds according to routing mode & dynamic free proxy port
+        Self::configure_routing_inbounds(config, routing_mode, active_proxy_port, is_windows);
+
+        // 2. Ensure `outbounds` has a `direct` outbound and strip legacy `type: "dns"` outbound
+        if let Some(outbounds) = config.get_mut("outbounds").and_then(|o| o.as_array_mut()) {
+            outbounds.retain(|ob| ob.get("type").and_then(|t| t.as_str()) != Some("dns"));
+            let has_direct = outbounds
+                .iter()
+                .any(|ob| ob.get("tag").and_then(|t| t.as_str()) == Some("direct"));
+            if !has_direct {
+                outbounds.push(json!({ "type": "direct", "tag": "direct" }));
+            }
+        }
+
+        let active_proxy_tag = Self::resolve_active_proxy_tag(config);
+        let valid_outbound_tags: std::collections::HashSet<String> = config
+            .get("outbounds")
+            .and_then(|o| o.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|ob| ob.get("tag").and_then(|t| t.as_str()).map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        // 3. Normalize `dns` servers & rules so remote DNS detours via the active proxy outbound
+        if !config.get("dns").map(|d| d.is_object()).unwrap_or(false) {
+            config["dns"] = json!({});
+        }
+        if let Some(dns) = config.get_mut("dns").and_then(|d| d.as_object_mut()) {
+            let mut servers = dns
+                .get("servers")
+                .and_then(|s| s.as_array())
+                .cloned()
+                .unwrap_or_default();
+
+            if is_proxy_mode {
+                servers.retain(|s| s.get("type").and_then(|t| t.as_str()) != Some("fakeip"));
+            }
+
+            let mut has_remote_dns = false;
+            let mut has_direct_dns = false;
+            let mut primary_remote_tag = String::new();
+
+            for s in servers.iter_mut() {
+                let tag = s
+                    .get("tag")
+                    .and_then(|t| t.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let ty = s
+                    .get("type")
+                    .and_then(|t| t.as_str())
+                    .unwrap_or("")
+                    .to_string();
+
+                if tag == "dns-direct" || ty == "local" {
+                    has_direct_dns = true;
+                    if let Some(obj) = s.as_object_mut() {
+                        obj.remove("detour");
+                    }
+                    continue;
+                }
+
+                if ty != "fakeip" {
+                    has_remote_dns = true;
+                    if primary_remote_tag.is_empty() {
+                        primary_remote_tag = tag.clone();
+                    }
+                    if let Some(obj) = s.as_object_mut() {
+                        if active_proxy_tag != "direct" {
+                            obj.insert("detour".to_string(), json!(active_proxy_tag));
+                        } else {
+                            obj.remove("detour");
+                        }
+                    }
+                }
+            }
+
+            if !has_remote_dns {
+                let mut doh = json!({
+                    "type": "https",
+                    "tag": "dns-doh",
+                    "server": "1.1.1.1",
+                    "server_port": 443,
+                    "path": "/dns-query"
+                });
+                if active_proxy_tag != "direct" {
+                    doh["detour"] = json!(active_proxy_tag);
+                }
+                servers.insert(0, doh);
+                primary_remote_tag = "dns-doh".to_string();
+            }
+
+            if !has_direct_dns {
+                servers.push(json!({
+                    "type": "local",
+                    "tag": "dns-direct"
+                }));
+            }
+
+            let valid_dns_tags: std::collections::HashSet<String> = servers
+                .iter()
+                .filter_map(|s| s.get("tag").and_then(|t| t.as_str()).map(|v| v.to_string()))
+                .collect();
+
+            dns.insert("servers".to_string(), Value::Array(servers));
+
+            let mut dns_rules = dns
+                .get("rules")
+                .and_then(|r| r.as_array())
+                .cloned()
+                .unwrap_or_default();
+            dns_rules.retain(|rule| {
+                let Some(srv) = rule.get("server").and_then(|v| v.as_str()) else {
+                    return true;
+                };
+                valid_dns_tags.contains(srv)
+            });
+            dns.insert("rules".to_string(), Value::Array(dns_rules));
+
+            let current_dns_final = dns.get("final").and_then(|v| v.as_str()).unwrap_or("");
+            if current_dns_final.is_empty() || !valid_dns_tags.contains(current_dns_final) {
+                let fallback_final = if !primary_remote_tag.is_empty() {
+                    primary_remote_tag
+                } else {
+                    "dns-direct".to_string()
+                };
+                dns.insert("final".to_string(), json!(fallback_final));
+            }
+            if !dns.contains_key("strategy") {
+                dns.insert("strategy".to_string(), json!("prefer_ipv4"));
+            }
+        }
+
+        // 4. Normalize `route`: auto_detect_interface, default_domain_resolver, valid final, modern DNS rules
+        if !config.get("route").map(|r| r.is_object()).unwrap_or(false) {
+            config["route"] = json!({});
+        }
+        if let Some(route) = config.get_mut("route").and_then(|r| r.as_object_mut()) {
+            route.insert("auto_detect_interface".to_string(), json!(true));
+            route.insert("default_domain_resolver".to_string(), json!("dns-direct"));
+            route.insert("final".to_string(), json!(active_proxy_tag));
+
+            let raw_rules = route
+                .get("rules")
+                .and_then(|r| r.as_array())
+                .cloned()
+                .unwrap_or_default();
+
+            let mut cleaned_rules: Vec<Value> = Vec::with_capacity(raw_rules.len() + 3);
+            let mut has_sniff = false;
+            let mut has_hijack_dns = false;
+            let mut has_private_direct = false;
+
+            for mut rule in raw_rules {
+                if let Some(obj) = rule.as_object_mut() {
+                    obj.remove("geosite");
+                    obj.remove("geoip");
+
+                    // Convert legacy `outbound: "dns-out"` or bare `protocol: "dns"` into modern `action: "hijack-dns"`
+                    if obj.get("outbound").and_then(|v| v.as_str()) == Some("dns-out")
+                        || (obj.get("protocol").and_then(|v| v.as_str()) == Some("dns")
+                            && !obj.contains_key("action"))
+                    {
+                        obj.remove("outbound");
+                        obj.insert("protocol".to_string(), json!("dns"));
+                        obj.insert("action".to_string(), json!("hijack-dns"));
+                    }
+
+                    // Ensure no rule references a non-existent outbound tag
+                    if let Some(ob_tag) = obj.get("outbound").and_then(|v| v.as_str()).map(|s| s.to_string()) {
+                        if !valid_outbound_tags.contains(&ob_tag) {
+                            if ob_tag == "direct" {
+                                continue;
+                            }
+                            obj.insert("outbound".to_string(), json!(active_proxy_tag));
+                        }
+                    }
+
+                    if obj.get("action").and_then(|v| v.as_str()) == Some("sniff") {
+                        has_sniff = true;
+                    }
+                    if obj.get("action").and_then(|v| v.as_str()) == Some("hijack-dns") {
+                        has_hijack_dns = true;
+                    }
+                    if obj.get("ip_is_private").and_then(|v| v.as_bool()) == Some(true)
+                        && obj.get("outbound").and_then(|v| v.as_str()) == Some("direct")
+                    {
+                        has_private_direct = true;
+                    }
+                }
+                cleaned_rules.push(rule);
+            }
+
+            if !has_private_direct {
+                cleaned_rules.insert(0, json!({ "ip_is_private": true, "outbound": "direct" }));
+            }
+            if !has_hijack_dns {
+                cleaned_rules.insert(0, json!({ "protocol": "dns", "action": "hijack-dns" }));
+            }
+            if !has_sniff {
+                cleaned_rules.insert(0, json!({ "action": "sniff", "timeout": "300ms" }));
+            }
+
+            route.insert("rules".to_string(), Value::Array(cleaned_rules));
+        }
+
+        // 5. Enable local Clash API on dynamic free `active_clash_port` (loopback-only)
+        let clash_port = if active_clash_port > 0 {
+            active_clash_port
+        } else {
+            9090
+        };
+        if !config
+            .get("experimental")
+            .map(|e| e.is_object())
+            .unwrap_or(false)
+        {
+            config["experimental"] = json!({});
+        }
+        if let Some(exp) = config.get_mut("experimental").and_then(|e| e.as_object_mut()) {
+            exp.insert(
+                "clash_api".to_string(),
+                json!({
+                    "external_controller": format!("127.0.0.1:{}", clash_port)
+                }),
+            );
+        }
+
+        Self::sanitize_singbox_config(config);
     }
 
     fn is_ir_split_rule(rule: &Value, target_key: &str, target_val: &str) -> bool {
@@ -640,7 +1067,7 @@ impl ConfigManager {
                     "mtu": 9000,
                     "auto_route": true,
                     "strict_route": true,
-                    "stack": "mixed"
+                    "stack": "gvisor"
                 }
             ],
             "outbounds": [
@@ -803,13 +1230,70 @@ mod tests {
         let name2 = ConfigManager::apply_unique_tun_interface_name(&mut cfg);
         assert_ne!(name1, name2);
 
-        let fallback = ConfigManager::convert_config_to_system_proxy_fallback(&cfg);
+        let fallback = ConfigManager::convert_config_to_system_proxy_fallback(&cfg, 2088, 9095);
         assert!(!ConfigManager::has_tun_inbound(&fallback));
         let inbounds = fallback["inbounds"].as_array().unwrap();
         assert_eq!(inbounds.len(), 1);
         assert_eq!(inbounds[0]["type"], json!("mixed"));
+        assert_eq!(inbounds[0]["tag"], json!("mixed-in"));
         assert_eq!(inbounds[0]["listen"], json!("127.0.0.1"));
-        assert_eq!(inbounds[0]["listen_port"], json!(2080));
+        assert_eq!(inbounds[0]["listen_port"], json!(2088));
         assert_eq!(inbounds[0]["set_system_proxy"], json!(true));
+        assert_eq!(
+            fallback["experimental"]["clash_api"]["external_controller"],
+            json!("127.0.0.1:9095")
+        );
+    }
+
+    #[test]
+    fn normalize_routing_and_dns_fixes_final_tag_auto_detect_gvisor_and_clash_api() {
+        let mut cfg = json!({
+            "inbounds": [
+                {
+                    "type": "tun",
+                    "tag": "tun-in",
+                    "address": ["172.19.0.1/30"],
+                    "stack": "mixed"
+                }
+            ],
+            "outbounds": [
+                { "type": "urltest", "tag": "proxy-auto", "outbounds": ["node-1"] },
+                { "type": "vless", "tag": "node-1", "server": "1.2.3.4", "server_port": 443 },
+                { "type": "direct", "tag": "direct" }
+            ],
+            "dns": {
+                "servers": [
+                    { "type": "https", "tag": "dns-doh", "server": "1.1.1.1", "server_port": 443, "path": "/dns-query", "detour": "missing-tag" },
+                    { "type": "local", "tag": "dns-direct" }
+                ],
+                "final": "dns-doh"
+            },
+            "route": {
+                "rules": [
+                    { "protocol": "dns", "outbound": "dns-out" }
+                ],
+                "final": "non-existent-tag"
+            }
+        });
+
+        ConfigManager::normalize_routing_and_dns(&mut cfg, "tunnel", 2180, 9190, true);
+
+        assert_eq!(cfg["route"]["auto_detect_interface"], json!(true));
+        assert_eq!(cfg["route"]["final"], json!("proxy-auto"));
+        assert_eq!(cfg["dns"]["servers"][0]["detour"], json!("proxy-auto"));
+        assert_eq!(cfg["inbounds"][0]["stack"], json!("gvisor"));
+        assert_eq!(cfg["inbounds"][0]["auto_route"], json!(true));
+        assert_eq!(cfg["inbounds"][0]["strict_route"], json!(true));
+        assert_eq!(cfg["inbounds"][1]["type"], json!("mixed"));
+        assert_eq!(cfg["inbounds"][1]["listen_port"], json!(2180));
+        assert_eq!(cfg["inbounds"][1]["set_system_proxy"], json!(false));
+        assert_eq!(
+            cfg["experimental"]["clash_api"]["external_controller"],
+            json!("127.0.0.1:9190")
+        );
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        assert!(rules
+            .iter()
+            .any(|r| r.get("action").and_then(|v| v.as_str()) == Some("hijack-dns")));
     }
 }

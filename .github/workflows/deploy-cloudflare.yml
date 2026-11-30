@@ -57,24 +57,30 @@ jobs:
         run: node --experimental-strip-types .github/scripts/verify-env.ts
 
       - name: Apply Cloudflare D1 remote migrations
+        working-directory: cloudflare-worker
         shell: bash
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           set -euo pipefail
-          if ! npx wrangler d1 migrations apply sentra-db --remote; then
+          if ! npx wrangler d1 migrations apply sentra-db --remote --config wrangler.toml; then
             echo "::warning::Direct wrangler d1 migrations apply failed; attempting idempotent reconciliation..."
             node ../.github/scripts/apply-d1-migrations.mjs
           fi
 
       - name: Deploy Cloudflare Worker
+        working-directory: cloudflare-worker
+        shell: bash
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: npx wrangler deploy
+        run: |
+          set -euo pipefail
+          npx wrangler deploy --config wrangler.toml
 
       - name: Sync Worker Secrets to Cloudflare
+        working-directory: cloudflare-worker
         shell: bash
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -83,26 +89,51 @@ jobs:
           TELEGRAM_WEBHOOK_SECRET: ${{ secrets.TELEGRAM_WEBHOOK_SECRET }}
           QUALITY_ENGINE_SECRET: ${{ secrets.QUALITY_ENGINE_SECRET }}
           ADMIN_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID }}
+          ADMIN_CHAT_IDS: ${{ secrets.ADMIN_CHAT_IDS }}
+          ADMIN_TELEGRAM_ID: ${{ secrets.ADMIN_TELEGRAM_ID }}
           ADMIN_TELEGRAM_IDS: ${{ secrets.ADMIN_TELEGRAM_IDS }}
+          SENTRY_DSN_WORKER: ${{ secrets.SENTRY_DSN_WORKER }}
+          TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
+          TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
         run: |
           set -euo pipefail
-          sync_secret() {
-            local key="$1"
-            local val="${!key:-}"
-            if [ -n "$val" ]; then
-              printf '%s' "$val" | npx wrangler secret put "$key"
-            else
-              echo "::warning::GitHub Secret ${key} is not set; skipping sync for ${key}."
-            fi
-          }
+          SECRETS_JSON="$(node -e '
+            const keys = [
+              "TELEGRAM_BOT_TOKEN",
+              "TELEGRAM_WEBHOOK_SECRET",
+              "QUALITY_ENGINE_SECRET",
+              "ADMIN_CHAT_ID",
+              "ADMIN_CHAT_IDS",
+              "ADMIN_TELEGRAM_ID",
+              "ADMIN_TELEGRAM_IDS",
+              "SENTRY_DSN_WORKER",
+              "TURSO_DATABASE_URL",
+              "TURSO_AUTH_TOKEN",
+            ];
+            const payload = {};
+            const synced = [];
+            for (const key of keys) {
+              const val = process.env[key];
+              if (typeof val === "string" && val.length > 0) {
+                payload[key] = val;
+                synced.push(key);
+              }
+            }
+            if (synced.length === 0) {
+              console.error("::warning::No GitHub Secrets populated for Cloudflare Worker; skipping secret bulk sync.");
+              process.stdout.write("{}");
+            } else {
+              console.error(`Syncing ${synced.length} Worker secret(s) via wrangler secret bulk: ${synced.join(", ")}`);
+              process.stdout.write(JSON.stringify(payload));
+            }
+          ')"
 
-          sync_secret TELEGRAM_BOT_TOKEN
-          sync_secret TELEGRAM_WEBHOOK_SECRET
-          sync_secret QUALITY_ENGINE_SECRET
-
-          if [ -n "${ADMIN_CHAT_ID:-}" ]; then
-            printf '%s' "$ADMIN_CHAT_ID" | npx wrangler secret put ADMIN_CHAT_ID
+          if [ "$SECRETS_JSON" = "{}" ]; then
+            exit 0
           fi
-          if [ -n "${ADMIN_TELEGRAM_IDS:-}" ]; then
-            printf '%s' "$ADMIN_TELEGRAM_IDS" | npx wrangler secret put ADMIN_TELEGRAM_IDS
+
+          if ! printf '%s' "$SECRETS_JSON" | npx wrangler secret bulk --config wrangler.toml; then
+            echo "::warning::Initial wrangler secret bulk failed; waiting 3s for Worker deployment propagation and retrying once..."
+            sleep 3
+            printf '%s' "$SECRETS_JSON" | npx wrangler secret bulk --config wrangler.toml
           fi

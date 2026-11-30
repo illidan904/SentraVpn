@@ -118,6 +118,8 @@ impl SidecarManager {
         state.connected_since = None;
         state.metrics.download_speed_bps = 0;
         state.metrics.upload_speed_bps = 0;
+        state.metrics.total_download_bytes = 0;
+        state.metrics.total_upload_bytes = 0;
         state.metrics.uptime_seconds = 0;
         state
             .logs

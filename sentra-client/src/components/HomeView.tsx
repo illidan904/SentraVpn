@@ -23,6 +23,7 @@ import type {
 } from '../types/sentra';
 import { type Language, type TranslationKey, t } from '../i18n/translations';
 import {
+  formatBytes,
   formatDuration,
   formatPing,
   formatSpeed,
@@ -430,7 +431,22 @@ export const HomeView: React.FC<HomeViewProps> = ({
               )}
             </div>
 
-            <div className="flex items-center gap-3.5 font-mono text-xs tabular-nums" dir="ltr">
+            <div className="flex flex-wrap items-center gap-3.5 font-mono text-xs tabular-nums" dir="ltr">
+              <span
+                data-testid="session-total-traffic"
+                aria-label={t(lang, 'sessionTotalAria')}
+                className="inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-300"
+              >
+                <span className="font-sans text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                  {t(lang, 'sessionTotalLabel')}
+                </span>
+                <span className="font-semibold text-slate-900 dark:text-white">
+                  {formatBytes(
+                    Math.max(0, (telemetry.total_download_bytes || 0) + (telemetry.total_upload_bytes || 0))
+                  )}
+                </span>
+              </span>
+              <span aria-hidden="true" className="h-3 w-px bg-slate-200 dark:bg-slate-700" />
               <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
                 <ArrowDown size={13} aria-hidden="true" />
                 <span>{formatSpeed(telemetry.download_speed_bps)}</span>

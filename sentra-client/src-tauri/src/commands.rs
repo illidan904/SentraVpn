@@ -120,6 +120,17 @@ pub async fn connect_vpn(
     vpn: State<'_, Arc<VpnManager>>,
 ) -> Result<ClientState, String> {
     info!("Connect VPN requested by UI");
+    let proxy_port = crate::vpn_manager::find_available_port(2080);
+    let mut clash_port = crate::vpn_manager::find_available_port(9090);
+    if clash_port == proxy_port {
+        clash_port = crate::vpn_manager::find_available_port(0);
+    }
+    {
+        let mut s = state.lock().await;
+        s.active_proxy_port = proxy_port;
+        s.active_clash_port = clash_port;
+        s.local_http_port = proxy_port;
+    }
     vpn.start_vpn(app, state.inner().clone()).await?;
     let app_state = state.lock().await;
     Ok(app_state.clone())
@@ -1357,16 +1368,29 @@ pub fn classify_site_ping_status(code: u16) -> (&'static str, bool) {
     }
 }
 
-async fn detect_active_local_proxy(routing_mode: &str, local_http_port: u16) -> Option<String> {
+async fn detect_active_local_proxy(
+    active_proxy_port: u16,
+    routing_mode: &str,
+    local_http_port: u16,
+) -> Option<String> {
     let mut candidates: Vec<String> = Vec::new();
-    if routing_mode == "system_proxy" || routing_mode == "proxy" {
-        candidates.push("127.0.0.1:2080".to_string());
-        if local_http_port > 0 && local_http_port != 2080 {
-            candidates.push(format!("127.0.0.1:{}", local_http_port));
+    let mut push_unique = |port: u16| {
+        if port == 0 {
+            return;
         }
+        let addr = format!("127.0.0.1:{}", port);
+        if !candidates.contains(&addr) {
+            candidates.push(addr);
+        }
+    };
+
+    // Always prefer the dynamically allocated sing-box mixed proxy port first
+    push_unique(active_proxy_port);
+    if routing_mode == "system_proxy" || routing_mode == "proxy" {
+        push_unique(local_http_port);
+        push_unique(2080);
     } else {
-        // Even in tunnel mode, check if sing-box mixed fallback proxy is active on 2080
-        candidates.push("127.0.0.1:2080".to_string());
+        push_unique(2080);
     }
 
     for addr in candidates {
@@ -1390,10 +1414,11 @@ pub async fn check_site_ping(
     let parsed_url = validate_site_ping_url(&url)?;
     let target_url = parsed_url.to_string();
 
-    let (is_vpn_connected, routing_mode, local_http_port) = {
+    let (is_vpn_connected, active_proxy_port, routing_mode, local_http_port) = {
         let s = state.lock().await;
         (
             matches!(s.status, crate::state::ConnectionStatus::Connected),
+            s.active_proxy_port,
             s.routing_mode.clone(),
             s.local_http_port,
         )
@@ -1417,7 +1442,9 @@ pub async fn check_site_ping(
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36");
 
     if is_vpn_connected {
-        if let Some(proxy_url) = detect_active_local_proxy(&routing_mode, local_http_port).await {
+        if let Some(proxy_url) =
+            detect_active_local_proxy(active_proxy_port, &routing_mode, local_http_port).await
+        {
             if let Ok(proxy) = reqwest::Proxy::all(&proxy_url) {
                 builder = builder.proxy(proxy);
             }

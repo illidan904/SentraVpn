@@ -118,9 +118,10 @@ impl TelemetryService {
         }
     }
 
-    /// Emit live speed metrics to UI
+    /// Emit live speed & total session traffic metrics to UI
     pub fn emit_speed_update(app_handle: &AppHandle, metrics: &TelemetryMetrics) {
         let _ = app_handle.emit("telemetry-speed", metrics);
+        let _ = app_handle.emit("vpn-telemetry", metrics);
     }
 
     /// Emit connection status change to UI

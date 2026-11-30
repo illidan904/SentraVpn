@@ -1200,6 +1200,12 @@ export const App: React.FC = () => {
         const now = Date.now();
         const isHidden = typeof document !== 'undefined' && document.hidden;
         if (isHidden) {
+          setTelemetry((prev) => ({
+            ...prev,
+            total_download_bytes: Math.max(prev.total_download_bytes, snap.total_download_bytes),
+            total_upload_bytes: Math.max(prev.total_upload_bytes, snap.total_upload_bytes),
+            uptime_seconds: snap.uptime_seconds || prev.uptime_seconds,
+          }));
           if (snap.uptime_seconds > 0) {
             setSessionTimer((prev) => reconcileWithNativeUptime(prev, snap.uptime_seconds, now));
           }

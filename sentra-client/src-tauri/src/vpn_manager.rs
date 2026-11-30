@@ -31,6 +31,47 @@ pub struct UnsyncedTraffic {
     pub delta_download_bytes: u64,
 }
 
+/// Checks if `preferred` TCP port on `127.0.0.1` is free; if occupied by another process,
+/// requests an ephemeral free port from the OS via `("127.0.0.1", 0)`, closes the probe socket,
+/// and returns the available port number.
+pub fn find_available_port(preferred: u16) -> u16 {
+    if preferred > 0 {
+        if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", preferred)) {
+            drop(listener);
+            return preferred;
+        }
+    }
+    if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", 0)) {
+        if let Ok(addr) = listener.local_addr() {
+            let free_port = addr.port();
+            drop(listener);
+            return free_port;
+        }
+    }
+    preferred
+}
+
+#[cfg(not(target_os = "android"))]
+async fn wait_for_local_port_ready(port: u16, max_wait_ms: u64) -> bool {
+    if port == 0 {
+        return false;
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(max_wait_ms);
+    let addr = format!("127.0.0.1:{}", port);
+    while std::time::Instant::now() < deadline {
+        if let Ok(Ok(_stream)) = tokio::time::timeout(
+            std::time::Duration::from_millis(120),
+            tokio::net::TcpStream::connect(&addr),
+        )
+        .await
+        {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    false
+}
+
 pub struct VpnManager {
     #[cfg(not(target_os = "android"))]
     child_process: Arc<Mutex<Option<Child>>>,
@@ -106,16 +147,20 @@ impl VpnManager {
     }
 
     #[cfg(not(target_os = "android"))]
-    fn try_spawn_sysproxy_fallback(
+    async fn try_spawn_sysproxy_fallback(
         bin_path: &std::path::Path,
         app_dir: &std::path::Path,
         base_sb_cfg: &Value,
+        active_proxy_port: u16,
+        active_clash_port: u16,
         app_handle: &AppHandle,
         running_arc: &Arc<AtomicBool>,
     ) -> Result<Child, String> {
         let fallback_cfg =
             crate::config_manager::ConfigManager::convert_config_to_system_proxy_fallback(
                 base_sb_cfg,
+                active_proxy_port,
+                active_clash_port,
             );
         let fallback_path = crate::config_manager::ConfigManager::fallback_sysproxy_path(app_dir);
         crate::config_manager::ConfigManager::save_config(&fallback_cfg, &fallback_path)
@@ -129,9 +174,9 @@ impl VpnManager {
             app_handle.clone(),
             Arc::clone(running_arc),
         );
-        let _ = sysproxy::enable_system_proxy(
-            crate::config_manager::FALLBACK_SYSTEM_PROXY_ADDR,
-        );
+        let _ = wait_for_local_port_ready(active_proxy_port, 2500).await;
+        let proxy_addr = format!("127.0.0.1:{}", active_proxy_port);
+        let _ = sysproxy::enable_system_proxy(&proxy_addr);
         Ok(child)
     }
 
@@ -682,12 +727,11 @@ impl VpnManager {
                 }
             }
 
-            // Ensure experimental.clash_api exists for live kernel traffic sync
+            // Ensure experimental.clash_api placeholder exists (overridden with dynamic free port before launch)
             if target_sb.get("experimental").is_none() {
                 target_sb["experimental"] = json!({
                     "clash_api": {
-                        "external_controller": "127.0.0.1:9090",
-                        "secret": "sentra_internal_traffic_secret"
+                        "external_controller": "127.0.0.1:9090"
                     }
                 });
             }
@@ -929,10 +973,25 @@ impl VpnManager {
             }
         };
 
-        // Mark user intent as connected so wake / network-switch watchdog can recover cleanly
+        // Allocate collision-free local proxy & Clash API ports for this session and store in AppState
+        let active_proxy_port = find_available_port(2080);
+        let mut active_clash_port = find_available_port(9090);
+        if active_clash_port == active_proxy_port {
+            active_clash_port = find_available_port(0);
+        }
+
+        // Mark user intent as connected, save dynamic ports, and reset session traffic metrics
         {
             let mut s = app_state.lock().await;
             s.user_wants_connected = true;
+            s.active_proxy_port = active_proxy_port;
+            s.active_clash_port = active_clash_port;
+            s.local_http_port = active_proxy_port;
+            s.metrics = crate::state::TelemetryMetrics::default();
+            s.logs.push(format!(
+                "[INFO] [Ports] Allocated dynamic local ports -> Proxy: 127.0.0.1:{}, Clash API: 127.0.0.1:{}",
+                active_proxy_port, active_clash_port
+            ));
         }
 
         // Enforce Strict Leak Protection on Static IP (Tunnel mode mandatory)
@@ -1016,18 +1075,36 @@ impl VpnManager {
         let last_good_singbox_path = crate::config_manager::ConfigManager::last_known_good_path(&app_dir);
         let auth_path = app_dir.join("auth.txt");
 
+        let effective_routing_mode = {
+            let s = app_state.lock().await;
+            s.routing_mode.clone()
+        };
+
         let mut staged_sb_cfg = config_json
             .get("singbox_config")
             .or_else(|| config_json.get("config"))
             .unwrap_or(&config_json)
             .clone();
+
+        // Apply dynamic inbounds (mixed on active_proxy_port or Windows gvisor TUN),
+        // route.auto_detect_interface, valid route.final, DNS detour, and Clash API port
+        crate::config_manager::ConfigManager::normalize_routing_and_dns(
+            &mut staged_sb_cfg,
+            &effective_routing_mode,
+            active_proxy_port,
+            active_clash_port,
+            cfg!(target_os = "windows"),
+        );
+
         #[cfg(target_os = "windows")]
         {
-            let unique_iface =
-                crate::config_manager::ConfigManager::apply_unique_tun_interface_name(
-                    &mut staged_sb_cfg,
-                );
-            info!("Assigned unique Windows TUN adapter name: {}", unique_iface);
+            if crate::config_manager::ConfigManager::has_tun_inbound(&staged_sb_cfg) {
+                let unique_iface =
+                    crate::config_manager::ConfigManager::apply_unique_tun_interface_name(
+                        &mut staged_sb_cfg,
+                    );
+                info!("Assigned unique Windows TUN adapter name: {}", unique_iface);
+            }
         }
         let sb_cfg = &staged_sb_cfg;
         let candidate_staged = if sb_cfg.get("outbounds").is_some() {
@@ -1082,13 +1159,8 @@ impl VpnManager {
                 "[Android] Preparing Android VpnService via SentraVpnPlugin...",
             );
 
-            // Extract actual compiled Sing-box 1.14+ config JSON and active server display name for Android notification
-            let mut singbox_payload = config_json
-                .get("singbox_config")
-                .or_else(|| config_json.get("config"))
-                .unwrap_or(&config_json)
-                .clone();
-            crate::config_manager::ConfigManager::sanitize_singbox_config(&mut singbox_payload);
+            // Use normalized sing-box 1.14+ config JSON (valid route.final, DNS detour, dynamic Clash API port)
+            let singbox_payload = staged_sb_cfg.clone();
             let active_server_label = selected_outbound_id
                 .clone()
                 .or_else(|| {
@@ -1142,6 +1214,7 @@ impl VpnManager {
             let ovpn_bin = Self::locate_openvpn_binary(Some(&app_handle));
             let prefer_singbox = singbox_bin.is_some();
             let mut switched_to_sysproxy_fallback = false;
+            let mut singbox_active = false;
 
             if prefer_singbox && singbox_bin.is_some() && (candidate_staged || last_good_singbox_path.exists()) {
                 let bin_path = singbox_bin.unwrap_or_else(|| PathBuf::from("sing-box.exe"));
@@ -1235,21 +1308,32 @@ impl VpnManager {
                         }
 
                         if early_tun_failed {
-                            warn!("[TUN Fallback] Wintun / configure tun interface failed; retrying automatically with System Proxy (127.0.0.1:2080)...");
+                            warn!(
+                                "[TUN Fallback] Wintun / configure tun interface failed; retrying automatically with System Proxy (127.0.0.1:{})...",
+                                active_proxy_port
+                            );
                             TelemetryService::emit_log(
                                 &app_handle,
                                 "WARN",
-                                "[TUN Fallback] خطای ایجاد آداپتور TUN/Wintun شناسایی شد؛ سوئیچ خودکار به حالت System Proxy (127.0.0.1:2080)...",
+                                &format!(
+                                    "[TUN Fallback] خطای ایجاد آداپتور TUN/Wintun شناسایی شد؛ سوئیچ خودکار به حالت System Proxy (127.0.0.1:{})...",
+                                    active_proxy_port
+                                ),
                             );
                             match Self::try_spawn_sysproxy_fallback(
                                 &bin_path,
                                 &app_dir,
                                 sb_cfg,
+                                active_proxy_port,
+                                active_clash_port,
                                 &app_handle,
                                 &self.is_running,
-                            ) {
+                            )
+                            .await
+                            {
                                 Ok(fb_child) => {
                                     switched_to_sysproxy_fallback = true;
+                                    singbox_active = true;
                                     {
                                         let mut child_lock = self.child_process.lock().await;
                                         *child_lock = Some(fb_child);
@@ -1259,10 +1343,10 @@ impl VpnManager {
                                         state.routing_mode = "system_proxy".to_string();
                                         state.status = ConnectionStatus::Connected;
                                         state.connected_since = Some(Utc::now());
-                                        state.logs.push(
-                                            "[WARN] [TUN Fallback] اتصال به‌صورت خودکار با پراکسی سیستم (127.0.0.1:2080) برقرار شد."
-                                                .to_string(),
-                                        );
+                                        state.logs.push(format!(
+                                            "[WARN] [TUN Fallback] اتصال به‌صورت خودکار با پراکسی سیستم (127.0.0.1:{}) برقرار شد.",
+                                            active_proxy_port
+                                        ));
                                     }
                                     TelemetryService::emit_status_change(&app_handle, "Connected", &mode, None);
                                 }
@@ -1279,6 +1363,7 @@ impl VpnManager {
                                 }
                             }
                         } else {
+                            singbox_active = true;
                             {
                                 let mut child_lock = self.child_process.lock().await;
                                 *child_lock = Some(child);
@@ -1330,14 +1415,21 @@ impl VpnManager {
 
                                         if let Some(crash_reason) = crashed_status {
                                             if has_tun && tun_err_clone.load(Ordering::SeqCst) {
-                                                warn!("[TUN Fallback] {} — switching automatically to System Proxy (127.0.0.1:2080)", crash_reason);
+                                                warn!(
+                                                    "[TUN Fallback] {} — switching automatically to System Proxy (127.0.0.1:{})",
+                                                    crash_reason, active_proxy_port
+                                                );
                                                 if let Ok(fb_child) = Self::try_spawn_sysproxy_fallback(
                                                     &bin_clone,
                                                     &app_dir_clone,
                                                     &sb_cfg_clone,
+                                                    active_proxy_port,
+                                                    active_clash_port,
                                                     &handle_clone,
                                                     &running_arc,
-                                                ) {
+                                                )
+                                                .await
+                                                {
                                                     {
                                                         let mut guard = child_arc.lock().await;
                                                         *guard = Some(fb_child);
@@ -1345,15 +1437,18 @@ impl VpnManager {
                                                     {
                                                         let mut state = state_arc.lock().await;
                                                         state.routing_mode = "system_proxy".to_string();
-                                                        state.logs.push(
-                                                            "[WARN] [TUN Fallback] خطای آداپتور TUN رخ داد؛ اتصال به System Proxy (127.0.0.1:2080) منتقل شد."
-                                                                .to_string(),
-                                                        );
+                                                        state.logs.push(format!(
+                                                            "[WARN] [TUN Fallback] خطای آداپتور TUN رخ داد؛ اتصال به System Proxy (127.0.0.1:{}) منتقل شد.",
+                                                            active_proxy_port
+                                                        ));
                                                     }
                                                     TelemetryService::emit_log(
                                                         &handle_clone,
                                                         "WARN",
-                                                        "[TUN Fallback] اتصال به‌صورت خودکار به حالت System Proxy (127.0.0.1:2080) منتقل شد.",
+                                                        &format!(
+                                                            "[TUN Fallback] اتصال به‌صورت خودکار به حالت System Proxy (127.0.0.1:{}) منتقل شد.",
+                                                            active_proxy_port
+                                                        ),
                                                     );
                                                     return;
                                                 }
@@ -1431,6 +1526,7 @@ impl VpnManager {
                                     *child_lock = Some(rb_child);
                                 }
                                 rolled_back = true;
+                                singbox_active = true;
                                 {
                                     let mut state = app_state.lock().await;
                                     state.status = ConnectionStatus::Connected;
@@ -1538,17 +1634,59 @@ impl VpnManager {
                 return Err(err_msg);
             }
 
-            // Manage Local Proxy (SOCKS5/HTTP) & Windows System Proxy
-            if switched_to_sysproxy_fallback {
+            // Manage Windows System Proxy using sing-box's live dynamic `active_proxy_port`
+            let proxy_addr = format!("127.0.0.1:{}", active_proxy_port);
+            let mode_norm = effective_routing_mode.trim().to_ascii_lowercase();
+            let wants_system_proxy = switched_to_sysproxy_fallback
+                || mode_norm == "system_proxy"
+                || mode_norm == "system proxy";
+
+            if wants_system_proxy && singbox_active {
+                let port_ready = wait_for_local_port_ready(active_proxy_port, 3000).await;
+                if !port_ready {
+                    warn!(
+                        "Timed out waiting for sing-box mixed inbound on {} before enabling Windows System Proxy; enabling anyway.",
+                        proxy_addr
+                    );
+                }
+                if let Err(e) = sysproxy::enable_system_proxy(&proxy_addr) {
+                    warn!("Failed to set Windows system proxy to {}: {}", proxy_addr, e);
+                    let mut ctx = serde_json::Map::new();
+                    ctx.insert("routing_mode".to_string(), json!(effective_routing_mode));
+                    ctx.insert("proxy_addr".to_string(), json!(proxy_addr));
+                    crate::error_reporter::report_native_error(
+                        "sentra-client/src-tauri/src/vpn_manager.rs",
+                        "windows_enable_system_proxy",
+                        "WindowsSystemProxyError",
+                        &e,
+                        None,
+                        ctx,
+                    );
+                } else {
+                    let mut s = app_state.lock().await;
+                    s.logs.push(format!(
+                        "[INFO] [SystemProxy] Windows system proxy enabled on {} (WinINet notified).",
+                        proxy_addr
+                    ));
+                }
+            } else if singbox_active && mode_norm == "proxy" {
+                let _ = wait_for_local_port_ready(active_proxy_port, 2500).await;
+                let _ = sysproxy::disable_system_proxy();
                 let mut s = app_state.lock().await;
-                s.logs.push("[INFO] [SystemProxy] Sing-box mixed System Proxy fallback active on 127.0.0.1:2080.".to_string());
-            } else if routing_mode == "proxy" || routing_mode == "system_proxy" {
-                match LocalProxyService::start(10808, 10809).await {
+                s.logs.push(format!(
+                    "[INFO] [Proxy] Sing-box local mixed proxy active on {} (System Proxy disabled).",
+                    proxy_addr
+                ));
+            } else if !singbox_active && (mode_norm == "proxy" || wants_system_proxy) {
+                match LocalProxyService::start(10808, active_proxy_port).await {
                     Ok(srv) => {
                         let mut lp = self.local_proxy.lock().await;
                         *lp = Some(srv);
                         let mut s = app_state.lock().await;
-                        s.logs.push("[INFO] [Proxy] Local SOCKS5 (127.0.0.1:10808) & HTTP (127.0.0.1:10809) active.".to_string());
+                        s.logs.push(format!(
+                            "[INFO] [Proxy] Local SOCKS5 (127.0.0.1:10808) & HTTP ({}) active.",
+                            proxy_addr
+                        ));
                     }
                     Err(e) => {
                         warn!("Failed to start in-process local proxy: {}", e);
@@ -1556,31 +1694,112 @@ impl VpnManager {
                         s.logs.push(format!("[WARN] [Proxy] Could not start proxy ports: {}", e));
                     }
                 }
-
-                if routing_mode == "system_proxy" {
-                    if let Err(e) = sysproxy::enable_system_proxy("127.0.0.1:10809") {
-                        warn!("Failed to set Windows system proxy: {}", e);
-                        let mut ctx = serde_json::Map::new();
-                        ctx.insert("routing_mode".to_string(), json!(routing_mode));
-                        crate::error_reporter::report_native_error(
-                            "sentra-client/src-tauri/src/vpn_manager.rs",
-                            "windows_enable_system_proxy",
-                            "WindowsSystemProxyError",
-                            &e.to_string(),
-                            None,
-                            ctx,
-                        );
-                    } else {
-                        let mut s = app_state.lock().await;
-                        s.logs.push("[INFO] [SystemProxy] Windows system proxy enabled (127.0.0.1:10809).".to_string());
-                    }
+                if wants_system_proxy {
+                    let _ = sysproxy::enable_system_proxy(&proxy_addr);
                 } else {
                     let _ = sysproxy::disable_system_proxy();
                 }
             } else {
                 let _ = sysproxy::disable_system_proxy();
                 let mut s = app_state.lock().await;
-                s.logs.push("[INFO] [Tunnel] Full system routing active via virtual adapter (Wintun).".to_string());
+                s.logs.push(format!(
+                    "[INFO] [Tunnel] Full system routing active via virtual TUN adapter (gvisor) + local mixed {}.",
+                    proxy_addr
+                ));
+            }
+
+            // Spawn 1-second live Clash API telemetry poller so speed & `total session` update in real time
+            if singbox_active {
+                let poll_running = Arc::clone(&self.is_running);
+                let poll_handle = app_handle.clone();
+                let poll_state = app_state.clone();
+                let clash_connections_url =
+                    format!("http://127.0.0.1:{}/connections", active_clash_port);
+
+                tokio::spawn(async move {
+                    // MUST use `.no_proxy()` so loopback Clash API requests bypass Windows System Proxy
+                    let Ok(clash_client) = reqwest::Client::builder()
+                        .no_proxy()
+                        .timeout(std::time::Duration::from_secs(2))
+                        .build()
+                    else {
+                        return;
+                    };
+
+                    let mut last_raw_down: u64 = 0;
+                    let mut last_raw_up: u64 = 0;
+                    let mut acc_down: u64 = 0;
+                    let mut acc_up: u64 = 0;
+                    let mut last_tick = std::time::Instant::now();
+                    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
+
+                    while poll_running.load(Ordering::SeqCst) {
+                        ticker.tick().await;
+                        if !poll_running.load(Ordering::SeqCst) {
+                            break;
+                        }
+
+                        let now = std::time::Instant::now();
+                        let elapsed_secs = now.duration_since(last_tick).as_secs_f64().max(0.25);
+                        last_tick = now;
+
+                        let mut dl_bps: u64 = 0;
+                        let mut ul_bps: u64 = 0;
+
+                        if let Ok(resp) = clash_client.get(&clash_connections_url).send().await {
+                            if let Ok(val) = resp.json::<Value>().await {
+                                let raw_down = val
+                                    .get("downloadTotal")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(last_raw_down);
+                                let raw_up = val
+                                    .get("uploadTotal")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(last_raw_up);
+
+                                let delta_down = if raw_down >= last_raw_down {
+                                    raw_down - last_raw_down
+                                } else {
+                                    raw_down
+                                };
+                                let delta_up = if raw_up >= last_raw_up {
+                                    raw_up - last_raw_up
+                                } else {
+                                    raw_up
+                                };
+
+                                last_raw_down = raw_down;
+                                last_raw_up = raw_up;
+                                acc_down = acc_down.saturating_add(delta_down);
+                                acc_up = acc_up.saturating_add(delta_up);
+
+                                dl_bps = ((delta_down as f64) / elapsed_secs).round() as u64;
+                                ul_bps = ((delta_up as f64) / elapsed_secs).round() as u64;
+                            }
+                        }
+
+                        let snapshot = {
+                            let mut s = poll_state.lock().await;
+                            let uptime = s
+                                .connected_since
+                                .map(|since| {
+                                    Utc::now()
+                                        .signed_duration_since(since)
+                                        .num_seconds()
+                                        .max(0) as u64
+                                })
+                                .unwrap_or(0);
+                            s.metrics.download_speed_bps = dl_bps;
+                            s.metrics.upload_speed_bps = ul_bps;
+                            s.metrics.total_download_bytes = acc_down;
+                            s.metrics.total_upload_bytes = acc_up;
+                            s.metrics.uptime_seconds = uptime;
+                            s.metrics.clone()
+                        };
+
+                        TelemetryService::emit_speed_update(&poll_handle, &snapshot);
+                    }
+                });
             }
         }
 
@@ -1602,6 +1821,15 @@ impl VpnManager {
                 Ok(c) => c,
                 Err(_) => return,
             };
+            let clash_client = match reqwest::Client::builder()
+                .no_proxy()
+                .timeout(std::time::Duration::from_secs(3))
+                .build()
+            {
+                Ok(c) => c,
+                Err(_) => return,
+            };
+            let clash_url = format!("http://127.0.0.1:{}/connections", active_clash_port);
 
             let mut last_clash_down: u64 = 0;
             let mut last_clash_up: u64 = 0;
@@ -1618,12 +1846,8 @@ impl VpnManager {
                 let mut delta_down = 0u64;
                 let mut delta_up = 0u64;
 
-                // 1. Query Clash API on 127.0.0.1:9090
-                let clash_res = client
-                    .get("http://127.0.0.1:9090/connections")
-                    .header("Authorization", "Bearer sentra_internal_traffic_secret")
-                    .send()
-                    .await;
+                // 1. Query Clash API on dynamic 127.0.0.1:{active_clash_port} (bypassing system proxy)
+                let clash_res = clash_client.get(&clash_url).send().await;
 
                 if let Ok(resp) = clash_res {
                     if let Ok(val) = resp.json::<Value>().await {
@@ -2061,5 +2285,19 @@ mod tests {
         assert_eq!(ob_after["tls"]["fragment"], Value::Bool(true));
         assert!(!ob_after["tls"]["fragment"].is_object());
         assert_eq!(ob_after["tls"]["fragment_fallback_delay"], json!("500ms"));
+    }
+
+    #[test]
+    fn find_available_port_returns_preferred_or_ephemeral_free_port() {
+        let occupied = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind occupied port");
+        let busy_port = occupied.local_addr().unwrap().port();
+
+        let fallback = find_available_port(busy_port);
+        assert_ne!(fallback, 0);
+        assert_ne!(fallback, busy_port);
+
+        drop(occupied);
+        let free_again = find_available_port(busy_port);
+        assert_eq!(free_again, busy_port);
     }
 }

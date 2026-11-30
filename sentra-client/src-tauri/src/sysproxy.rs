@@ -3,7 +3,30 @@
 // ============================================================================
 
 #[cfg(target_os = "windows")]
-const SENTRA_LOCAL_PROXY_MARKERS: &[&str] = &["127.0.0.1:2080", "127.0.0.1:10809"];
+const SENTRA_LOOPBACK_PROXY_PREFIX: &str = "127.0.0.1:";
+
+#[cfg(target_os = "windows")]
+const WINDOWS_PROXY_OVERRIDE: &str = "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;<local>";
+
+#[cfg(target_os = "windows")]
+fn is_loopback_proxy_server_output(reg_query_stdout: &str) -> bool {
+    for line in reg_query_stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.to_ascii_lowercase().starts_with("proxyserver") {
+            let parts: Vec<&str> = trimmed.split_whitespace().collect();
+            if let Some(val) = parts.last() {
+                let normalized = val.trim().to_ascii_lowercase();
+                if normalized.starts_with(SENTRA_LOOPBACK_PROXY_PREFIX)
+                    || normalized.starts_with("http=127.0.0.1:")
+                    || normalized.contains("=127.0.0.1:")
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    reg_query_stdout.contains(SENTRA_LOOPBACK_PROXY_PREFIX)
+}
 
 #[cfg(target_os = "windows")]
 pub fn enable_system_proxy(proxy_addr: &str) -> Result<(), String> {
@@ -34,7 +57,7 @@ pub fn enable_system_proxy(proxy_addr: &str) -> Result<(), String> {
         tracing::error!("Failed to execute reg.exe for ProxyEnable: {}", e);
     }
 
-    // 2. Set ProxyServer = proxy_addr (REG_SZ)
+    // 2. Set ProxyServer = 127.0.0.1:{active_proxy_port} (REG_SZ)
     let out2 = Command::new("reg.exe")
         .args([
             "add",
@@ -56,7 +79,7 @@ pub fn enable_system_proxy(proxy_addr: &str) -> Result<(), String> {
         tracing::error!("Failed to execute reg.exe for ProxyServer: {}", e);
     }
 
-    // 3. Set ProxyOverride = "<local>;localhost;127.*;10.*;172.16.*;192.168.*"
+    // 3. Set ProxyOverride for localhost, private RFC1918 ranges, and <local>
     let _ = Command::new("reg.exe")
         .args([
             "add",
@@ -66,7 +89,7 @@ pub fn enable_system_proxy(proxy_addr: &str) -> Result<(), String> {
             "/t",
             "REG_SZ",
             "/d",
-            "<local>;localhost;127.*;10.*;172.16.*;192.168.*",
+            WINDOWS_PROXY_OVERRIDE,
             "/f",
         ])
         .hide_console_window()
@@ -74,7 +97,7 @@ pub fn enable_system_proxy(proxy_addr: &str) -> Result<(), String> {
         .stderr(Stdio::null())
         .output();
 
-    // 4. Notify WinINet system subsystem
+    // 4. Notify WinINet system subsystem immediately so Chrome/Edge/OS pick up changes right away
     notify_wininet();
 
     Ok(())
@@ -108,7 +131,7 @@ pub fn disable_system_proxy() -> Result<(), String> {
         tracing::error!("Failed to execute reg.exe to disable ProxyEnable: {}", e);
     }
 
-    // Clear ProxyServer if it points to Sentra's local HTTP/mixed proxy so apps never stall
+    // Clear any ProxyServer starting with 127.0.0.1: so browsers/apps never stall on a closed dynamic port
     if let Ok(query_out) = Command::new("reg.exe")
         .args([
             "query",
@@ -121,7 +144,7 @@ pub fn disable_system_proxy() -> Result<(), String> {
         .output()
     {
         let stdout = String::from_utf8_lossy(&query_out.stdout);
-        if SENTRA_LOCAL_PROXY_MARKERS.iter().any(|m| stdout.contains(m)) {
+        if is_loopback_proxy_server_output(&stdout) {
             let _ = Command::new("reg.exe")
                 .args([
                     "delete",
@@ -152,7 +175,7 @@ pub fn disable_system_proxy() -> Result<(), String> {
 }
 
 /// Startup safety check: if a previous crash/power-loss left Windows System Proxy
-/// pointing at Sentra's local ports (127.0.0.1:2080 or 127.0.0.1:10809), clear it silently.
+/// pointing at any `127.0.0.1:<port>` loopback proxy, clear it silently.
 #[cfg(target_os = "windows")]
 pub fn cleanup_stale_sentra_proxy_on_startup() {
     use crate::process_util::NoWindowCommandExt;
@@ -170,13 +193,13 @@ pub fn cleanup_stale_sentra_proxy_on_startup() {
         .output()
         .map(|out| {
             let stdout = String::from_utf8_lossy(&out.stdout);
-            SENTRA_LOCAL_PROXY_MARKERS.iter().any(|m| stdout.contains(m))
+            is_loopback_proxy_server_output(&stdout)
         })
         .unwrap_or(false);
 
     if has_stale_sentra_proxy {
         tracing::warn!(
-            "Detected leftover Sentra Windows System Proxy (127.0.0.1:2080 / 10809) from an unclean shutdown; resetting..."
+            "Detected leftover Sentra Windows System Proxy (127.0.0.1:*) from an unclean shutdown; resetting..."
         );
         let _ = disable_system_proxy();
     }

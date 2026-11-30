@@ -120,6 +120,8 @@ pub fn run() {
     let _ = sysproxy::disable_system_proxy();
 
     let mut initial_state = ClientState::default();
+    initial_state.active_proxy_port = 2080;
+    initial_state.active_clash_port = 9090;
 
     // Check for saved persistent session
     if let Some(session) = AuthManager::load_saved_session() {

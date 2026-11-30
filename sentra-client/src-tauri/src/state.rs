@@ -102,6 +102,10 @@ pub struct ClientState {
     pub routing_mode: String, // "tunnel" | "system_proxy" | "proxy"
     pub local_socks5_port: u16,
     pub local_http_port: u16,
+    #[serde(default = "default_active_proxy_port")]
+    pub active_proxy_port: u16,
+    #[serde(default = "default_active_clash_port")]
+    pub active_clash_port: u16,
     pub use_warp: bool,
     pub sandbox_loopback: bool,
     pub split_tunneling: bool,
@@ -137,6 +141,8 @@ impl Default for ClientState {
             routing_mode: "tunnel".to_string(),
             local_socks5_port: 10808,
             local_http_port: 10809,
+            active_proxy_port: default_active_proxy_port(),
+            active_clash_port: default_active_clash_port(),
             use_warp: false,
             sandbox_loopback: false,
             split_tunneling: true,
@@ -153,6 +159,14 @@ impl Default for ClientState {
             ],
         }
     }
+}
+
+fn default_active_proxy_port() -> u16 {
+    2080
+}
+
+fn default_active_clash_port() -> u16 {
+    9090
 }
 
 pub type AppState = Arc<Mutex<ClientState>>;
