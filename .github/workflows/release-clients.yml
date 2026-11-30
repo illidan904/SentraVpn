@@ -458,27 +458,23 @@ jobs:
         env:
           APP_VER: ${{ needs.health-checks.outputs.app_version }}
           VER_CODE: ${{ needs.health-checks.outputs.version_code }}
+          ORG_GRADLE_PROJECT_versionName: ${{ needs.health-checks.outputs.app_version }}
+          ORG_GRADLE_PROJECT_versionCode: ${{ needs.health-checks.outputs.version_code }}
         run: |
           set -euo pipefail
           echo "Compile Rust Android libraries & Gradle APKs" > "$STEP_TRACKER_FILE"
-          npx tauri android build --apk \
+          npm run tauri -- android build \
+            --apk \
             --target aarch64 \
             --target armv7 \
             --target x86_64 2>&1 | tee -a "$BUILD_LOG_FILE"
 
-          cd src-tauri/gen/android
-          chmod +x gradlew
-          ./gradlew \
-            assembleUniversalRelease \
-            assembleArm64Release \
-            assembleArmRelease \
-            assembleX86_64Release \
-            -PversionName="${APP_VER}" \
-            -PversionCode="${VER_CODE}" \
-            -PabiList="arm64-v8a,armeabi-v7a,x86_64" \
-            -ParchList="arm64,arm,x86_64" \
-            -PtargetList="aarch64,armv7,x86_64" \
-            --no-daemon 2>&1 | tee -a "$BUILD_LOG_FILE"
+          npm run tauri -- android build \
+            --apk \
+            --split-per-abi \
+            --target aarch64 \
+            --target armv7 \
+            --target x86_64 2>&1 | tee -a "$BUILD_LOG_FILE"
 
       - name: Collect and rename exact Android release APKs
         shell: bash
@@ -490,26 +486,33 @@ jobs:
           mkdir -p "$OUT_DIR"
 
           copy_apk() {
-            local flavor="$1"
-            local target_name="$2"
-            local found
-            found=$(find "$APK_ROOT/$flavor/release" -type f -name "*.apk" ! -name "*-unsigned.apk" | head -n 1 || true)
+            local target_name="$1"
+            shift
+            local found=""
+            for flavor in "$@"; do
+              if [ -d "$APK_ROOT/$flavor/release" ]; then
+                found=$(find "$APK_ROOT/$flavor/release" -type f -name "*.apk" ! -name "*-unsigned.apk" | head -n 1 || true)
+                if [ -z "$found" ]; then
+                  found=$(find "$APK_ROOT/$flavor/release" -type f -name "*.apk" | head -n 1 || true)
+                fi
+                if [ -n "$found" ]; then
+                  break
+                fi
+              fi
+            done
             if [ -z "$found" ]; then
-              found=$(find "$APK_ROOT/$flavor/release" -type f -name "*.apk" | head -n 1 || true)
-            fi
-            if [ -z "$found" ]; then
-              echo "::error::Expected APK for flavor '$flavor' was not found under $APK_ROOT/$flavor/release" | tee -a "$BUILD_LOG_FILE"
+              echo "::error::Expected APK for [$*] was not found under $APK_ROOT" | tee -a "$BUILD_LOG_FILE"
               find "$APK_ROOT" -type f | tee -a "$BUILD_LOG_FILE" || true
               exit 1
             fi
             cp "$found" "$OUT_DIR/$target_name"
-            echo "Prepared $target_name ($(stat -c%s "$OUT_DIR/$target_name") bytes)"
+            echo "Prepared $target_name from $found ($(stat -c%s "$OUT_DIR/$target_name") bytes)"
           }
 
-          copy_apk "universal" "SentraVPN-Android-Universal.apk"
-          copy_apk "arm64" "SentraVPN-Android-ARMv8.apk"
-          copy_apk "arm" "SentraVPN-Android-ARMv7.apk"
-          copy_apk "x86_64" "SentraVPN-Android-x64.apk"
+          copy_apk "SentraVPN-Android-Universal.apk" "universal"
+          copy_apk "SentraVPN-Android-ARMv8.apk" "arm64" "arm64-v8a"
+          copy_apk "SentraVPN-Android-ARMv7.apk" "arm" "armeabi-v7a"
+          copy_apk "SentraVPN-Android-x64.apk" "x86_64"
 
           ls -lh "$OUT_DIR"
 
