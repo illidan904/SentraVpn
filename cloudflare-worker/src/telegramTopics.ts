@@ -24,6 +24,8 @@ export const SYSTEM_SETTING_KEYS = {
   TOPIC_LOGS_ID: 'topic_logs_id',
   TOPIC_BACKUPS_ID: 'topic_backups_id',
   TOPIC_SUPPORT_ID: 'topic_support_id',
+  DONATED_GROUP_ID: 'donated_group_id',
+  TOPIC_DONATED_ID: 'topic_donated_id',
   FREE_WEB_QUOTA_GB: 'free_web_quota_gb',
   FREE_DOWNLOAD_QUOTA_GB: 'free_download_quota_gb',
 } as const;
@@ -36,6 +38,8 @@ export interface TopicRoutingConfig {
   topicLogsId: string | null;
   topicBackupsId: string | null;
   topicSupportId: string | null;
+  donatedGroupId?: string | null;
+  topicDonatedId?: string | null;
   freeWebQuotaGb?: number;
   freeDownloadQuotaGb?: number;
 }
@@ -144,13 +148,15 @@ async function fetchTopicRoutingFromD1(db: D1Database): Promise<TopicRoutingConf
   const rows = await db
     .prepare(
       `SELECT key, value FROM system_settings
-       WHERE key IN (?, ?, ?, ?, ?, ?)`
+       WHERE key IN (?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .bind(
       SYSTEM_SETTING_KEYS.LOG_GROUP_ID,
       SYSTEM_SETTING_KEYS.TOPIC_LOGS_ID,
       SYSTEM_SETTING_KEYS.TOPIC_BACKUPS_ID,
       SYSTEM_SETTING_KEYS.TOPIC_SUPPORT_ID,
+      SYSTEM_SETTING_KEYS.DONATED_GROUP_ID,
+      SYSTEM_SETTING_KEYS.TOPIC_DONATED_ID,
       SYSTEM_SETTING_KEYS.FREE_WEB_QUOTA_GB,
       SYSTEM_SETTING_KEYS.FREE_DOWNLOAD_QUOTA_GB
     )
@@ -166,6 +172,8 @@ async function fetchTopicRoutingFromD1(db: D1Database): Promise<TopicRoutingConf
     topicLogsId: map.get(SYSTEM_SETTING_KEYS.TOPIC_LOGS_ID) ?? null,
     topicBackupsId: map.get(SYSTEM_SETTING_KEYS.TOPIC_BACKUPS_ID) ?? null,
     topicSupportId: map.get(SYSTEM_SETTING_KEYS.TOPIC_SUPPORT_ID) ?? null,
+    donatedGroupId: map.get(SYSTEM_SETTING_KEYS.DONATED_GROUP_ID) ?? null,
+    topicDonatedId: map.get(SYSTEM_SETTING_KEYS.TOPIC_DONATED_ID) ?? null,
     freeWebQuotaGb: parsePositiveQuotaGb(
       map.get(SYSTEM_SETTING_KEYS.FREE_WEB_QUOTA_GB),
       DEFAULT_FREE_WEB_QUOTA_GB
@@ -271,6 +279,104 @@ export async function saveTopicRoute(
   // Write-through to L1 RAM + L2 KV (`cache:system_settings_v1`, 1 single KV write)
   const freshConfig = await fetchTopicRoutingFromD1(db);
   await updateSystemSettingsKvCache(db, kv, freshConfig);
+}
+
+/**
+ * Persists the Telegram group and optional Forum Topic (`message_thread_id`)
+ * designated for «اوتباندهای اهدایی» reports.
+ */
+export async function saveDonatedTopicRoute(
+  db: D1Database,
+  groupId: number,
+  threadId?: number,
+  kv?: KVNamespace
+): Promise<void> {
+  const upsertSql = `INSERT INTO system_settings (key, value, updated_at)
+     VALUES (?, ?, CURRENT_TIMESTAMP)
+     ON CONFLICT(key) DO UPDATE SET
+       value = excluded.value,
+       updated_at = CURRENT_TIMESTAMP`;
+
+  await executeD1Batch(db, [
+    db.prepare(upsertSql).bind(SYSTEM_SETTING_KEYS.DONATED_GROUP_ID, String(groupId)),
+    db.prepare(upsertSql).bind(SYSTEM_SETTING_KEYS.TOPIC_DONATED_ID, String(threadId ?? 0)),
+  ]);
+
+  const freshConfig = await fetchTopicRoutingFromD1(db);
+  await updateSystemSettingsKvCache(db, kv, freshConfig);
+}
+
+/**
+ * Sends a formatted HTML report to the configured «اوتباندهای اهدایی» group/topic.
+ */
+export async function sendToDonatedTopicWithResult(
+  env: Env,
+  text: string,
+  replyMarkup?: Record<string, unknown>
+): Promise<{ ok: boolean; chatId?: number; messageId?: number }> {
+  try {
+    const botToken = (env.TELEGRAM_BOT_TOKEN || '').trim();
+    if (!botToken || !env.DB) return { ok: false };
+
+    const config = await getTopicRoutingConfig(env.DB, env.SENTRA_KV);
+    if (!config.donatedGroupId) return { ok: false };
+
+    const groupId = Number(config.donatedGroupId);
+    if (!Number.isFinite(groupId) || groupId === 0) return { ok: false };
+
+    const rawThread = config.topicDonatedId;
+    const threadNum = rawThread !== null && rawThread !== undefined && rawThread !== '' ? Number(rawThread) : 0;
+    const threadId = Number.isInteger(threadNum) && threadNum > 0 ? threadNum : null;
+
+    const payload: Record<string, unknown> = {
+      chat_id: groupId,
+      text: text.slice(0, 4000),
+      parse_mode: 'HTML',
+      disable_web_page_preview: true,
+    };
+    if (threadId !== null) {
+      payload.message_thread_id = threadId;
+    }
+    if (replyMarkup) {
+      payload.reply_markup = replyMarkup;
+    }
+
+    const resp = await fetch(
+      `https://api.telegram.org/bot${botToken}/sendMessage`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }
+    );
+
+    const rawText = await resp.text();
+    let parsed: TelegramApiResponse | null = null;
+    try {
+      parsed = JSON.parse(rawText) as TelegramApiResponse;
+    } catch {
+      parsed = null;
+    }
+
+    if (!resp.ok || !parsed || parsed.ok !== true) {
+      console.error('[Sentra Donated Topic Send Failed]', {
+        http_status: resp.status,
+        error_code: parsed?.error_code ?? null,
+        description: parsed?.description ?? rawText.slice(0, 300),
+      });
+      return { ok: false };
+    }
+
+    return {
+      ok: true,
+      chatId: groupId,
+      messageId:
+        typeof parsed.result?.message_id === 'number' ? parsed.result.message_id : undefined,
+    };
+  } catch (err) {
+    console.error('[Sentra Donated Topic Send Error]', err);
+    return { ok: false };
+  }
 }
 
 export async function getTopicRoutingConfig(

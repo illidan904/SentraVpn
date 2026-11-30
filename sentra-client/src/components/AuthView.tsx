@@ -130,22 +130,12 @@ export const AuthView: React.FC<AuthViewProps> = ({
       {/* Living dot-matrix world map with flowing encrypted bridge routes */}
       <WorldMapBackdrop ambientRoutes />
 
-      {/* Subtle atmospheric depth orbs (pure compositor transforms, never harsh neon) */}
-      <div
-        aria-hidden="true"
-        className="pointer-events-none absolute -top-28 start-1/4 h-96 w-96 rounded-full bg-emerald-500/[0.08] dark:bg-emerald-500/[0.11] blur-3xl animate-sentra-ambient-drift"
-      />
-      <div
-        aria-hidden="true"
-        className="pointer-events-none absolute -bottom-32 end-1/4 h-[26rem] w-[26rem] rounded-full bg-sky-500/[0.07] dark:bg-sky-500/[0.09] blur-3xl animate-sentra-ambient-drift-reverse"
-      />
-
       {/* Top corner language & theme controls */}
       <div className="fixed top-4 end-4 z-20 flex items-center gap-2">
         <div
           role="radiogroup"
           aria-label={t(lang, 'languageTitle')}
-          className="inline-flex h-10 items-center gap-0.5 rounded-xl border border-slate-200/80 dark:border-slate-800 bg-white/80 dark:bg-slate-900/80 p-1 backdrop-blur-md"
+          className="inline-flex h-10 items-center gap-0.5 rounded-xl border border-slate-200/90 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 p-1"
         >
           <Globe size={14} className="mx-1.5 text-slate-400 shrink-0" aria-hidden="true" />
           <button
@@ -188,14 +178,14 @@ export const AuthView: React.FC<AuthViewProps> = ({
           type="button"
           onClick={onToggleTheme}
           aria-label={theme === 'dark' ? t(lang, 'lightMode') : t(lang, 'darkMode')}
-          className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-slate-200/80 dark:border-slate-800 bg-white/80 dark:bg-slate-900/80 text-slate-600 dark:text-slate-300 backdrop-blur-md transition duration-150 hover:border-emerald-500/50 hover:text-emerald-600 dark:hover:text-emerald-400 active:scale-95"
+          className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-slate-200/90 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 text-slate-600 dark:text-slate-300 transition-colors duration-150 hover:border-emerald-500/50 hover:text-emerald-600 dark:hover:text-emerald-400 active:scale-95"
         >
           {theme === 'dark' ? <Sun size={18} /> : <Moon size={18} />}
         </button>
       </div>
 
       <main className="relative z-10 w-full max-w-[436px] animate-sentra-auth-card">
-        <div className="relative overflow-hidden rounded-2xl border border-slate-200/90 dark:border-slate-800/90 bg-white/92 dark:bg-slate-900/88 p-6 sm:p-7 shadow-2xl shadow-slate-950/10 dark:shadow-black/50 backdrop-blur-xl">
+        <div className="relative overflow-hidden rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 sm:p-7 shadow-lg">
           {/* Precision top-edge specular hairline */}
           <div
             aria-hidden="true"
@@ -205,11 +195,6 @@ export const AuthView: React.FC<AuthViewProps> = ({
           {/* Official Brand Lockup with organic orbital halo + suspension-bridge signal arch */}
           <div className="relative flex flex-col items-center text-center pt-2 pb-1">
             <div className="relative flex items-center justify-center">
-              {/* Soft breathing radial aura behind emblem */}
-              <div
-                aria-hidden="true"
-                className="pointer-events-none absolute h-40 w-40 rounded-full bg-emerald-500/[0.11] dark:bg-emerald-500/[0.15] blur-2xl animate-sentra-glow"
-              />
 
               {/* Dual ultra-fine counter-rotating orbital arcs */}
               <svg

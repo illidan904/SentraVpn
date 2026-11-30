@@ -5,6 +5,7 @@ export interface Env {
   TELEGRAM_WEBHOOK_SECRET?: string;
   ADMIN_TELEGRAM_ID?: string;
   ADMIN_CHAT_ID?: string;
+  ADMIN_CHAT_IDS?: string;
   ADMIN_TELEGRAM_IDS?: string;
   BOT_USERNAME?: string;
   PUBLIC_BASE_URL?: string;

@@ -114,17 +114,96 @@ function fnv1aHex(input: string): string {
   return (hash >>> 0).toString(16).padStart(8, '0');
 }
 
+const COUNTRY_DISPLAY_NAMES: Record<string, string> = {
+  DE: 'Germany',
+  NL: 'Netherlands',
+  US: 'United States',
+  GB: 'United Kingdom',
+  UK: 'United Kingdom',
+  FR: 'France',
+  FI: 'Finland',
+  SE: 'Sweden',
+  NO: 'Norway',
+  DK: 'Denmark',
+  CH: 'Switzerland',
+  AT: 'Austria',
+  PL: 'Poland',
+  IT: 'Italy',
+  ES: 'Spain',
+  PT: 'Portugal',
+  IE: 'Ireland',
+  BE: 'Belgium',
+  CZ: 'Czechia',
+  RO: 'Romania',
+  BG: 'Bulgaria',
+  HU: 'Hungary',
+  UA: 'Ukraine',
+  TR: 'Turkey',
+  AE: 'UAE',
+  SG: 'Singapore',
+  JP: 'Japan',
+  KR: 'South Korea',
+  HK: 'Hong Kong',
+  TW: 'Taiwan',
+  IN: 'India',
+  AU: 'Australia',
+  CA: 'Canada',
+  BR: 'Brazil',
+  RU: 'Russia',
+  LV: 'Latvia',
+  LT: 'Lithuania',
+  EE: 'Estonia',
+  MD: 'Moldova',
+  GR: 'Greece',
+  IR: 'Iran',
+  XX: 'Global',
+};
+
+export function resolveCleanCountryName(
+  countryCode?: string | null,
+  countryName?: string | null
+): string {
+  const code = String(countryCode || '').trim().toUpperCase();
+  if (code && COUNTRY_DISPLAY_NAMES[code]) {
+    return COUNTRY_DISPLAY_NAMES[code];
+  }
+  const stripped = String(countryName || '')
+    .replace(/[\u{1F1E6}-\u{1F1FF}\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (stripped) return stripped;
+  return code && code !== 'XX' ? code : 'Global';
+}
+
+export function assignStandardizedNodeNames<
+  T extends { country_code?: string | null; country_name?: string | null; name: string }
+>(nodes: T[]): T[] {
+  const rankByCountry = new Map<string, number>();
+  return nodes.map((node) => {
+    const code = String(node.country_code || 'XX').trim().toUpperCase() || 'XX';
+    const cleanCountry = resolveCleanCountryName(code, node.country_name);
+    const nextRank = (rankByCountry.get(code) ?? 0) + 1;
+    rankByCountry.set(code, nextRank);
+    return {
+      ...node,
+      name: `${cleanCountry} #${nextRank}`,
+    };
+  });
+}
+
 function summarizeNode(row: DonatedOutboundRow): SnapshotNodeSummary {
+  const countryCode = (row.country_code || 'XX').toUpperCase();
   const countryName = row.country_name || 'Global 🌐';
+  const cleanCountry = resolveCleanCountryName(countryCode, countryName);
   const effectiveScore = computeEffectiveNodeScore(row.health_score, row.client_fail_reports);
   return {
     id: `donated_${row.id}`,
     db_id: row.id,
     tag: row.tag,
-    name: row.label || row.tag,
+    name: `${cleanCountry} #1`,
     protocol: row.protocol,
     category: row.assigned_tier || 'web_browsing',
-    country_code: (row.country_code || 'XX').toUpperCase(),
+    country_code: countryCode,
     country_name: countryName,
     flag: countryName.split(' ').pop() || '🌍',
     latency_ms: Math.max(0, Number(row.latency_ms) || 0),
@@ -274,14 +353,20 @@ function buildSnapshotPayload(
   });
 
   const summaries = sortedDonated.map(summarizeNode);
-  const freeNodes = summaries.filter(
-    (n) => n.allow_web || n.allow_download || n.category === 'web_browsing' || n.category === 'download'
+  const freeNodes = assignStandardizedNodeNames(
+    summaries.filter(
+      (n) => n.allow_web || n.allow_download || n.category === 'web_browsing' || n.category === 'download'
+    )
   );
-  const proNodes = summaries.filter(
-    (n) => n.allow_web || n.allow_download || n.allow_static_ip
+  const proNodes = assignStandardizedNodeNames(
+    summaries.filter(
+      (n) => n.allow_web || n.allow_download || n.allow_static_ip
+    )
   );
-  const specialNodes = summaries.filter(
-    (n) => n.allow_static_ip || n.allow_gaming || n.category === 'static_ip' || n.category === 'gaming'
+  const specialNodes = assignStandardizedNodeNames(
+    summaries.filter(
+      (n) => n.allow_static_ip || n.allow_gaming || n.category === 'static_ip' || n.category === 'gaming'
+    )
   );
 
   const locations = computeLocations(sortedDonated);

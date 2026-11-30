@@ -45,12 +45,12 @@ export const QuickConnectWidget: React.FC<QuickConnectWidgetProps> = ({
   return (
     <div
       data-testid="quick-connect-widget"
-      className={`flex items-center justify-between gap-3 rounded-2xl border px-3.5 py-2 backdrop-blur-md transition-colors duration-200 ${
+      className={`flex items-center justify-between gap-3 rounded-2xl border px-3.5 py-2 transition-colors duration-200 ${
         state.tone === 'connected'
           ? 'border-emerald-500/45 bg-emerald-500/[0.08] dark:bg-emerald-500/[0.11]'
           : state.tone === 'error'
           ? 'border-rose-500/40 bg-rose-500/[0.06] dark:bg-rose-500/[0.09]'
-          : 'border-slate-200/80 dark:border-slate-800/90 bg-white/82 dark:bg-slate-900/78'
+          : 'border-slate-200/90 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95'
       }`}
     >
       <div className="flex items-center gap-2.5 min-w-0">

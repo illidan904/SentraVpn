@@ -11,19 +11,11 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({ statusText }) => {
       data-testid="splash-screen"
       className="fixed inset-0 z-50 flex flex-col items-center justify-center overflow-hidden bg-slate-50 dark:bg-[#080D18] text-slate-900 dark:text-slate-100 select-none px-6"
     >
-      {/* Subtle architectural concentric aura behind the bridge emblem */}
+      {/* Lightweight concentric ring behind the bridge emblem */}
       <div className="relative flex flex-col items-center justify-center">
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute h-64 w-64 rounded-full bg-emerald-500/15 blur-3xl animate-sentra-glow"
-        />
         <span
           aria-hidden="true"
           className="pointer-events-none absolute h-52 w-52 rounded-full border border-emerald-500/20 animate-sentra-ripple"
-        />
-        <span
-          aria-hidden="true"
-          className="pointer-events-none absolute h-52 w-52 rounded-full border border-emerald-500/15 animate-sentra-ripple-delayed"
         />
 
         {/* Official SENTRA / SECURE CONNECT Full Lockup */}

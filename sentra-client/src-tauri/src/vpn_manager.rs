@@ -14,6 +14,8 @@ use tokio::sync::Mutex;
 use tracing::{info, warn};
 
 #[cfg(not(target_os = "android"))]
+use crate::process_util::NoWindowCommandExt;
+#[cfg(not(target_os = "android"))]
 use std::process::Stdio;
 #[cfg(not(target_os = "android"))]
 use tauri::Manager;
@@ -63,14 +65,74 @@ impl VpnManager {
     #[cfg(not(target_os = "android"))]
     fn spawn_singbox_process(bin_path: &std::path::Path, cfg_path: &std::path::Path) -> std::io::Result<Child> {
         let mut command = Command::new(bin_path);
-        command.arg("run").arg("-c").arg(cfg_path);
-        command.stdout(Stdio::piped());
-        command.stderr(Stdio::piped());
-        #[cfg(target_os = "windows")]
-        {
-            command.creation_flags(0x08000000); // CREATE_NO_WINDOW
-        }
+        command
+            .arg("run")
+            .arg("-c")
+            .arg(cfg_path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .hide_console_window();
         command.spawn()
+    }
+
+    /// Best-effort silent cleanup of sing-box core processes (including zombies) and Windows
+    /// system/WinHTTP proxy settings. Never throws or flashes console windows.
+    pub async fn cleanup_network_and_core(&self) {
+        #[cfg(not(target_os = "android"))]
+        {
+            let mut child_lock = self.child_process.lock().await;
+            if let Some(mut child) = child_lock.take() {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+            }
+            drop(child_lock);
+
+            if let Some(mut srv) = self.local_proxy.lock().await.take() {
+                srv.stop();
+            }
+
+            #[cfg(target_os = "windows")]
+            {
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/F", "/IM", "sing-box.exe", "/T"])
+                    .hide_console_window()
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+
+            let _ = sysproxy::disable_system_proxy();
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn try_spawn_sysproxy_fallback(
+        bin_path: &std::path::Path,
+        app_dir: &std::path::Path,
+        base_sb_cfg: &Value,
+        app_handle: &AppHandle,
+        running_arc: &Arc<AtomicBool>,
+    ) -> Result<Child, String> {
+        let fallback_cfg =
+            crate::config_manager::ConfigManager::convert_config_to_system_proxy_fallback(
+                base_sb_cfg,
+            );
+        let fallback_path = crate::config_manager::ConfigManager::fallback_sysproxy_path(app_dir);
+        crate::config_manager::ConfigManager::save_config(&fallback_cfg, &fallback_path)
+            .map_err(|e| format!("خطا در ذخیره کانفیگ پشتیبان System Proxy: {}", e))?;
+        crate::config_manager::ConfigManager::run_singbox_check(bin_path, &fallback_path)?;
+
+        let mut child = Self::spawn_singbox_process(bin_path, &fallback_path)
+            .map_err(|e| format!("خطا در اجرای sing-box در حالت System Proxy: {}", e))?;
+        TelemetryService::spawn_process_log_streamer(
+            &mut child,
+            app_handle.clone(),
+            Arc::clone(running_arc),
+        );
+        let _ = sysproxy::enable_system_proxy(
+            crate::config_manager::FALLBACK_SYSTEM_PROXY_ADDR,
+        );
+        Ok(child)
     }
 
     /// Return path to local crash-safe unsynced traffic persistence file
@@ -161,7 +223,11 @@ impl VpnManager {
             if path.exists() {
                 return Some(path);
             }
-            if let Ok(output) = std::process::Command::new("where.exe").arg(name).output() {
+            if let Ok(output) = std::process::Command::new("where.exe")
+                .arg(name)
+                .hide_console_window()
+                .output()
+            {
                 if output.status.success() {
                     let stdout = String::from_utf8_lossy(&output.stdout);
                     if let Some(first_line) = stdout.lines().next() {
@@ -238,7 +304,11 @@ impl VpnManager {
         // 5. Check system PATH via where.exe (Windows)
         let candidates = ["sing-box.exe", "sing-box"];
         for name in &candidates {
-            if let Ok(output) = std::process::Command::new("where.exe").arg(name).output() {
+            if let Ok(output) = std::process::Command::new("where.exe")
+                .arg(name)
+                .hide_console_window()
+                .output()
+            {
                 if output.status.success() {
                     let stdout = String::from_utf8_lossy(&output.stdout);
                     if let Some(first_line) = stdout.lines().next() {
@@ -959,10 +1029,20 @@ impl VpnManager {
         let last_good_singbox_path = crate::config_manager::ConfigManager::last_known_good_path(&app_dir);
         let auth_path = app_dir.join("auth.txt");
 
-        let sb_cfg = config_json
+        let mut staged_sb_cfg = config_json
             .get("singbox_config")
             .or_else(|| config_json.get("config"))
-            .unwrap_or(&config_json);
+            .unwrap_or(&config_json)
+            .clone();
+        #[cfg(target_os = "windows")]
+        {
+            let unique_iface =
+                crate::config_manager::ConfigManager::apply_unique_tun_interface_name(
+                    &mut staged_sb_cfg,
+                );
+            info!("Assigned unique Windows TUN adapter name: {}", unique_iface);
+        }
+        let sb_cfg = &staged_sb_cfg;
         let candidate_staged = if sb_cfg.get("outbounds").is_some() {
             crate::config_manager::ConfigManager::stage_candidate_config(&app_dir, sb_cfg).is_ok()
         } else {
@@ -1074,6 +1154,7 @@ impl VpnManager {
             let singbox_bin = Self::locate_singbox_binary(Some(&app_handle));
             let ovpn_bin = Self::locate_openvpn_binary(Some(&app_handle));
             let prefer_singbox = singbox_bin.is_some();
+            let mut switched_to_sysproxy_fallback = false;
 
             if prefer_singbox && singbox_bin.is_some() && (candidate_staged || last_good_singbox_path.exists()) {
                 let bin_path = singbox_bin.unwrap_or_else(|| PathBuf::from("sing-box.exe"));
@@ -1137,114 +1218,215 @@ impl VpnManager {
                     ),
                 );
 
+                let has_tun = crate::config_manager::ConfigManager::has_tun_inbound(sb_cfg);
+                let tun_error_flag = Arc::new(AtomicBool::new(false));
+
                 match Self::spawn_singbox_process(&bin_path, &active_config_path) {
                     Ok(mut child) => {
-                        TelemetryService::spawn_process_log_streamer(
+                        TelemetryService::spawn_process_log_streamer_with_tun_watcher(
                             &mut child,
                             app_handle.clone(),
                             Arc::clone(&self.is_running),
+                            Some(Arc::clone(&tun_error_flag)),
                         );
-                        {
-                            let mut child_lock = self.child_process.lock().await;
-                            *child_lock = Some(child);
-                        }
-                        {
-                            let mut state = app_state.lock().await;
-                            state.status = ConnectionStatus::Connected;
-                            state.connected_since = Some(Utc::now());
-                            state.logs.push(if using_candidate {
-                                "[INFO] [Core] Native sing-box started with candidate_config.json (5s stability verification active).".to_string()
-                            } else {
-                                "[WARN] [Auto-Rollback] Native sing-box connected via last_known_good_config.json.".to_string()
-                            });
-                        }
-                        TelemetryService::emit_status_change(&app_handle, "Connected", &mode, None);
 
-                        // Stage 2: 5-second stability watchdog -> promote candidate or auto-rollback on early crash
-                        if using_candidate {
-                            let child_arc = Arc::clone(&self.child_process);
-                            let running_arc = Arc::clone(&self.is_running);
-                            let state_arc = Arc::clone(&app_state);
-                            let handle_clone = app_handle.clone();
-                            let app_dir_clone = app_dir.clone();
-                            let bin_clone = bin_path.clone();
-                            let last_good_clone = last_good_singbox_path.clone();
-                            let mode_clone = mode.clone();
-
-                            tokio::spawn(async move {
-                                let checks = crate::config_manager::STABILITY_WINDOW_SECS * 4; // 250ms x 20 = 5s
-                                for _ in 0..checks {
-                                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                                    if !running_arc.load(Ordering::SeqCst) {
-                                        return;
+                        // Fast startup probe (up to 900ms): immediately catch Wintun `configure tun interface`
+                        // errors and seamlessly switch to mixed System Proxy (127.0.0.1:2080) without dropping the user.
+                        let mut early_tun_failed = false;
+                        if has_tun {
+                            for _ in 0..9 {
+                                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                                if let Ok(Some(_status)) = child.try_wait() {
+                                    // Give stderr reader a brief tick to finish setting tun_error_flag
+                                    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                                    if tun_error_flag.load(Ordering::SeqCst) || cfg!(target_os = "windows") {
+                                        early_tun_failed = true;
                                     }
-                                    let crashed_status = {
-                                        let mut guard = child_arc.lock().await;
-                                        match guard.as_mut() {
-                                            Some(proc) => match proc.try_wait() {
-                                                Ok(Some(status)) => Some(format!("sing-box exited prematurely within 5s ({})", status)),
-                                                Err(e) => Some(format!("sing-box wait error within 5s: {}", e)),
-                                                Ok(None) => None,
-                                            },
-                                            None => return,
-                                        }
-                                    };
-
-                                    if let Some(crash_reason) = crashed_status {
-                                        warn!("[Auto-Rollback] {} — rolling back to last_known_good_config.json", crash_reason);
-                                        let mut rolled_back = false;
-                                        if last_good_clone.exists() {
-                                            if let Ok(mut rb_child) = Self::spawn_singbox_process(&bin_clone, &last_good_clone) {
-                                                TelemetryService::spawn_process_log_streamer(
-                                                    &mut rb_child,
-                                                    handle_clone.clone(),
-                                                    Arc::clone(&running_arc),
-                                                );
-                                                {
-                                                    let mut guard = child_arc.lock().await;
-                                                    *guard = Some(rb_child);
-                                                }
-                                                rolled_back = true;
-                                                TelemetryService::emit_log(
-                                                    &handle_clone,
-                                                    "WARN",
-                                                    "[Auto-Rollback] Core crashed within 5s; restored last_known_good_config.json cleanly.",
-                                                );
-                                            }
-                                        }
-
-                                        crate::error_reporter::report_rollback_error(&crash_reason, &mode_clone, rolled_back);
-                                        let _ = handle_clone.emit("singbox-rollback", json!({
-                                            "error": crate::error_reporter::sanitize_text(&crash_reason),
-                                            "mode": mode_clone,
-                                            "rolledBack": rolled_back,
-                                            "stage": "stability_5s"
-                                        }));
-
-                                        if !rolled_back {
-                                            running_arc.store(false, Ordering::SeqCst);
-                                            {
-                                                let mut state = state_arc.lock().await;
-                                                state.status = ConnectionStatus::Disconnected;
-                                                state.logs.push(format!("[ERROR] [Auto-Rollback] {}", crash_reason));
-                                            }
-                                            TelemetryService::emit_status_change(&handle_clone, "Disconnected", &mode_clone, Some(&crash_reason));
-                                        }
-                                        return;
-                                    }
+                                    break;
                                 }
+                            }
+                        }
 
-                                // 5 seconds elapsed cleanly with core still running -> promote candidate -> last_known_good_config.json
-                                if running_arc.load(Ordering::SeqCst) {
-                                    if let Ok(_) = crate::config_manager::ConfigManager::promote_candidate_to_last_known_good(&app_dir_clone) {
-                                        TelemetryService::emit_log(
-                                            &handle_clone,
-                                            "INFO",
-                                            "[Core] Candidate sing-box config passed 5s stability check and promoted to last_known_good_config.json.",
+                        if early_tun_failed {
+                            warn!("[TUN Fallback] Wintun / configure tun interface failed; retrying automatically with System Proxy (127.0.0.1:2080)...");
+                            TelemetryService::emit_log(
+                                &app_handle,
+                                "WARN",
+                                "[TUN Fallback] خطای ایجاد آداپتور TUN/Wintun شناسایی شد؛ سوئیچ خودکار به حالت System Proxy (127.0.0.1:2080)...",
+                            );
+                            match Self::try_spawn_sysproxy_fallback(
+                                &bin_path,
+                                &app_dir,
+                                sb_cfg,
+                                &app_handle,
+                                &self.is_running,
+                            ) {
+                                Ok(fb_child) => {
+                                    switched_to_sysproxy_fallback = true;
+                                    {
+                                        let mut child_lock = self.child_process.lock().await;
+                                        *child_lock = Some(fb_child);
+                                    }
+                                    {
+                                        let mut state = app_state.lock().await;
+                                        state.routing_mode = "system_proxy".to_string();
+                                        state.status = ConnectionStatus::Connected;
+                                        state.connected_since = Some(Utc::now());
+                                        state.logs.push(
+                                            "[WARN] [TUN Fallback] اتصال به‌صورت خودکار با پراکسی سیستم (127.0.0.1:2080) برقرار شد."
+                                                .to_string(),
                                         );
                                     }
+                                    TelemetryService::emit_status_change(&app_handle, "Connected", &mode, None);
                                 }
-                            });
+                                Err(fb_err) => {
+                                    self.is_running.store(false, Ordering::SeqCst);
+                                    let _ = sysproxy::disable_system_proxy();
+                                    {
+                                        let mut state = app_state.lock().await;
+                                        state.status = ConnectionStatus::Disconnected;
+                                        state.logs.push(format!("[ERROR] [TUN Fallback] {}", fb_err));
+                                    }
+                                    TelemetryService::emit_status_change(&app_handle, "Disconnected", &mode, Some(&fb_err));
+                                    return Err(fb_err);
+                                }
+                            }
+                        } else {
+                            {
+                                let mut child_lock = self.child_process.lock().await;
+                                *child_lock = Some(child);
+                            }
+                            {
+                                let mut state = app_state.lock().await;
+                                state.status = ConnectionStatus::Connected;
+                                state.connected_since = Some(Utc::now());
+                                state.logs.push(if using_candidate {
+                                    "[INFO] [Core] Native sing-box started with candidate_config.json (5s stability verification active).".to_string()
+                                } else {
+                                    "[WARN] [Auto-Rollback] Native sing-box connected via last_known_good_config.json.".to_string()
+                                });
+                            }
+                            TelemetryService::emit_status_change(&app_handle, "Connected", &mode, None);
+
+                            // Stage 2: 5-second stability watchdog -> System Proxy fallback on TUN crash,
+                            // otherwise promote candidate or auto-rollback on early crash
+                            if using_candidate {
+                                let child_arc = Arc::clone(&self.child_process);
+                                let running_arc = Arc::clone(&self.is_running);
+                                let state_arc = Arc::clone(&app_state);
+                                let handle_clone = app_handle.clone();
+                                let app_dir_clone = app_dir.clone();
+                                let bin_clone = bin_path.clone();
+                                let last_good_clone = last_good_singbox_path.clone();
+                                let mode_clone = mode.clone();
+                                let sb_cfg_clone = sb_cfg.clone();
+                                let tun_err_clone = Arc::clone(&tun_error_flag);
+
+                                tokio::spawn(async move {
+                                    let checks = crate::config_manager::STABILITY_WINDOW_SECS * 4; // 250ms x 20 = 5s
+                                    for _ in 0..checks {
+                                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                                        if !running_arc.load(Ordering::SeqCst) {
+                                            return;
+                                        }
+                                        let crashed_status = {
+                                            let mut guard = child_arc.lock().await;
+                                            match guard.as_mut() {
+                                                Some(proc) => match proc.try_wait() {
+                                                    Ok(Some(status)) => Some(format!("sing-box exited prematurely within 5s ({})", status)),
+                                                    Err(e) => Some(format!("sing-box wait error within 5s: {}", e)),
+                                                    Ok(None) => None,
+                                                },
+                                                None => return,
+                                            }
+                                        };
+
+                                        if let Some(crash_reason) = crashed_status {
+                                            if has_tun && tun_err_clone.load(Ordering::SeqCst) {
+                                                warn!("[TUN Fallback] {} — switching automatically to System Proxy (127.0.0.1:2080)", crash_reason);
+                                                if let Ok(fb_child) = Self::try_spawn_sysproxy_fallback(
+                                                    &bin_clone,
+                                                    &app_dir_clone,
+                                                    &sb_cfg_clone,
+                                                    &handle_clone,
+                                                    &running_arc,
+                                                ) {
+                                                    {
+                                                        let mut guard = child_arc.lock().await;
+                                                        *guard = Some(fb_child);
+                                                    }
+                                                    {
+                                                        let mut state = state_arc.lock().await;
+                                                        state.routing_mode = "system_proxy".to_string();
+                                                        state.logs.push(
+                                                            "[WARN] [TUN Fallback] خطای آداپتور TUN رخ داد؛ اتصال به System Proxy (127.0.0.1:2080) منتقل شد."
+                                                                .to_string(),
+                                                        );
+                                                    }
+                                                    TelemetryService::emit_log(
+                                                        &handle_clone,
+                                                        "WARN",
+                                                        "[TUN Fallback] اتصال به‌صورت خودکار به حالت System Proxy (127.0.0.1:2080) منتقل شد.",
+                                                    );
+                                                    return;
+                                                }
+                                            }
+
+                                            warn!("[Auto-Rollback] {} — rolling back to last_known_good_config.json", crash_reason);
+                                            let mut rolled_back = false;
+                                            if last_good_clone.exists() {
+                                                if let Ok(mut rb_child) = Self::spawn_singbox_process(&bin_clone, &last_good_clone) {
+                                                    TelemetryService::spawn_process_log_streamer(
+                                                        &mut rb_child,
+                                                        handle_clone.clone(),
+                                                        Arc::clone(&running_arc),
+                                                    );
+                                                    {
+                                                        let mut guard = child_arc.lock().await;
+                                                        *guard = Some(rb_child);
+                                                    }
+                                                    rolled_back = true;
+                                                    TelemetryService::emit_log(
+                                                        &handle_clone,
+                                                        "WARN",
+                                                        "[Auto-Rollback] Core crashed within 5s; restored last_known_good_config.json cleanly.",
+                                                    );
+                                                }
+                                            }
+
+                                            crate::error_reporter::report_rollback_error(&crash_reason, &mode_clone, rolled_back);
+                                            let _ = handle_clone.emit("singbox-rollback", json!({
+                                                "error": crate::error_reporter::sanitize_text(&crash_reason),
+                                                "mode": mode_clone,
+                                                "rolledBack": rolled_back,
+                                                "stage": "stability_5s"
+                                            }));
+
+                                            if !rolled_back {
+                                                running_arc.store(false, Ordering::SeqCst);
+                                                {
+                                                    let mut state = state_arc.lock().await;
+                                                    state.status = ConnectionStatus::Disconnected;
+                                                    state.logs.push(format!("[ERROR] [Auto-Rollback] {}", crash_reason));
+                                                }
+                                                TelemetryService::emit_status_change(&handle_clone, "Disconnected", &mode_clone, Some(&crash_reason));
+                                            }
+                                            return;
+                                        }
+                                    }
+
+                                    // 5 seconds elapsed cleanly with core still running -> promote candidate -> last_known_good_config.json
+                                    if running_arc.load(Ordering::SeqCst) {
+                                        if let Ok(_) = crate::config_manager::ConfigManager::promote_candidate_to_last_known_good(&app_dir_clone) {
+                                            TelemetryService::emit_log(
+                                                &handle_clone,
+                                                "INFO",
+                                                "[Core] Candidate sing-box config passed 5s stability check and promoted to last_known_good_config.json.",
+                                            );
+                                        }
+                                    }
+                                });
+                            }
                         }
                     }
                     Err(e) => {
@@ -1310,6 +1492,7 @@ impl VpnManager {
                 }
                 command.stdout(Stdio::piped());
                 command.stderr(Stdio::piped());
+                command.hide_console_window();
 
                 match command.spawn() {
                     Ok(mut child) => {
@@ -1369,7 +1552,10 @@ impl VpnManager {
             }
 
             // Manage Local Proxy (SOCKS5/HTTP) & Windows System Proxy
-            if routing_mode == "proxy" || routing_mode == "system_proxy" {
+            if switched_to_sysproxy_fallback {
+                let mut s = app_state.lock().await;
+                s.logs.push("[INFO] [SystemProxy] Sing-box mixed System Proxy fallback active on 127.0.0.1:2080.".to_string());
+            } else if routing_mode == "proxy" || routing_mode == "system_proxy" {
                 match LocalProxyService::start(10808, 10809).await {
                     Ok(srv) => {
                         let mut lp = self.local_proxy.lock().await;
@@ -1609,23 +1795,11 @@ impl VpnManager {
             let _ = app_handle.sentra_vpn().disconnect();
         }
 
-        // 2. Desktop stop
+        // 2. Desktop stop & full silent cleanup
         #[cfg(not(target_os = "android"))]
         {
-            let mut child_lock = self.child_process.lock().await;
-            if let Some(mut child) = child_lock.take() {
-                let _ = child.kill().await;
-                info!("Sing-box child process terminated.");
-            }
-
-            // Stop local SOCKS5 & HTTP proxy service
-            if let Some(mut srv) = self.local_proxy.lock().await.take() {
-                srv.stop();
-                info!("Local proxy service stopped.");
-            }
-
-            // Always revert Windows System Proxy
-            let _ = sysproxy::disable_system_proxy();
+            self.cleanup_network_and_core().await;
+            info!("Sing-box child process, local proxy, and Windows system proxy cleaned up.");
         }
 
         // Clean up shared state

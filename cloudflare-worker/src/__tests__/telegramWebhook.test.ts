@@ -894,7 +894,7 @@ test('Admin panel guard, official node ingestion, subscription sources CRUD, pen
       .prepare('SELECT id FROM users WHERE telegram_id = ?')
       .get(999002) as { id: number };
 
-    // User selects single-node donation via FSM -> inserted as status = 'pending'
+    // User selects single-node donation via FSM -> auto-activated in free tier (`status = 'active'`)
     await sendUpdate({
       update_id: 614,
       callback_query: {
@@ -917,7 +917,7 @@ test('Admin panel guard, official node ingestion, subscription sources CRUD, pen
       .prepare('SELECT id, status, is_official FROM donated_outbounds WHERE server_address = ?')
       .get('donor-ok.example.com') as { id: number; status: string; is_official: number };
     assert.ok(pendingNode1);
-    assert.equal(pendingNode1.status, 'pending');
+    assert.equal(pendingNode1.status, 'active');
     assert.equal(pendingNode1.is_official, 0);
 
     // Seed a second pending donated node to test rejection

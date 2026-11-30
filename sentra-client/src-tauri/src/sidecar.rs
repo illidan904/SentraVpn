@@ -1,3 +1,4 @@
+use crate::process_util::NoWindowCommandExt;
 use crate::state::{AppState, ConnectionStatus};
 use crate::sysproxy;
 use chrono::Utc;
@@ -71,11 +72,13 @@ impl SidecarManager {
             ));
         }
 
-        match tokio::process::Command::new(&bin_path)
-            .arg("run")
+        let mut cmd = tokio::process::Command::new(&bin_path);
+        cmd.arg("run")
             .arg("-c")
             .arg(&config_path)
-            .spawn()
+            .hide_console_window();
+
+        match cmd.spawn()
         {
             Ok(child) => {
                 let mut lock = self.child_process.lock().await;
@@ -128,6 +131,8 @@ impl SidecarManager {
 }
 
 fn which_singbox() -> Option<PathBuf> {
+    use crate::process_util::NoWindowCommandExt;
+
     if let Ok(p) = std::env::var("SING_BOX_PATH") {
         let path = PathBuf::from(p);
         if path.exists() {
@@ -151,7 +156,9 @@ fn which_singbox() -> Option<PathBuf> {
 
     let default_names = ["sing-box.exe", "sing-box"];
     for name in &default_names {
-        if let Ok(output) = std::process::Command::new("where.exe").arg(name).output() {
+        let mut cmd = std::process::Command::new("where.exe");
+        cmd.arg(name).hide_console_window();
+        if let Ok(output) = cmd.output() {
             if output.status.success() {
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 if let Some(first_line) = stdout.lines().next() {

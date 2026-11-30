@@ -81,6 +81,10 @@ import {
   shouldApplyRemoteState,
 } from './utils/clientSync';
 import {
+  formatStandardizedServerName,
+  normalizeOutboundsDisplayNames,
+} from './utils/serverGrouping';
+import {
   type GithubReleaseUpdate,
   addEcosystemOutboundToServer,
   checkGithubLatestRelease,
@@ -145,6 +149,22 @@ import {
 } from './constants';
 
 const DISMISSED_UPDATE_VERSION_KEY = 'sentra_dismissed_update_v1';
+const REDUCE_MOTION_STORAGE_KEY = 'sentra_reduce_motion';
+const TRAFFIC_THROTTLE_MS = 250; // Max 4 FPS live chart/telemetry updates for low-end devices
+
+function getInitialReduceMotion(): boolean {
+  try {
+    const saved = localStorage.getItem(REDUCE_MOTION_STORAGE_KEY);
+    if (saved === '1' || saved === 'true') return true;
+    if (saved === '0' || saved === 'false') return false;
+  } catch {
+    // ignore storage errors
+  }
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  }
+  return false;
+}
 
 function getInitialDismissedUpdateVersion(): string | null {
   try {
@@ -218,6 +238,7 @@ function outboundToSelection(
 export const App: React.FC = () => {
   const [lang, setLang] = useState<Language>(getInitialLanguage);
   const [theme, setTheme] = useState<ThemeMode>(getInitialTheme);
+  const [reduceMotion, setReduceMotion] = useState<boolean>(getInitialReduceMotion);
   const [splashDone, setSplashDone] = useState<boolean>(shouldSkipSplash);
   const [splashStatusKey, setSplashStatusKey] = useState<'splashChecking' | 'splashSyncing'>(
     'splashChecking'
@@ -293,6 +314,7 @@ export const App: React.FC = () => {
   const activeServerRef = useRef<ActiveServerSelection | null>(activeServer);
   activeServerRef.current = activeServer;
   const lastNativePingAtRef = useRef<number>(0);
+  const lastTrafficUpdateAtRef = useRef<number>(0);
   const userWantsConnectedRef = useRef<boolean>(false);
   const isReconnectingRef = useRef<boolean>(false);
   const pingOptimizationEnabledRef = useRef<boolean>(pingOptimizationEnabled);
@@ -388,6 +410,30 @@ export const App: React.FC = () => {
     }
   }, [theme]);
 
+  // Apply Lite Mode / Reduce Motion class to <html> and persist
+  useEffect(() => {
+    const root = document.documentElement;
+    root.classList.toggle('reduce-motion', reduceMotion);
+    try {
+      localStorage.setItem(REDUCE_MOTION_STORAGE_KEY, reduceMotion ? '1' : '0');
+    } catch {
+      // ignore
+    }
+  }, [reduceMotion]);
+
+  // Pause CSS animations automatically when the window or tab is hidden/minimized
+  useEffect(() => {
+    const syncVisibilityPause = () => {
+      document.body.classList.toggle('app-paused', document.hidden);
+    };
+    syncVisibilityPause();
+    document.addEventListener('visibilitychange', syncVisibilityPause);
+    return () => {
+      document.removeEventListener('visibilitychange', syncVisibilityPause);
+      document.body.classList.remove('app-paused');
+    };
+  }, []);
+
   // Non-blocking background check for newer GitHub Releases
   useEffect(() => {
     let cancelled = false;
@@ -417,7 +463,11 @@ export const App: React.FC = () => {
         pushLog('SYNC', `Requesting live subscription and outbounds from ${API_BASE_URL}...`);
       }
       try {
-        const data = await fetchBootstrap(activeSession.subscription_token);
+        const rawData = await fetchBootstrap(activeSession.subscription_token);
+        const data: BootstrapResponse = {
+          ...rawData,
+          outbounds: normalizeOutboundsDisplayNames(rawData.outbounds || []),
+        };
         lastSyncCompletedAtRef.current = Date.now();
         setBootstrap(data);
         const cachedEnv = saveCachedBootstrapSnapshot(activeSession.subscription_token, data);
@@ -703,7 +753,10 @@ export const App: React.FC = () => {
         }
 
         if (cachedBootstrap) {
-          const data = cachedBootstrap.data;
+          const data: BootstrapResponse = {
+            ...cachedBootstrap.data,
+            outbounds: normalizeOutboundsDisplayNames(cachedBootstrap.data.outbounds || []),
+          };
           setBootstrap(data);
           setLastConfigCachedAt(cachedBootstrap.cachedAt);
 
@@ -753,7 +806,23 @@ export const App: React.FC = () => {
           }
 
           if (cachedSelection) {
-            setActiveServer(cachedSelection);
+            if (cachedSelection.kind === 'server') {
+              const matched = data.outbounds.find((o) => o.id === cachedSelection.id);
+              setActiveServer(
+                matched
+                  ? outboundToSelection(matched, cachedSelection.latency_ms)
+                  : {
+                      ...cachedSelection,
+                      name: formatStandardizedServerName(
+                        cachedSelection.country_code,
+                        cachedSelection.country_name,
+                        0
+                      ),
+                    }
+              );
+            } else {
+              setActiveServer(cachedSelection);
+            }
           } else {
             const fastest = selectFastestHealthyServer(data.outbounds, {});
             const fallback = fastest?.node || data.outbounds[0];
@@ -1136,8 +1205,19 @@ export const App: React.FC = () => {
     let cleanup: (() => void) | null = null;
     void subscribeNativeTelemetry(
       (snap) => {
-        setTelemetry(snap);
         const now = Date.now();
+        const isHidden = typeof document !== 'undefined' && document.hidden;
+        if (isHidden) {
+          if (snap.uptime_seconds > 0) {
+            setSessionTimer((prev) => reconcileWithNativeUptime(prev, snap.uptime_seconds, now));
+          }
+          return;
+        }
+        if (now - lastTrafficUpdateAtRef.current < TRAFFIC_THROTTLE_MS) {
+          return;
+        }
+        lastTrafficUpdateAtRef.current = now;
+        setTelemetry(snap);
         if (snap.uptime_seconds > 0) {
           setSessionNowMs(now);
           setSessionTimer((prev) => reconcileWithNativeUptime(prev, snap.uptime_seconds, now));
@@ -1209,16 +1289,18 @@ export const App: React.FC = () => {
     if (!isSessionTimerRunning) return;
     setSessionNowMs(Date.now());
     const timer = window.setInterval(() => {
+      if (document.hidden) return;
       setSessionNowMs(Date.now());
     }, 1000);
     return () => window.clearInterval(timer);
   }, [isSessionTimerRunning]);
 
-  // Smoothly advance and prune the 60-second rolling latency & traffic windows every second
+  // Smoothly advance and prune the 60-second rolling latency & traffic windows every second (paused when hidden)
   const hasLatencyHistory = latencyHistory.length > 0;
   useEffect(() => {
     if (connectionStatus !== 'connected' && !hasLatencyHistory) return;
     const timer = window.setInterval(() => {
+      if (document.hidden) return;
       const now = Date.now();
       setLatencyNowMs(now);
       setLatencyHistory((prev) => pruneLatencyHistory(prev, now));
@@ -1230,6 +1312,7 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (connectionStatus !== 'connected' && !hasTrafficHistory) return;
     const timer = window.setInterval(() => {
+      if (document.hidden) return;
       const now = Date.now();
       setTrafficNowMs(now);
       setTrafficHistory((prev) => pruneTrafficHistory(prev, now));
@@ -1958,6 +2041,8 @@ export const App: React.FC = () => {
               onChangeLanguage={setLang}
               theme={theme}
               onToggleTheme={toggleTheme}
+              reduceMotion={reduceMotion}
+              onToggleReduceMotion={setReduceMotion}
               routingMode={routingMode}
               selectedMode={selectedMode}
               splitTunneling={splitTunneling}
@@ -2032,7 +2117,7 @@ export const App: React.FC = () => {
       {toast && (
         <div
           role="status"
-          className={`fixed top-16 md:top-auto md:bottom-6 end-4 md:end-6 z-50 max-w-sm rounded-xl border px-4 py-3 text-xs font-semibold shadow-xl backdrop-blur-md transition-opacity duration-200 ${
+          className={`fixed top-16 md:top-auto md:bottom-6 end-4 md:end-6 z-50 max-w-sm rounded-xl border px-4 py-3 text-xs font-semibold shadow-lg transition-opacity duration-200 ${
             toast.kind === 'error'
               ? 'border-rose-500/40 bg-rose-950/90 text-rose-100'
               : toast.kind === 'info'

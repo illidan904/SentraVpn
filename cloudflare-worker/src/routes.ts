@@ -60,12 +60,14 @@ import {
   CLIENT_REPORT_QUARANTINE_THRESHOLD,
   CLIENT_REPORT_WINDOW_SECONDS,
   QUARANTINE_SHORT_HOURS,
+  computeEffectiveNodeScore,
   computeQuarantineUntilIso,
   evaluateCircuitBreakerOnQualityResult,
   isNodeQuarantined,
   parseScoreHistory,
 } from './circuitBreaker.ts';
 import {
+  assignStandardizedNodeNames,
   getOrBuildNodesSnapshot,
   rebuildNodesSnapshot,
   selectSnapshotTierForPlan,
@@ -2651,24 +2653,37 @@ export async function routeRequest(
 
     // Serve active outbounds + gaming status from L1 RAM / L2 KV cache (zero extra D1 reads)
     const pool = await getCachedActiveNodesPool(env.DB, env.SENTRA_KV);
-    const outbounds = pool.donated.slice(0, 100).map((row) => ({
-      id: `donated_${row.id}`,
-      db_id: row.id,
-      name: row.label || row.tag,
-      tag: row.tag,
-      protocol: row.protocol,
-      category: row.assigned_tier || 'web_browsing',
-      country_code: row.country_code || 'XX',
-      country_name: row.country_name || 'Global 🌐',
-      flag: (row.country_name || '🌍').split(' ').pop() || '🌍',
-      latency_ms: row.latency_ms,
-      health_score: row.health_score,
-      is_official: row.is_official === 1,
-      is_online: row.status === 'active',
-      server_address: row.server_address,
-      server_port: row.server_port,
-      uri: row.raw_link || null,
-    }));
+    const sortedDonated = [...pool.donated].sort((a, b) => {
+      const scoreA = computeEffectiveNodeScore(a.health_score, a.client_fail_reports);
+      const scoreB = computeEffectiveNodeScore(b.health_score, b.client_fail_reports);
+      if (scoreB !== scoreA) return scoreB - scoreA;
+      if ((b.is_official || 0) !== (a.is_official || 0)) {
+        return (b.is_official || 0) - (a.is_official || 0);
+      }
+      const pingA = Number(a.latency_ms) > 0 ? Number(a.latency_ms) : 9999;
+      const pingB = Number(b.latency_ms) > 0 ? Number(b.latency_ms) : 9999;
+      return pingA - pingB;
+    });
+    const outbounds = assignStandardizedNodeNames(
+      sortedDonated.slice(0, 100).map((row) => ({
+        id: `donated_${row.id}`,
+        db_id: row.id,
+        name: '',
+        tag: row.tag,
+        protocol: row.protocol,
+        category: row.assigned_tier || 'web_browsing',
+        country_code: (row.country_code || 'XX').toUpperCase(),
+        country_name: row.country_name || 'Global 🌐',
+        flag: (row.country_name || '🌍').split(' ').pop() || '🌍',
+        latency_ms: row.latency_ms,
+        health_score: computeEffectiveNodeScore(row.health_score, row.client_fail_reports),
+        is_official: row.is_official === 1,
+        is_online: row.status === 'active',
+        server_address: row.server_address,
+        server_port: row.server_port,
+        uri: row.raw_link || null,
+      }))
+    );
 
     const clientStateRow = await env.DB.prepare(
       'SELECT personal_configs_json, preferences_json, updated_at FROM client_states WHERE user_id = ? LIMIT 1'

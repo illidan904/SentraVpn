@@ -86,6 +86,8 @@ export interface CachedTopicRoutingConfig {
   topicLogsId: string | null;
   topicBackupsId: string | null;
   topicSupportId: string | null;
+  donatedGroupId?: string | null;
+  topicDonatedId?: string | null;
   freeWebQuotaGb?: number;
   freeDownloadQuotaGb?: number;
 }
@@ -116,6 +118,8 @@ interface SystemSettingsKvPayload {
   topicLogsId: string | null;
   topicBackupsId: string | null;
   topicSupportId: string | null;
+  donatedGroupId?: string | null;
+  topicDonatedId?: string | null;
   freeWebQuotaGb?: number;
   freeDownloadQuotaGb?: number;
 }
@@ -464,6 +468,8 @@ export async function getOrLoadSystemSettingsCache(
       topicLogsId: kvPayload.topicLogsId,
       topicBackupsId: kvPayload.topicBackupsId,
       topicSupportId: kvPayload.topicSupportId,
+      donatedGroupId: kvPayload.donatedGroupId ?? null,
+      topicDonatedId: kvPayload.topicDonatedId ?? null,
       freeWebQuotaGb:
         typeof kvPayload.freeWebQuotaGb === 'number' && Number.isFinite(kvPayload.freeWebQuotaGb)
           ? kvPayload.freeWebQuotaGb
@@ -482,6 +488,8 @@ export async function getOrLoadSystemSettingsCache(
   const config = await loader();
   const normalizedConfig: CachedTopicRoutingConfig = {
     ...config,
+    donatedGroupId: config.donatedGroupId ?? null,
+    topicDonatedId: config.topicDonatedId ?? null,
     freeWebQuotaGb:
       typeof config.freeWebQuotaGb === 'number' && Number.isFinite(config.freeWebQuotaGb)
         ? config.freeWebQuotaGb
@@ -500,6 +508,8 @@ export async function getOrLoadSystemSettingsCache(
     topicLogsId: normalizedConfig.topicLogsId,
     topicBackupsId: normalizedConfig.topicBackupsId,
     topicSupportId: normalizedConfig.topicSupportId,
+    donatedGroupId: normalizedConfig.donatedGroupId ?? null,
+    topicDonatedId: normalizedConfig.topicDonatedId ?? null,
     freeWebQuotaGb: normalizedConfig.freeWebQuotaGb,
     freeDownloadQuotaGb: normalizedConfig.freeDownloadQuotaGb,
   };
@@ -520,6 +530,8 @@ export async function updateSystemSettingsKvCache(
 ): Promise<void> {
   const normalizedConfig: CachedTopicRoutingConfig = {
     ...config,
+    donatedGroupId: config.donatedGroupId ?? null,
+    topicDonatedId: config.topicDonatedId ?? null,
     freeWebQuotaGb:
       typeof config.freeWebQuotaGb === 'number' && Number.isFinite(config.freeWebQuotaGb)
         ? config.freeWebQuotaGb
@@ -539,6 +551,8 @@ export async function updateSystemSettingsKvCache(
     topicLogsId: normalizedConfig.topicLogsId,
     topicBackupsId: normalizedConfig.topicBackupsId,
     topicSupportId: normalizedConfig.topicSupportId,
+    donatedGroupId: normalizedConfig.donatedGroupId ?? null,
+    topicDonatedId: normalizedConfig.topicDonatedId ?? null,
     freeWebQuotaGb: normalizedConfig.freeWebQuotaGb,
     freeDownloadQuotaGb: normalizedConfig.freeDownloadQuotaGb,
   };

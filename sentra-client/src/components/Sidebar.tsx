@@ -53,7 +53,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       {/* Desktop Sidebar (flips automatically via logical border-e) */}
       <aside
         aria-label={t(lang, 'mainMenuAria')}
-        className="hidden md:flex md:w-60 lg:w-[260px] shrink-0 flex-col justify-between border-e border-slate-200/80 dark:border-slate-800/90 bg-white/85 dark:bg-[#0B1220]/90 backdrop-blur-xl"
+        className="hidden md:flex md:w-60 lg:w-[260px] shrink-0 flex-col justify-between border-e border-slate-200/80 dark:border-slate-800/90 bg-white/95 dark:bg-[#0B1220]"
       >
         <div>
           {/* Brand Header */}
@@ -145,7 +145,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       {/* Mobile Bottom Tab Bar */}
       <nav
         aria-label={t(lang, 'mobileNavAria')}
-        className="fixed inset-x-0 bottom-0 z-30 flex md:hidden items-center justify-around border-t border-slate-200/90 dark:border-slate-800 bg-white/95 dark:bg-[#0B1220]/95 px-1 py-1.5 backdrop-blur-xl"
+        className="fixed inset-x-0 bottom-0 z-30 flex md:hidden items-center justify-around border-t border-slate-200/90 dark:border-slate-800 bg-white dark:bg-[#0B1220] px-1 py-1.5"
       >
         {NAV_ITEMS.map((item) => {
           const Icon = item.icon;

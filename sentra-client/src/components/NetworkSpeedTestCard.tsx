@@ -201,8 +201,8 @@ export const NetworkSpeedTestCard: React.FC<NetworkSpeedTestCardProps> = ({
           </div>
           <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
             <div
-              className="h-full rounded-full bg-emerald-500 transition-all duration-300"
-              style={{ width: `${Math.max(8, progressPct)}%` }}
+              className="h-full w-full origin-left rounded-full bg-emerald-500 transition-transform duration-200"
+              style={{ transform: `scaleX(${Math.max(0.08, Math.min(1, progressPct / 100))})` }}
             />
           </div>
         </div>

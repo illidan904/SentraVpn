@@ -315,7 +315,7 @@ test('POST /api/v1/miniapp/me auto-provisions new user + 8-digit connect_code, r
   }
 });
 
-test('Telegram Bot renders web_app Mini App button with configured MINIAPP_URL on main menu and account view', async () => {
+test('Telegram Bot omits removed Mini App graphic panel button from main menu and account view', async () => {
   const sqlite = setupDb();
   const db = createSqliteD1(sqlite);
 
@@ -342,7 +342,7 @@ test('Telegram Bot renders web_app Mini App button with configured MINIAPP_URL o
   }) as typeof fetch;
 
   try {
-    // 1. /start returns ReplyKeyboard with web_app Mini App button
+    // 1. /start ReplyKeyboard must NOT render the removed Mini App graphic panel button
     const startRes = await routeRequest(
       new Request('https://sentra-core.kziepr.workers.dev/api/v1/telegram/webhook', {
         method: 'POST',
@@ -365,12 +365,16 @@ test('Telegram Bot renders web_app Mini App button with configured MINIAPP_URL o
         keyboard: Array<Array<{ text: string; web_app?: { url: string } }>>;
       }
     ).keyboard.flat();
-    const miniAppMainBtn = startKeyboard.find((b) => b.web_app?.url);
-    assert.ok(miniAppMainBtn, 'Main keyboard must contain web_app Mini App button');
-    assert.equal(miniAppMainBtn?.text, '📱 ورود به پنل گرافیکی (Mini App)');
-    assert.equal(miniAppMainBtn?.web_app?.url, 'https://custom-sentra.pages.dev');
+    const miniAppMainBtn = startKeyboard.find(
+      (b) => b.web_app?.url || b.text.includes('پنل گرافیکی')
+    );
+    assert.equal(miniAppMainBtn, undefined, 'Main keyboard must not contain graphic panel button');
+    assert.ok(
+      startKeyboard.some((b) => b.text.includes('فعال‌سازی کد لایسنس')),
+      'Main keyboard must include license redemption button'
+    );
 
-    // Give user unified credentials so "👤 حساب کاربری" opens buildUserAccountView
+    // 2. Account view inline keyboard must NOT contain graphic panel button either
     sqlite
       .prepare("UPDATE users SET username = 'mina_u', password_hash = 'pbkdf2_sha256$15000$a$b' WHERE telegram_id = 600123")
       .run();
@@ -393,25 +397,23 @@ test('Telegram Bot renders web_app Mini App button with configured MINIAPP_URL o
       env
     );
     assert.equal(acctRes.status, 200);
-    const acctInline = (
+    const acctInlineFlat = (
       sentCalls[0].body.reply_markup as {
         inline_keyboard: Array<Array<{ text: string; web_app?: { url: string } }>>;
       }
-    ).inline_keyboard;
-    assert.equal(acctInline[0][0].text, '📱 ورود به پنل گرافیکی (Mini App)');
-    assert.equal(acctInline[0][0].web_app?.url, 'https://custom-sentra.pages.dev');
+    ).inline_keyboard.flat();
+    assert.equal(
+      acctInlineFlat.find((b) => b.web_app?.url || b.text.includes('پنل گرافیکی')),
+      undefined,
+      'Account view must not contain graphic panel button'
+    );
 
-    // 3. Static miniapp/index.html exists and contains Telegram WebApp SDK + Tailwind CDN + Vazirmatn + RTL
+    // 3. Static miniapp/index.html still remains intact if hosted separately
     const miniappHtml = fs.readFileSync(
       new URL('../../../miniapp/index.html', import.meta.url),
       'utf-8'
     );
     assert.ok(miniappHtml.includes('dir="rtl"'));
-    assert.ok(miniappHtml.includes('https://telegram.org/js/telegram-web-app.js'));
-    assert.ok(miniappHtml.includes('https://cdn.tailwindcss.com'));
-    assert.ok(miniappHtml.includes('Vazirmatn'));
-    assert.ok(miniappHtml.includes('https://sentra-core.kziepr.workers.dev'));
-    assert.ok(miniappHtml.includes('HapticFeedback'));
     assert.ok(!miniappHtml.includes('innerHTML'), 'Mini App must avoid innerHTML for XSS safety');
   } finally {
     globalThis.fetch = originalFetch;

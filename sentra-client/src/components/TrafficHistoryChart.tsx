@@ -369,7 +369,7 @@ export const TrafficHistoryChart: React.FC<TrafficHistoryChartProps> = ({
         {/* Restrained empty state when no live traffic samples exist */}
         {visiblePoints.length === 0 && (
           <div className="pointer-events-none absolute inset-0 flex items-center justify-center pb-3">
-            <span className="rounded-lg bg-slate-100/85 dark:bg-slate-950/75 px-2.5 py-1 text-[11px] text-slate-500 dark:text-slate-400 backdrop-blur-sm">
+            <span className="rounded-lg bg-slate-100/95 dark:bg-slate-950/90 px-2.5 py-1 text-[11px] text-slate-500 dark:text-slate-400">
               {isConnected
                 ? t(lang, 'trafficEmptyConnected')
                 : t(lang, 'trafficEmptyDisconnected')}

@@ -133,6 +133,7 @@ pub async fn disconnect_vpn(
 ) -> Result<ClientState, String> {
     info!("Disconnect VPN requested by UI");
     vpn.stop_vpn(app, state.inner().clone()).await?;
+    vpn.cleanup_network_and_core().await;
     let app_state = state.lock().await;
     Ok(app_state.clone())
 }
@@ -169,8 +170,11 @@ pub async fn toggle_split_tunneling(
 
 #[cfg(target_os = "windows")]
 fn is_windows_admin() -> bool {
+    use crate::process_util::NoWindowCommandExt;
+
     std::process::Command::new("net")
         .arg("session")
+        .hide_console_window()
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
@@ -1154,12 +1158,11 @@ pub async fn open_external_url(app: AppHandle, url: String) -> Result<bool, Stri
 
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        use crate::process_util::NoWindowCommandExt;
         let _ = &app;
         std::process::Command::new("cmd")
             .args(["/C", "start", "", &clean_url])
-            .creation_flags(CREATE_NO_WINDOW)
+            .hide_console_window()
             .spawn()
             .map_err(|e| format!("خطا در باز کردن مرورگر ویندوز: {}", e))?;
         return Ok(true);
@@ -1212,13 +1215,9 @@ pub async fn check_singbox_health(app: AppHandle) -> Result<serde_json::Value, S
             }));
         };
 
+        use crate::process_util::NoWindowCommandExt;
         let mut cmd = std::process::Command::new(&bin_path);
-        cmd.arg("version");
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-        }
+        cmd.arg("version").hide_console_window();
 
         match cmd.output() {
             Ok(out) if out.status.success() => {

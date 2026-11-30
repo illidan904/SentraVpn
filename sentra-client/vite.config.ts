@@ -105,6 +105,12 @@ export default defineConfig({
     }),
   ],
   clearScreen: false,
+  build: {
+    target: 'es2020',
+    sourcemap: false,
+    cssMinify: true,
+    reportCompressedSize: false,
+  },
   server: {
     host: '0.0.0.0',
     port: 3000,

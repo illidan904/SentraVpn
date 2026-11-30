@@ -4,6 +4,7 @@ pub mod config_manager;
 pub mod error;
 pub mod error_reporter;
 pub mod local_proxy;
+pub mod process_util;
 pub mod sandbox;
 pub mod state;
 pub mod sysproxy;
@@ -67,13 +68,13 @@ fn setup_desktop_tray(
                 });
             }
             "tray_quit" => {
-                info!("Tray Quit triggered: disconnecting VPN & resetting Windows system proxy...");
+                info!("Tray Quit triggered: disconnecting VPN & running silent network/core cleanup...");
                 let vpn = Arc::clone(&vpn_manager);
                 let state = Arc::clone(&app_state);
                 let handle = app_handle.clone();
                 tauri::async_runtime::spawn(async move {
                     let _ = vpn.stop_vpn(handle.clone(), state).await;
-                    let _ = sysproxy::disable_system_proxy();
+                    vpn.cleanup_network_and_core().await;
                     handle.exit(0);
                 });
             }
@@ -154,6 +155,9 @@ pub fn run() {
         .manage(app_state)
         .manage(vpn_manager)
         .setup(move |app| {
+            // Startup check: immediately clear any leftover 127.0.0.1:2080 / 10809 proxy from a prior crash
+            sysproxy::cleanup_stale_sentra_proxy_on_startup();
+
             #[cfg(desktop)]
             {
                 if let Err(err) = setup_desktop_tray(app, vpn_for_tray, state_for_tray) {
@@ -252,27 +256,38 @@ pub fn run() {
                     let _ = api;
                 }
 
-                info!("Window close requested while disconnected. Ensuring proxy/tunnel cleanup...");
+                info!("Window close requested while disconnected. Running silent network/core cleanup...");
                 let handle = window.app_handle().clone();
                 tauri::async_runtime::block_on(async move {
                     let _ = vpn.stop_vpn(handle, state).await;
-                    let _ = sysproxy::disable_system_proxy();
+                    vpn.cleanup_network_and_core().await;
                 });
             }
         })
         .build(tauri::generate_context!())
         .expect("error while building Sentra Connect tauri application");
 
-    app.run(move |app_handle, event| {
-        if let tauri::RunEvent::Exit = event {
-            info!("Application exiting: running final safe disconnect & Windows system proxy reset.");
+    app.run(move |app_handle, event| match event {
+        tauri::RunEvent::ExitRequested { .. } => {
+            info!("Application ExitRequested: running silent VPN & Windows proxy cleanup.");
             let vpn = Arc::clone(&vpn_for_exit);
             let state = Arc::clone(&state_for_exit);
             let handle = app_handle.clone();
             tauri::async_runtime::block_on(async move {
                 let _ = vpn.stop_vpn(handle, state).await;
-                let _ = sysproxy::disable_system_proxy();
+                vpn.cleanup_network_and_core().await;
             });
         }
+        tauri::RunEvent::Exit => {
+            info!("Application Exit: running final silent disconnect & Windows system proxy reset.");
+            let vpn = Arc::clone(&vpn_for_exit);
+            let state = Arc::clone(&state_for_exit);
+            let handle = app_handle.clone();
+            tauri::async_runtime::block_on(async move {
+                let _ = vpn.stop_vpn(handle, state).await;
+                vpn.cleanup_network_and_core().await;
+            });
+        }
+        _ => {}
     });
 }

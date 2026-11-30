@@ -42,6 +42,8 @@ interface SettingsViewProps {
   onChangeLanguage: (lang: Language) => void;
   theme: ThemeMode;
   onToggleTheme: () => void;
+  reduceMotion: boolean;
+  onToggleReduceMotion: (enabled: boolean) => void;
   routingMode: RoutingMode;
   selectedMode: ConnectionModeId;
   splitTunneling: boolean;
@@ -83,6 +85,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onChangeLanguage,
   theme,
   onToggleTheme,
+  reduceMotion,
+  onToggleReduceMotion,
   routingMode,
   selectedMode,
   splitTunneling,
@@ -192,7 +196,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 aria-checked={lang === 'en'}
                 data-testid="lang-option-en"
                 onClick={() => onChangeLanguage('en')}
-                className={`rounded-lg px-3.5 py-2 text-xs font-semibold transition-all duration-150 active:scale-[0.98] ${
+                className={`rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors duration-150 active:scale-[0.98] ${
                   lang === 'en'
                     ? 'bg-emerald-600 text-white shadow-sm'
                     : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
@@ -206,7 +210,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 aria-checked={lang === 'fa'}
                 data-testid="lang-option-fa"
                 onClick={() => onChangeLanguage('fa')}
-                className={`rounded-lg px-3.5 py-2 text-xs font-semibold transition-all duration-150 active:scale-[0.98] ${
+                className={`rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors duration-150 active:scale-[0.98] ${
                   lang === 'fa'
                     ? 'bg-emerald-600 text-white shadow-sm'
                     : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
@@ -238,10 +242,39 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <button
               type="button"
               onClick={onToggleTheme}
-              className="inline-flex shrink-0 items-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3.5 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:border-emerald-500/50 active:scale-[0.97] transition"
+              className="inline-flex shrink-0 items-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3.5 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:border-emerald-500/50 active:scale-[0.97] transition-transform duration-150"
             >
               {theme === 'dark' ? <Sun size={15} className="text-amber-400" /> : <Moon size={15} />}
               <span>{theme === 'dark' ? t(lang, 'lightMode') : t(lang, 'darkMode')}</span>
+            </button>
+          </div>
+
+          <div className="mt-4 flex items-center justify-between gap-4 border-t border-slate-200/70 dark:border-slate-800 pt-4">
+            <div className="min-w-0">
+              <div className="text-xs font-semibold text-slate-900 dark:text-white">
+                {t(lang, 'reduceMotionTitle')}
+              </div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                {t(lang, 'reduceMotionDesc')}
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              dir="ltr"
+              data-testid="reduce-motion-switch"
+              aria-checked={reduceMotion}
+              aria-label={t(lang, 'reduceMotionAria')}
+              onClick={() => onToggleReduceMotion(!reduceMotion)}
+              className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors duration-150 ${
+                reduceMotion ? 'bg-emerald-600' : 'bg-slate-300 dark:bg-slate-700'
+              }`}
+            >
+              <span
+                className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-sm transition-transform duration-150 ${
+                  reduceMotion ? 'translate-x-6' : 'translate-x-1'
+                }`}
+              />
             </button>
           </div>
         </section>

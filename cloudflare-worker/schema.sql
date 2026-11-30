@@ -378,3 +378,45 @@ CREATE TABLE IF NOT EXISTS broadcast_pins (
 );
 
 CREATE INDEX IF NOT EXISTS idx_broadcast_pins_created ON broadcast_pins(created_at);
+
+-- 14. BOT_ADMINS (Multi-Level Role-Based Access Control for Sub-Admins)
+CREATE TABLE IF NOT EXISTS bot_admins (
+    telegram_id             INTEGER PRIMARY KEY,
+    name                    TEXT NOT NULL DEFAULT '',
+    permissions             TEXT NOT NULL DEFAULT '[]',
+    added_by                INTEGER,
+    created_at              TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at              TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+-- 15. PROMO_CODES (Discount Codes for Subscription Upgrades)
+CREATE TABLE IF NOT EXISTS promo_codes (
+    id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+    code                    TEXT NOT NULL UNIQUE,
+    discount_percent        INTEGER NOT NULL CHECK(discount_percent >= 1 AND discount_percent <= 100),
+    max_uses                INTEGER NOT NULL CHECK(max_uses >= 1),
+    used_count              INTEGER NOT NULL DEFAULT 0,
+    expires_at              TEXT NOT NULL,
+    created_by              INTEGER,
+    created_at              TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_promo_codes_code ON promo_codes(code);
+
+-- 16. LICENSE_KEYS (Redeemable Subscription License Keys SENTRA-XXXX-XXXX)
+CREATE TABLE IF NOT EXISTS license_keys (
+    id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+    license_key             TEXT NOT NULL UNIQUE,
+    plan_tier               TEXT NOT NULL CHECK(plan_tier IN ('pro', 'flow_plus')),
+    duration_days           INTEGER NOT NULL CHECK(duration_days >= 1),
+    status                  TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'redeemed', 'revoked')),
+    redeemed_by_user_id     INTEGER,
+    redeemed_at             TEXT,
+    created_by              INTEGER,
+    created_at              TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (redeemed_by_user_id) REFERENCES users(id) ON DELETE SET NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_license_keys_key ON license_keys(license_key);
+CREATE INDEX IF NOT EXISTS idx_license_keys_status ON license_keys(status);
+

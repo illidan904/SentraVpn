@@ -37,6 +37,35 @@ import {
 import { invalidateEdgeVersionCache } from './edgeCache.ts';
 import { rebuildNodesSnapshot } from './snapshot.ts';
 import {
+  ADMIN_PERMISSION_LABELS,
+  ADMIN_PERMISSIONS,
+  applyDiscountToman,
+  applyDonatedOutboundTierAction,
+  buildDonatedOutboundGroupReport,
+  consumePromoCodeAtomic,
+  createLicenseKeys,
+  createPromoCode,
+  getBotAdmin,
+  getSuperAdminTelegramIds,
+  hasAdminPermission,
+  isEnvSuperAdmin,
+  listBotAdmins,
+  listRecentPromoCodes,
+  parseCustomSubGrantInput,
+  parseLicenseParamsInput,
+  parsePromoCreationInput,
+  redeemLicenseKeyAtomic,
+  removeBotAdmin,
+  resolveAdminAccess,
+  toggleBotAdminPermission,
+  upsertBotAdmin,
+  validatePromoCode,
+  type AdminAccess,
+  type AdminPermission,
+  type DonatedOutboundTierAction,
+  type PromoCodeRow,
+} from './adminFeatures.ts';
+import {
   createSupportForumTopic,
   deleteSupportForumTopic,
   dispatchErrorAlert,
@@ -45,10 +74,12 @@ import {
   getFreeQuotaSettings,
   getTopicRoutingConfig,
   pinGroupMessage,
+  saveDonatedTopicRoute,
   saveTopicRoute,
   sendDatabaseBackup,
   sendErrorAlert,
   sendMediaToTopic,
+  sendToDonatedTopicWithResult,
   sendToTopic,
   sendToTopicWithResult,
   type TopicType,
@@ -97,6 +128,11 @@ interface TelegramMessage {
   message_thread_id?: number;
   is_topic_message?: boolean;
   from?: TelegramUser;
+  forward_from?: TelegramUser;
+  forward_origin?: {
+    type?: string;
+    sender_user?: TelegramUser;
+  };
   chat: { id: number; type: string; title?: string };
   text?: string;
   caption?: string;
@@ -155,24 +191,6 @@ const FLOW_PLUS_PLAN_PRICE_TOMAN = 180000;
 const PRO_SPECIAL_QUOTA_BYTES = 30 * GIB_BYTES;
 const FLOW_PLUS_SPECIAL_QUOTA_BYTES = 50 * GIB_BYTES;
 const GITHUB_RELEASES_BASE_URL = 'https://github.com/parsa904/SentraVpn/releases/latest/download';
-const DEFAULT_MINIAPP_URL = 'https://sentravpn.pages.dev';
-const MINIAPP_BUTTON_LABEL = '📱 ورود به پنل گرافیکی (Mini App)';
-
-function resolveMiniAppUrl(env?: Env): string {
-  const raw = (env?.MINIAPP_URL || '').trim();
-  if (raw) {
-    try {
-      const parsed = new URL(raw);
-      if (parsed.protocol === 'https:') {
-        return parsed.toString().replace(/\/$/, '');
-      }
-    } catch {
-      // Fallback to default Cloudflare Pages URL
-    }
-  }
-  return DEFAULT_MINIAPP_URL;
-}
-
 function buildProgressBar(used: number, total: number, length = 10): string {
   const safeTotal = Math.max(1, total);
   const ratio = Math.max(0, Math.min(1, used / safeTotal));
@@ -183,20 +201,14 @@ function buildProgressBar(used: number, total: number, length = 10): string {
 }
 
 function getAdminTelegramIds(env: Env): number[] {
-  const raw = [
-    ...(env.ADMIN_TELEGRAM_ID ? env.ADMIN_TELEGRAM_ID.split(',') : []),
-    ...(env.ADMIN_CHAT_ID ? env.ADMIN_CHAT_ID.split(',') : []),
-    ...(env.ADMIN_TELEGRAM_IDS ? env.ADMIN_TELEGRAM_IDS.split(',') : []),
-  ]
-    .map((s) => Number(s.trim()))
-    .filter((n) => Number.isSafeInteger(n) && n > 0);
-  return Array.from(new Set(raw));
+  return getSuperAdminTelegramIds(env);
 }
 
 const USER_BTN = {
   ACCOUNT: '👤 حساب کاربری',
   AUTH: '📝 ثبت‌نام / ورود',
   UPGRADE: '💎 ارتقای اشتراک',
+  REDEEM_LICENSE: '🎁 فعال‌سازی کد لایسنس',
   DONATE_OUTBOUND: '🤝 اهدای نود / سابلینک',
   GUIDE: '📖 راهنمای اتصال',
   DOWNLOAD_APP: '📥 دانلود اپلیکیشن',
@@ -214,6 +226,7 @@ type MenuAction =
   | 'get_sub'
   | 'ios_menu'
   | 'upgrade'
+  | 'redeem_license'
   | 'donate_outbound'
   | 'guide'
   | 'download_app'
@@ -294,6 +307,17 @@ function matchMenuAction(rawText: string): MenuAction | null {
     return 'upgrade';
   }
   if (
+    text === '/redeem' ||
+    text.startsWith('/redeem ') ||
+    /^\/redeem@[A-Za-z0-9_]+(\s|$)/.test(text) ||
+    text === USER_BTN.REDEEM_LICENSE ||
+    norm === '🎁 فعال سازی کد لایسنس' ||
+    norm === 'فعال سازی کد لایسنس' ||
+    norm === 'کد لایسنس'
+  ) {
+    return 'redeem_license';
+  }
+  if (
     text === USER_BTN.DONATE_OUTBOUND ||
     norm === '🤝 اهدای نود / سابلینک' ||
     norm === 'اهدای نود / سابلینک' ||
@@ -336,15 +360,7 @@ function matchMenuAction(rawText: string): MenuAction | null {
 }
 
 function isEnvAdmin(env: Env, telegramId: number): boolean {
-  const idStr = String(telegramId);
-  const candidates = [
-    ...(env.ADMIN_TELEGRAM_ID ? env.ADMIN_TELEGRAM_ID.split(',') : []),
-    ...(env.ADMIN_CHAT_ID ? env.ADMIN_CHAT_ID.split(',') : []),
-    ...(env.ADMIN_TELEGRAM_IDS ? env.ADMIN_TELEGRAM_IDS.split(',') : []),
-  ]
-    .map((s) => s.trim())
-    .filter(Boolean);
-  return candidates.includes(idStr);
+  return isEnvSuperAdmin(env, telegramId);
 }
 
 async function resolveIsAdmin(
@@ -352,18 +368,8 @@ async function resolveIsAdmin(
   telegramId: number,
   existingUser?: UserRow | null
 ): Promise<boolean> {
-  if (isEnvAdmin(env, telegramId)) return true;
-  if (existingUser) return existingUser.role === 'admin';
-
-  try {
-    const row = await env.DB.prepare('SELECT role FROM users WHERE telegram_id = ? LIMIT 1')
-      .bind(telegramId)
-      .first<{ role: string }>();
-    return row?.role === 'admin';
-  } catch (err) {
-    console.error('[Sentra Admin Check Error]', err);
-    return false;
-  }
+  const access = await resolveAdminAccess(env, telegramId, existingUser);
+  return access.isAdmin;
 }
 
 interface TelegramApiResponse {
@@ -938,17 +944,17 @@ async function saveTelegramReleaseFile(
 function buildMainKeyboard(
   isRegistered: boolean,
   isAdmin: boolean,
-  env?: Env
+  _env?: Env
 ): Record<string, unknown> {
   const accountOrAuthBtn = isRegistered
     ? { text: USER_BTN.ACCOUNT }
     : { text: USER_BTN.AUTH };
 
-  const rows: Array<Array<{ text: string; web_app?: { url: string } }>> = [
-    [{ text: MINIAPP_BUTTON_LABEL, web_app: { url: resolveMiniAppUrl(env) } }],
+  const rows: Array<Array<{ text: string }>> = [
     [accountOrAuthBtn, { text: USER_BTN.UPGRADE }],
-    [{ text: USER_BTN.DONATE_OUTBOUND }, { text: USER_BTN.DOWNLOAD_APP }],
-    [{ text: USER_BTN.GUIDE }, { text: USER_BTN.SUPPORT }],
+    [{ text: USER_BTN.REDEEM_LICENSE }, { text: USER_BTN.DONATE_OUTBOUND }],
+    [{ text: USER_BTN.DOWNLOAD_APP }, { text: USER_BTN.GUIDE }],
+    [{ text: USER_BTN.SUPPORT }],
   ];
   if (isAdmin) {
     rows.push([{ text: ADMIN_PANEL_BUTTON }]);
@@ -1479,35 +1485,174 @@ const ADMIN_TIER_CONFIG: Record<
   },
 };
 
-function buildAdminPanelHomeView(): { text: string; replyMarkup: Record<string, unknown> } {
+function buildAdminPanelHomeView(
+  access: AdminAccess = { isAdmin: true, isSuperAdmin: true, permissions: ['*'] }
+): { text: string; replyMarkup: Record<string, unknown> } {
+  const rows: Array<Array<{ text: string; callback_data: string }>> = [];
+
+  if (hasAdminPermission(access, 'outbounds')) {
+    rows.push([
+      { text: '➕ افزودن نود رسمی', callback_data: 'adm_add_node' },
+      { text: '📋 لیست نودها', callback_data: 'adm_list_nodes' },
+    ]);
+    rows.push([
+      { text: '🔗 منابع سابسکریپشن', callback_data: 'adm_sub_sources' },
+      { text: '📥 نودهای اهدایی (در انتظار)', callback_data: 'adm_pending_nodes' },
+    ]);
+  }
+
+  if (hasAdminPermission(access, 'users')) {
+    rows.push([
+      { text: '👥 مدیریت کاربران', callback_data: 'adm_manage_subs' },
+      { text: '💳 فیش‌های مالی (در انتظار)', callback_data: 'adm_pending_donations' },
+    ]);
+  }
+
+  if (hasAdminPermission(access, 'licenses')) {
+    rows.push([{ text: '🎟 کد تخفیف و لایسنس', callback_data: 'adm_licenses_menu' }]);
+  }
+
+  if (hasAdminPermission(access, 'broadcast')) {
+    rows.push([
+      { text: '📢 پیام همگانی', callback_data: 'admin_broadcast' },
+      { text: '🧹 برداشتن پین همگانی‌ها', callback_data: 'admin_unpin_broadcasts' },
+    ]);
+  }
+
+  if (access.isSuperAdmin) {
+    rows.push([{ text: '🛡 مدیریت ادمین‌ها', callback_data: 'adm_admins' }]);
+    rows.push([
+      { text: '📦 بروزرسانی فایل نصبی ربات', callback_data: 'adm_update_release_file' },
+      { text: '💾 دریافت بکاپ فوری', callback_data: 'adm_backup_now' },
+    ]);
+    rows.push([{ text: '📊 آمار سیستم', callback_data: 'adm_stats' }]);
+  }
+
+  rows.push([{ text: '🏠 بازگشت به منوی اصلی', callback_data: 'user_menu_home' }]);
+
+  const roleDesc = access.isSuperAdmin
+    ? 'مدیر کل (دسترسی کامل)'
+    : `ادمین سطح‌بندی‌شده (${access.permissions.length > 0 ? access.permissions.join(', ') : 'بدون دسترسی فعال'})`;
+
   return {
     text:
-      '🛠 <b>پنل مدیریت Sentra Platform (Cloudflare D1)</b>\n\n' +
-      'از منوی زیر بخش مورد نظر را برای مدیریت نودهای رسمی، منابع سابسکریپشن، بررسی نودهای اهدایی و فیش‌های مالی، بروزرسانی فایل نصبی، مدیریت کاربران یا آمار سیستم انتخاب کنید:',
+      `🛠 <b>پنل مدیریت Sentra Platform (Cloudflare D1)</b>\n` +
+      `🛡 نقش شما: <b>${escapeHtml(roleDesc)}</b>\n\n` +
+      `از منوی زیر بخش مورد نظر خود را انتخاب کنید:`,
+    replyMarkup: {
+      inline_keyboard: rows,
+    },
+  };
+}
+
+async function buildAdminAdminsView(
+  env: Env
+): Promise<{ text: string; replyMarkup: Record<string, unknown> }> {
+  const admins = await listBotAdmins(env.DB);
+  const lines = admins.map((a) => {
+    const permsLabel =
+      a.permissions.length > 0 ? a.permissions.map((p) => `<code>${escapeHtml(p)}</code>`).join(', ') : '<i>بدون دسترسی</i>';
+    return `• <b>${escapeHtml(a.name)}</b> (<code>${a.telegram_id}</code>)\n   🔑 دسترسی‌ها: ${permsLabel}`;
+  });
+
+  const adminRows: Array<Array<{ text: string; callback_data: string }>> = admins.map((a) => [
+    {
+      text: `⚙️ ${a.name.slice(0, 22)} (${a.telegram_id})`,
+      callback_data: `adm_admin_view_${a.telegram_id}`,
+    },
+  ]);
+
+  return {
+    text:
+      `🛡 <b>مدیریت ادمین‌های ربات (RBAC)</b>\n\n` +
+      (lines.length > 0
+        ? lines.join('\n')
+        : '<i>هیچ ادمین فرعی در جدول bot_admins ثبت نشده است.</i>') +
+      `\n\nبرای افزودن ادمین جدید یا تنظیم دسترسی‌ها از دکمه‌های زیر استفاده کنید:`,
+    replyMarkup: {
+      inline_keyboard: [
+        ...adminRows,
+        [{ text: '➕ افزودن ادمین', callback_data: 'adm_admin_add' }],
+        [{ text: '🔙 بازگشت به پنل مدیریت', callback_data: 'adm_panel_home' }],
+      ],
+    },
+  };
+}
+
+async function buildAdminAdminDetailView(
+  env: Env,
+  targetTelegramId: number
+): Promise<{ text: string; replyMarkup: Record<string, unknown> } | null> {
+  const admin = await getBotAdmin(env.DB, targetTelegramId);
+  if (!admin) return null;
+
+  const permSet = new Set<AdminPermission>(admin.permissions);
+  const toggleRows: Array<Array<{ text: string; callback_data: string }>> = ADMIN_PERMISSIONS.map(
+    (perm) => [
+      {
+        text: `${permSet.has(perm) ? '✅' : '❌'} ${ADMIN_PERMISSION_LABELS[perm]}`,
+        callback_data: `adm_admin_perm_${admin.telegram_id}_${perm}`,
+      },
+    ]
+  );
+
+  return {
+    text:
+      `⚙️ <b>تنظیم دسترسی ادمین</b>\n\n` +
+      `👤 نام: <b>${escapeHtml(admin.name)}</b>\n` +
+      `🆔 Telegram ID: <code>${admin.telegram_id}</code>\n\n` +
+      `با کلیک روی هر بخش، دسترسی آن را فعال (✅) یا غیرفعال (❌) کنید:`,
+    replyMarkup: {
+      inline_keyboard: [
+        ...toggleRows,
+        [{ text: '🗑 حذف این ادمین', callback_data: `adm_admin_del_${admin.telegram_id}` }],
+        [
+          { text: '🛡 لیست ادمین‌ها', callback_data: 'adm_admins' },
+          { text: '🔙 پنل مدیریت', callback_data: 'adm_panel_home' },
+        ],
+      ],
+    },
+  };
+}
+
+async function buildAdminLicensesMenuView(
+  env: Env
+): Promise<{ text: string; replyMarkup: Record<string, unknown> }> {
+  const promos = await listRecentPromoCodes(env.DB, 5);
+  const promoLines = promos.map(
+    (p) =>
+      `• <code>${escapeHtml(p.code)}</code> — <b>${p.discount_percent}%</b> | مصرف: ${p.used_count}/${p.max_uses} | انقضا: <code>${escapeHtml(p.expires_at.slice(0, 10))}</code>`
+  );
+
+  return {
+    text:
+      `🎟 <b>مدیریت کد تخفیف و صدور لایسنس</b>\n\n` +
+      (promoLines.length > 0
+        ? `<b>آخرین کدهای تخفیف ثبت‌شده:</b>\n${promoLines.join('\n')}\n\n`
+        : '<i>هنوز کد تخفیفی ثبت نشده است.</i>\n\n') +
+      `گزینه مورد نظر خود را انتخاب کنید:`,
+    replyMarkup: {
+      inline_keyboard: [
+        [{ text: '➕ ساخت کد تخفیف جدید', callback_data: 'create_promo' }],
+        [{ text: '🔑 صدور و ارسال کد لایسنس', callback_data: 'create_license' }],
+        [{ text: '🔙 بازگشت به پنل مدیریت', callback_data: 'adm_panel_home' }],
+      ],
+    },
+  };
+}
+
+function buildAdminCreateLicensePlanView(): { text: string; replyMarkup: Record<string, unknown> } {
+  return {
+    text:
+      `🔑 <b>صدور کد لایسنس جدید (SENTRA-XXXX-XXXX)</b>\n\n` +
+      `ابتدا پلن مورد نظر برای لایسنس را انتخاب کنید:`,
     replyMarkup: {
       inline_keyboard: [
         [
-          { text: '➕ افزودن نود رسمی', callback_data: 'adm_add_node' },
-          { text: '📋 لیست نودها', callback_data: 'adm_list_nodes' },
+          { text: '🚀 لایسنس Sentra Pro', callback_data: 'adm_lic_plan_pro' },
+          { text: '🔥 لایسنس Sentra Flow+', callback_data: 'adm_lic_plan_flow_plus' },
         ],
-        [
-          { text: '🔗 منابع سابسکریپشن', callback_data: 'adm_sub_sources' },
-          { text: '👥 کاربران و اشتراک‌ها', callback_data: 'adm_manage_subs' },
-        ],
-        [
-          { text: '📥 نودهای اهدایی (در انتظار)', callback_data: 'adm_pending_nodes' },
-          { text: '💳 فیش‌های مالی (در انتظار)', callback_data: 'adm_pending_donations' },
-        ],
-        [
-          { text: '📢 پیام همگانی', callback_data: 'admin_broadcast' },
-          { text: '🧹 برداشتن پین همگانی‌ها', callback_data: 'admin_unpin_broadcasts' },
-        ],
-        [
-          { text: '📦 بروزرسانی فایل نصبی ربات', callback_data: 'adm_update_release_file' },
-          { text: '💾 دریافت بکاپ فوری', callback_data: 'adm_backup_now' },
-        ],
-        [{ text: '📊 آمار سیستم', callback_data: 'adm_stats' }],
-        [{ text: '🏠 بازگشت به منوی اصلی', callback_data: 'user_menu_home' }],
+        [{ text: '🔙 بازگشت', callback_data: 'adm_licenses_menu' }],
       ],
     },
   };
@@ -1899,6 +2044,7 @@ interface AdminSubSummaryRow {
   id: number;
   user_id: number;
   tier: string;
+  connect_code?: string | null;
   token: string;
   status: string;
   upload_bytes: number;
@@ -1915,7 +2061,7 @@ async function buildAdminSubscriptionsView(
 ): Promise<{ text: string; replyMarkup: Record<string, unknown> }> {
   const rows = await env.DB.prepare(
     `SELECT
-       s.id, s.user_id, s.tier, s.token, s.status,
+       s.id, s.user_id, s.tier, s.connect_code, s.token, s.status,
        s.upload_bytes, s.download_bytes, s.traffic_limit_bytes, s.expires_at,
        u.telegram_id, u.username, u.first_name
      FROM subscriptions s
@@ -1934,8 +2080,9 @@ async function buildAdminSubscriptionsView(
       : r.telegram_id
       ? `ID:${r.telegram_id}`
       : escapeHtml(r.first_name);
+    const codePart = r.connect_code ? ` | کد: <code>${escapeHtml(r.connect_code)}</code>` : '';
     return (
-      `${icon} <b>#${r.id}</b> ${identity} — <b>${escapeHtml(r.tier)}</b>\n` +
+      `${icon} <b>#${r.id}</b> ${identity} — <b>${escapeHtml(r.tier)}</b>${codePart}\n` +
       `   📊 ${usedGb}/${limitGb} GB | 📅 ${escapeHtml(r.expires_at.slice(0, 10))}`
     );
   });
@@ -1952,14 +2099,14 @@ async function buildAdminSubscriptionsView(
 
   return {
     text:
-      `👥 <b>مدیریت سابسکریپشن‌ها (آخرین اشتراک‌ها)</b>\n\n` +
+      `👥 <b>مدیریت سابسکریپشن‌ها و کاربران</b>\n\n` +
       (lines.length > 0 ? lines.join('\n') : '<i>هیچ سابسکریپشنی یافت نشد.</i>') +
-      `\n\nبرای ویرایش پلن، تمدید یا تغییر وضعیت، روی اشتراک کلیک کنید یا جستجو انجام دهید:`,
+      `\n\nبرای دادن/گرفتن اشتراک یا ویرایش پلن، کاربر را انتخاب کنید یا با Telegram ID، @username یا کد اتصال ۸ رقمی جستجو کنید:`,
     replyMarkup: {
       inline_keyboard: [
         ...subButtons,
         [
-          { text: '🔎 جستجوی اشتراک', callback_data: 'adm_sub_search' },
+          { text: '🔎 جستجوی کاربر (ID / @user / کد ۸ رقمی)', callback_data: 'adm_sub_search' },
           { text: '🔄 بروزرسانی', callback_data: 'adm_manage_subs' },
         ],
         [{ text: '🔙 بازگشت به پنل مدیریت', callback_data: 'adm_panel_home' }],
@@ -1974,7 +2121,7 @@ async function buildAdminSubscriptionDetailView(
 ): Promise<{ text: string; replyMarkup: Record<string, unknown> } | null> {
   const row = await env.DB.prepare(
     `SELECT
-       s.id, s.user_id, s.tier, s.token, s.status,
+       s.id, s.user_id, s.tier, s.connect_code, s.token, s.status,
        s.upload_bytes, s.download_bytes, s.traffic_limit_bytes, s.expires_at,
        u.telegram_id, u.username, u.first_name
      FROM subscriptions s
@@ -1990,37 +2137,37 @@ async function buildAdminSubscriptionDetailView(
   const usedGb = formatGb(row.upload_bytes + row.download_bytes);
   const limitGb = formatGb(row.traffic_limit_bytes);
   const statusLabel = row.status === 'active' ? '🟢 فعال' : `🔴 ${escapeHtml(row.status)}`;
-  const toggleBtnText = row.status === 'active' ? '⏸ غیرفعال‌سازی اشتراک' : '▶️ فعال‌سازی اشتراک';
 
   return {
     text:
-      `⚙️ <b>مدیریت اشتراک #${row.id}</b>\n\n` +
+      `⚙️ <b>پروفایل و مدیریت اشتراک #${row.id}</b>\n\n` +
       `👤 کاربر: <b>${escapeHtml(row.first_name)}</b>` +
       (row.username ? ` (@${escapeHtml(row.username)})` : '') +
       `\n🆔 Telegram ID: <code>${row.telegram_id ?? 'N/A'}</code>\n` +
+      `🔑 کد اتصال ۸ رقمی: <code>${escapeHtml(row.connect_code || 'ثبت نشده')}</code>\n` +
       `💎 پلن فعلی: <b>${escapeHtml(row.tier)}</b>\n` +
       `📌 وضعیت: ${statusLabel}\n` +
       `📊 مصرف: <b>${usedGb} GB</b> از <b>${limitGb} GB</b>\n` +
       `📅 انقضا: <code>${escapeHtml(row.expires_at.slice(0, 10))}</code>\n` +
-      `🔑 توکن: <code>${escapeHtml(row.token)}</code>`,
+      `🔐 توکن: <code>${escapeHtml(row.token)}</code>`,
     replyMarkup: {
       inline_keyboard: [
         [
-          { text: 'Lite', callback_data: `adm_sub_tier_${row.id}_lite` },
-          { text: 'Pro', callback_data: `adm_sub_tier_${row.id}_pro` },
-          { text: 'Flow+', callback_data: `adm_sub_tier_${row.id}_flow` },
+          { text: '➕ دادن اشتراک Pro (۳۰ روز)', callback_data: `adm_sub_grant_pro_${row.id}` },
         ],
         [
-          { text: 'Gaming', callback_data: `adm_sub_tier_${row.id}_gaming` },
-          { text: 'Static IP', callback_data: `adm_sub_tier_${row.id}_static` },
+          { text: '➕ دادن اشتراک Flow+ (۳۰ روز)', callback_data: `adm_sub_grant_flow_${row.id}` },
         ],
         [
-          { text: '📅 تمدید +۳۰ روز', callback_data: `adm_sub_ext_${row.id}` },
+          { text: '⏳ افزودن زمان/حجم دلخواه', callback_data: `adm_sub_custom_${row.id}` },
           { text: '♻️ ریست حجم', callback_data: `adm_sub_rst_${row.id}` },
         ],
-        [{ text: toggleBtnText, callback_data: `adm_sub_tgl_${row.id}` }],
         [
-          { text: '👥 لیست اشتراک‌ها', callback_data: 'adm_manage_subs' },
+          { text: '⬇️ تغییر به رایگان (Lite)', callback_data: `adm_sub_downgrade_${row.id}` },
+          { text: '🚫 لغو و گرفتن اشتراک', callback_data: `adm_sub_revoke_${row.id}` },
+        ],
+        [
+          { text: '👥 لیست کاربران', callback_data: 'adm_manage_subs' },
           { text: '🔙 پنل مدیریت', callback_data: 'adm_panel_home' },
         ],
       ],
@@ -2034,6 +2181,13 @@ async function findSubscriptionForAdmin(db: D1Database, rawQuery: string): Promi
 
   const cleanHandle = q.replace(/^@/, '');
   const numericVal = /^\d+$/.test(cleanHandle) ? Number(cleanHandle) : null;
+
+  // 1. Check 8-digit connect_code first (exact match on subscriptions.connect_code)
+  const byConnectCode = await db
+    .prepare('SELECT id FROM subscriptions WHERE connect_code = ? ORDER BY id DESC LIMIT 1')
+    .bind(cleanHandle)
+    .first<{ id: number }>();
+  if (byConnectCode) return byConnectCode.id;
 
   if (numericVal !== null) {
     const byTg = await db
@@ -2202,7 +2356,7 @@ function buildUserMenuHomeView(
   user: UserRow | null,
   sub: SubscriptionRow | null,
   isAdmin: boolean,
-  env?: Env
+  _env?: Env
 ): { text: string; replyMarkup: Record<string, unknown> } {
   const planTier = sub ? resolvePlanTier(sub) : 'free';
   const planLabel =
@@ -2219,24 +2373,23 @@ function buildUserMenuHomeView(
       `بخش مورد نظر خود را انتخاب کنید:`
     : `👋 <b>به SentraVPN خوش آمدید!</b>\n\nبرای دریافت کد اتصال ۸ رقمی اختصاصی و استفاده از اپلیکیشن رسمی SentraVPN، ابتدا ثبت‌نام یا ورود انجام دهید:`;
 
-  const inlineRows: Array<Array<{ text: string; callback_data?: string; web_app?: { url: string } }>> = user
+  const inlineRows: Array<Array<{ text: string; callback_data: string }>> = user
     ? [
-        [{ text: MINIAPP_BUTTON_LABEL, web_app: { url: resolveMiniAppUrl(env) } }],
         [
           { text: '👤 حساب کاربری', callback_data: 'user_account' },
           { text: '💎 ارتقای اشتراک', callback_data: 'user_upgrade' },
         ],
         [
+          { text: '🎁 فعال‌سازی کد لایسنس', callback_data: 'user_redeem_license' },
           { text: '🤝 اهدای نود / سابلینک', callback_data: 'user_donate_outbound' },
-          { text: '📥 دانلود اپلیکیشن', callback_data: 'user_download_app' },
         ],
         [
+          { text: '📥 دانلود اپلیکیشن', callback_data: 'user_download_app' },
           { text: '📖 راهنمای اتصال', callback_data: 'user_guide' },
-          { text: '🎫 پشتیبانی و تیکت', callback_data: 'user_support' },
         ],
+        [{ text: '🎫 پشتیبانی و تیکت', callback_data: 'user_support' }],
       ]
     : [
-        [{ text: MINIAPP_BUTTON_LABEL, web_app: { url: resolveMiniAppUrl(env) } }],
         [{ text: '📝 ثبت‌نام جدید', callback_data: 'auth_register_new' }],
         [{ text: '🔑 ورود به حساب موجود (اتصال به اپلیکیشن)', callback_data: 'auth_login_app' }],
       ];
@@ -2360,9 +2513,7 @@ async function buildUserAccountView(
       `   • <code>${buildProgressBar(specialUsedBytes, totalSpecial)}</code>`;
   }
 
-  const inlineRows: Array<Array<{ text: string; callback_data?: string; web_app?: { url: string } }>> = [
-    [{ text: MINIAPP_BUTTON_LABEL, web_app: { url: resolveMiniAppUrl(env) } }],
-  ];
+  const inlineRows: Array<Array<{ text: string; callback_data: string }>> = [];
   if (planTier === 'free' && !hasUsedTrial) {
     inlineRows.push([
       {
@@ -2407,7 +2558,8 @@ async function buildUserAccountView(
 }
 
 function buildUserUpgradeView(
-  sub: SubscriptionRow | null
+  sub: SubscriptionRow | null,
+  appliedPromo?: PromoCodeRow | null
 ): { text: string; replyMarkup: Record<string, unknown> } {
   const planTier = sub ? resolvePlanTier(sub) : 'free';
   const currentLabel =
@@ -2417,14 +2569,34 @@ function buildUserUpgradeView(
       ? 'Sentra Pro'
       : 'رایگان (Free)';
 
+  const proPrice = appliedPromo
+    ? applyDiscountToman(PRO_PLAN_PRICE_TOMAN, appliedPromo.discount_percent)
+    : PRO_PLAN_PRICE_TOMAN;
+  const flowPrice = appliedPromo
+    ? applyDiscountToman(FLOW_PLUS_PLAN_PRICE_TOMAN, appliedPromo.discount_percent)
+    : FLOW_PLUS_PLAN_PRICE_TOMAN;
+
+  const promoSuffix = appliedPromo ? `:${appliedPromo.id}` : '';
+  const promoBanner = appliedPromo
+    ? `🏷 <b>کد تخفیف فعال:</b> <code>${escapeHtml(appliedPromo.code)}</code> (<b>${appliedPromo.discount_percent}% تخفیف</b>)\n\n`
+    : '';
+
+  const proDisplayText = appliedPromo
+    ? `${proPrice.toLocaleString('en-US')} تومان (ماهانه) <s>${PRO_PLAN_PRICE_TOMAN.toLocaleString('en-US')}</s>`
+    : '۱۲۰,۰۰۰ تومان (ماهانه)';
+  const flowDisplayText = appliedPromo
+    ? `${flowPrice.toLocaleString('en-US')} تومان (ماهانه) <s>${FLOW_PLUS_PLAN_PRICE_TOMAN.toLocaleString('en-US')}</s>`
+    : '۱۸۰,۰۰۰ تومان (ماهانه)';
+
   return {
     text:
       `💎 <b>ارتقای اشتراک SentraVPN</b>\n\n` +
-      `پلن فعلی شما: <b>${escapeHtml(currentLabel)}</b>\n\n` +
-      `🚀 <b>پلن Sentra Pro — ۱۲۰,۰۰۰ تومان (ماهانه)</b>\n` +
+      `پلن فعلی شما: <b>${escapeHtml(currentLabel)}</b>\n` +
+      `${promoBanner}` +
+      `🚀 <b>پلن Sentra Pro — ${proDisplayText}</b>\n` +
       `• 🌐 وبگردی و 📥 دانلود: <b>♾️ نامحدود</b>\n` +
       `• 🛡 بخش ویژه: <b>۳۰ گیگابایت آیپی ثابت اختصاصی</b> (مناسب ترید، هوش مصنوعی و حساب‌های حساس)\n\n` +
-      `🔥 <b>پلن Sentra Flow+ — ۱۸۰,۰۰۰ تومان (ماهانه)</b>\n` +
+      `🔥 <b>پلن Sentra Flow+ — ${flowDisplayText}</b>\n` +
       `• 🌐 وبگردی و 📥 دانلود: <b>♾️ نامحدود</b>\n` +
       `• 🛡 بخش ویژه: <b>۵۰ گیگابایت آیپی ثابت + 🎮 گیمینگ کم‌تاخیر</b>\n\n` +
       `💡 پلن مورد نظر را انتخاب کنید تا فیش واریزی خود را ارسال نمایید:`,
@@ -2432,16 +2604,17 @@ function buildUserUpgradeView(
       inline_keyboard: [
         [
           {
-            text: `🚀 ارتقا به Sentra Pro (${PRO_PLAN_PRICE_TOMAN.toLocaleString('en-US')} تومان)`,
-            callback_data: 'user_submit_receipt_pro',
+            text: `🚀 ارتقا به Sentra Pro (${proPrice.toLocaleString('en-US')} تومان)`,
+            callback_data: `user_submit_receipt_pro${promoSuffix}`,
           },
         ],
         [
           {
-            text: `🔥 ارتقا به Sentra Flow+ (${FLOW_PLUS_PLAN_PRICE_TOMAN.toLocaleString('en-US')} تومان)`,
-            callback_data: 'user_submit_receipt_flow',
+            text: `🔥 ارتقا به Sentra Flow+ (${flowPrice.toLocaleString('en-US')} تومان)`,
+            callback_data: `user_submit_receipt_flow${promoSuffix}`,
           },
         ],
+        [{ text: '🏷 اعمال کد تخفیف', callback_data: 'user_apply_promo' }],
         [{ text: '🤝 اهدای نود / سابلینک (دریافت پلن هدیه)', callback_data: 'user_donate_outbound' }],
         [{ text: '🔙 منوی اصلی', callback_data: 'user_menu_home' }],
       ],
@@ -2729,6 +2902,80 @@ async function buildUserSupportView(
 // Callback Query Handler (Inline Keyboards)
 // ==============================================================================
 
+function resolveAdminCallbackScope(
+  data: string
+): AdminPermission | 'super' | 'any' {
+  if (data === 'adm_panel_home' || data === 'admin_panel_home') {
+    return 'any';
+  }
+  if (
+    data.startsWith('admin_broadcast') ||
+    data.startsWith('admin_unpin_broadcasts')
+  ) {
+    return 'broadcast';
+  }
+  if (
+    data === 'adm_add_node' ||
+    data === 'adm_list_nodes' ||
+    data === 'adm_sub_sources' ||
+    data.startsWith('adm_subsrc_') ||
+    data === 'adm_pending_nodes' ||
+    data.startsWith('adm_node_') ||
+    data.startsWith('adm_ob_alloc_')
+  ) {
+    return 'outbounds';
+  }
+  if (
+    data === 'adm_pending_donations' ||
+    data.startsWith('adm_don_') ||
+    data === 'adm_manage_subs' ||
+    data.startsWith('adm_sub_')
+  ) {
+    return 'users';
+  }
+  if (
+    data === 'adm_licenses_menu' ||
+    data === 'create_promo' ||
+    data === 'create_license' ||
+    data.startsWith('adm_lic_') ||
+    data.startsWith('adm_promo_')
+  ) {
+    return 'licenses';
+  }
+  return 'super';
+}
+
+function isAdminAllowedScope(
+  access: AdminAccess,
+  scope: AdminPermission | 'super' | 'any'
+): boolean {
+  if (!access.isAdmin) return false;
+  if (scope === 'any') return true;
+  if (scope === 'super') return access.isSuperAdmin;
+  return hasAdminPermission(access, scope);
+}
+
+async function notifyUserAboutSubChange(
+  env: Env,
+  subId: number,
+  messageHtml: string
+): Promise<void> {
+  try {
+    const target = await env.DB.prepare(
+      `SELECT u.telegram_id FROM subscriptions s
+       JOIN users u ON u.id = s.user_id
+       WHERE s.id = ? LIMIT 1`
+    )
+      .bind(subId)
+      .first<{ telegram_id: number | null }>();
+    if (target?.telegram_id) {
+      await tgSendMessage(env, target.telegram_id, messageHtml);
+    }
+  } catch {
+    // Non-fatal notification failure
+  }
+}
+
 async function handleCallbackQuery(
   env: Env,
   q: TelegramCallbackQuery,
@@ -2745,7 +2992,88 @@ async function handleCallbackQuery(
   await tgAnswerCallbackQuery(env, q.id);
 
   try {
-    const isAdmin = await resolveIsAdmin(env, telegramId);
+    const adminAccess = await resolveAdminAccess(env, telegramId);
+    const isAdmin = adminAccess.isAdmin;
+
+    // --- Group Donated Outbound Tier Management (`outbound_tier:<id>:<action>`) ---
+    if (data.startsWith('outbound_tier:')) {
+      if (!hasAdminPermission(adminAccess, 'outbounds')) {
+        await tgSendMessage(env, chatId, '⛔ دسترسی غیرمجاز', undefined, {
+          ...(threadId ? { message_thread_id: threadId } : {}),
+          ...(messageId ? { reply_to_message_id: messageId } : {}),
+        });
+        return;
+      }
+
+      const match = /^outbound_tier:(\d+):(free|pro|flow_plus|delete)$/.exec(data);
+      if (!match) return;
+      const outboundId = Number(match[1]);
+      const action = match[2] as DonatedOutboundTierAction;
+
+      const result = await applyDonatedOutboundTierAction(env.DB, outboundId, action);
+      if (!result.ok || !result.outbound) {
+        await tgSendMessage(env, chatId, '❌ اوتباند مورد نظر یافت نشد.', undefined, {
+          ...(threadId ? { message_thread_id: threadId } : {}),
+        });
+        return;
+      }
+
+      await invalidateNodesCache(env.DB, env.SENTRA_KV);
+      await rebuildNodesSnapshot(env);
+
+      let donorName = 'نامشخص';
+      let donorUsername: string | null = null;
+      let donorTelegramId = 0;
+      let donorConnectCode: string | null = null;
+
+      if (result.outbound.donor_user_id) {
+        const donorRow = await env.DB.prepare(
+          `SELECT u.first_name, u.last_name, u.username, u.telegram_id, s.connect_code
+           FROM users u
+           LEFT JOIN subscriptions s ON s.user_id = u.id
+           WHERE u.id = ?
+           ORDER BY s.id DESC
+           LIMIT 1`
+        )
+          .bind(result.outbound.donor_user_id)
+          .first<{
+            first_name: string;
+            last_name: string | null;
+            username: string | null;
+            telegram_id: number | null;
+            connect_code: string | null;
+          }>();
+        if (donorRow) {
+          donorName = [donorRow.first_name, donorRow.last_name].filter(Boolean).join(' ').trim() || donorRow.first_name;
+          donorUsername = donorRow.username;
+          donorTelegramId = Number(donorRow.telegram_id || 0);
+          donorConnectCode = donorRow.connect_code;
+        }
+      }
+
+      const updatedReport = buildDonatedOutboundGroupReport({
+        outboundId: result.outbound.id,
+        donorName,
+        donorUsername,
+        donorTelegramId,
+        donorConnectCode,
+        protocol: result.outbound.protocol,
+        serverAddress: result.outbound.server_address,
+        serverPort: result.outbound.server_port,
+        countryName: result.outbound.country_name || 'Global 🌐',
+        rawLink: result.outbound.raw_link || result.outbound.tag,
+        tierStatusLabel: result.tierStatusLabel,
+      });
+
+      if (messageId) {
+        await tgEditMessageText(env, chatId, messageId, updatedReport.text, updatedReport.replyMarkup);
+      } else {
+        await tgSendMessage(env, chatId, updatedReport.text, updatedReport.replyMarkup, {
+          ...(threadId ? { message_thread_id: threadId } : {}),
+        });
+      }
+      return;
+    }
 
     // --- Group Support Management Callbacks (Admin Only) ---
     if (data.startsWith('support_reply:')) {
@@ -3011,18 +3339,74 @@ async function handleCallbackQuery(
       return;
     }
 
-    if (data === 'user_submit_receipt_pro' || data === 'user_submit_receipt_flow') {
+    if (data === 'user_apply_promo') {
       await ensureTelegramUserAndSubscription(env.DB, q.from, isEnvAdmin(env, telegramId));
-      const isFlow = data === 'user_submit_receipt_flow';
-      const plan = isFlow ? 'Sentra Flow+' : 'Sentra Pro';
-      const amount = isFlow ? FLOW_PLUS_PLAN_PRICE_TOMAN : PRO_PLAN_PRICE_TOMAN;
+      await setBotState(env.DB, telegramId, 'user_awaiting_promo_code');
+      await tgSendMessage(
+        env,
+        chatId,
+        '🏷 <b>اعمال کد تخفیف</b>\n\nلطفاً کد تخفیف خود را وارد و ارسال کنید (مثلاً <code>OFF30</code>):',
+        buildCancelStateInlineMarkup()
+      );
+      return;
+    }
 
-      await setBotState(env.DB, telegramId, 'awaiting_donation_receipt', { plan, amount });
+    if (data === 'user_redeem_license') {
+      await ensureTelegramUserAndSubscription(env.DB, q.from, isEnvAdmin(env, telegramId));
+      await setBotState(env.DB, telegramId, 'user_awaiting_license_key');
+      await tgSendMessage(
+        env,
+        chatId,
+        '🎁 <b>فعال‌سازی کد لایسنس</b>\n\nلطفاً کد لایسنس خود را به فرمت <code>SENTRA-XXXX-XXXX</code> وارد و ارسال کنید:',
+        buildCancelStateInlineMarkup()
+      );
+      return;
+    }
+
+    if (
+      data === 'user_submit_receipt_pro' ||
+      data === 'user_submit_receipt_flow' ||
+      data.startsWith('user_submit_receipt_pro:') ||
+      data.startsWith('user_submit_receipt_flow:')
+    ) {
+      await ensureTelegramUserAndSubscription(env.DB, q.from, isEnvAdmin(env, telegramId));
+      const isFlow = data.startsWith('user_submit_receipt_flow');
+      const plan = isFlow ? 'Sentra Flow+' : 'Sentra Pro';
+      const baseAmount = isFlow ? FLOW_PLUS_PLAN_PRICE_TOMAN : PRO_PLAN_PRICE_TOMAN;
+      let amount = baseAmount;
+      let promoNote = '';
+      let appliedPromoCode: string | null = null;
+
+      const colonIdx = data.indexOf(':');
+      if (colonIdx > 0) {
+        const promoId = Number(data.slice(colonIdx + 1));
+        if (Number.isInteger(promoId) && promoId > 0) {
+          const consumed = await consumePromoCodeAtomic(env.DB, promoId);
+          if (!consumed.ok) {
+            await tgSendMessage(
+              env,
+              chatId,
+              `❌ ${escapeHtml(consumed.error)}\n\nمی‌توانید بدون کد تخفیف یا با کد معتبر دیگر اقدام کنید.`
+            );
+            return;
+          }
+          amount = applyDiscountToman(baseAmount, consumed.promo.discount_percent);
+          appliedPromoCode = consumed.promo.code;
+          promoNote = `🏷 کد تخفیف اعمال‌شده: <code>${escapeHtml(consumed.promo.code)}</code> (<b>${consumed.promo.discount_percent}%</b>)\n`;
+        }
+      }
+
+      await setBotState(env.DB, telegramId, 'awaiting_donation_receipt', {
+        plan,
+        amount,
+        promoCode: appliedPromoCode,
+      });
       await tgSendMessage(
         env,
         chatId,
         `💳 <b>ارسال فیش واریزی برای پلن ${escapeHtml(plan)}</b>\n\n` +
-          `💰 مبلغ: <b>${amount.toLocaleString('en-US')} تومان</b>\n\n` +
+          `${promoNote}` +
+          `💰 مبلغ قابل پرداخت: <b>${amount.toLocaleString('en-US')} تومان</b>\n\n` +
           `لطفاً <b>تصویر فیش واریزی</b> یا <b>شماره پیگیری تراکنش</b> خود را همینجا ارسال کنید تا پس از تأیید مدیریت، اشتراک شما ارتقا یابد:`,
         buildCancelStateInlineMarkup()
       );
@@ -3126,16 +3510,134 @@ async function handleCallbackQuery(
       return;
     }
 
-    // --- Admin Panel Callbacks (Strict Admin Guard for adm_* / admin_*) ---
-    if (data.startsWith('adm_') || data.startsWith('admin_')) {
-      if (!isAdmin) {
+    // --- Admin Panel Callbacks (Strict Per-Permission RBAC Guard) ---
+    if (
+      data.startsWith('adm_') ||
+      data.startsWith('admin_') ||
+      data === 'create_promo' ||
+      data === 'create_license'
+    ) {
+      const requiredScope = resolveAdminCallbackScope(data);
+      if (!isAdminAllowedScope(adminAccess, requiredScope)) {
         await tgSendMessage(env, chatId, '⛔ دسترسی غیرمجاز');
         return;
       }
 
       if (data === 'adm_panel_home' || data === 'admin_panel_home') {
         await clearBotState(env.DB, telegramId);
-        await sendOrEditView(env, chatId, messageId, buildAdminPanelHomeView());
+        await sendOrEditView(env, chatId, messageId, buildAdminPanelHomeView(adminAccess));
+        return;
+      }
+
+      // --- Super Admin: Bot Admins RBAC Management (`bot_admins`) ---
+      if (data === 'adm_admins') {
+        await clearBotState(env.DB, telegramId);
+        const view = await buildAdminAdminsView(env);
+        await sendOrEditView(env, chatId, messageId, view);
+        return;
+      }
+
+      if (data === 'adm_admin_add') {
+        await setBotState(env.DB, telegramId, 'admin_awaiting_new_admin');
+        await tgSendMessage(
+          env,
+          chatId,
+          `➕ <b>افزودن ادمین جدید</b>\n\n` +
+            `لطفاً <b>شناسه عددی تلگرام (Telegram ID)</b> کاربر مورد نظر را ارسال کنید <b>یا یک پیام از آن کاربر به اینجا فوروارد (Forward) نمایید</b>:`,
+          buildCancelStateInlineMarkup()
+        );
+        return;
+      }
+
+      if (data.startsWith('adm_admin_view_')) {
+        const targetId = Number(data.slice('adm_admin_view_'.length));
+        if (!Number.isSafeInteger(targetId) || targetId <= 0) return;
+        const view = await buildAdminAdminDetailView(env, targetId);
+        if (!view) {
+          await tgSendMessage(env, chatId, '❌ ادمین مورد نظر یافت نشد.');
+          return;
+        }
+        await sendOrEditView(env, chatId, messageId, view);
+        return;
+      }
+
+      if (data.startsWith('adm_admin_perm_')) {
+        const match = /^adm_admin_perm_(\d+)_(users|outbounds|licenses|broadcast)$/.exec(data);
+        if (!match) return;
+        const targetId = Number(match[1]);
+        const perm = match[2] as AdminPermission;
+        await toggleBotAdminPermission(env.DB, targetId, perm);
+        const view = await buildAdminAdminDetailView(env, targetId);
+        if (view) {
+          await sendOrEditView(env, chatId, messageId, view);
+        }
+        return;
+      }
+
+      if (data.startsWith('adm_admin_del_')) {
+        const targetId = Number(data.slice('adm_admin_del_'.length));
+        if (!Number.isSafeInteger(targetId) || targetId <= 0) return;
+        await removeBotAdmin(env.DB, targetId);
+        const view = await buildAdminAdminsView(env);
+        await sendOrEditView(env, chatId, messageId, view);
+        return;
+      }
+
+      // --- Licenses & Promo Codes Management (`licenses` permission) ---
+      if (data === 'adm_licenses_menu') {
+        await clearBotState(env.DB, telegramId);
+        const view = await buildAdminLicensesMenuView(env);
+        await sendOrEditView(env, chatId, messageId, view);
+        return;
+      }
+
+      if (data === 'create_promo') {
+        await setBotState(env.DB, telegramId, 'admin_awaiting_promo_input');
+        await tgSendMessage(
+          env,
+          chatId,
+          `➕ <b>ساخت کد تخفیف جدید</b>\n\n` +
+            `اطلاعات کد تخفیف را دقیقاً با فرمت زیر ارسال کنید:\n` +
+            `<code>کد | درصد تخفیف | سقف تعداد استفاده | روز اعتبار</code>\n\n` +
+            `مثال: <code>OFF30 | 30 | 50 | 7</code>`,
+          buildCancelStateInlineMarkup()
+        );
+        return;
+      }
+
+      if (data === 'create_license') {
+        await clearBotState(env.DB, telegramId);
+        await sendOrEditView(env, chatId, messageId, buildAdminCreateLicensePlanView());
+        return;
+      }
+
+      if (data === 'adm_lic_plan_pro' || data === 'adm_lic_plan_flow_plus') {
+        const planTier: 'pro' | 'flow_plus' =
+          data === 'adm_lic_plan_flow_plus' ? 'flow_plus' : 'pro';
+        await setBotState(env.DB, telegramId, 'admin_awaiting_license_params', { planTier });
+        await tgSendMessage(
+          env,
+          chatId,
+          `🔑 <b>صدور لایسنس برای پلن ${planTier === 'flow_plus' ? 'Sentra Flow+' : 'Sentra Pro'}</b>\n\n` +
+            `لطفاً <b>مدت اعتبار (روز)</b> و <b>تعداد لایسنس (۱ تا ۱۰)</b> را با فاصله ارسال کنید:\n` +
+            `مثال برای ۳ لایسنس ۳۰ روزه: <code>30 3</code>`,
+          buildCancelStateInlineMarkup()
+        );
+        return;
+      }
+
+      if (data.startsWith('adm_lic_send_')) {
+        const licenseKey = data.slice('adm_lic_send_'.length).trim().toUpperCase();
+        if (!/^SENTRA-[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(licenseKey)) return;
+        await setBotState(env.DB, telegramId, 'admin_awaiting_license_target', { licenseKey });
+        await tgSendMessage(
+          env,
+          chatId,
+          `📤 <b>ارسال مستقیم لایسنس به کاربر</b>\n\n` +
+            `🔑 کد لایسنس: <code>${escapeHtml(licenseKey)}</code>\n\n` +
+            `لطفاً <b>شناسه عددی تلگرام (Telegram ID)</b> کاربر مقصد را ارسال کنید:`,
+          buildCancelStateInlineMarkup()
+        );
         return;
       }
 
@@ -3159,7 +3661,7 @@ async function handleCallbackQuery(
 
       if (data === 'admin_broadcast_cancel') {
         await clearBotState(env.DB, telegramId);
-        await sendOrEditView(env, chatId, messageId, buildAdminPanelHomeView());
+        await sendOrEditView(env, chatId, messageId, buildAdminPanelHomeView(adminAccess));
         return;
       }
 
@@ -3603,7 +4105,7 @@ async function handleCallbackQuery(
         await tgSendMessage(
           env,
           chatId,
-          '🔎 <b>جستجوی سابسکریپشن</b>\n\nلطفاً یکی از موارد زیر را ارسال کنید:\n• شناسه عددی تلگرام کاربر (Telegram ID)\n• نام کاربری تلگرام (مثلاً <code>@username</code>)\n• شماره اشتراک یا توکن اشتراک',
+          '🔎 <b>جستجوی کاربر و اشتراک</b>\n\nلطفاً یکی از موارد زیر را ارسال کنید:\n• شناسه عددی تلگرام کاربر (Telegram ID)\n• نام کاربری تلگرام (مثلاً <code>@username</code>)\n• کد اتصال ۸ رقمی (<code>connect_code</code>)\n• شماره اشتراک یا توکن اشتراک',
           buildCancelStateInlineMarkup()
         );
         return;
@@ -3618,6 +4120,116 @@ async function handleCallbackQuery(
           return;
         }
         await sendOrEditView(env, chatId, messageId, view);
+        return;
+      }
+
+      if (data.startsWith('adm_sub_grant_pro_') || data.startsWith('adm_sub_grant_flow_')) {
+        const isFlow = data.startsWith('adm_sub_grant_flow_');
+        const subId = Number(
+          data.slice(isFlow ? 'adm_sub_grant_flow_'.length : 'adm_sub_grant_pro_'.length)
+        );
+        if (!Number.isInteger(subId) || subId <= 0) return;
+        const cfg = isFlow ? ADMIN_TIER_CONFIG.flow : ADMIN_TIER_CONFIG.pro;
+        const current = await env.DB.prepare('SELECT expires_at FROM subscriptions WHERE id = ? LIMIT 1')
+          .bind(subId)
+          .first<{ expires_at: string }>();
+        if (current) {
+          const baseMs = Math.max(Date.now(), Date.parse(current.expires_at) || Date.now());
+          const nextExpires = new Date(baseMs + 30 * 24 * 60 * 60 * 1000).toISOString();
+          await env.DB.prepare(
+            `UPDATE subscriptions
+             SET tier = ?, plan_tier = ?, traffic_limit_bytes = ?,
+                 special_quota_bytes = ?, special_used_bytes = 0,
+                 status = 'active', expires_at = ?,
+                 account_rev = COALESCE(account_rev, 1) + 1,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE id = ?`
+          )
+            .bind(cfg.tier, cfg.planTier, cfg.limitBytes, cfg.specialQuotaBytes, nextExpires, subId)
+            .run();
+
+          await notifyUserAboutSubChange(
+            env,
+            subId,
+            `🎉 <b>اشتراک شما توسط مدیریت ارتقا یافت!</b>\n\n` +
+              `💎 پلن جدید: <b>${isFlow ? 'Sentra Flow+' : 'Sentra Pro'}</b>\n` +
+              `📅 تاریخ انقضا: <code>${escapeHtml(nextExpires.slice(0, 10))}</code> (۳۰ روز اضافه شد)\n` +
+              `از بخش «👤 حساب کاربری» یا اپلیکیشن SentraVPN می‌توانید وضعیت جدید خود را مشاهده کنید.`
+          );
+        }
+        const view = await buildAdminSubscriptionDetailView(env, subId);
+        if (view) {
+          await sendOrEditView(env, chatId, messageId, view);
+        }
+        return;
+      }
+
+      if (data.startsWith('adm_sub_custom_')) {
+        const subId = Number(data.slice('adm_sub_custom_'.length));
+        if (!Number.isInteger(subId) || subId <= 0) return;
+        await setBotState(env.DB, telegramId, 'admin_awaiting_sub_custom', { subId });
+        await tgSendMessage(
+          env,
+          chatId,
+          `⏳ <b>افزودن زمان / حجم دلخواه برای اشتراک #${subId}</b>\n\n` +
+            `تعداد <b>روز</b> و <b>حجم اضافه (گیگابایت)</b> را با فاصله ارسال کنید:\n` +
+            `مثال: <code>15 50</code> (افزودن ۱۵ روز و ۵۰ گیگابایت)\n` +
+            `یا فقط زمان: <code>30 0</code>`,
+          buildCancelStateInlineMarkup()
+        );
+        return;
+      }
+
+      if (data.startsWith('adm_sub_downgrade_')) {
+        const subId = Number(data.slice('adm_sub_downgrade_'.length));
+        if (!Number.isInteger(subId) || subId <= 0) return;
+        const cfg = ADMIN_TIER_CONFIG.lite;
+        await env.DB.prepare(
+          `UPDATE subscriptions
+           SET tier = ?, plan_tier = ?, traffic_limit_bytes = ?,
+               special_quota_bytes = 0, special_used_bytes = 0,
+               status = 'active',
+               account_rev = COALESCE(account_rev, 1) + 1,
+               updated_at = CURRENT_TIMESTAMP
+           WHERE id = ?`
+        )
+          .bind(cfg.tier, cfg.planTier, cfg.limitBytes, subId)
+          .run();
+        await notifyUserAboutSubChange(
+          env,
+          subId,
+          `ℹ️ <b>تغییر پلن اشتراک</b>\n\n` +
+            `اشتراک شما توسط مدیریت به پلن <b>رایگان (Lite / Free)</b> تغییر یافت.`
+        );
+        const view = await buildAdminSubscriptionDetailView(env, subId);
+        if (view) {
+          await sendOrEditView(env, chatId, messageId, view);
+        }
+        return;
+      }
+
+      if (data.startsWith('adm_sub_revoke_')) {
+        const subId = Number(data.slice('adm_sub_revoke_'.length));
+        if (!Number.isInteger(subId) || subId <= 0) return;
+        await env.DB.prepare(
+          `UPDATE subscriptions
+           SET status = 'disabled',
+               account_rev = COALESCE(account_rev, 1) + 1,
+               updated_at = CURRENT_TIMESTAMP
+           WHERE id = ?`
+        )
+          .bind(subId)
+          .run();
+        await notifyUserAboutSubChange(
+          env,
+          subId,
+          `🚫 <b>لغو و غیرفعال‌سازی اشتراک</b>\n\n` +
+            `اشتراک شما توسط مدیریت غیرفعال (لغو) شد. در صورت نیاز از بخش «🎫 پشتیبانی» پیگیری کنید.`
+        );
+        const view = await buildAdminSubscriptionDetailView(env, subId);
+        if (view) {
+          await sendOrEditView(env, chatId, messageId, view);
+        }
         return;
       }
 
@@ -3637,6 +4249,11 @@ async function handleCallbackQuery(
         )
           .bind(cfg.tier, cfg.planTier, cfg.limitBytes, cfg.specialQuotaBytes, subId)
           .run();
+        await notifyUserAboutSubChange(
+          env,
+          subId,
+          `💎 <b>بروزرسانی پلن اشتراک</b>\n\nپلن اشتراک شما توسط مدیریت به <b>${escapeHtml(cfg.tier)}</b> تغییر یافت.`
+        );
         const view = await buildAdminSubscriptionDetailView(env, subId);
         if (view) {
           await sendOrEditView(env, chatId, messageId, view);
@@ -3662,6 +4279,11 @@ async function handleCallbackQuery(
           )
             .bind(nextExpires, subId)
             .run();
+          await notifyUserAboutSubChange(
+            env,
+            subId,
+            `📅 <b>تمدید اشتراک</b>\n\n۳۰ روز به اعتبار اشتراک شما اضافه شد. تاریخ انقضای جدید: <code>${escapeHtml(nextExpires.slice(0, 10))}</code>`
+          );
         }
         const view = await buildAdminSubscriptionDetailView(env, subId);
         if (view) {
@@ -3685,6 +4307,11 @@ async function handleCallbackQuery(
         )
           .bind(subId)
           .run();
+        await notifyUserAboutSubChange(
+          env,
+          subId,
+          `♻️ <b>ریست حجم اشتراک</b>\n\nحجم مصرفی اشتراک شما توسط مدیریت صفر (ریست) شد.`
+        );
         const view = await buildAdminSubscriptionDetailView(env, subId);
         if (view) {
           await sendOrEditView(env, chatId, messageId, view);
@@ -3705,6 +4332,13 @@ async function handleCallbackQuery(
           )
             .bind(nextStatus, subId)
             .run();
+          await notifyUserAboutSubChange(
+            env,
+            subId,
+            nextStatus === 'active'
+              ? '✅ اشتراک شما توسط مدیریت دوباره <b>فعال</b> شد.'
+              : '🚫 اشتراک شما توسط مدیریت <b>غیرفعال</b> شد.'
+          );
         }
         const view = await buildAdminSubscriptionDetailView(env, subId);
         if (view) {
@@ -4145,6 +4779,27 @@ async function handleGroupMessage(env: Env, msg: TelegramMessage): Promise<void>
     reply_to_message_id: msg.message_id,
   };
 
+  // 0. Super-admin command: /set_donated_topic -> binds «اوتباندهای اهدایی» group/topic
+  if (/^\/set_donated_topic(?:@[A-Za-z0-9_]+)?(?:\s|$)/i.test(text)) {
+    if (!isEnvSuperAdmin(env, telegramId)) {
+      await tgSendMessage(env, chatId, '⛔ دسترسی غیرمجاز (این دستور فقط مخصوص مدیر کل است)', undefined, threadExtra);
+      return;
+    }
+    await saveDonatedTopicRoute(env.DB, chatId, threadId, env.SENTRA_KV);
+    const threadLabel = threadId ? String(threadId) : 'عمومی (General / 0)';
+    await tgSendMessage(
+      env,
+      chatId,
+      `✅ <b>این گروه/تاپیک با موفقیت به عنوان مقصد «اوتباندهای اهدایی» ثبت شد.</b>\n\n` +
+        `👥 آیدی گروه: <code>${chatId}</code>\n` +
+        `🧵 آیدی تاپیک: <code>${escapeHtml(threadLabel)}</code>\n\n` +
+        `از این پس تمامی نودهای اهدایی کاربران به همراه مشخصات کامل و دکمه‌های دسته‌بندی به اینجا ارسال می‌شوند.`,
+      undefined,
+      threadExtra
+    );
+    return;
+  }
+
   // 1. Admin topic-binding commands: /set_logs, /set_backups, /set_support (with or without @BotUsername)
   const cmdMatch = /^\/(set_logs|set_backups|set_support)(?:@[A-Za-z0-9_]+)?(?:\s|$)/i.exec(text);
   if (cmdMatch) {
@@ -4355,7 +5010,8 @@ async function handleTextMessage(
           from,
           envAdmin
         );
-        const isAdmin = envAdmin || user.role === 'admin';
+        const startAdminAccess = await resolveAdminAccess(env, telegramId, user);
+        const isAdmin = startAdminAccess.isAdmin;
         const connectCode = await ensureSubscriptionConnectCode(env.DB, sub);
 
         // Credit referrer (+3 days) ONLY for brand-new users joining via `/start ref_<TG_ID>`
@@ -4434,7 +5090,8 @@ async function handleTextMessage(
     }
 
     const isRegistered = Boolean(existing);
-    const isAdmin = envAdmin || existing?.user.role === 'admin';
+    const adminAccess = await resolveAdminAccess(env, telegramId, existing?.user);
+    const isAdmin = adminAccess.isAdmin;
     const menuAction = text ? matchMenuAction(text) : null;
 
     // If user clicked a menu button or typed a /command while in an active FSM state,
@@ -4834,7 +5491,19 @@ async function handleTextMessage(
             await tgSendMessage(env, chatId, '⚠️ این سرور قبلاً در سیستم ثبت شده است.');
             return;
           }
-          await env.DB.prepare(
+
+          const ensured = existing?.user
+            ? {
+                user: existing.user,
+                sub:
+                  existing.sub ||
+                  (await ensureTelegramUserAndSubscription(env.DB, from, envAdmin)).sub,
+              }
+            : await ensureTelegramUserAndSubscription(env.DB, from, envAdmin);
+
+          const donorConnectCode = await ensureSubscriptionConnectCode(env.DB, ensured.sub);
+
+          const insertRes = await env.DB.prepare(
             `INSERT INTO donated_outbounds (
                donor_user_id, tag, protocol, server_address, server_port, config_json,
                compiled_outbound_json, validation_error,
@@ -4842,10 +5511,10 @@ async function handleTextMessage(
                raw_link, fingerprint_sha256, is_official, label, country_code, country_name,
                allow_web, allow_download, allow_gaming, allow_static_ip, allocation_mode,
                last_online_at, last_checked_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 90, 12.0, 'web_browsing', 100, 'pending', 0, ?, ?, 0, ?, ?, ?, 1, 1, 0, 0, 'free_only', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 90, 12.0, 'web_browsing', 100, 'active', 0, ?, ?, 0, ?, ?, ?, 1, 1, 0, 0, 'free_only', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`
           )
             .bind(
-              existing?.user.id ?? null,
+              ensured.user.id,
               parsed.tag,
               parsed.protocol,
               parsed.server_address,
@@ -4860,10 +5529,45 @@ async function handleTextMessage(
             )
             .run();
 
+          let outboundId = Number(insertRes.meta?.last_row_id || 0);
+          if (!outboundId) {
+            const inserted = await env.DB.prepare(
+              'SELECT id FROM donated_outbounds WHERE fingerprint_sha256 = ? LIMIT 1'
+            )
+              .bind(parsed.fingerprint_sha256)
+              .first<{ id: number }>();
+            outboundId = Number(inserted?.id || 0);
+          }
+
+          // Immediately invalidate node caches and rebuild NodesSnapshot so the node is live in Free tier
+          await invalidateNodesCache(env.DB, env.SENTRA_KV);
+          await rebuildNodesSnapshot(env);
+
+          // Post full donor & node report to configured «اوتباندهای اهدایی» group/topic
+          const donorName =
+            [from.first_name, from.last_name].filter(Boolean).join(' ').trim() ||
+            ensured.user.first_name;
+          const donorUsername = from.username || ensured.user.username || null;
+          const report = buildDonatedOutboundGroupReport({
+            outboundId,
+            donorName,
+            donorUsername,
+            donorTelegramId: telegramId,
+            donorConnectCode,
+            protocol: parsed.protocol,
+            serverAddress: parsed.server_address,
+            serverPort: parsed.server_port,
+            countryName: parsed.country_name || 'Global 🌐',
+            rawLink: parsed.raw_link,
+            tierStatusLabel: '🆓 فعال در بخش رایگان (پیشفرض)',
+          });
+          await sendToDonatedTopicWithResult(env, report.text, report.replyMarkup);
+
           await tgSendMessage(
             env,
             chatId,
-            `🤝 <b>سپاس از حمایت شما!</b>\nنود <b>${escapeHtml(parsed.tag)}</b> بررسی و با استاندارد <code>sing-box 1.14+</code> کامپایل شد و در صف تأیید مدیریت قرار گرفت.`,
+            `🤝 <b>سپاس از حمایت شما!</b>\n` +
+              `نود <b>${escapeHtml(parsed.tag)}</b> بررسی، با استاندارد <code>sing-box 1.14+</code> کامپایل و به‌صورت خودکار در <b>بخش رایگان (Free)</b> فعال شد و گزارش آن برای مدیریت ارسال گردید.`,
             buildMainKeyboard(true, isAdmin, env)
           );
         } catch (err) {
@@ -4874,6 +5578,54 @@ async function handleTextMessage(
             buildMainKeyboard(true, isAdmin, env)
           );
         }
+        return;
+      }
+
+      if (state.state_type === 'user_awaiting_promo_code') {
+        await clearBotState(env.DB, telegramId);
+        const validation = await validatePromoCode(env.DB, text);
+        const ensured = existing?.sub
+          ? existing
+          : await ensureTelegramUserAndSubscription(env.DB, from, envAdmin);
+        if (!validation.ok) {
+          await tgSendMessage(
+            env,
+            chatId,
+            `❌ <b>کد تخفیف نامعتبر:</b>\n${escapeHtml(validation.error)}`,
+            buildUserUpgradeView(ensured.sub).replyMarkup
+          );
+          return;
+        }
+        const upgradeView = buildUserUpgradeView(ensured.sub, validation.promo);
+        await tgSendMessage(env, chatId, upgradeView.text, upgradeView.replyMarkup);
+        return;
+      }
+
+      if (state.state_type === 'user_awaiting_license_key') {
+        await clearBotState(env.DB, telegramId);
+        const ensured = existing?.user
+          ? existing
+          : await ensureTelegramUserAndSubscription(env.DB, from, envAdmin);
+        const redeemed = await redeemLicenseKeyAtomic(env.DB, text, ensured.user.id);
+        if (!redeemed.ok) {
+          await tgSendMessage(
+            env,
+            chatId,
+            `❌ <b>فعال‌سازی لایسنس ناموفق:</b>\n${escapeHtml(redeemed.error)}`,
+            buildMainKeyboard(true, isAdmin, env)
+          );
+          return;
+        }
+        await tgSendMessage(
+          env,
+          chatId,
+          `🎉 <b>کد لایسنس با موفقیت فعال شد!</b>\n\n` +
+            `🔑 کد: <code>${escapeHtml(redeemed.license.license_key)}</code>\n` +
+            `💎 پلن فعال‌شده: <b>${escapeHtml(redeemed.planLabel)}</b>\n` +
+            `⏳ مدت اضافه‌شده: <b>${redeemed.license.duration_days} روز</b>\n` +
+            `📅 تاریخ انقضای جدید: <code>${escapeHtml(redeemed.expiresAt.slice(0, 10))}</code>`,
+          buildMainKeyboard(true, isAdmin, env)
+        );
         return;
       }
 
@@ -5151,6 +5903,11 @@ async function handleTextMessage(
         }
 
         if (state.state_type === 'admin_awaiting_broadcast') {
+          if (!hasAdminPermission(adminAccess, 'broadcast')) {
+            await clearBotState(env.DB, telegramId);
+            await tgSendMessage(env, chatId, '⛔ دسترسی غیرمجاز');
+            return;
+          }
           const hasMedia = Boolean(
             (Array.isArray(msg.photo) && msg.photo.length > 0) ||
               msg.video ||
@@ -5199,6 +5956,11 @@ async function handleTextMessage(
         }
 
         if (state.state_type === 'admin_awaiting_broadcast_button') {
+          if (!hasAdminPermission(adminAccess, 'broadcast')) {
+            await clearBotState(env.DB, telegramId);
+            await tgSendMessage(env, chatId, '⛔ دسترسی غیرمجاز');
+            return;
+          }
           const draft = JSON.parse(state.payload_json || '{}') as BroadcastDraftState;
           const parsedBtn = parseBroadcastButtonInput(text);
           if (!parsedBtn.ok) {
@@ -5229,7 +5991,253 @@ async function handleTextMessage(
           return;
         }
 
+        if (state.state_type === 'admin_awaiting_new_admin') {
+          if (!adminAccess.isSuperAdmin) {
+            await clearBotState(env.DB, telegramId);
+            await tgSendMessage(env, chatId, '⛔ دسترسی غیرمجاز');
+            return;
+          }
+
+          let targetId = 0;
+          let targetName = '';
+          const forwardedSender = msg.forward_from || msg.forward_origin?.sender_user || null;
+          if (forwardedSender?.id && Number.isSafeInteger(forwardedSender.id) && forwardedSender.id > 0) {
+            targetId = forwardedSender.id;
+            targetName =
+              [forwardedSender.first_name, forwardedSender.last_name].filter(Boolean).join(' ').trim() ||
+              forwardedSender.username ||
+              `Admin ${targetId}`;
+          } else if (/^\d{4,20}$/.test(text.trim())) {
+            targetId = Number(text.trim());
+            const existingTarget = await env.DB.prepare(
+              'SELECT first_name, last_name, username FROM users WHERE telegram_id = ? LIMIT 1'
+            )
+              .bind(targetId)
+              .first<{ first_name: string; last_name: string | null; username: string | null }>();
+            targetName = existingTarget
+              ? [existingTarget.first_name, existingTarget.last_name].filter(Boolean).join(' ').trim() ||
+                existingTarget.username ||
+                `Admin ${targetId}`
+              : `Admin ${targetId}`;
+          }
+
+          if (!targetId) {
+            await tgSendMessage(
+              env,
+              chatId,
+              '❌ لطفاً یک شناسه عددی معتبر ارسال کنید یا پیامی از کاربر مورد نظر فوروارد نمایید:',
+              buildCancelStateInlineMarkup()
+            );
+            return;
+          }
+
+          await clearBotState(env.DB, telegramId);
+          await upsertBotAdmin(env.DB, targetId, targetName, telegramId, []);
+          const detailView = await buildAdminAdminDetailView(env, targetId);
+          if (detailView) {
+            await tgSendMessage(env, chatId, detailView.text, detailView.replyMarkup);
+          }
+          return;
+        }
+
+        if (state.state_type === 'admin_awaiting_promo_input') {
+          if (!hasAdminPermission(adminAccess, 'licenses')) {
+            await clearBotState(env.DB, telegramId);
+            await tgSendMessage(env, chatId, '⛔ دسترسی غیرمجاز');
+            return;
+          }
+          const parsed = parsePromoCreationInput(text);
+          if (!parsed.ok) {
+            await tgSendMessage(env, chatId, `❌ ${escapeHtml(parsed.error)}`, buildCancelStateInlineMarkup());
+            return;
+          }
+          const created = await createPromoCode(env.DB, parsed.value, telegramId);
+          if (!created.ok) {
+            await tgSendMessage(env, chatId, `❌ ${escapeHtml(created.error)}`, buildCancelStateInlineMarkup());
+            return;
+          }
+          await clearBotState(env.DB, telegramId);
+          await tgSendMessage(
+            env,
+            chatId,
+            `✅ <b>کد تخفیف با موفقیت ایجاد شد!</b>\n\n` +
+              `🏷 کد: <code>${escapeHtml(created.promo.code)}</code>\n` +
+              `💸 تخفیف: <b>${created.promo.discount_percent}%</b>\n` +
+              `👥 سقف استفاده: <b>${created.promo.max_uses}</b>\n` +
+              `📅 اعتبار تا: <code>${escapeHtml(created.promo.expires_at.slice(0, 10))}</code>`,
+            {
+              inline_keyboard: [
+                [{ text: '🎟 بازگشت به کد تخفیف و لایسنس', callback_data: 'adm_licenses_menu' }],
+                [{ text: '🔙 پنل مدیریت', callback_data: 'adm_panel_home' }],
+              ],
+            }
+          );
+          return;
+        }
+
+        if (state.state_type === 'admin_awaiting_license_params') {
+          if (!hasAdminPermission(adminAccess, 'licenses')) {
+            await clearBotState(env.DB, telegramId);
+            await tgSendMessage(env, chatId, '⛔ دسترسی غیرمجاز');
+            return;
+          }
+          const payload = JSON.parse(state.payload_json || '{}') as { planTier?: 'pro' | 'flow_plus' };
+          const planTier: 'pro' | 'flow_plus' =
+            payload.planTier === 'flow_plus' ? 'flow_plus' : 'pro';
+          const parsed = parseLicenseParamsInput(text);
+          if (!parsed.ok) {
+            await tgSendMessage(env, chatId, `❌ ${escapeHtml(parsed.error)}`, buildCancelStateInlineMarkup());
+            return;
+          }
+          await clearBotState(env.DB, telegramId);
+          const keys = await createLicenseKeys(env.DB, {
+            planTier,
+            durationDays: parsed.durationDays,
+            quantity: parsed.quantity,
+            createdBy: telegramId,
+          });
+          const keyLines = keys.map((k, idx) => `${idx + 1}. <code>${escapeHtml(k.license_key)}</code>`);
+          const sendButtons = keys.slice(0, 5).map((k) => [
+            {
+              text: `📤 ارسال مستقیم لایسنس ${k.license_key} به کاربر`,
+              callback_data: `adm_lic_send_${k.license_key}`,
+            },
+          ]);
+
+          await tgSendMessage(
+            env,
+            chatId,
+            `✅ <b>${keys.length} کد لایسنس جدید صادر شد!</b>\n\n` +
+              `💎 پلن: <b>${planTier === 'flow_plus' ? 'Sentra Flow+' : 'Sentra Pro'}</b>\n` +
+              `⏳ اعتبار: <b>${parsed.durationDays} روز</b>\n\n` +
+              `${keyLines.join('\n')}\n\n` +
+              `برای ارسال مستقیم هر کد به یک کاربر، روی دکمه آن کلیک کنید:`,
+            {
+              inline_keyboard: [
+                ...sendButtons,
+                [{ text: '🎟 بازگشت به کد تخفیف و لایسنس', callback_data: 'adm_licenses_menu' }],
+              ],
+            }
+          );
+          return;
+        }
+
+        if (state.state_type === 'admin_awaiting_license_target') {
+          if (!hasAdminPermission(adminAccess, 'licenses')) {
+            await clearBotState(env.DB, telegramId);
+            await tgSendMessage(env, chatId, '⛔ دسترسی غیرمجاز');
+            return;
+          }
+          const payload = JSON.parse(state.payload_json || '{}') as { licenseKey?: string };
+          const licenseKey = (payload.licenseKey || '').trim().toUpperCase();
+          if (!/^\d{4,20}$/.test(text.trim())) {
+            await tgSendMessage(
+              env,
+              chatId,
+              '❌ لطفاً شناسه عددی تلگرام کاربر مقصد را به صورت عدد وارد کنید:',
+              buildCancelStateInlineMarkup()
+            );
+            return;
+          }
+          const targetTgId = Number(text.trim());
+          await clearBotState(env.DB, telegramId);
+
+          const sent = await tgSendMessage(
+            env,
+            targetTgId,
+            `🎁 <b>کد لایسنس اشتراک SentraVPN برای شما ارسال شد!</b>\n\n` +
+              `🔑 کد لایسنس شما:\n<code>${escapeHtml(licenseKey)}</code>\n\n` +
+              `برای فعال‌سازی، روی دکمه «🎁 فعال‌سازی کد لایسنس» بزنید یا دستور زیر را ارسال کنید:\n` +
+              `<code>/redeem ${escapeHtml(licenseKey)}</code>`
+          );
+
+          await tgSendMessage(
+            env,
+            chatId,
+            sent
+              ? `✅ کد لایسنس <code>${escapeHtml(licenseKey)}</code> با موفقیت برای کاربر <code>${targetTgId}</code> ارسال شد.`
+              : `⚠️ ارسال پیام به کاربر <code>${targetTgId}</code> ناموفق بود (ممکن است کاربر ربات را استارت نکرده باشد).`,
+            {
+              inline_keyboard: [
+                [{ text: '🎟 بازگشت به کد تخفیف و لایسنس', callback_data: 'adm_licenses_menu' }],
+                [{ text: '🔙 پنل مدیریت', callback_data: 'adm_panel_home' }],
+              ],
+            }
+          );
+          return;
+        }
+
+        if (state.state_type === 'admin_awaiting_sub_custom') {
+          if (!hasAdminPermission(adminAccess, 'users')) {
+            await clearBotState(env.DB, telegramId);
+            await tgSendMessage(env, chatId, '⛔ دسترسی غیرمجاز');
+            return;
+          }
+          const payload = JSON.parse(state.payload_json || '{}') as { subId?: number };
+          const subId = Number(payload.subId || 0);
+          const parsed = parseCustomSubGrantInput(text);
+          if (!parsed.ok) {
+            await tgSendMessage(env, chatId, `❌ ${escapeHtml(parsed.error)}`, buildCancelStateInlineMarkup());
+            return;
+          }
+          await clearBotState(env.DB, telegramId);
+          const current = await env.DB.prepare(
+            'SELECT expires_at, traffic_limit_bytes, special_quota_bytes FROM subscriptions WHERE id = ? LIMIT 1'
+          )
+            .bind(subId)
+            .first<{
+              expires_at: string;
+              traffic_limit_bytes: number;
+              special_quota_bytes?: number;
+            }>();
+          if (!current) {
+            await tgSendMessage(env, chatId, '❌ اشتراک مورد نظر یافت نشد.');
+            return;
+          }
+          const baseMs = Math.max(Date.now(), Date.parse(current.expires_at) || Date.now());
+          const nextExpires =
+            parsed.addDays > 0
+              ? new Date(baseMs + parsed.addDays * 24 * 60 * 60 * 1000).toISOString()
+              : current.expires_at;
+          const addBytes = Math.round(parsed.addGb * GIB_BYTES);
+          const nextLimit = Number(current.traffic_limit_bytes || 0) + addBytes;
+          const nextSpecial = Number(current.special_quota_bytes || 0) + addBytes;
+
+          await env.DB.prepare(
+            `UPDATE subscriptions
+             SET expires_at = ?,
+                 traffic_limit_bytes = ?,
+                 special_quota_bytes = ?,
+                 status = 'active',
+                 account_rev = COALESCE(account_rev, 1) + 1,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE id = ?`
+          )
+            .bind(nextExpires, nextLimit, nextSpecial, subId)
+            .run();
+
+          await notifyUserAboutSubChange(
+            env,
+            subId,
+            `🎁 <b>تمدید / افزایش حجم اشتراک</b>\n\n` +
+              (parsed.addDays > 0 ? `⏳ زمان اضافه‌شده: <b>+${parsed.addDays} روز</b>\n` : '') +
+              (parsed.addGb > 0 ? `📦 حجم اضافه‌شده: <b>+${parsed.addGb} گیگابایت</b>\n` : '') +
+              `📅 تاریخ انقضای جدید: <code>${escapeHtml(nextExpires.slice(0, 10))}</code>`
+          );
+
+          const view = await buildAdminSubscriptionDetailView(env, subId);
+          if (view) {
+            await tgSendMessage(env, chatId, view.text, view.replyMarkup);
+          }
+          return;
+        }
+
         if (state.state_type === 'admin_awaiting_outbound') {
+          if (!hasAdminPermission(adminAccess, 'outbounds')) {
+            await clearBotState(env.DB, telegramId);
+            await tgSendMessage(env, chatId, '⛔ دسترسی غیرمجاز');
+            return;
+          }
           const payload = JSON.parse(state.payload_json || '{}') as { allocation?: string };
           await clearBotState(env.DB, telegramId);
           await handleAdminOutboundSubmission(env, chatId, text, payload.allocation || 'auto');
@@ -5276,6 +6284,11 @@ async function handleTextMessage(
         }
 
         if (state.state_type === 'admin_awaiting_sub_source') {
+          if (!hasAdminPermission(adminAccess, 'outbounds')) {
+            await clearBotState(env.DB, telegramId);
+            await tgSendMessage(env, chatId, '⛔ دسترسی غیرمجاز');
+            return;
+          }
           const payload = JSON.parse(state.payload_json || '{}') as { category?: string };
           await clearBotState(env.DB, telegramId);
           const category = VALID_SUB_SOURCE_CATEGORIES.includes(
@@ -5288,6 +6301,11 @@ async function handleTextMessage(
         }
 
         if (state.state_type === 'admin_awaiting_sub_lookup') {
+          if (!hasAdminPermission(adminAccess, 'users')) {
+            await clearBotState(env.DB, telegramId);
+            await tgSendMessage(env, chatId, '⛔ دسترسی غیرمجاز');
+            return;
+          }
           await clearBotState(env.DB, telegramId);
           const foundSubId = await findSubscriptionForAdmin(env.DB, text);
           if (!foundSubId) {
@@ -5295,7 +6313,7 @@ async function handleTextMessage(
               env,
               chatId,
               '❌ هیچ سابسکریپشنی با این مشخصات یافت نشد.',
-              buildAdminPanelHomeView().replyMarkup
+              buildAdminPanelHomeView(adminAccess).replyMarkup
             );
             return;
           }
@@ -5307,6 +6325,11 @@ async function handleTextMessage(
         }
 
         if (state.state_type === 'admin_awaiting_release_file') {
+          if (!adminAccess.isSuperAdmin) {
+            await clearBotState(env.DB, telegramId);
+            await tgSendMessage(env, chatId, '⛔ دسترسی غیرمجاز');
+            return;
+          }
           const payload = JSON.parse(state.payload_json || '{}') as { platform?: string };
           const platform: 'android' | 'windows' =
             payload.platform === 'windows' ? 'windows' : 'android';
@@ -5337,15 +6360,15 @@ async function handleTextMessage(
               `🔹 نسخه: <code>${escapeHtml(saved.version)}</code>\n` +
               `📄 فایل: <code>${escapeHtml(saved.fileName)}</code>\n` +
               `🆔 Telegram file_id: <code>${escapeHtml(doc.file_id.slice(0, 32))}...</code>`,
-            buildAdminPanelHomeView().replyMarkup
+            buildAdminPanelHomeView(adminAccess).replyMarkup
           );
           return;
         }
       }
     }
 
-    // Auto-capture APK / EXE / Windows ZIP files forwarded or uploaded directly by Admin in private chat
-    if (isAdmin && msg.document && !menuAction && !text.startsWith('/')) {
+    // Auto-capture APK / EXE / Windows ZIP files forwarded or uploaded directly by Super Admin in private chat
+    if (adminAccess.isSuperAdmin && msg.document && !menuAction && !text.startsWith('/')) {
       const detected = detectReleaseBinary(msg.document, text);
       if (detected) {
         if (state) {
@@ -5367,7 +6390,7 @@ async function handleTextMessage(
             `📄 فایل: <code>${escapeHtml(saved.fileName)}</code>\n` +
             `🆔 Telegram file_id: <code>${escapeHtml(msg.document.file_id.slice(0, 32))}...</code>\n\n` +
             `⚡️ از این لحظه کاربران در بخش «📥 دانلود اپلیکیشن» این نسخه را مستقیماً از سرور تلگرام دریافت می‌کنند.`,
-          buildAdminPanelHomeView().replyMarkup
+          buildAdminPanelHomeView(adminAccess).replyMarkup
         );
         return;
       }
@@ -5414,6 +6437,45 @@ async function handleTextMessage(
         return;
       }
 
+      case 'redeem_license': {
+        const ensured = existing?.user
+          ? existing
+          : await ensureTelegramUserAndSubscription(env.DB, from, envAdmin);
+        const inlineKey = text.replace(/^\/redeem(?:@[A-Za-z0-9_]+)?\s*/i, '').trim();
+        if (text.startsWith('/redeem') && inlineKey) {
+          const redeemed = await redeemLicenseKeyAtomic(env.DB, inlineKey, ensured.user.id);
+          if (!redeemed.ok) {
+            await tgSendMessage(
+              env,
+              chatId,
+              `❌ <b>فعال‌سازی لایسنس ناموفق:</b>\n${escapeHtml(redeemed.error)}`,
+              buildMainKeyboard(true, isAdmin, env)
+            );
+            return;
+          }
+          await tgSendMessage(
+            env,
+            chatId,
+            `🎉 <b>کد لایسنس با موفقیت فعال شد!</b>\n\n` +
+              `🔑 کد: <code>${escapeHtml(redeemed.license.license_key)}</code>\n` +
+              `💎 پلن فعال‌شده: <b>${escapeHtml(redeemed.planLabel)}</b>\n` +
+              `⏳ مدت اضافه‌شده: <b>${redeemed.license.duration_days} روز</b>\n` +
+              `📅 تاریخ انقضای جدید: <code>${escapeHtml(redeemed.expiresAt.slice(0, 10))}</code>`,
+            buildMainKeyboard(true, isAdmin, env)
+          );
+          return;
+        }
+
+        await setBotState(env.DB, telegramId, 'user_awaiting_license_key');
+        await tgSendMessage(
+          env,
+          chatId,
+          '🎁 <b>فعال‌سازی کد لایسنس</b>\n\nلطفاً کد لایسنس خود را به فرمت <code>SENTRA-XXXX-XXXX</code> وارد و ارسال کنید:',
+          buildCancelStateInlineMarkup()
+        );
+        return;
+      }
+
       case 'donate_outbound': {
         await ensureTelegramUserAndSubscription(env.DB, from, envAdmin);
         const view = buildUserDonateMenuView();
@@ -5445,7 +6507,7 @@ async function handleTextMessage(
           await tgSendMessage(env, chatId, '⛔ دسترسی غیرمجاز');
           return;
         }
-        const panel = buildAdminPanelHomeView();
+        const panel = buildAdminPanelHomeView(adminAccess);
         await tgSendMessage(env, chatId, panel.text, panel.replyMarkup);
         return;
       }

@@ -15,128 +15,87 @@
   }
 }
 
+/* Strictly GPU compositor-only animations (transform translate3d/scale/rotate + opacity) */
 @keyframes sentra-logo-reveal {
   0% {
     opacity: 0;
-    transform: translateY(12px) scale(0.94);
+    transform: translate3d(0, 10px, 0) scale(0.96);
   }
   100% {
     opacity: 1;
-    transform: translateY(0) scale(1);
+    transform: translate3d(0, 0, 0) scale(1);
   }
 }
 
 @keyframes sentra-bridge-float {
   0%, 100% {
-    transform: translateY(0px);
+    transform: translate3d(0, 0, 0);
   }
   50% {
-    transform: translateY(-4px);
+    transform: translate3d(0, -3px, 0);
   }
 }
 
 @keyframes sentra-bridge-sheen {
   0% {
-    transform: translateX(-160%) skewX(-22deg);
+    transform: translate3d(-150%, 0, 0) skewX(-20deg);
     opacity: 0;
   }
-  20% {
-    opacity: 0.65;
+  25% {
+    opacity: 0.45;
   }
-  65% {
-    opacity: 0.65;
+  70% {
+    opacity: 0.45;
   }
   100% {
-    transform: translateX(260%) skewX(-22deg);
+    transform: translate3d(240%, 0, 0) skewX(-20deg);
     opacity: 0;
   }
 }
 
-@keyframes sentra-cable-signal {
-  0% {
-    stroke-dashoffset: 220;
-    opacity: 0.25;
+/* Replaced paint-heavy stroke-dashoffset animations with lightweight GPU opacity breathing */
+@keyframes sentra-signal-fade {
+  0%, 100% {
+    opacity: 0.35;
   }
-  20% {
-    opacity: 1;
-  }
-  80% {
-    opacity: 1;
-  }
-  100% {
-    stroke-dashoffset: -220;
-    opacity: 0.25;
-  }
-}
-
-@keyframes sentra-route-flow {
-  0% {
-    stroke-dashoffset: 340;
-    opacity: 0;
-  }
-  15% {
-    opacity: 0.9;
-  }
-  80% {
-    opacity: 0.85;
-  }
-  100% {
-    stroke-dashoffset: -340;
-    opacity: 0;
+  50% {
+    opacity: 0.95;
   }
 }
 
 @keyframes sentra-node-pulse {
   0% {
-    transform: scale(0.75);
-    opacity: 0.7;
+    transform: scale3d(0.85, 0.85, 1);
+    opacity: 0.6;
   }
   70% {
-    transform: scale(2.1);
+    transform: scale3d(1.75, 1.75, 1);
     opacity: 0;
   }
   100% {
-    transform: scale(2.1);
+    transform: scale3d(1.75, 1.75, 1);
     opacity: 0;
-  }
-}
-
-@keyframes sentra-ambient-drift {
-  0%, 100% {
-    transform: translate3d(0, 0, 0) scale(1);
-  }
-  50% {
-    transform: translate3d(24px, -18px, 0) scale(1.06);
-  }
-}
-
-@keyframes sentra-ambient-drift-reverse {
-  0%, 100% {
-    transform: translate3d(0, 0, 0) scale(1);
-  }
-  50% {
-    transform: translate3d(-26px, 20px, 0) scale(1.08);
   }
 }
 
 @keyframes sentra-soft-glow {
   0%, 100% {
-    opacity: 0.32;
-    transform: scale(0.95);
+    opacity: 0.25;
+    transform: scale3d(0.96, 0.96, 1);
   }
   50% {
-    opacity: 0.65;
-    transform: scale(1.06);
+    opacity: 0.5;
+    transform: scale3d(1.03, 1.03, 1);
   }
 }
 
 @keyframes sentra-ripple {
   0% {
-    transform: scale(0.92);
-    opacity: 0.62;
+    transform: scale3d(0.94, 0.94, 1);
+    opacity: 0.48;
   }
   100% {
-    transform: scale(1.44);
+    transform: scale3d(1.28, 1.28, 1);
     opacity: 0;
   }
 }
@@ -162,142 +121,133 @@
 @keyframes sentra-view-enter {
   0% {
     opacity: 0;
-    transform: translateY(8px);
+    transform: translate3d(0, 6px, 0);
   }
   100% {
     opacity: 1;
-    transform: translateY(0);
+    transform: translate3d(0, 0, 0);
   }
 }
 
 @keyframes sentra-auth-card-enter {
   0% {
     opacity: 0;
-    transform: translateY(18px) scale(0.975);
+    transform: translate3d(0, 12px, 0) scale(0.985);
   }
   100% {
     opacity: 1;
-    transform: translateY(0) scale(1);
+    transform: translate3d(0, 0, 0) scale(1);
   }
 }
 
 @keyframes sentra-tab-panel {
   0% {
     opacity: 0;
-    transform: translateY(6px);
+    transform: translate3d(0, 4px, 0);
   }
   100% {
     opacity: 1;
-    transform: translateY(0);
+    transform: translate3d(0, 0, 0);
   }
 }
 
 .animate-sentra-logo-reveal {
-  animation: sentra-logo-reveal 640ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation: sentra-logo-reveal 480ms cubic-bezier(0.2, 0, 0, 1) both;
 }
 
 .animate-sentra-bridge-float {
-  animation: sentra-bridge-float 4.8s ease-in-out infinite;
+  animation: sentra-bridge-float 5.2s ease-in-out infinite;
 }
 
 .animate-sentra-sheen {
-  animation: sentra-bridge-sheen 3.6s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  animation: sentra-bridge-sheen 4s cubic-bezier(0.2, 0, 0, 1) infinite;
 }
 
 .animate-sentra-cable-signal {
-  stroke-dasharray: 56 164;
-  animation: sentra-cable-signal 2.4s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  animation: sentra-signal-fade 2.6s ease-in-out infinite;
 }
 
 .animate-sentra-route-flow {
-  stroke-dasharray: 72 268;
-  animation: sentra-route-flow 4.4s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  animation: sentra-signal-fade 4s ease-in-out infinite;
 }
 
 .animate-sentra-node-pulse {
   transform-box: fill-box;
   transform-origin: center;
-  animation: sentra-node-pulse 3.2s cubic-bezier(0.16, 1, 0.3, 1) infinite;
-}
-
-.animate-sentra-ambient-drift {
-  animation: sentra-ambient-drift 13s ease-in-out infinite;
-}
-
-.animate-sentra-ambient-drift-reverse {
-  animation: sentra-ambient-drift-reverse 15s ease-in-out infinite;
+  animation: sentra-node-pulse 3.4s cubic-bezier(0.2, 0, 0, 1) infinite;
 }
 
 .animate-sentra-glow {
-  animation: sentra-soft-glow 3.2s ease-in-out infinite;
+  animation: sentra-soft-glow 3.6s ease-in-out infinite;
 }
 
 .animate-sentra-ripple {
-  animation: sentra-ripple 1.85s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+  animation: sentra-ripple 2.2s cubic-bezier(0.2, 0, 0, 1) infinite;
 }
 
 .animate-sentra-ripple-delayed {
-  animation: sentra-ripple 1.85s cubic-bezier(0.16, 1, 0.3, 1) 0.65s infinite;
+  animation: sentra-ripple 2.2s cubic-bezier(0.2, 0, 0, 1) 0.9s infinite;
 }
 
 .animate-sentra-orbit {
-  animation: sentra-orbit 1.5s linear infinite;
+  animation: sentra-orbit 1.6s linear infinite;
 }
 
 .animate-sentra-orbit-gentle {
-  animation: sentra-orbit 22s linear infinite;
+  animation: sentra-orbit 26s linear infinite;
 }
 
 .animate-sentra-orbit-slow {
-  animation: sentra-orbit-reverse 9s linear infinite;
+  animation: sentra-orbit-reverse 12s linear infinite;
 }
 
 .animate-sentra-orbit-gentle-reverse {
-  animation: sentra-orbit-reverse 28s linear infinite;
+  animation: sentra-orbit-reverse 32s linear infinite;
 }
 
 .animate-sentra-view {
-  animation: sentra-view-enter 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation: sentra-view-enter 180ms cubic-bezier(0.2, 0, 0, 1) both;
 }
 
 .animate-sentra-auth-card {
-  animation: sentra-auth-card-enter 560ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation: sentra-auth-card-enter 380ms cubic-bezier(0.2, 0, 0, 1) both;
 }
 
 .animate-sentra-stagger-1 {
-  animation: sentra-view-enter 440ms cubic-bezier(0.16, 1, 0.3, 1) 90ms both;
+  animation: sentra-view-enter 280ms cubic-bezier(0.2, 0, 0, 1) 60ms both;
 }
 
 .animate-sentra-stagger-2 {
-  animation: sentra-view-enter 440ms cubic-bezier(0.16, 1, 0.3, 1) 160ms both;
+  animation: sentra-view-enter 280ms cubic-bezier(0.2, 0, 0, 1) 110ms both;
 }
 
 .animate-sentra-tab-panel {
-  animation: sentra-tab-panel 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation: sentra-tab-panel 160ms cubic-bezier(0.2, 0, 0, 1) both;
+}
+
+/* Pause all animations automatically when window/tab is minimized or hidden */
+body.app-paused *,
+body.app-paused *::before,
+body.app-paused *::after {
+  animation-play-state: paused !important;
+}
+
+/* Low-end device / Lite mode (user toggle in Settings) */
+html.reduce-motion *,
+html.reduce-motion *::before,
+html.reduce-motion *::after {
+  animation: none !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .animate-sentra-logo-reveal,
-  .animate-sentra-bridge-float,
-  .animate-sentra-sheen,
-  .animate-sentra-cable-signal,
-  .animate-sentra-route-flow,
-  .animate-sentra-node-pulse,
-  .animate-sentra-ambient-drift,
-  .animate-sentra-ambient-drift-reverse,
-  .animate-sentra-glow,
-  .animate-sentra-ripple,
-  .animate-sentra-ripple-delayed,
-  .animate-sentra-orbit,
-  .animate-sentra-orbit-gentle,
-  .animate-sentra-orbit-slow,
-  .animate-sentra-orbit-gentle-reverse,
-  .animate-sentra-view,
-  .animate-sentra-auth-card,
-  .animate-sentra-stagger-1,
-  .animate-sentra-stagger-2,
-  .animate-sentra-tab-panel {
+  *,
+  *::before,
+  *::after {
     animation: none !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }
 

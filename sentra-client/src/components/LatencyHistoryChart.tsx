@@ -136,7 +136,7 @@ export const LatencyHistoryChart: React.FC<LatencyHistoryChartProps> = ({
     <figure
       data-testid="latency-history-chart"
       aria-label={t(lang, 'latencyChartAria')}
-      className="rounded-2xl border border-slate-200/85 dark:border-slate-800/90 bg-white/82 dark:bg-slate-900/78 px-4 py-3 shadow-lg shadow-slate-950/5 dark:shadow-black/25 backdrop-blur-xl"
+      className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 px-4 py-3 shadow-sm"
     >
       {/* Header: Title + Live Summary Stats */}
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
@@ -354,7 +354,7 @@ export const LatencyHistoryChart: React.FC<LatencyHistoryChartProps> = ({
         {/* Restrained empty state when no real latency samples have arrived yet */}
         {validPoints.length === 0 && (
           <div className="pointer-events-none absolute inset-0 flex items-center justify-center pb-3">
-            <span className="rounded-lg bg-slate-100/85 dark:bg-slate-950/75 px-2.5 py-1 text-[11px] text-slate-500 dark:text-slate-400 backdrop-blur-sm">
+            <span className="rounded-lg bg-slate-100/95 dark:bg-slate-950/90 px-2.5 py-1 text-[11px] text-slate-500 dark:text-slate-400">
               {isConnected
                 ? t(lang, 'latencyEmptyConnected')
                 : t(lang, 'latencyEmptyDisconnected')}

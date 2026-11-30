@@ -1,10 +1,14 @@
 // ============================================================================
-// Sentra Connect - Windows System Proxy & WinINet Manager
+// Sentra Connect - Windows System Proxy & WinINet Manager (Zero Console Popups)
 // ============================================================================
 
 #[cfg(target_os = "windows")]
+const SENTRA_LOCAL_PROXY_MARKERS: &[&str] = &["127.0.0.1:2080", "127.0.0.1:10809"];
+
+#[cfg(target_os = "windows")]
 pub fn enable_system_proxy(proxy_addr: &str) -> Result<(), String> {
-    use std::process::Command;
+    use crate::process_util::NoWindowCommandExt;
+    use std::process::{Command, Stdio};
 
     tracing::info!("Configuring Windows System Proxy to: {}", proxy_addr);
 
@@ -21,13 +25,16 @@ pub fn enable_system_proxy(proxy_addr: &str) -> Result<(), String> {
             "1",
             "/f",
         ])
+        .hide_console_window()
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .output();
 
     if let Err(e) = out1 {
         tracing::error!("Failed to execute reg.exe for ProxyEnable: {}", e);
     }
 
-    // 2. Set ProxyServer = "127.0.0.1:10809" (REG_SZ)
+    // 2. Set ProxyServer = proxy_addr (REG_SZ)
     let out2 = Command::new("reg.exe")
         .args([
             "add",
@@ -40,6 +47,9 @@ pub fn enable_system_proxy(proxy_addr: &str) -> Result<(), String> {
             proxy_addr,
             "/f",
         ])
+        .hide_console_window()
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .output();
 
     if let Err(e) = out2 {
@@ -59,6 +69,9 @@ pub fn enable_system_proxy(proxy_addr: &str) -> Result<(), String> {
             "<local>;localhost;127.*;10.*;172.16.*;192.168.*",
             "/f",
         ])
+        .hide_console_window()
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .output();
 
     // 4. Notify WinINet system subsystem
@@ -69,9 +82,10 @@ pub fn enable_system_proxy(proxy_addr: &str) -> Result<(), String> {
 
 #[cfg(target_os = "windows")]
 pub fn disable_system_proxy() -> Result<(), String> {
-    use std::process::Command;
+    use crate::process_util::NoWindowCommandExt;
+    use std::process::{Command, Stdio};
 
-    tracing::info!("Disabling Windows System Proxy (ProxyEnable=0)...");
+    tracing::info!("Disabling Windows System Proxy (ProxyEnable=0) & resetting WinHTTP...");
 
     let out = Command::new("reg.exe")
         .args([
@@ -85,13 +99,16 @@ pub fn disable_system_proxy() -> Result<(), String> {
             "0",
             "/f",
         ])
+        .hide_console_window()
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .output();
 
     if let Err(e) = out {
         tracing::error!("Failed to execute reg.exe to disable ProxyEnable: {}", e);
     }
 
-    // Clear ProxyServer if it still points to Sentra's local HTTP proxy so third-party apps never stall
+    // Clear ProxyServer if it points to Sentra's local HTTP/mixed proxy so apps never stall
     if let Ok(query_out) = Command::new("reg.exe")
         .args([
             "query",
@@ -99,10 +116,12 @@ pub fn disable_system_proxy() -> Result<(), String> {
             "/v",
             "ProxyServer",
         ])
+        .hide_console_window()
+        .stderr(Stdio::null())
         .output()
     {
         let stdout = String::from_utf8_lossy(&query_out.stdout);
-        if stdout.contains("127.0.0.1:10809") {
+        if SENTRA_LOCAL_PROXY_MARKERS.iter().any(|m| stdout.contains(m)) {
             let _ = Command::new("reg.exe")
                 .args([
                     "delete",
@@ -111,14 +130,56 @@ pub fn disable_system_proxy() -> Result<(), String> {
                     "ProxyServer",
                     "/f",
                 ])
+                .hide_console_window()
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
                 .output();
         }
     }
+
+    // Reset system-wide WinHTTP proxy silently
+    let _ = Command::new("netsh.exe")
+        .args(["winhttp", "reset", "proxy"])
+        .hide_console_window()
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
 
     // Notify WinINet system subsystem immediately
     notify_wininet();
 
     Ok(())
+}
+
+/// Startup safety check: if a previous crash/power-loss left Windows System Proxy
+/// pointing at Sentra's local ports (127.0.0.1:2080 or 127.0.0.1:10809), clear it silently.
+#[cfg(target_os = "windows")]
+pub fn cleanup_stale_sentra_proxy_on_startup() {
+    use crate::process_util::NoWindowCommandExt;
+    use std::process::{Command, Stdio};
+
+    let has_stale_sentra_proxy = Command::new("reg.exe")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+            "/v",
+            "ProxyServer",
+        ])
+        .hide_console_window()
+        .stderr(Stdio::null())
+        .output()
+        .map(|out| {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            SENTRA_LOCAL_PROXY_MARKERS.iter().any(|m| stdout.contains(m))
+        })
+        .unwrap_or(false);
+
+    if has_stale_sentra_proxy {
+        tracing::warn!(
+            "Detected leftover Sentra Windows System Proxy (127.0.0.1:2080 / 10809) from an unclean shutdown; resetting..."
+        );
+        let _ = disable_system_proxy();
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -164,3 +225,6 @@ pub fn enable_system_proxy(_proxy_addr: &str) -> Result<(), String> {
 pub fn disable_system_proxy() -> Result<(), String> {
     Ok(())
 }
+
+#[cfg(not(target_os = "windows"))]
+pub fn cleanup_stale_sentra_proxy_on_startup() {}

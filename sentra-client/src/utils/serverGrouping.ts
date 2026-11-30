@@ -18,6 +18,84 @@ export interface GroupedCountryServersResult {
 
 export const MAX_NODES_PER_COUNTRY = 5;
 
+const COUNTRY_DISPLAY_NAMES: Record<string, string> = {
+  DE: 'Germany',
+  NL: 'Netherlands',
+  US: 'United States',
+  GB: 'United Kingdom',
+  UK: 'United Kingdom',
+  FR: 'France',
+  FI: 'Finland',
+  SE: 'Sweden',
+  NO: 'Norway',
+  DK: 'Denmark',
+  CH: 'Switzerland',
+  AT: 'Austria',
+  PL: 'Poland',
+  IT: 'Italy',
+  ES: 'Spain',
+  PT: 'Portugal',
+  IE: 'Ireland',
+  BE: 'Belgium',
+  CZ: 'Czechia',
+  RO: 'Romania',
+  BG: 'Bulgaria',
+  HU: 'Hungary',
+  UA: 'Ukraine',
+  TR: 'Turkey',
+  AE: 'UAE',
+  SG: 'Singapore',
+  JP: 'Japan',
+  KR: 'South Korea',
+  HK: 'Hong Kong',
+  TW: 'Taiwan',
+  IN: 'India',
+  AU: 'Australia',
+  CA: 'Canada',
+  BR: 'Brazil',
+  RU: 'Russia',
+  LV: 'Latvia',
+  LT: 'Lithuania',
+  EE: 'Estonia',
+  MD: 'Moldova',
+  GR: 'Greece',
+  IR: 'Iran',
+  XX: 'Global',
+};
+
+/**
+ * Resolves a clean, emoji-free country name from an ISO-2 code or raw country_name label.
+ */
+export function resolveCleanCountryName(
+  countryCode?: string | null,
+  countryName?: string | null
+): string {
+  const code = String(countryCode || '').trim().toUpperCase();
+  if (code && COUNTRY_DISPLAY_NAMES[code]) {
+    return COUNTRY_DISPLAY_NAMES[code];
+  }
+  const stripped = String(countryName || '')
+    .replace(/[\u{1F1E6}-\u{1F1FF}\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (stripped) return stripped;
+  return code && code !== 'XX' ? code : 'Global';
+}
+
+/**
+ * Builds the standardized server display name (`{CountryName} #{index + 1}`),
+ * completely hiding raw donated config remarks, channel IDs, or advertising text.
+ */
+export function formatStandardizedServerName(
+  countryCode: string | null | undefined,
+  countryName: string | null | undefined,
+  index: number
+): string {
+  const cleanCountry = resolveCleanCountryName(countryCode, countryName);
+  const rank = Math.max(1, Math.floor(index) + 1);
+  return `${cleanCountry} #${rank}`;
+}
+
 function compareQualityAndLatency(
   a: LiveOutboundNode,
   b: LiveOutboundNode,
@@ -45,13 +123,61 @@ function compareQualityAndLatency(
     return a.is_official ? -1 : 1;
   }
 
-  return a.name.localeCompare(b.name);
+  return a.id.localeCompare(b.id);
+}
+
+/**
+ * Normalizes every server outbound's display `name` to `{CountryName} #{rank}`
+ * based on per-country quality/latency ranking while preserving `id` and `tag`
+ * intact for sing-box routing.
+ */
+export function normalizeOutboundsDisplayNames(
+  outbounds: readonly LiveOutboundNode[],
+  livePings: Record<string, number | null> = {}
+): LiveOutboundNode[] {
+  const byCountry = new Map<string, LiveOutboundNode[]>();
+  for (const node of outbounds) {
+    const code = (node.country_code || 'XX').trim().toUpperCase() || 'XX';
+    const list = byCountry.get(code);
+    if (list) {
+      list.push(node);
+    } else {
+      byCountry.set(code, [node]);
+    }
+  }
+
+  const cleanNameById = new Map<string, { name: string; countryName: string; flag: string }>();
+  for (const [code, list] of byCountry.entries()) {
+    const sorted = [...list].sort((a, b) => compareQualityAndLatency(a, b, livePings));
+    sorted.forEach((node, idx) => {
+      const cleanCountry = resolveCleanCountryName(code, node.country_name);
+      const rawFlag = (node.flag || '').trim();
+      const flag = rawFlag && rawFlag !== '🌐' ? rawFlag : countryCodeToFlag(code);
+      cleanNameById.set(node.id, {
+        name: `${cleanCountry} #${idx + 1}`,
+        countryName: cleanCountry,
+        flag,
+      });
+    });
+  }
+
+  return outbounds.map((node) => {
+    const mapped = cleanNameById.get(node.id);
+    if (!mapped) return node;
+    return {
+      ...node,
+      name: mapped.name,
+      country_name: mapped.countryName,
+      flag: mapped.flag,
+    };
+  });
 }
 
 /**
  * Filters to healthy servers (`is_online !== false`), groups them by country,
  * sorts inside each country by `health_score` descending then lowest positive latency
- * ascending, limits each country to at most Top 5 servers, and omits empty countries.
+ * ascending, limits each country to at most Top 5 servers, assigns standardized
+ * `{CountryName} #{index + 1}` names, and omits empty countries.
  */
 export function buildGroupedCountryServers(
   outbounds: readonly LiveOutboundNode[],
@@ -65,7 +191,7 @@ export function buildGroupedCountryServers(
     const code = (node.country_code || 'XX').trim().toUpperCase() || 'XX';
     const rawFlag = (node.flag || '').trim();
     const flag = rawFlag && rawFlag !== '🌐' ? rawFlag : countryCodeToFlag(code);
-    const countryName = (node.country_name || '').trim() || (code === 'XX' ? 'Global' : code);
+    const countryName = resolveCleanCountryName(code, node.country_name);
 
     const existing = byCountry.get(code);
     if (existing) {
@@ -89,7 +215,12 @@ export function buildGroupedCountryServers(
   for (const [countryCode, entry] of byCountry.entries()) {
     if (entry.nodes.length === 0) continue;
     const sorted = [...entry.nodes].sort((a, b) => compareQualityAndLatency(a, b, livePings));
-    const sliced = sorted.slice(0, Math.max(1, maxPerCountry));
+    const sliced = sorted.slice(0, Math.max(1, maxPerCountry)).map((node, index) => ({
+      ...node,
+      name: formatStandardizedServerName(countryCode, entry.countryName, index),
+      country_name: entry.countryName,
+      flag: node.flag && node.flag !== '🌐' ? node.flag : entry.flag,
+    }));
     groups.push({
       countryCode,
       countryName: entry.countryName,

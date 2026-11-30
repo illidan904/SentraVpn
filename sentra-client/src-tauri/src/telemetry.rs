@@ -30,6 +30,18 @@ impl TelemetryService {
         app_handle: AppHandle,
         is_running: Arc<AtomicBool>,
     ) {
+        Self::spawn_process_log_streamer_with_tun_watcher(child, app_handle, is_running, None);
+    }
+
+    /// Stream child process stdout and stderr lines asynchronously while optionally watching
+    /// stderr for Windows Wintun / `configure tun interface` startup errors so VpnManager can
+    /// immediately fail over to System Proxy mode (`mixed` on `127.0.0.1:2080`).
+    pub fn spawn_process_log_streamer_with_tun_watcher(
+        child: &mut Child,
+        app_handle: AppHandle,
+        is_running: Arc<AtomicBool>,
+        tun_error_flag: Option<Arc<AtomicBool>>,
+    ) {
         if let Some(stdout) = child.stdout.take() {
             let handle_clone = app_handle.clone();
             let is_running_clone = Arc::clone(&is_running);
@@ -64,6 +76,16 @@ impl TelemetryService {
                 while is_running_clone.load(Ordering::SeqCst) {
                     match reader.next_line().await {
                         Ok(Some(line)) => {
+                            let lower = line.to_ascii_lowercase();
+                            if let Some(ref flag) = tun_error_flag {
+                                if lower.contains("configure tun interface")
+                                    || lower.contains("create adapter")
+                                    || lower.contains("open existing adapter")
+                                    || (lower.contains("tun-in") && lower.contains("wintun"))
+                                {
+                                    flag.store(true, Ordering::SeqCst);
+                                }
+                            }
                             let payload = LogEventPayload {
                                 timestamp: chrono::Local::now().format("%H:%M:%S").to_string(),
                                 level: "WARN".to_string(),

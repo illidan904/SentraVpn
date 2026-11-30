@@ -1,15 +1,19 @@
+use crate::process_util::NoWindowCommandExt;
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
 use tracing::{info, warn};
-
-#[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt;
 
 pub const LAST_KNOWN_GOOD_CONFIG_FILE: &str = "last_known_good_config.json";
 pub const CANDIDATE_CONFIG_FILE: &str = "candidate_config.json";
+pub const FALLBACK_SYSPROXY_CONFIG_FILE: &str = "fallback_sysproxy_config.json";
+pub const FALLBACK_SYSTEM_PROXY_PORT: u16 = 2080;
+pub const FALLBACK_SYSTEM_PROXY_ADDR: &str = "127.0.0.1:2080";
 pub const STABILITY_WINDOW_SECS: u64 = 5;
+
+static TUN_SESSION_COUNTER: AtomicU32 = AtomicU32::new(0);
 
 pub const IR_SPLIT_DOMAIN_SUFFIXES: &[&str] = &[
     ".ir",
@@ -81,8 +85,65 @@ impl ConfigManager {
 
         Self::apply_iran_split_tunneling(&mut config_json, split_tunneling);
         Self::ensure_top5_urltest_failover(&mut config_json, "web_browsing", None);
+        #[cfg(target_os = "windows")]
+        Self::apply_unique_tun_interface_name(&mut config_json);
         Self::sanitize_singbox_config(&mut config_json);
         Ok(config_json)
+    }
+
+    /// Generates a unique Windows TUN adapter name per session (e.g. `sentra-tun-<pid>`)
+    /// so stale Wintun adapters from crashed or prior sessions never cause
+    /// `create adapter: Cannot create a file when that file already exists` collisions.
+    pub fn unique_tun_interface_name() -> String {
+        let seq = TUN_SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
+        if seq == 0 {
+            format!("sentra-tun-{}", std::process::id())
+        } else {
+            format!("sentra-tun-{}-{}", std::process::id(), seq)
+        }
+    }
+
+    /// Assigns a unique `interface_name` to every `"type": "tun"` inbound in the sing-box config.
+    pub fn apply_unique_tun_interface_name(config: &mut Value) -> String {
+        let iface_name = Self::unique_tun_interface_name();
+        if let Some(inbounds) = config.get_mut("inbounds").and_then(|v| v.as_array_mut()) {
+            for ib in inbounds.iter_mut() {
+                if ib.get("type").and_then(|t| t.as_str()) == Some("tun") {
+                    ib["interface_name"] = json!(iface_name);
+                }
+            }
+        }
+        iface_name
+    }
+
+    /// Returns true if the sing-box configuration contains at least one `"type": "tun"` inbound.
+    pub fn has_tun_inbound(config: &Value) -> bool {
+        config
+            .get("inbounds")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .any(|ib| ib.get("type").and_then(|t| t.as_str()) == Some("tun"))
+            })
+            .unwrap_or(false)
+    }
+
+    /// Rebuilds a sing-box configuration without any `tun` inbound, replacing it with a
+    /// local `mixed` inbound (`127.0.0.1:2080`, `set_system_proxy: true`) so connectivity
+    /// remains uninterrupted when Wintun adapter creation fails.
+    pub fn convert_config_to_system_proxy_fallback(config: &Value) -> Value {
+        let mut fallback = config.clone();
+        fallback["inbounds"] = json!([
+            {
+                "type": "mixed",
+                "tag": "mixed-in",
+                "listen": "127.0.0.1",
+                "listen_port": FALLBACK_SYSTEM_PROXY_PORT,
+                "set_system_proxy": true
+            }
+        ]);
+        Self::sanitize_singbox_config(&mut fallback);
+        fallback
     }
 
     fn is_ir_split_rule(rule: &Value, target_key: &str, target_val: &str) -> bool {
@@ -464,11 +525,7 @@ impl ConfigManager {
     /// so invalid or deprecated schemas are rejected prior to tearing down connectivity.
     pub fn run_singbox_check(bin_path: &Path, config_path: &Path) -> Result<(), String> {
         let mut cmd = Command::new(bin_path);
-        cmd.arg("check").arg("-c").arg(config_path);
-        #[cfg(target_os = "windows")]
-        {
-            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-        }
+        cmd.arg("check").arg("-c").arg(config_path).hide_console_window();
 
         let output = cmd
             .output()
@@ -497,6 +554,10 @@ impl ConfigManager {
 
     pub fn last_known_good_path(dir: &Path) -> PathBuf {
         dir.join(LAST_KNOWN_GOOD_CONFIG_FILE)
+    }
+
+    pub fn fallback_sysproxy_path(dir: &Path) -> PathBuf {
+        dir.join(FALLBACK_SYSPROXY_CONFIG_FILE)
     }
 
     /// Stages a newly fetched config into `candidate_config.json` without overwriting
@@ -729,5 +790,26 @@ mod tests {
         assert_eq!(urltest["tolerance"], json!(80));
         assert_eq!(urltest["outbounds"].as_array().unwrap().len(), 5);
         assert!(!urltest["outbounds"].as_array().unwrap().contains(&json!("DE-6")));
+    }
+
+    #[test]
+    fn unique_tun_name_and_system_proxy_fallback_work_cleanly() {
+        let mut cfg = ConfigManager::get_local_fallback_template();
+        let name1 = ConfigManager::apply_unique_tun_interface_name(&mut cfg);
+        assert!(name1.starts_with(&format!("sentra-tun-{}", std::process::id())));
+        assert_eq!(cfg["inbounds"][0]["interface_name"], json!(name1));
+        assert!(ConfigManager::has_tun_inbound(&cfg));
+
+        let name2 = ConfigManager::apply_unique_tun_interface_name(&mut cfg);
+        assert_ne!(name1, name2);
+
+        let fallback = ConfigManager::convert_config_to_system_proxy_fallback(&cfg);
+        assert!(!ConfigManager::has_tun_inbound(&fallback));
+        let inbounds = fallback["inbounds"].as_array().unwrap();
+        assert_eq!(inbounds.len(), 1);
+        assert_eq!(inbounds[0]["type"], json!("mixed"));
+        assert_eq!(inbounds[0]["listen"], json!("127.0.0.1"));
+        assert_eq!(inbounds[0]["listen_port"], json!(2080));
+        assert_eq!(inbounds[0]["set_system_proxy"], json!(true));
     }
 }

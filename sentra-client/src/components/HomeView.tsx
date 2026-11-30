@@ -146,7 +146,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
           <div
             role="radiogroup"
             aria-label={t(lang, 'connectionModeAria')}
-            className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 rounded-2xl border border-slate-200/80 dark:border-slate-800/90 bg-white/80 dark:bg-slate-900/75 p-1.5 backdrop-blur-md lg:shrink-0"
+            className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 p-1.5 lg:shrink-0"
           >
             {MODE_DEFINITIONS.map((m) => {
               const Icon = m.icon;
@@ -197,35 +197,21 @@ export const HomeView: React.FC<HomeViewProps> = ({
       {/* Center Hero Connect Orb featuring official Sentra Bridge-S emblem */}
       <div className="relative z-10 my-auto flex flex-col items-center justify-center py-2.5 sm:py-4">
         <div className="relative flex items-center justify-center">
-          {(isConnecting || isConnected) && (
-            <>
-              <span
-                className={`pointer-events-none absolute h-52 w-52 rounded-full border animate-sentra-ripple ${
-                  isConnected ? 'border-emerald-500/25' : 'border-emerald-500/45'
-                }`}
-              />
-              <span
-                className={`pointer-events-none absolute h-52 w-52 rounded-full border animate-sentra-ripple-delayed ${
-                  isConnected ? 'border-emerald-500/18' : 'border-emerald-500/30'
-                }`}
-              />
-            </>
-          )}
-          {isConnected && (
-            <span className="pointer-events-none absolute h-56 w-56 rounded-full bg-emerald-500/20 blur-2xl animate-sentra-glow" />
+          {isConnecting && (
+            <span className="pointer-events-none absolute h-48 w-48 rounded-full border border-emerald-500/40 animate-sentra-ripple" />
           )}
 
-          {/* Outer architectural ring */}
+          {/* Outer architectural ring (static border/surface, no heavy animated box-shadow or blur) */}
           <div
-            className={`relative flex h-44 w-44 items-center justify-center rounded-full border transition-all duration-300 ${
+            className={`relative flex h-44 w-44 items-center justify-center rounded-full border transition-colors duration-200 ${
               isConnected
-                ? 'border-emerald-500/55 bg-emerald-500/10 shadow-2xl shadow-emerald-500/25'
+                ? 'border-emerald-500/60 bg-emerald-500/10'
                 : isConnecting
                 ? 'border-emerald-500/45 bg-emerald-500/6'
-                : 'border-emerald-500/35 dark:border-slate-700/80 bg-emerald-50/75 dark:bg-slate-900/60 shadow-lg shadow-emerald-600/10 dark:shadow-black/30'
+                : 'border-emerald-500/35 dark:border-slate-700/80 bg-emerald-50/85 dark:bg-slate-900/85'
             }`}
           >
-            {/* Dual bridge-signal orbital arcs while connecting or connected */}
+            {/* Lightweight orbital arc only while actively connecting */}
             {isConnecting && (
               <svg
                 className="pointer-events-none absolute inset-0 h-full w-full animate-sentra-orbit"
@@ -245,54 +231,26 @@ export const HomeView: React.FC<HomeViewProps> = ({
               </svg>
             )}
 
-            {isConnected && (
-              <svg
-                className="pointer-events-none absolute inset-0 h-full w-full animate-sentra-orbit-slow"
-                viewBox="0 0 176 176"
-                aria-hidden="true"
-              >
-                <circle
-                  cx="88"
-                  cy="88"
-                  r="85"
-                  fill="none"
-                  stroke="#10B981"
-                  strokeOpacity="0.55"
-                  strokeWidth="2"
-                  strokeDasharray="48 130"
-                  strokeLinecap="round"
-                />
-              </svg>
-            )}
-
             <button
               type="button"
               onClick={onToggleConnect}
               aria-label={isConnected ? t(lang, 'disconnectAria') : t(lang, 'connectAria')}
-              className={`group relative flex h-32 w-32 flex-col items-center justify-center gap-1.5 overflow-hidden rounded-full transition-transform duration-200 focus:outline-none focus-visible:ring-4 focus-visible:ring-emerald-500/30 ${
+              className={`group relative flex h-32 w-32 flex-col items-center justify-center gap-1.5 overflow-hidden rounded-full transition-transform duration-150 focus:outline-none focus-visible:ring-4 focus-visible:ring-emerald-500/30 ${
                 isConnected
-                  ? 'bg-emerald-600 text-white shadow-lg shadow-emerald-600/35 hover:bg-emerald-500 active:scale-[0.96]'
+                  ? 'bg-emerald-600 text-white hover:bg-emerald-500 active:scale-[0.96]'
                   : isConnecting
                   ? 'bg-emerald-600/90 text-white active:scale-[0.97]'
-                  : 'bg-gradient-to-b from-white to-emerald-50 dark:bg-none dark:bg-white border border-emerald-600/35 dark:border-transparent text-emerald-800 dark:text-slate-950 shadow-lg shadow-emerald-600/15 dark:shadow-none hover:from-emerald-50/90 hover:to-emerald-100/70 dark:hover:from-white dark:hover:to-white hover:scale-[1.03] active:scale-[0.96]'
+                  : 'bg-white dark:bg-white border border-emerald-600/35 dark:border-transparent text-emerald-800 dark:text-slate-950 hover:bg-emerald-50/90 dark:hover:bg-slate-100 hover:scale-[1.02] active:scale-[0.96]'
               }`}
             >
-              {/* Specular light sweep across the orb on connect/connected */}
-              {(isConnecting || isConnected) && (
-                <span
-                  aria-hidden="true"
-                  className="pointer-events-none absolute inset-y-0 -start-1/2 w-1/2 bg-gradient-to-r from-transparent via-white/25 to-transparent animate-sentra-sheen"
-                />
-              )}
-
               {/* Official Sentra Bridge-S Emblem inside Hero Orb */}
               <div
-                className={`transition-transform duration-200 ${
+                className={`transition-transform duration-150 ${
                   isConnected
-                    ? 'scale-105 animate-sentra-bridge-float'
+                    ? 'scale-105'
                     : isConnecting
                     ? 'animate-pulse'
-                    : 'group-hover:scale-110'
+                    : 'group-hover:scale-105'
                 }`}
               >
                 {isConnected || isConnecting ? (
@@ -401,7 +359,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
           isConnected={isConnected}
         />
 
-        <div className="rounded-2xl border border-slate-200/90 dark:border-slate-800/90 bg-white/88 dark:bg-slate-900/85 px-4 py-3.5 shadow-xl shadow-slate-950/5 dark:shadow-black/30 backdrop-blur-xl">
+        <div className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 px-4 py-3.5 shadow-sm">
           {/* Active Server Info + Switch Server */}
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-3 min-w-0">

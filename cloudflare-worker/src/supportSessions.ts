@@ -338,6 +338,156 @@ export async function ensureSchemaColumns(db: D1Database): Promise<void> {
       // Best-effort column reconciliation
     }
 
+    // 5. Ensure `bot_admins` table & columns exist (Multi-level RBAC)
+    try {
+      const adminsInfo = await db
+        .prepare(`SELECT name FROM pragma_table_info('bot_admins')`)
+        .all<{ name: string }>();
+      const adminCols = new Set((adminsInfo.results || []).map((r) => String(r.name)));
+      if (adminCols.size === 0) {
+        await runIdempotentSchemaStatement(
+          db,
+          `CREATE TABLE IF NOT EXISTS bot_admins (
+            telegram_id             INTEGER PRIMARY KEY,
+            name                    TEXT NOT NULL DEFAULT '',
+            permissions             TEXT NOT NULL DEFAULT '[]',
+            added_by                INTEGER,
+            created_at              TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at              TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+          )`
+        );
+      } else {
+        if (!adminCols.has('name')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE bot_admins ADD COLUMN name TEXT NOT NULL DEFAULT ''`
+          );
+        }
+        if (!adminCols.has('permissions')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE bot_admins ADD COLUMN permissions TEXT NOT NULL DEFAULT '[]'`
+          );
+        }
+        if (!adminCols.has('added_by')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE bot_admins ADD COLUMN added_by INTEGER`
+          );
+        }
+        if (!adminCols.has('updated_at')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE bot_admins ADD COLUMN updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP`
+          );
+        }
+      }
+    } catch (err) {
+      if (isIgnorableSchemaSyncError(err)) {
+        return;
+      }
+    }
+
+    // 6. Ensure `promo_codes` table & index exist
+    try {
+      const promoInfo = await db
+        .prepare(`SELECT name FROM pragma_table_info('promo_codes')`)
+        .all<{ name: string }>();
+      const promoCols = new Set((promoInfo.results || []).map((r) => String(r.name)));
+      if (promoCols.size === 0) {
+        await runIdempotentSchemaStatement(
+          db,
+          `CREATE TABLE IF NOT EXISTS promo_codes (
+            id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+            code                    TEXT NOT NULL UNIQUE,
+            discount_percent        INTEGER NOT NULL CHECK(discount_percent >= 1 AND discount_percent <= 100),
+            max_uses                INTEGER NOT NULL CHECK(max_uses >= 1),
+            used_count              INTEGER NOT NULL DEFAULT 0,
+            expires_at              TEXT NOT NULL,
+            created_by              INTEGER,
+            created_at              TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+          )`
+        );
+        await runIdempotentSchemaStatement(
+          db,
+          `CREATE INDEX IF NOT EXISTS idx_promo_codes_code ON promo_codes(code)`
+        );
+      } else {
+        if (!promoCols.has('used_count')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE promo_codes ADD COLUMN used_count INTEGER NOT NULL DEFAULT 0`
+          );
+        }
+        if (!promoCols.has('created_by')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE promo_codes ADD COLUMN created_by INTEGER`
+          );
+        }
+      }
+    } catch (err) {
+      if (isIgnorableSchemaSyncError(err)) {
+        return;
+      }
+    }
+
+    // 7. Ensure `license_keys` table & indexes exist
+    try {
+      const licInfo = await db
+        .prepare(`SELECT name FROM pragma_table_info('license_keys')`)
+        .all<{ name: string }>();
+      const licCols = new Set((licInfo.results || []).map((r) => String(r.name)));
+      if (licCols.size === 0) {
+        await runIdempotentSchemaStatement(
+          db,
+          `CREATE TABLE IF NOT EXISTS license_keys (
+            id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+            license_key             TEXT NOT NULL UNIQUE,
+            plan_tier               TEXT NOT NULL CHECK(plan_tier IN ('pro', 'flow_plus')),
+            duration_days           INTEGER NOT NULL CHECK(duration_days >= 1),
+            status                  TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'redeemed', 'revoked')),
+            redeemed_by_user_id     INTEGER,
+            redeemed_at             TEXT,
+            created_by              INTEGER,
+            created_at              TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (redeemed_by_user_id) REFERENCES users(id) ON DELETE SET NULL
+          )`
+        );
+        await runIdempotentSchemaStatement(
+          db,
+          `CREATE INDEX IF NOT EXISTS idx_license_keys_key ON license_keys(license_key)`
+        );
+        await runIdempotentSchemaStatement(
+          db,
+          `CREATE INDEX IF NOT EXISTS idx_license_keys_status ON license_keys(status)`
+        );
+      } else {
+        if (!licCols.has('redeemed_by_user_id')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE license_keys ADD COLUMN redeemed_by_user_id INTEGER`
+          );
+        }
+        if (!licCols.has('redeemed_at')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE license_keys ADD COLUMN redeemed_at TEXT`
+          );
+        }
+        if (!licCols.has('created_by')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE license_keys ADD COLUMN created_by INTEGER`
+          );
+        }
+      }
+    } catch (err) {
+      if (isIgnorableSchemaSyncError(err)) {
+        return;
+      }
+    }
+
     ensuredDbs.add(db);
   } catch (err) {
     if (!isIgnorableSchemaSyncError(err)) {

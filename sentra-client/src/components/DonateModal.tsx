@@ -50,7 +50,7 @@ export const DonateModal: React.FC<DonateModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-labelledby="donate-modal-title"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 px-4 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 px-4"
     >
       <div className="animate-sentra-view w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-2xl">
         <div className="flex items-center justify-between gap-3">

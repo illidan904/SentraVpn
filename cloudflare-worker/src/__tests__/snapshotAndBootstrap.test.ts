@@ -683,4 +683,78 @@ test('GET /api/v1/bootstrap guest mode (no code/token) returns 200 with account:
   }
 });
 
+test('Snapshot and /api/v1/bootstrap standardize node names to {CountryName} #{rank} and hide raw donated remarks while preserving id and tag', async () => {
+  resetAllWorkerCachesForTests();
+  resetEdgeOriginForTests();
+  const d1 = new InstrumentedD1();
+  const kv = new MockKv();
+  const edge = new InMemoryEdgeCache();
+  setEdgeCacheOverrideForTests(edge as unknown as Cache);
+  seedFixture(d1.sqlite);
+
+  // Add two Germany donated nodes with spam/ad channel remarks
+  d1.sqlite
+    .prepare(
+      `INSERT INTO donated_outbounds (
+         id, tag, protocol, server_address, server_port, config_json,
+         latency_ms, speed_mbps, speed_score, assigned_tier, health_score,
+         status, fail_count, raw_link, fingerprint_sha256, is_official, label,
+         country_code, country_name, allow_web, allow_download, allow_gaming, allow_static_ip,
+         gemini_ok, trading_safe, allocation_mode
+       ) VALUES
+       (
+         21, 'DE-RAW-LOW', 'vless', '198.51.100.89', 443,
+         '{"type":"vless","tag":"DE-RAW-LOW","server":"198.51.100.89","server_port":443,"uuid":"33333333-3333-3333-3333-333333333333"}',
+         65, 45.0, 80, 'web_browsing', 84,
+         'active', 0, 'vless://33333333-3333-3333-3333-333333333333@198.51.100.89:443?security=tls#@AdChannel_DE_Low',
+         'fp-snap-21', 0, '@AdChannel_DE_Low | t.me/spam', 'DE', 'Germany 🇩🇪', 1, 1, 0, 0, 1, 1, 'all'
+       ),
+       (
+         22, 'DE-RAW-TOP', 'vless', '198.51.100.90', 443,
+         '{"type":"vless","tag":"DE-RAW-TOP","server":"198.51.100.90","server_port":443,"uuid":"44444444-4444-4444-4444-444444444444"}',
+         31, 80.0, 96, 'web_browsing', 98,
+         'active', 0, 'vless://44444444-4444-4444-4444-444444444444@198.51.100.90:443?security=tls#@PromoVpn_Top',
+         'fp-snap-22', 0, '🔥 @PromoVpn_Top Free', 'DE', 'Germany 🇩🇪', 1, 1, 0, 0, 1, 1, 'all'
+       )`
+    )
+    .run();
+
+  const env: Env = {
+    DB: d1 as unknown as D1Database,
+    SENTRA_KV: kv as unknown as KVNamespace,
+  };
+
+  try {
+    const resp = await routeRequest(
+      new Request('https://sentra-core.kziepr.workers.dev/api/v1/bootstrap', {
+        method: 'GET',
+        headers: { 'X-Subscription-Token': 'tok-sync-001' },
+      }),
+      env
+    );
+    assert.equal(resp.status, 200);
+    const body = (await resp.json()) as any;
+    const nodes: Array<{ id: string; tag: string; name: string }> = body.nodes_snapshot.nodes;
+
+    const byId = new Map(nodes.map((n) => [n.id, n]));
+    assert.equal(byId.get('donated_22')?.name, 'Germany #1');
+    assert.equal(byId.get('donated_22')?.tag, 'DE-RAW-TOP');
+    assert.equal(byId.get('donated_21')?.name, 'Germany #2');
+    assert.equal(byId.get('donated_21')?.tag, 'DE-RAW-LOW');
+    assert.equal(byId.get('donated_20')?.name, 'Netherlands #1');
+    assert.equal(byId.get('donated_20')?.tag, 'NL-SNAP-1');
+
+    // Ensure no raw ad/channel remark appears in any node name
+    for (const n of nodes) {
+      assert.ok(!n.name.includes('@'), `Raw channel handle leaked in node name: ${n.name}`);
+      assert.ok(!n.name.includes('Netherlands Core'), `Raw donated label leaked: ${n.name}`);
+    }
+  } finally {
+    clearSnapshotRamCacheForTests(env.DB);
+    setEdgeCacheOverrideForTests(undefined);
+    d1.sqlite.close();
+  }
+});
+
+
 
