@@ -364,7 +364,7 @@ interface TelegramApiResponse {
   description?: string;
 }
 
-async function tgApi(
+export async function tgApi(
   env: Env,
   method: string,
   payload: Record<string, unknown>
@@ -392,6 +392,12 @@ async function tgApi(
 
     if (!resp.ok || !parsed || parsed.ok !== true) {
       const desc = parsed?.description ?? rawText.slice(0, 500);
+      if (
+        (method === 'editMessageText' || method === 'editMessageReplyMarkup') &&
+        /message is not modified/i.test(desc)
+      ) {
+        return true;
+      }
       console.error('[Telegram API Error]', {
         method,
         http_status: resp.status,

@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { handleTelegramWebhook } from '../telegramWebhook.ts';
+import { handleTelegramWebhook, tgApi } from '../telegramWebhook.ts';
+import { saveTopicRoute } from '../telegramTopics.ts';
 import type { Env } from '../types.ts';
 
 function createSqliteD1Adapter(): { db: D1Database; sqlite: DatabaseSync } {
@@ -1122,6 +1123,127 @@ test('Admin panel guard, official node ingestion, subscription sources CRUD, pen
     }
   } finally {
     globalThis.fetch = originalFetch;
+    sqlite.close();
+  }
+});
+
+test('editMessageText and editMessageReplyMarkup ignore "message is not modified" without error alerts while answerCallbackQuery still runs', async () => {
+  const { db, sqlite } = createSqliteD1Adapter();
+  const originalFetch = globalThis.fetch;
+  const originalError = console.error;
+  const calls: Array<{ method: string; body: Record<string, unknown> }> = [];
+  const loggedErrors: unknown[][] = [];
+
+  console.error = (...args: unknown[]) => {
+    loggedErrors.push(args);
+  };
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const method = String(input).split('/').pop() || '';
+    const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+    calls.push({ method, body });
+
+    if (method === 'editMessageText' || method === 'editMessageReplyMarkup') {
+      return new Response(
+        JSON.stringify({
+          ok: false,
+          error_code: 400,
+          description: 'Bad Request: message is not modified: specified new message content and reply markup are exactly the same',
+        }),
+        { status: 400, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    return new Response(JSON.stringify({ ok: true, result: { message_id: 222 } }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  try {
+    await saveTopicRoute(db, 'logs', -100999888, 55);
+    const env = {
+      DB: db,
+      TELEGRAM_BOT_TOKEN: '123456:TEST_TOKEN',
+      ADMIN_TELEGRAM_ID: '777001',
+    } as Env;
+
+    // Seed user via /start
+    const startResp = await handleTelegramWebhook(
+      new Request('https://sentra-core.kziepr.workers.dev/api/v1/telegram/webhook', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          update_id: 801,
+          message: {
+            message_id: 10,
+            chat: { id: 777001, type: 'private' },
+            from: { id: 777001, first_name: 'Tester', username: 'not_modified_tester' },
+            text: '/start',
+          },
+        }),
+      }),
+      env
+    );
+    assert.equal(startResp.status, 200);
+
+    calls.length = 0;
+    loggedErrors.length = 0;
+
+    // Trigger inline button callback that calls editMessageText and receives 400 "message is not modified"
+    const cbResp = await handleTelegramWebhook(
+      new Request('https://sentra-core.kziepr.workers.dev/api/v1/telegram/webhook', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          update_id: 802,
+          callback_query: {
+            id: 'cb_not_modified_1',
+            from: { id: 777001, first_name: 'Tester', username: 'not_modified_tester' },
+            message: { message_id: 222, chat: { id: 777001, type: 'private' } },
+            data: 'user_menu_home',
+          },
+        }),
+      }),
+      env
+    );
+    assert.equal(cbResp.status, 200);
+
+    // 1. answerCallbackQuery must still be invoked so the loading spinner stops
+    assert.ok(
+      calls.some(
+        (c) => c.method === 'answerCallbackQuery' && c.body.callback_query_id === 'cb_not_modified_1'
+      ),
+      'Expected answerCallbackQuery to be called'
+    );
+    assert.ok(
+      calls.some((c) => c.method === 'editMessageText'),
+      'Expected editMessageText to be attempted'
+    );
+    // 2. No duplicate fallback sendMessage or error log alert to topic_logs_id (-100999888)
+    assert.equal(
+      calls.some((c) => c.method === 'sendMessage'),
+      false,
+      'Expected no fallback sendMessage or Telegram log alert on message is not modified'
+    );
+    assert.equal(loggedErrors.length, 0, 'Expected no console.error output');
+
+    // 3. Verify editMessageReplyMarkup directly also resolves as true without logging or alerting
+    const replyMarkupOk = await tgApi(env, 'editMessageReplyMarkup', {
+      chat_id: 777001,
+      message_id: 222,
+      reply_markup: { inline_keyboard: [] },
+    });
+    assert.equal(replyMarkupOk, true);
+    assert.equal(
+      calls.some((c) => c.method === 'sendMessage'),
+      false,
+      'Expected no error alert sent for editMessageReplyMarkup not modified'
+    );
+    assert.equal(loggedErrors.length, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+    console.error = originalError;
     sqlite.close();
   }
 });

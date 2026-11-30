@@ -1553,8 +1553,11 @@ export async function routeRequest(
     }
   }
 
-  // 5b. Automated GitHub Releases Sync Endpoint: POST /api/v1/releases/sync (Protected by QUALITY_ENGINE_SECRET)
-  if (method === 'POST' && path === '/api/v1/releases/sync') {
+  // 5b. Automated GitHub Releases Sync Endpoint: POST /api/v1/releases/sync (or /api/v1/internal/releases/sync)
+  if (
+    method === 'POST' &&
+    (path === '/api/v1/releases/sync' || path === '/api/v1/internal/releases/sync')
+  ) {
     if (!env.QUALITY_ENGINE_SECRET) {
       return errorResponse(503, 'کلید امنیتی QualityEngine پیکربندی نشده است.');
     }
@@ -1603,7 +1606,13 @@ export async function routeRequest(
        ON CONFLICT(platform) DO UPDATE SET
          version = excluded.version,
          github_url = excluded.github_url,
-         telegram_file_id = COALESCE(excluded.telegram_file_id, app_release_files.telegram_file_id),
+         telegram_file_id = COALESCE(
+           excluded.telegram_file_id,
+           CASE
+             WHEN excluded.version = app_release_files.version THEN app_release_files.telegram_file_id
+             ELSE NULL
+           END
+         ),
          updated_at = CURRENT_TIMESTAMP`
     )
       .bind(platformRaw, version, parsedUrl.toString(), telegramFileId)
