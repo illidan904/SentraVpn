@@ -5,6 +5,9 @@ export interface SingboxTlsConfig {
   server_name?: string;
   insecure?: boolean;
   alpn?: string[];
+  fragment?: boolean;
+  fragment_fallback_delay?: string;
+  record_fragment?: boolean;
   utls?: {
     enabled: boolean;
     fingerprint: string;
@@ -498,6 +501,42 @@ export function validateSingboxOutboundStrict(
       if (Array.isArray(rawTls.alpn)) {
         const alpnList = rawTls.alpn.map((a) => String(a || '').trim()).filter(Boolean);
         if (alpnList.length > 0) tls.alpn = alpnList;
+      }
+
+      // Normalize sing-box OutboundTLSOptions.fragment (must strictly be boolean, never object)
+      if ('fragment' in rawTls && rawTls.fragment !== undefined) {
+        const rawFrag = rawTls.fragment;
+        if (typeof rawFrag === 'boolean') {
+          tls.fragment = rawFrag;
+        } else if (rawFrag && typeof rawFrag === 'object' && !Array.isArray(rawFrag)) {
+          const fragObj = rawFrag as Record<string, unknown>;
+          tls.fragment = typeof fragObj.enabled === 'boolean' ? fragObj.enabled : true;
+        } else if (typeof rawFrag === 'string') {
+          const lower = rawFrag.trim().toLowerCase();
+          if (lower === 'true' || lower === '1') {
+            tls.fragment = true;
+          } else if (lower === 'false' || lower === '0') {
+            tls.fragment = false;
+          }
+        }
+      }
+      if (typeof rawTls.record_fragment === 'boolean') {
+        tls.record_fragment = rawTls.record_fragment;
+      } else if (
+        rawTls.record_fragment &&
+        typeof rawTls.record_fragment === 'object' &&
+        !Array.isArray(rawTls.record_fragment)
+      ) {
+        const recObj = rawTls.record_fragment as Record<string, unknown>;
+        tls.record_fragment = typeof recObj.enabled === 'boolean' ? recObj.enabled : true;
+      }
+      if (
+        typeof rawTls.fragment_fallback_delay === 'string' &&
+        /^\d+(?:\.\d+)?(?:ns|us|µs|ms|s|m|h)$/.test(rawTls.fragment_fallback_delay.trim())
+      ) {
+        tls.fragment_fallback_delay = rawTls.fragment_fallback_delay.trim();
+      } else if (tls.fragment === true) {
+        tls.fragment_fallback_delay = '500ms';
       }
 
       const rawUtls =

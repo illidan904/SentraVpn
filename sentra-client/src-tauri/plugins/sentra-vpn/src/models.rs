@@ -68,3 +68,9 @@ pub struct BatteryOptimizationStatusResponse {
     pub is_optimized: bool,
     pub can_open_settings: bool,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenExternalUrlRequest {
+    pub url: String,
+}

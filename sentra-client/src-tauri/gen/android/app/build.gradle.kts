@@ -8,10 +8,10 @@ if (keystorePropertiesFile.exists()) {
 }
 
 fun resolveSigningProp(propKey: String, envKey: String): String? {
-    val fromFile = keystoreProperties.getProperty(propKey)?.trim()
-    if (!fromFile.isNullOrEmpty()) return fromFile
     val fromEnv = System.getenv(envKey)?.trim()
     if (!fromEnv.isNullOrEmpty()) return fromEnv
+    val fromFile = keystoreProperties.getProperty(propKey)?.trim()
+    if (!fromFile.isNullOrEmpty()) return fromFile
     return null
 }
 
@@ -25,8 +25,8 @@ val hasReleaseSigning = !releaseStoreFilePath.isNullOrEmpty()
     && !releaseKeyAlias.isNullOrEmpty()
     && !releaseKeyPassword.isNullOrEmpty()
 
-val resolvedVersionName = (findProperty("versionName") as? String)?.trim()?.removePrefix("v")?.ifEmpty { null } ?: "1.0.0"
-val resolvedVersionCode = (findProperty("versionCode") as? String)?.trim()?.toIntOrNull() ?: 10000
+val resolvedVersionName = (findProperty("versionName") as? String)?.trim()?.removePrefix("v")?.ifEmpty { null } ?: "1.0.7"
+val resolvedVersionCode = (findProperty("versionCode") as? String)?.trim()?.toIntOrNull() ?: 10007
 
 plugins {
     id("com.android.application")

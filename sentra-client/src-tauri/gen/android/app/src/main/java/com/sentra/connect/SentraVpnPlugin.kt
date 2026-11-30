@@ -40,6 +40,11 @@ class AutoReconnectArgs {
     var enabled: Boolean = true
 }
 
+@InvokeArg
+class OpenExternalUrlArgs {
+    var url: String = ""
+}
+
 /**
  * SentraVpnPlugin: Native Android Tauri v2 Plugin
  * Bridges the TypeScript/Rust frontend with Android VpnService, libbox,
@@ -336,6 +341,36 @@ class SentraVpnPlugin(private val activity: Activity) : Plugin(activity) {
         }
 
         invoke.reject("Could not open Android battery optimization settings.")
+    }
+
+    /**
+     * openExternalUrl: Safely opens an external HTTPS URL in Android's default browser
+     */
+    @Command
+    fun openExternalUrl(invoke: Invoke) {
+        val rawUrl = try {
+            invoke.parseArgs(OpenExternalUrlArgs::class.java).url
+        } catch (_: Exception) {
+            invoke.parseArgs(JSObject::class.java).optString("url", "")
+        }.trim()
+
+        if (!rawUrl.startsWith("https://") || rawUrl.any { it.isWhitespace() }) {
+            invoke.reject("Invalid external URL: only clean https:// URLs are allowed.")
+            return
+        }
+
+        try {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(rawUrl)).apply {
+                addCategory(Intent.CATEGORY_BROWSABLE)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            activity.startActivity(intent)
+            val res = JSObject().apply { put("success", true) }
+            invoke.resolve(res)
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to open external URL $rawUrl: ${e.message}")
+            invoke.reject("Could not open external URL in browser.")
+        }
     }
 
     /**

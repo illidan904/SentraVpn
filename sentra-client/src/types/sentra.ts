@@ -125,10 +125,21 @@ export interface HeartbeatVerdictResponse {
   static_ip_used_mb?: number;
 }
 
+export interface LatestAppInfo {
+  platform: 'android' | 'windows' | 'all';
+  version: string;
+  download_url: string;
+  release_url: string;
+  portable_zip_url?: string;
+  android?: { version: string; download_url: string };
+  windows?: { version: string; download_url: string; portable_zip_url: string };
+}
+
 export interface BootstrapResponse {
   success: boolean;
   server_time: string;
   bot_username: string;
+  latest_app?: LatestAppInfo;
   user: BootstrapUser;
   subscription: BootstrapSubscription;
   devices: UserDeviceItem[];

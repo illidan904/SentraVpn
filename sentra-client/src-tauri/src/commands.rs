@@ -1102,3 +1102,86 @@ pub async fn report_usage_heartbeat(
 
     Ok(verdict)
 }
+
+fn validate_safe_https_url(raw: &str) -> Result<String, String> {
+    let clean = raw.trim();
+    if clean.is_empty() || clean.len() > 2048 {
+        return Err("آدرس لینک نامعتبر است.".to_string());
+    }
+    if !clean.starts_with("https://") {
+        return Err("فقط لینک‌های امن https:// مجاز هستند.".to_string());
+    }
+    if clean.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | '`' | '&' | '|' | ';' | '<' | '>' | '^' | '%' | '$' | '(' | ')' | '{' | '}' | '\\'
+            )
+    }) {
+        return Err("لینک شامل کاراکترهای غیرمجاز است.".to_string());
+    }
+
+    let without_scheme = &clean["https://".len()..];
+    let authority = without_scheme.split('/').next().unwrap_or("");
+    let host = authority.split(':').next().unwrap_or("");
+    if authority.contains('@')
+        || host.is_empty()
+        || !host.contains('.')
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+    {
+        return Err("دامنه لینک نامعتبر است.".to_string());
+    }
+
+    Ok(clean.to_string())
+}
+
+#[tauri::command]
+pub async fn open_external_url(app: AppHandle, url: String) -> Result<bool, String> {
+    let clean_url = validate_safe_https_url(&url)?;
+    info!("Opening external URL in system browser: {}", clean_url);
+
+    #[cfg(target_os = "android")]
+    {
+        use tauri_plugin_sentra_vpn::SentraVpnPluginExt;
+        return app
+            .sentra_vpn()
+            .open_external_url(clean_url)
+            .map(|res| res.success);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let _ = &app;
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", &clean_url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("خطا در باز کردن مرورگر ویندوز: {}", e))?;
+        return Ok(true);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = &app;
+        std::process::Command::new("open")
+            .arg(&clean_url)
+            .spawn()
+            .map_err(|e| format!("Failed to open browser: {}", e))?;
+        return Ok(true);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    {
+        let _ = &app;
+        std::process::Command::new("xdg-open")
+            .arg(&clean_url)
+            .spawn()
+            .map_err(|e| format!("Failed to open browser: {}", e))?;
+        return Ok(true);
+    }
+}

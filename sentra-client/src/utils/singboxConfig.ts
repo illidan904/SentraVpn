@@ -175,13 +175,61 @@ export function normalizeToSingbox114(
     });
   }
 
-  // 3. Remove deprecated dns / block outbounds
+  // 3. Remove deprecated dns / block outbounds & normalize tls.fragment to boolean
   if (Array.isArray(config.outbounds)) {
-    config.outbounds = config.outbounds.filter((ob) => {
-      if (!ob || typeof ob !== 'object' || Array.isArray(ob)) return false;
-      const t = String((ob as Record<string, unknown>).type || '').toLowerCase();
-      return t !== 'dns' && t !== 'block';
-    });
+    config.outbounds = config.outbounds
+      .filter((ob) => {
+        if (!ob || typeof ob !== 'object' || Array.isArray(ob)) return false;
+        const t = String((ob as Record<string, unknown>).type || '').toLowerCase();
+        return t !== 'dns' && t !== 'block';
+      })
+      .map((ob) => {
+        const cloned = { ...(ob as Record<string, unknown>) };
+        if (cloned.tls && typeof cloned.tls === 'object' && !Array.isArray(cloned.tls)) {
+          const tls = { ...(cloned.tls as Record<string, unknown>) };
+          if ('fragment' in tls) {
+            const frag = tls.fragment;
+            if (typeof frag === 'boolean') {
+              // already valid
+            } else if (frag && typeof frag === 'object' && !Array.isArray(frag)) {
+              const fragObj = frag as Record<string, unknown>;
+              const enabled = typeof fragObj.enabled === 'boolean' ? fragObj.enabled : true;
+              tls.fragment = enabled;
+              if (enabled && typeof tls.fragment_fallback_delay !== 'string') {
+                tls.fragment_fallback_delay = '500ms';
+              }
+            } else if (typeof frag === 'string') {
+              const lower = frag.trim().toLowerCase();
+              if (lower === 'true' || lower === '1') {
+                tls.fragment = true;
+              } else if (lower === 'false' || lower === '0') {
+                tls.fragment = false;
+              } else {
+                delete tls.fragment;
+              }
+            } else {
+              delete tls.fragment;
+            }
+          }
+          if ('record_fragment' in tls && typeof tls.record_fragment !== 'boolean') {
+            if (
+              tls.record_fragment &&
+              typeof tls.record_fragment === 'object' &&
+              !Array.isArray(tls.record_fragment)
+            ) {
+              const recObj = tls.record_fragment as Record<string, unknown>;
+              tls.record_fragment = typeof recObj.enabled === 'boolean' ? recObj.enabled : true;
+            } else {
+              delete tls.record_fragment;
+            }
+          }
+          if ('fragment_fallback_delay' in tls && typeof tls.fragment_fallback_delay !== 'string') {
+            delete tls.fragment_fallback_delay;
+          }
+          cloned.tls = tls;
+        }
+        return cloned;
+      });
   }
 
   // 4. Normalize route rules to 1.14+ actions
@@ -220,9 +268,16 @@ export function validateSingbox114Config(
   } else {
     for (const ob of config.outbounds) {
       if (!ob || typeof ob !== 'object') continue;
-      const type = String((ob as Record<string, unknown>).type || '');
+      const obRec = ob as Record<string, unknown>;
+      const type = String(obRec.type || '');
       if (type === 'dns' || type === 'block') {
         errors.push(`نوع outbound منسوخ‌شده (${type}) در sing-box 1.14+ مجاز نیست.`);
+      }
+      if (obRec.tls && typeof obRec.tls === 'object' && !Array.isArray(obRec.tls)) {
+        const tls = obRec.tls as Record<string, unknown>;
+        if ('fragment' in tls && typeof tls.fragment !== 'boolean') {
+          errors.push('فیلد tls.fragment در sing-box باید از نوع boolean باشد.');
+        }
       }
     }
   }

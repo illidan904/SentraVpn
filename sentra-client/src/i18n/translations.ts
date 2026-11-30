@@ -76,6 +76,8 @@ export const translations = {
     refreshAria: 'Refresh servers and account',
     addConfigAria: 'Add personal config',
     devicesRatio: '{used} / {max} devices',
+    quotaBreakdownWeb: 'Web: {used} / {limit}',
+    quotaBreakdownDownload: 'Download: {used} / {limit}',
     retry: 'Retry',
 
     // Update Banner
@@ -173,6 +175,9 @@ export const translations = {
     pingOptJustNow: 'Updated just now',
     pingOptUpdatedAgo: 'Updated {sec}s ago',
     pingOptFastestTag: 'Fastest',
+    countryNodesCount: '{count} servers',
+    countryTopNodes: 'Top {shown} of {total}',
+    healthScoreLabel: 'Score {score}',
 
     // Donate Outbound
     donateTitle: 'Donate Outbound',
@@ -353,6 +358,8 @@ export const translations = {
     refreshAria: 'بروزرسانی سرورها و حساب',
     addConfigAria: 'افزودن کانفیگ شخصی',
     devicesRatio: '{used} از {max} دستگاه',
+    quotaBreakdownWeb: 'وب‌گردی: {used} / {limit}',
+    quotaBreakdownDownload: 'دانلود: {used} / {limit}',
     retry: 'تلاش مجدد',
 
     // Update Banner
@@ -450,6 +457,9 @@ export const translations = {
     pingOptJustNow: 'هم‌اکنون به‌روز شد',
     pingOptUpdatedAgo: '{sec} ثانیه پیش به‌روز شد',
     pingOptFastestTag: 'سریع‌ترین',
+    countryNodesCount: '{count} سرور',
+    countryTopNodes: '{shown} سرور برتر از {total}',
+    healthScoreLabel: 'امتیاز {score}',
 
     // Donate Outbound
     donateTitle: 'اهدای اوتباند',

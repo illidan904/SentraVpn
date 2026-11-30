@@ -1,6 +1,6 @@
 [package]
 name = "tauri-plugin-sentra-vpn"
-version = "1.0.0"
+version = "1.0.7"
 authors = ["Sentra Systems Engineering"]
 description = "Tauri v2 Mobile VPN Plugin for Sentra Connect (Android VpnService & libbox)"
 edition = "2021"

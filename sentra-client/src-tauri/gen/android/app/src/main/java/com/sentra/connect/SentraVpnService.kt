@@ -480,13 +480,70 @@ class SentraVpnService : VpnService() {
         }
     }
 
+    private fun sanitizeSingboxConfigJson(configJson: String): String {
+        return try {
+            val root = org.json.JSONObject(configJson)
+            val outbounds = root.optJSONArray("outbounds") ?: return configJson
+            var modified = false
+            for (i in 0 until outbounds.length()) {
+                val ob = outbounds.optJSONObject(i) ?: continue
+                val tls = ob.optJSONObject("tls") ?: continue
+                if (tls.has("fragment")) {
+                    val rawFrag = tls.opt("fragment")
+                    when (rawFrag) {
+                        is Boolean -> {}
+                        is org.json.JSONObject -> {
+                            val enabled = if (rawFrag.has("enabled")) rawFrag.optBoolean("enabled", true) else true
+                            tls.put("fragment", enabled)
+                            if (enabled && (!tls.has("fragment_fallback_delay") || tls.opt("fragment_fallback_delay") !is String)) {
+                                tls.put("fragment_fallback_delay", "500ms")
+                            }
+                            modified = true
+                        }
+                        is String -> {
+                            when (rawFrag.trim().lowercase()) {
+                                "true", "1" -> tls.put("fragment", true)
+                                "false", "0" -> tls.put("fragment", false)
+                                else -> tls.remove("fragment")
+                            }
+                            modified = true
+                        }
+                        else -> {
+                            tls.remove("fragment")
+                            modified = true
+                        }
+                    }
+                }
+                if (tls.has("record_fragment")) {
+                    val rawRec = tls.opt("record_fragment")
+                    if (rawRec !is Boolean) {
+                        if (rawRec is org.json.JSONObject) {
+                            tls.put("record_fragment", rawRec.optBoolean("enabled", true))
+                        } else {
+                            tls.remove("record_fragment")
+                        }
+                        modified = true
+                    }
+                }
+                if (tls.has("fragment_fallback_delay") && tls.opt("fragment_fallback_delay") !is String) {
+                    tls.remove("fragment_fallback_delay")
+                    modified = true
+                }
+            }
+            if (modified) root.toString() else configJson
+        } catch (_: Exception) {
+            configJson
+        }
+    }
+
     private fun startCoreEngine(configJson: String, mode: String) {
+        val sanitizedConfigJson = sanitizeSingboxConfigJson(configJson)
         val candidateFile = candidateConfigFile()
-        FileOutputStream(candidateFile).use { it.write(configJson.toByteArray(Charsets.UTF_8)) }
+        FileOutputStream(candidateFile).use { it.write(sanitizedConfigJson.toByteArray(Charsets.UTF_8)) }
 
         // 1. Pre-validate JSON structure + `Libbox.checkConfig` / `sing-box check`
-        val preCheckError = validateSingboxConfigJson(configJson)
-            ?: runAndroidSingboxPreCheck(configJson, candidateFile)
+        val preCheckError = validateSingboxConfigJson(sanitizedConfigJson)
+            ?: runAndroidSingboxPreCheck(sanitizedConfigJson, candidateFile)
 
         if (preCheckError != null) {
             Log.w(TAG, "Candidate config pre-check failed: $preCheckError")
@@ -498,7 +555,7 @@ class SentraVpnService : VpnService() {
 
         // 2. Launch candidate config; rollback immediately if startup throws
         try {
-            launchCoreWithConfig(configJson, candidateFile)
+            launchCoreWithConfig(sanitizedConfigJson, candidateFile)
         } catch (startErr: Exception) {
             val reason = startErr.message ?: startErr.toString()
             if (performAutoRollback(reason, mode, "startup")) {
@@ -508,7 +565,7 @@ class SentraVpnService : VpnService() {
         }
 
         // 3. 5-second stability monitor: promote ONLY after 5s healthy run; rollback on early crash
-        val candidateSnapshot = configJson
+        val candidateSnapshot = sanitizedConfigJson
         Thread {
             try {
                 var elapsedMs = 0L

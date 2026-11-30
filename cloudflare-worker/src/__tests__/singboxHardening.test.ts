@@ -787,3 +787,93 @@ test('Layer 3: health-report quarantines invalid nodes, logs to Turso without Te
     d1.sqlite.close();
   }
 });
+
+test('Layer 1 & Compiler: normalizes legacy Xray-style object tls.fragment into boolean for sing-box compatibility', () => {
+  const checkedEnabled = validateSingboxOutboundStrict({
+    type: 'vless',
+    tag: 'frag-obj-node',
+    server: '203.0.113.50',
+    server_port: 443,
+    uuid: '11111111-2222-3333-4444-555555555555',
+    tls: {
+      enabled: true,
+      server_name: 'cdn.example.com',
+      fragment: {
+        enabled: true,
+        length: '10-30',
+        interval: '10-20ms',
+      },
+    },
+  });
+  assert.equal(checkedEnabled.ok, true);
+  if (checkedEnabled.ok) {
+    assert.strictEqual(checkedEnabled.outbound.tls?.fragment, true);
+    assert.strictEqual(checkedEnabled.outbound.tls?.fragment_fallback_delay, '500ms');
+  }
+
+  const checkedDisabled = validateSingboxOutboundStrict({
+    type: 'trojan',
+    tag: 'frag-obj-disabled',
+    server: '203.0.113.51',
+    server_port: 443,
+    password: 'secret',
+    tls: {
+      enabled: true,
+      server_name: 'cdn.example.com',
+      fragment: {
+        enabled: false,
+      },
+    },
+  });
+  assert.equal(checkedDisabled.ok, true);
+  if (checkedDisabled.ok) {
+    assert.strictEqual(checkedDisabled.outbound.tls?.fragment, false);
+  }
+
+  const legacyDonatedRow: DonatedOutboundRow = {
+    id: 501,
+    donor_user_id: null,
+    tag: 'DE-Legacy-Frag',
+    protocol: 'vless',
+    server_address: '203.0.113.52',
+    server_port: 443,
+    config_json: JSON.stringify({
+      type: 'vless',
+      tag: 'DE-Legacy-Frag',
+      server: '203.0.113.52',
+      server_port: 443,
+      uuid: '11111111-2222-3333-4444-555555555555',
+      tls: {
+        enabled: true,
+        server_name: 'cdn.example.com',
+        fragment: { enabled: true, length: '10-30', interval: '10-20ms' },
+      },
+    }),
+    compiled_outbound_json: null,
+    latency_ms: 40,
+    speed_mbps: 50,
+    assigned_tier: 'web_browsing',
+    health_score: 95,
+    status: 'active',
+    fail_count: 0,
+    reward_granted: 0,
+    is_official: 1,
+    country_code: 'DE',
+    country_name: 'آلمان 🇩🇪',
+    allow_web: 1,
+    allow_download: 1,
+    allow_gaming: 0,
+    allow_static_ip: 0,
+    gemini_ok: 1,
+    trading_safe: 1,
+    created_at: new Date().toISOString(),
+  };
+
+  const bundle = compilePlanTierSingboxConfig([], [legacyDonatedRow], 'free');
+  const outbounds = bundle.config.outbounds as Array<Record<string, any>>;
+  const concrete = outbounds.find((o) => o.type === 'vless');
+  assert.ok(concrete);
+  assert.strictEqual(typeof concrete.tls.fragment, 'boolean');
+  assert.strictEqual(concrete.tls.fragment, true);
+});
+

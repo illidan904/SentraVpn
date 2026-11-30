@@ -84,7 +84,80 @@ impl ConfigManager {
             }
         }
 
+        Self::sanitize_singbox_config(&mut config_json);
         Ok(config_json)
+    }
+
+    /// Normalizes outbound TLS fields to strictly match sing-box 1.12+ / 1.14+ Go structs.
+    /// Specifically converts any legacy Xray-style `tls.fragment` object (`{ "enabled": true, ... }`)
+    /// into a boolean (`true`/`false`) so `sing-box check` never fails with:
+    /// `cannot unmarshal object into Go struct field OutboundTLSOptions.tls.fragment of type bool`.
+    pub fn sanitize_singbox_config(config: &mut Value) {
+        let Some(outbounds) = config.get_mut("outbounds").and_then(|o| o.as_array_mut()) else {
+            return;
+        };
+
+        for ob in outbounds {
+            let Some(tls) = ob.get_mut("tls").and_then(|t| t.as_object_mut()) else {
+                continue;
+            };
+
+            if let Some(frag) = tls.get("fragment").cloned() {
+                match frag {
+                    Value::Bool(_) => {}
+                    Value::Object(obj) => {
+                        let enabled = obj
+                            .get("enabled")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(true);
+                        tls.insert("fragment".to_string(), Value::Bool(enabled));
+                        if enabled
+                            && !tls
+                                .get("fragment_fallback_delay")
+                                .map(|v| v.is_string())
+                                .unwrap_or(false)
+                        {
+                            tls.insert("fragment_fallback_delay".to_string(), json!("500ms"));
+                        }
+                    }
+                    Value::String(s) => {
+                        let lower = s.trim().to_ascii_lowercase();
+                        if lower == "true" || lower == "1" {
+                            tls.insert("fragment".to_string(), Value::Bool(true));
+                        } else if lower == "false" || lower == "0" {
+                            tls.insert("fragment".to_string(), Value::Bool(false));
+                        } else {
+                            tls.remove("fragment");
+                        }
+                    }
+                    _ => {
+                        tls.remove("fragment");
+                    }
+                }
+            }
+
+            if let Some(rec_frag) = tls.get("record_fragment").cloned() {
+                match rec_frag {
+                    Value::Bool(_) => {}
+                    Value::Object(obj) => {
+                        let enabled = obj
+                            .get("enabled")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(true);
+                        tls.insert("record_fragment".to_string(), Value::Bool(enabled));
+                    }
+                    _ => {
+                        tls.remove("record_fragment");
+                    }
+                }
+            }
+
+            if let Some(delay) = tls.get("fragment_fallback_delay") {
+                if !delay.is_string() {
+                    tls.remove("fragment_fallback_delay");
+                }
+            }
+        }
     }
 
     /// Validates required sing-box 1.14+ top-level structure (`inbounds`, `outbounds`, `route`)
@@ -186,9 +259,11 @@ impl ConfigManager {
         Ok(last_good)
     }
 
-    /// Save configuration to client cache path
+    /// Save configuration to client cache path (always sanitizing sing-box schema invariants)
     pub fn save_config(config: &Value, path: &Path) -> anyhow::Result<()> {
-        let content = serde_json::to_string_pretty(config)?;
+        let mut sanitized = config.clone();
+        Self::sanitize_singbox_config(&mut sanitized);
+        let content = serde_json::to_string_pretty(&sanitized)?;
         fs::write(path, content)?;
         info!("Saved sing-box configuration to {:?}", path);
         Ok(())
@@ -266,5 +341,54 @@ impl ConfigManager {
                 "final": "Sentra Select"
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_singbox_config_converts_object_tls_fragment_to_bool() {
+        let mut cfg = json!({
+            "inbounds": [{ "type": "tun", "tag": "tun-in" }],
+            "outbounds": [
+                { "type": "selector", "tag": "Sentra Select", "outbounds": ["node-1"] },
+                { "type": "urltest", "tag": "Sentra Auto", "outbounds": ["node-1"] },
+                {
+                    "type": "vless",
+                    "tag": "node-1",
+                    "server": "1.2.3.4",
+                    "server_port": 443,
+                    "tls": {
+                        "enabled": true,
+                        "server_name": "example.com",
+                        "fragment": {
+                            "enabled": true,
+                            "length": "10-30",
+                            "interval": "10-20ms"
+                        }
+                    }
+                },
+                {
+                    "type": "trojan",
+                    "tag": "node-2",
+                    "server": "1.2.3.5",
+                    "server_port": 443,
+                    "tls": {
+                        "enabled": true,
+                        "fragment": { "enabled": false }
+                    }
+                }
+            ],
+            "route": { "final": "Sentra Select" }
+        });
+
+        ConfigManager::sanitize_singbox_config(&mut cfg);
+
+        let outbounds = cfg["outbounds"].as_array().unwrap();
+        assert_eq!(outbounds[2]["tls"]["fragment"], Value::Bool(true));
+        assert_eq!(outbounds[2]["tls"]["fragment_fallback_delay"], json!("500ms"));
+        assert_eq!(outbounds[3]["tls"]["fragment"], Value::Bool(false));
     }
 }

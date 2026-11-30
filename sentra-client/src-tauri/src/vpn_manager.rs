@@ -632,6 +632,7 @@ impl VpnManager {
             if selected_mode != "gaming" {
                 Self::apply_anti_dpi_settings(target_sb, anti_dpi);
             }
+            crate::config_manager::ConfigManager::sanitize_singbox_config(target_sb);
         }
 
         if let Some(ref dns_addr) = custom_dns_for_ovpn {
@@ -649,19 +650,25 @@ impl VpnManager {
 
     /// Injects Anti-DPI parameters (TLS fragment, MUX padding, DoH Anti-Poisoning, MTU) into Sing-box config
     pub fn apply_anti_dpi_settings(config: &mut Value, anti_dpi: &crate::state::AntiDpiSettings) {
-        // 1. TLS Fragment
+        // 1. TLS Fragment (sing-box 1.12+/1.14+ `OutboundTLSOptions.fragment` is strictly boolean)
         if anti_dpi.tls_fragment || anti_dpi.preset == "severe_filtering" {
-            let length = if anti_dpi.fragment_length.is_empty() { "10-30" } else { &anti_dpi.fragment_length };
-            let interval = if anti_dpi.fragment_interval.is_empty() { "10-20ms" } else { &anti_dpi.fragment_interval };
-
             if let Some(outbounds) = config.get_mut("outbounds").and_then(|o| o.as_array_mut()) {
                 for ob in outbounds {
-                    if let Some(tls) = ob.get_mut("tls") {
-                        tls["fragment"] = json!({
-                            "enabled": true,
-                            "length": length,
-                            "interval": interval
-                        });
+                    if let Some(tls) = ob.get_mut("tls").and_then(|t| t.as_object_mut()) {
+                        let tls_enabled = tls.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+                        if tls_enabled {
+                            tls.insert("fragment".to_string(), json!(true));
+                            if !tls
+                                .get("fragment_fallback_delay")
+                                .map(|v| v.is_string())
+                                .unwrap_or(false)
+                            {
+                                tls.insert("fragment_fallback_delay".to_string(), json!("500ms"));
+                            }
+                            if anti_dpi.preset == "severe_filtering" {
+                                tls.insert("record_fragment".to_string(), json!(true));
+                            }
+                        }
                     }
                 }
             }
@@ -1047,10 +1054,12 @@ impl VpnManager {
             );
 
             // Extract actual compiled Sing-box 1.14+ config JSON and active server display name for Android notification
-            let singbox_payload = config_json
+            let mut singbox_payload = config_json
                 .get("singbox_config")
                 .or_else(|| config_json.get("config"))
-                .unwrap_or(&config_json);
+                .unwrap_or(&config_json)
+                .clone();
+            crate::config_manager::ConfigManager::sanitize_singbox_config(&mut singbox_payload);
             let active_server_label = selected_outbound_id
                 .clone()
                 .or_else(|| {
@@ -1060,7 +1069,7 @@ impl VpnManager {
                         .map(|s| s.to_string())
                 })
                 .unwrap_or_else(|| "Sentra Auto".to_string());
-            let config_str = serde_json::to_string(singbox_payload).unwrap_or_default();
+            let config_str = serde_json::to_string(&singbox_payload).unwrap_or_default();
             match app_handle
                 .sentra_vpn()
                 .connect_with_server(config_str, split, mode.clone(), active_server_label, auto_reconnect)
@@ -1874,5 +1883,41 @@ impl VpnManager {
         let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
         socket.connect("1.1.1.1:80").ok()?;
         socket.local_addr().ok().map(|addr| addr.ip())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_anti_dpi_settings_emits_boolean_tls_fragment() {
+        let mut cfg = json!({
+            "inbounds": [{ "type": "tun", "tag": "tun-in", "mtu": 9000 }],
+            "outbounds": [
+                { "type": "selector", "tag": "Sentra Select", "outbounds": ["node-1"] },
+                { "type": "urltest", "tag": "Sentra Auto", "outbounds": ["node-1"] },
+                {
+                    "type": "vless",
+                    "tag": "node-1",
+                    "server": "1.2.3.4",
+                    "server_port": 443,
+                    "tls": {
+                        "enabled": true,
+                        "server_name": "example.com"
+                    }
+                }
+            ],
+            "route": { "final": "Sentra Select" }
+        });
+
+        let anti_dpi = crate::state::AntiDpiSettings::default();
+        VpnManager::apply_anti_dpi_settings(&mut cfg, &anti_dpi);
+        crate::config_manager::ConfigManager::sanitize_singbox_config(&mut cfg);
+
+        let ob = &cfg["outbounds"][2];
+        assert_eq!(ob["tls"]["fragment"], Value::Bool(true));
+        assert!(!ob["tls"]["fragment"].is_object());
+        assert_eq!(ob["tls"]["fragment_fallback_delay"], json!("500ms"));
     }
 }

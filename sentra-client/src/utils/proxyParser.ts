@@ -1,4 +1,8 @@
-import type { PersonalConfigItem } from '../types/sentra';
+import type {
+  BootstrapSubscription,
+  ConnectionModeItem,
+  PersonalConfigItem,
+} from '../types/sentra';
 
 export interface ParsedProxyInput {
   protocol: string;
@@ -323,7 +327,7 @@ export function formatDuration(totalSeconds: number): string {
   return [hrs, mins, secs].map((v) => String(v).padStart(2, '0')).join(':');
 }
 
-export const APP_VERSION = '1.0.0';
+export const APP_VERSION = '1.0.7';
 
 export type LatencyTier = 'good' | 'fair' | 'poor' | 'timeout' | 'idle';
 
@@ -358,13 +362,119 @@ export function formatPing(
   return `${Math.round(ms)} ms`;
 }
 
+export function isFreeUnlimitedExpiryPlan(
+  planTier?: string | null,
+  tier?: string | null
+): boolean {
+  const normalizedPlan = (planTier || '').trim().toLowerCase();
+  if (normalizedPlan === 'free') return true;
+  const normalizedTier = (tier || '').trim().toLowerCase();
+  return normalizedTier.includes('lite');
+}
+
+export interface RemainingDaysOptions {
+  planTier?: string | null;
+  tier?: string | null;
+}
+
 export function formatRemainingDays(
   days: number | null | undefined,
-  lang: 'en' | 'fa' = 'en'
+  lang: 'en' | 'fa' = 'en',
+  options?: RemainingDaysOptions
 ): string {
+  if (isFreeUnlimitedExpiryPlan(options?.planTier, options?.tier)) {
+    return lang === 'fa' ? 'بدون محدودیت زمانی' : 'No Expiry';
+  }
   if (days === null || days === undefined || !Number.isFinite(days)) return '—';
   if (days <= 0) return lang === 'fa' ? 'منقضی شده' : 'Expired';
   return lang === 'fa' ? `${days} روز باقی‌مانده` : `${days}d left`;
+}
+
+export interface ResolvedSubscriptionQuotas {
+  hasSplitQuota: boolean;
+  webUsedBytes: number;
+  webLimitBytes: number;
+  downloadUsedBytes: number;
+  downloadLimitBytes: number;
+  totalUsedBytes: number;
+  totalLimitBytes: number;
+}
+
+const MIB_BYTES = 1024 * 1024;
+const GIB_BYTES = 1024 * 1024 * 1024;
+
+/**
+ * Resolves total and Web / Download split quota breakdown for the TopSubscriptionBar.
+ * Free ("Sentra Lite") subscriptions default to 2 GB Web + 3 GB Download when limits
+ * are absent or zero so the header always shows an accurate 5.00 GB breakdown.
+ */
+export function resolveSubscriptionQuotas(
+  subscription: BootstrapSubscription | null | undefined,
+  modes: readonly ConnectionModeItem[] = []
+): ResolvedSubscriptionQuotas {
+  const isLite = isFreeUnlimitedExpiryPlan(subscription?.plan_tier, subscription?.tier);
+  const webMode = modes.find((m) => m.id === 'web_browsing');
+  const dlMode = modes.find((m) => m.id === 'download');
+
+  const webUsedBytes =
+    typeof subscription?.web_used_bytes === 'number' &&
+    Number.isFinite(subscription.web_used_bytes) &&
+    subscription.web_used_bytes >= 0
+      ? subscription.web_used_bytes
+      : Math.max(0, Math.round((subscription?.web_browsing_used_mb ?? webMode?.used_today_mb ?? 0) * MIB_BYTES));
+
+  const downloadUsedBytes =
+    typeof subscription?.download_used_bytes === 'number' &&
+    Number.isFinite(subscription.download_used_bytes) &&
+    subscription.download_used_bytes >= 0
+      ? subscription.download_used_bytes
+      : Math.max(0, Math.round((subscription?.download_used_mb ?? dlMode?.used_today_mb ?? 0) * MIB_BYTES));
+
+  const webLimitBytes =
+    webMode && Number.isFinite(webMode.daily_limit_mb) && webMode.daily_limit_mb > 0
+      ? Math.round(webMode.daily_limit_mb * MIB_BYTES)
+      : isLite
+      ? 2 * GIB_BYTES
+      : 0;
+
+  const downloadLimitBytes =
+    dlMode && Number.isFinite(dlMode.daily_limit_mb) && dlMode.daily_limit_mb > 0
+      ? Math.round(dlMode.daily_limit_mb * MIB_BYTES)
+      : isLite
+      ? 3 * GIB_BYTES
+      : 0;
+
+  const hasSplitQuota = isLite || webLimitBytes > 0 || downloadLimitBytes > 0;
+  const splitLimitSum = webLimitBytes + downloadLimitBytes;
+
+  const rawTotalLimit =
+    typeof subscription?.traffic_limit_bytes === 'number' &&
+    Number.isFinite(subscription.traffic_limit_bytes) &&
+    subscription.traffic_limit_bytes > 0
+      ? subscription.traffic_limit_bytes
+      : 0;
+
+  const totalLimitBytes =
+    rawTotalLimit > 0 ? rawTotalLimit : hasSplitQuota ? splitLimitSum : 0;
+
+  const rawTotalUsed =
+    typeof subscription?.used_bytes === 'number' &&
+    Number.isFinite(subscription.used_bytes) &&
+    subscription.used_bytes > 0
+      ? subscription.used_bytes
+      : 0;
+
+  const totalUsedBytes = Math.max(rawTotalUsed, webUsedBytes + downloadUsedBytes);
+
+  return {
+    hasSplitQuota,
+    webUsedBytes,
+    webLimitBytes,
+    downloadUsedBytes,
+    downloadLimitBytes,
+    totalUsedBytes,
+    totalLimitBytes,
+  };
 }
 
 export interface CredentialsValidationOptions {

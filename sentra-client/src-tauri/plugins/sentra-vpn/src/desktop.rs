@@ -70,6 +70,10 @@ impl<R: Runtime> SentraVpn<R> {
     pub fn open_battery_optimization_settings(&self) -> Result<SimpleSuccessResponse, String> {
         Ok(SimpleSuccessResponse { success: false })
     }
+
+    pub fn open_external_url(&self, _url: String) -> Result<SimpleSuccessResponse, String> {
+        Ok(SimpleSuccessResponse { success: false })
+    }
 }
 
 impl<R: Runtime> Default for SentraVpn<R> {

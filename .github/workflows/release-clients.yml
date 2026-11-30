@@ -399,51 +399,29 @@ jobs:
         run: |
           set -euo pipefail
           echo "Prepare Android release signing keystore" > "$STEP_TRACKER_FILE"
-          KEYSTORE_FILE="${GITHUB_WORKSPACE}/sentra-client/src-tauri/gen/android/release.keystore"
-          KEYSTORE_PROPS="sentra-client/src-tauri/gen/android/keystore.properties"
-          USE_SECRET_KEYSTORE="false"
+          KEYSTORE_FILE="${RUNNER_TEMP}/sentra-release.jks"
+          rm -f "$KEYSTORE_FILE"
 
-          if [ -n "${KEYSTORE_B64:-}" ] && [ -n "${KEYSTORE_PASSWORD:-}" ] && [ -n "${KEY_ALIAS:-}" ]; then
-            if printf '%s' "$KEYSTORE_B64" | tr -d '\r\n ' | base64 --decode > "$KEYSTORE_FILE" 2>/dev/null && [ -s "$KEYSTORE_FILE" ]; then
-              STORE_PASS="${KEYSTORE_PASSWORD}"
-              ALIAS="${KEY_ALIAS}"
-              KEY_PASS="${KEY_PASSWORD:-$KEYSTORE_PASSWORD}"
-              USE_SECRET_KEYSTORE="true"
-              echo "Using repository secret Android release keystore."
-            else
-              echo "::warning::ANDROID_KEYSTORE_BASE64 could not be decoded; falling back to standard signing."
+          if [ -n "${KEYSTORE_B64:-}" ]; then
+            if [ -z "${KEYSTORE_PASSWORD:-}" ] || [ -z "${KEY_ALIAS:-}" ]; then
+              echo "::error::ANDROID_KEYSTORE_BASE64 is set, but ANDROID_KEYSTORE_PASSWORD or ANDROID_KEY_ALIAS is missing." | tee -a "$BUILD_LOG_FILE"
+              exit 1
+            fi
+            if ! printf '%s' "$KEYSTORE_B64" | tr -d '\r\n ' | base64 --decode > "$KEYSTORE_FILE" 2>/dev/null || [ ! -s "$KEYSTORE_FILE" ]; then
+              echo "::error::Failed to decode ANDROID_KEYSTORE_BASE64 into $KEYSTORE_FILE." | tee -a "$BUILD_LOG_FILE"
               rm -f "$KEYSTORE_FILE"
+              exit 1
             fi
+            {
+              echo "ANDROID_KEYSTORE_PATH=${KEYSTORE_FILE}"
+              echo "ANDROID_KEYSTORE_PASSWORD=${KEYSTORE_PASSWORD}"
+              echo "ANDROID_KEY_ALIAS=${KEY_ALIAS}"
+              echo "ANDROID_KEY_PASSWORD=${KEY_PASSWORD:-$KEYSTORE_PASSWORD}"
+            } >> "$GITHUB_ENV"
+            echo "Decoded persistent release keystore to ${KEYSTORE_FILE} and exported ANDROID_KEYSTORE_* to GITHUB_ENV."
           else
-            echo "::notice::Android release keystore secrets are not fully configured; using standard Universal/Debug-compatible signing so installable APKs build cleanly."
+            echo "::notice::ANDROID_KEYSTORE_BASE64 secret is not configured; falling back to default local/debug signing config."
           fi
-
-          if [ "$USE_SECRET_KEYSTORE" != "true" ]; then
-            STORE_PASS="sentra-release-ci-keystore"
-            ALIAS="sentra"
-            KEY_PASS="sentra-release-ci-keystore"
-            rm -f "$KEYSTORE_FILE"
-            if keytool -genkeypair -v \
-              -keystore "$KEYSTORE_FILE" \
-              -storepass "$STORE_PASS" \
-              -keypass "$KEY_PASS" \
-              -alias "$ALIAS" \
-              -keyalg RSA -keysize 2048 -validity 10000 \
-              -dname "CN=SentraVPN, OU=Mobile, O=SentraVPN, L=Global, ST=Global, C=US" >/dev/null 2>&1; then
-              echo "Generated standard ephemeral release signing keystore (configure ANDROID_KEYSTORE_* secrets for persistent release key)."
-            else
-              echo "::warning::keytool generation failed; falling back to Gradle default debug signing config."
-              rm -f "$KEYSTORE_FILE" "$KEYSTORE_PROPS"
-              exit 0
-            fi
-          fi
-
-          cat > "$KEYSTORE_PROPS" <<EOF
-          storeFile=${KEYSTORE_FILE}
-          storePassword=${STORE_PASS}
-          keyAlias=${ALIAS}
-          keyPassword=${KEY_PASS}
-          EOF
 
       - name: Build production frontend bundle
         shell: bash
@@ -492,16 +470,13 @@ jobs:
             for flavor in "$@"; do
               if [ -d "$APK_ROOT/$flavor/release" ]; then
                 found=$(find "$APK_ROOT/$flavor/release" -type f -name "*.apk" ! -name "*-unsigned.apk" | head -n 1 || true)
-                if [ -z "$found" ]; then
-                  found=$(find "$APK_ROOT/$flavor/release" -type f -name "*.apk" | head -n 1 || true)
-                fi
                 if [ -n "$found" ]; then
                   break
                 fi
               fi
             done
             if [ -z "$found" ]; then
-              echo "::error::Expected APK for [$*] was not found under $APK_ROOT" | tee -a "$BUILD_LOG_FILE"
+              echo "::error::Expected signed release APK for [$*] was not found under $APK_ROOT (unsigned APKs are rejected)" | tee -a "$BUILD_LOG_FILE"
               find "$APK_ROOT" -type f | tee -a "$BUILD_LOG_FILE" || true
               exit 1
             fi

@@ -116,3 +116,49 @@ test('translateNetworkErrorToPersian produces clear Persian errors for network, 
   assert.ok(translateNetworkErrorToPersian(null, 404).includes('یافت نشد'));
   assert.ok(translateNetworkErrorToPersian(null, 503).includes('503'));
 });
+
+test('validateSingbox114Config normalizes legacy Xray-style object tls.fragment into boolean', () => {
+  const cfg = {
+    inbounds: [{ type: 'tun', tag: 'tun-in', address: ['172.19.0.1/30'] }],
+    outbounds: [
+      { type: 'selector', tag: 'Sentra Select', outbounds: ['node-1'] },
+      { type: 'urltest', tag: 'Sentra Auto', outbounds: ['node-1'] },
+      {
+        type: 'vless',
+        tag: 'node-1',
+        server: '203.0.113.10',
+        server_port: 443,
+        uuid: '11111111-1111-4111-8111-111111111111',
+        tls: {
+          enabled: true,
+          server_name: 'example.com',
+          fragment: {
+            enabled: true,
+            length: '10-30',
+            interval: '10-20ms',
+          },
+        },
+      },
+      {
+        type: 'trojan',
+        tag: 'node-2',
+        server: '203.0.113.11',
+        server_port: 443,
+        password: 'pass',
+        tls: {
+          enabled: true,
+          fragment: { enabled: false },
+        },
+      },
+    ],
+    route: { final: 'Sentra Select' },
+  };
+
+  const result = validateSingbox114Config(cfg);
+  assert.equal(result.valid, true);
+  const outbounds = result.config.outbounds as Array<Record<string, any>>;
+  assert.strictEqual(outbounds[2].tls.fragment, true);
+  assert.strictEqual(outbounds[2].tls.fragment_fallback_delay, '500ms');
+  assert.strictEqual(outbounds[3].tls.fragment, false);
+});
+

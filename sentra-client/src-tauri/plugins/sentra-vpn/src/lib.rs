@@ -72,6 +72,14 @@ async fn open_battery_optimization_settings<R: Runtime>(
     app.sentra_vpn().open_battery_optimization_settings()
 }
 
+#[tauri::command]
+async fn open_external_url<R: Runtime>(
+    app: AppHandle<R>,
+    url: String,
+) -> Result<SimpleSuccessResponse, String> {
+    app.sentra_vpn().open_external_url(url)
+}
+
 pub trait SentraVpnPluginExt<R: Runtime> {
     fn sentra_vpn(&self) -> &SentraVpn<R>;
 }
@@ -93,7 +101,8 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             clear_session,
             set_auto_reconnect,
             get_battery_optimization_status,
-            open_battery_optimization_settings
+            open_battery_optimization_settings,
+            open_external_url
         ])
         .setup(|app, _api| {
             #[cfg(mobile)]

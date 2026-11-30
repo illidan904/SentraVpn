@@ -1,6 +1,6 @@
 [package]
 name = "sentra-connect"
-version = "1.0.0"
+version = "1.0.7"
 description = "Sentra Connect - Sleek, Windscribe-inspired Anti-Censorship Client"
 authors = ["Sentra Systems Engineering"]
 edition = "2021"

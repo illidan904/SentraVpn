@@ -123,6 +123,49 @@ export function subscriptionCanAccessSpecialMode(
   return { allowed: false, isTrial: false, quotaExceeded: false };
 }
 
+function sanitizeOutboundTlsFields(outbound: Record<string, unknown>): Record<string, unknown> {
+  if (!outbound.tls || typeof outbound.tls !== 'object' || Array.isArray(outbound.tls)) {
+    return outbound;
+  }
+  const tls = { ...(outbound.tls as Record<string, unknown>) };
+  if ('fragment' in tls) {
+    const rawFrag = tls.fragment;
+    if (typeof rawFrag === 'boolean') {
+      // valid boolean
+    } else if (rawFrag && typeof rawFrag === 'object' && !Array.isArray(rawFrag)) {
+      const fragObj = rawFrag as Record<string, unknown>;
+      tls.fragment = typeof fragObj.enabled === 'boolean' ? fragObj.enabled : true;
+    } else if (typeof rawFrag === 'string') {
+      const lower = rawFrag.trim().toLowerCase();
+      if (lower === 'true' || lower === '1') {
+        tls.fragment = true;
+      } else if (lower === 'false' || lower === '0') {
+        tls.fragment = false;
+      } else {
+        delete tls.fragment;
+      }
+    } else {
+      delete tls.fragment;
+    }
+  }
+  if ('record_fragment' in tls && typeof tls.record_fragment !== 'boolean') {
+    if (
+      tls.record_fragment &&
+      typeof tls.record_fragment === 'object' &&
+      !Array.isArray(tls.record_fragment)
+    ) {
+      const recObj = tls.record_fragment as Record<string, unknown>;
+      tls.record_fragment = typeof recObj.enabled === 'boolean' ? recObj.enabled : true;
+    } else {
+      delete tls.record_fragment;
+    }
+  }
+  if ('fragment_fallback_delay' in tls && typeof tls.fragment_fallback_delay !== 'string') {
+    delete tls.fragment_fallback_delay;
+  }
+  return { ...outbound, tls };
+}
+
 function buildCoreOutboundNode(ob: OutboundRow, tag: string): SingboxOutboundConfig | null {
   switch (ob.protocol.toLowerCase()) {
     case 'vless': {
@@ -289,7 +332,7 @@ export function compileClientSingboxConfig(
       const tag = makeUniqueTag(`${prefix}${displayBase}`);
       normalized.tag = tag;
       outboundTags.push(tag);
-      concreteOutbounds.push(normalized as unknown as Record<string, unknown>);
+      concreteOutbounds.push(sanitizeOutboundTlsFields(normalized as unknown as Record<string, unknown>));
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       options.onError?.(
@@ -312,7 +355,7 @@ export function compileClientSingboxConfig(
     const tag = makeUniqueTag(ob.tag);
     built.tag = tag;
     outboundTags.push(tag);
-    concreteOutbounds.push(built as unknown as Record<string, unknown>);
+    concreteOutbounds.push(sanitizeOutboundTlsFields(built as unknown as Record<string, unknown>));
   }
 
   // Fallback node only if pool is completely empty
@@ -616,10 +659,10 @@ export async function generateWireguardGamingProfile(params: {
 export function compileSingleNodeCheckConfig(
   outbound: SingboxOutboundConfig
 ): Record<string, unknown> {
-  const safeOutbound = {
+  const safeOutbound = sanitizeOutboundTlsFields({
     ...outbound,
     tag: 'node-check',
-  };
+  });
   return {
     log: { level: 'warn' },
     dns: {

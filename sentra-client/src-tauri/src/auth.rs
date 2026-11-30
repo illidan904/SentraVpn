@@ -269,7 +269,7 @@ impl AuthManager {
             "device_identifier": dev_id,
             "device_name": dev_name,
             "os": if cfg!(target_os = "android") { "android" } else { "windows" },
-            "client_version": "1.0.0"
+            "client_version": "1.0.7"
         });
         if let Some(raw_email) = email {
             let clean_email = raw_email.trim().to_lowercase();
@@ -360,7 +360,7 @@ impl AuthManager {
             "device_identifier": dev_id,
             "device_name": dev_name,
             "os": if cfg!(target_os = "android") { "android" } else { "windows" },
-            "client_version": "1.0.0"
+            "client_version": "1.0.7"
         });
 
         let mut resp_opt = None;
@@ -475,7 +475,7 @@ impl AuthManager {
             "device_identifier": dev_id,
             "device_name": dev_name,
             "os": if cfg!(target_os = "android") { "android" } else { "windows" },
-            "client_version": "1.0.0"
+            "client_version": "1.0.7"
         });
 
         // Try backend endpoints with automatic fallback

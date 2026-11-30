@@ -182,4 +182,18 @@ impl<R: Runtime> SentraVpn<R> {
             Ok(SimpleSuccessResponse { success: false })
         }
     }
+
+    pub fn open_external_url(&self, url: String) -> Result<SimpleSuccessResponse, String> {
+        #[cfg(target_os = "android")]
+        {
+            self.0
+                .run_mobile_plugin("openExternalUrl", OpenExternalUrlRequest { url })
+                .map_err(|e| e.to_string())
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = url;
+            Ok(SimpleSuccessResponse { success: false })
+        }
+    }
 }
