@@ -5,6 +5,7 @@ import type {
   ConnectionModeId,
   ConnectionStatus,
   DonatedOutboundRecord,
+  LatestAppInfo,
   LiveOutboundNode,
   LogEntry,
   NavTab,
@@ -84,6 +85,7 @@ import {
   addEcosystemOutboundToServer,
   checkGithubLatestRelease,
   connectVpnNative,
+  detectClientPlatform,
   disconnectVpnNative,
   donateOutboundToServer,
   fetchBootstrap,
@@ -94,6 +96,7 @@ import {
   loadPersonalConfigs,
   logoutSession,
   openBatteryOptimizationSettingsNative,
+  openExternalUrl,
   pingServerNode,
   pushClientSyncState,
   reconnectVpnNative,
@@ -115,7 +118,7 @@ import { SplashScreen } from './components/SplashScreen';
 import { AuthView } from './components/AuthView';
 import { Sidebar } from './components/Sidebar';
 import { TopSubscriptionBar } from './components/TopSubscriptionBar';
-import { UpdateBanner } from './components/UpdateBanner';
+import { UpdateBanner, resolveBannerUpdate } from './components/UpdateBanner';
 import { BatteryOptimizationBanner } from './components/BatteryOptimizationBanner';
 import { HomeView } from './components/HomeView';
 import { ProfilesView } from './components/ProfilesView';
@@ -140,6 +143,17 @@ import {
   DEFAULT_TELEGRAM_BOT_USERNAME,
   THEME_STORAGE_KEY,
 } from './constants';
+
+const DISMISSED_UPDATE_VERSION_KEY = 'sentra_dismissed_update_v1';
+
+function getInitialDismissedUpdateVersion(): string | null {
+  try {
+    const saved = localStorage.getItem(DISMISSED_UPDATE_VERSION_KEY);
+    return saved && saved.trim() ? saved.trim() : null;
+  } catch {
+    return null;
+  }
+}
 
 const EMPTY_TELEMETRY: TelemetrySnapshot = {
   download_speed_bps: 0,
@@ -217,7 +231,10 @@ export const App: React.FC = () => {
   const [syncError, setSyncError] = useState<string | null>(null);
 
   const [releaseUpdate, setReleaseUpdate] = useState<GithubReleaseUpdate | null>(null);
-  const [updateDismissed, setUpdateDismissed] = useState(false);
+  const [guestLatestApp, setGuestLatestApp] = useState<LatestAppInfo | null>(null);
+  const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(
+    getInitialDismissedUpdateVersion
+  );
 
   const [activeTab, setActiveTab] = useState<NavTab>('home');
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('disconnected');
@@ -775,9 +792,12 @@ export const App: React.FC = () => {
         }
       } else {
         if (typeof navigator === 'undefined' || navigator.onLine) {
-          void fetchUnifiedBootstrap(null, null)
+          void fetchUnifiedBootstrap(null, null, detectClientPlatform())
             .then((guestRes) => {
               if (cancelled) return;
+              if (guestRes.data.latest_app) {
+                setGuestLatestApp(guestRes.data.latest_app);
+              }
               const healthy = guestRes.data.healthy_count ?? guestRes.data.servers?.online_nodes ?? 0;
               pushLog(
                 'SYNC',
@@ -1793,18 +1813,38 @@ export const App: React.FC = () => {
         <TopSubscriptionBar
           lang={lang}
           subscription={bootstrap?.subscription || null}
+          modes={bootstrap?.modes || []}
           syncing={syncing}
           onSync={() => void syncWithServer(session)}
           onOpenAddConfig={() => setAddConfigOpen(true)}
         />
 
-        {!updateDismissed && (
-          <UpdateBanner
-            lang={lang}
-            update={releaseUpdate}
-            onDismiss={() => setUpdateDismissed(true)}
-          />
-        )}
+        {(() => {
+          const activeLatestApp = bootstrap?.latest_app || guestLatestApp;
+          const resolvedBanner = resolveBannerUpdate(releaseUpdate, activeLatestApp);
+          if (!resolvedBanner || dismissedUpdateVersion === resolvedBanner.version) {
+            return null;
+          }
+          return (
+            <UpdateBanner
+              lang={lang}
+              update={releaseUpdate}
+              latestApp={activeLatestApp}
+              onDownload={(url) => {
+                pushLog('INFO', `Opening update download URL: ${url}`);
+                void openExternalUrl(url);
+              }}
+              onDismiss={(ver) => {
+                setDismissedUpdateVersion(ver);
+                try {
+                  localStorage.setItem(DISMISSED_UPDATE_VERSION_KEY, ver);
+                } catch {
+                  // ignore storage errors
+                }
+              }}
+            />
+          );
+        })()}
 
         <BatteryOptimizationBanner
           lang={lang}
@@ -1927,6 +1967,7 @@ export const App: React.FC = () => {
               useWarp={useWarp}
               customDns={customDns}
               devices={bootstrap?.devices || []}
+              outbounds={outbounds}
               maxDevices={bootstrap?.subscription.max_concurrent_devices || 0}
               botUsername={bootstrap?.bot_username || DEFAULT_TELEGRAM_BOT_USERNAME}
               username={bootstrap?.user.username || session.username || ''}

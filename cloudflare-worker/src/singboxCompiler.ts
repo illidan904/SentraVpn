@@ -15,6 +15,15 @@ export const IR_SPLIT_TUNNEL_DOMAINS = [
   '.ir',
   '.gov.ir',
   '.co.ir',
+  '.bankmellat.ir',
+  '.bmi.ir',
+  '.shaparak.ir',
+  '.digikala.com',
+  '.snapp.ir',
+  '.divar.ir',
+  '.aparat.com',
+  '.torob.com',
+  '.bazar.ir',
   'shaparak.ir',
   'divar.ir',
   'digikala.com',
@@ -31,6 +40,8 @@ export const IR_SPLIT_TUNNEL_DOMAINS = [
   'pasargadbank.ir',
   'samanbank.ir',
 ] as const;
+
+export const IR_SPLIT_TUNNEL_KEYWORDS = ['bank', 'shaparak'] as const;
 
 export function resolvePlanTier(sub: Pick<SubscriptionRow, 'tier' | 'plan_tier'>): 'free' | 'pro' | 'flow_plus' {
   const explicit = (sub.plan_tier || '').trim().toLowerCase();
@@ -382,9 +393,9 @@ export function compileClientSingboxConfig(
       type: 'urltest',
       tag: 'Sentra Auto',
       outbounds: outboundTags,
-      url: 'https://cp.cloudflare.com/generate_204',
-      interval: isGaming ? '1m' : '30s',
-      tolerance: isGaming ? 15 : 50,
+      url: 'https://www.gstatic.com/generate_204',
+      interval: isGaming ? '1m' : '2m',
+      tolerance: isGaming ? 15 : 80,
     },
     ...concreteOutbounds,
     {
@@ -419,6 +430,10 @@ export function compileClientSingboxConfig(
         rules: [
           {
             domain_suffix: [...IR_SPLIT_TUNNEL_DOMAINS],
+            server: 'dns-direct',
+          },
+          {
+            domain_keyword: [...IR_SPLIT_TUNNEL_KEYWORDS],
             server: 'dns-direct',
           },
           {
@@ -461,6 +476,10 @@ export function compileClientSingboxConfig(
         rules: [
           {
             domain_suffix: [...IR_SPLIT_TUNNEL_DOMAINS],
+            server: 'dns-direct',
+          },
+          {
+            domain_keyword: [...IR_SPLIT_TUNNEL_KEYWORDS],
             server: 'dns-direct',
           },
           {
@@ -524,6 +543,10 @@ export function compileClientSingboxConfig(
     },
     {
       domain_suffix: [...IR_SPLIT_TUNNEL_DOMAINS],
+      outbound: 'direct',
+    },
+    {
+      domain_keyword: [...IR_SPLIT_TUNNEL_KEYWORDS],
       outbound: 'direct',
     },
     {

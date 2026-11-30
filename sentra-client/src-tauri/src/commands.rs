@@ -1185,3 +1185,75 @@ pub async fn open_external_url(app: AppHandle, url: String) -> Result<bool, Stri
         return Ok(true);
     }
 }
+
+#[tauri::command]
+pub async fn check_singbox_health(app: AppHandle) -> Result<serde_json::Value, String> {
+    #[cfg(target_os = "android")]
+    {
+        let _ = &app;
+        return Ok(serde_json::json!({
+            "ok": true,
+            "available": true,
+            "version": "libbox (Android)",
+            "binaryPath": "embedded-libbox",
+            "message": "Android embedded sing-box core (libbox) is ready."
+        }));
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        let Some(bin_path) = VpnManager::locate_singbox_binary(Some(&app)) else {
+            return Ok(serde_json::json!({
+                "ok": false,
+                "available": false,
+                "version": serde_json::Value::Null,
+                "binaryPath": serde_json::Value::Null,
+                "message": "هسته sing-box در مسیر برنامه یافت نشد."
+            }));
+        };
+
+        let mut cmd = std::process::Command::new(&bin_path);
+        cmd.arg("version");
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
+
+        match cmd.output() {
+            Ok(out) if out.status.success() => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let first_line = stdout
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("sing-box")
+                    .trim()
+                    .to_string();
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "available": true,
+                    "version": first_line,
+                    "binaryPath": bin_path.to_string_lossy().to_string(),
+                    "message": "ok"
+                }))
+            }
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                Ok(serde_json::json!({
+                    "ok": false,
+                    "available": false,
+                    "version": serde_json::Value::Null,
+                    "binaryPath": bin_path.to_string_lossy().to_string(),
+                    "message": if stderr.is_empty() { "sing-box version check failed".to_string() } else { stderr }
+                }))
+            }
+            Err(e) => Ok(serde_json::json!({
+                "ok": false,
+                "available": false,
+                "version": serde_json::Value::Null,
+                "binaryPath": bin_path.to_string_lossy().to_string(),
+                "message": format!("خطا در اجرای sing-box: {}", e)
+            })),
+        }
+    }
+}

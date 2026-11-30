@@ -72,9 +72,11 @@ import {
 } from './snapshot.ts';
 import {
   bumpSubscriptionAccountRev,
+  creditReferralIfEligible,
   ensureSchemaColumns,
 } from './supportSessions.ts';
 import {
+  checkNodeReportRateLimit,
   checkPublicIpRateLimit,
   computeWeakEtag,
   executeD1Batch,
@@ -140,7 +142,32 @@ const SUB_SELECT_COLS =
 const SUB_SELECT_COLS_LEGACY =
   'id, user_id, tier, plan_tier, connect_code, token, status, upload_bytes, download_bytes, traffic_limit_bytes, speed_limit_bps, max_concurrent_devices, web_browsing_used_mb, download_used_mb, static_ip_used_mb, web_used_bytes, download_used_bytes, special_quota_bytes, special_used_bytes, has_used_special_trial, expires_at';
 const USER_SELECT_COLS =
+  'id, user_uuid, telegram_id, username, email, password_hash, first_name, last_name, role, status, outbound_reward_banned, referred_by, referral_count, referral_bonus_days';
+const USER_SELECT_COLS_LEGACY =
   'id, user_uuid, telegram_id, username, email, password_hash, first_name, last_name, role, status, outbound_reward_banned';
+
+async function selectUserByIdSafe(db: D1Database, userId: number): Promise<UserRow | null> {
+  try {
+    return await db
+      .prepare(`SELECT ${USER_SELECT_COLS} FROM users WHERE id = ? LIMIT 1`)
+      .bind(userId)
+      .first<UserRow>();
+  } catch (err) {
+    if (!isMissingSchemaElementError(err)) throw err;
+    try {
+      await ensureSchemaColumns(db);
+      return await db
+        .prepare(`SELECT ${USER_SELECT_COLS} FROM users WHERE id = ? LIMIT 1`)
+        .bind(userId)
+        .first<UserRow>();
+    } catch {
+      return await db
+        .prepare(`SELECT ${USER_SELECT_COLS_LEGACY} FROM users WHERE id = ? LIMIT 1`)
+        .bind(userId)
+        .first<UserRow>();
+    }
+  }
+}
 
 async function selectSubscriptionSafe(
   db: D1Database,
@@ -175,10 +202,7 @@ async function getSubscriptionWithUser(
 ): Promise<{ user: UserRow; sub: SubscriptionRow } | null> {
   const sub = await selectSubscriptionSafe(db, 'token', token);
   if (!sub) return null;
-  const user = await db
-    .prepare(`SELECT ${USER_SELECT_COLS} FROM users WHERE id = ? LIMIT 1`)
-    .bind(sub.user_id)
-    .first<UserRow>();
+  const user = await selectUserByIdSafe(db, sub.user_id);
   if (!user) return null;
   return { user, sub };
 }
@@ -191,10 +215,7 @@ async function getSubscriptionWithUserByConnectCode(
   if (!isValidEightDigitConnectCode(cleanCode)) return null;
   const sub = await selectSubscriptionSafe(db, 'connect_code', cleanCode);
   if (!sub) return null;
-  const user = await db
-    .prepare(`SELECT ${USER_SELECT_COLS} FROM users WHERE id = ? LIMIT 1`)
-    .bind(sub.user_id)
-    .first<UserRow>();
+  const user = await selectUserByIdSafe(db, sub.user_id);
   if (!user) return null;
   return { user, sub };
 }
@@ -387,18 +408,6 @@ export async function routeRequest(
   // quarantines the node in D1 + rebuilds SENTRA_NODES_SNAPSHOT only once >= 5 unique reports arrive.
   if (method === 'POST' && path === '/api/v1/telemetry/node-report') {
     const clientIp = extractClientIp(request);
-    const ipLimit = checkPublicIpRateLimit('node_report', clientIp);
-    if (!ipLimit.allowed) {
-      return jsonResponse(
-        {
-          success: false,
-          error: 'تعداد گزارش‌های وضعیت نود بیش از حد مجاز است.',
-          code: 'RATE_LIMITED',
-        },
-        429,
-        { 'Retry-After': String(ipLimit.retryAfterSec) }
-      );
-    }
 
     let rawBody = '';
     try {
@@ -419,6 +428,23 @@ export async function routeRequest(
       body = parsed as Record<string, unknown>;
     } catch {
       return errorResponse(400, 'فرمت JSON گزارش نود معتبر نیست.');
+    }
+
+    const connectCodeHeader =
+      (request.headers.get('X-Connect-Code') || '').trim() ||
+      (typeof body.connect_code === 'string' ? body.connect_code.trim() : '');
+    const rateLimitKey = connectCodeHeader ? `code:${connectCodeHeader}` : `ip:${clientIp}`;
+    const reportLimit = await checkNodeReportRateLimit(env.SENTRA_KV, rateLimitKey);
+    if (!reportLimit.allowed) {
+      return jsonResponse(
+        {
+          success: false,
+          error: 'تعداد گزارش‌های خطا بیش از حد مجاز (حداکثر ۳ گزارش در دقیقه) است.',
+          code: 'RATE_LIMITED',
+        },
+        429,
+        { 'Retry-After': String(reportLimit.retryAfterSec) }
+      );
     }
 
     const rawNodeId = body.node_id;
@@ -443,9 +469,6 @@ export async function routeRequest(
       return errorResponse(400, 'کد خطا (error_code) الزامی است.', 'INVALID_ERROR_CODE');
     }
 
-    const connectCodeHeader =
-      (request.headers.get('X-Connect-Code') || '').trim() ||
-      (typeof body.connect_code === 'string' ? body.connect_code.trim() : '');
     const deviceIdHeader = (request.headers.get('X-Device-Id') || '').trim();
     const authToken = extractAuthToken(request);
     const reporterIdentityRaw = connectCodeHeader
@@ -515,20 +538,34 @@ export async function routeRequest(
           });
         }
 
+        await ensureSchemaColumns(env.DB);
         if (shouldQuarantineNow) {
-          await ensureSchemaColumns(env.DB);
           const quarantineUntilIso = computeQuarantineUntilIso(QUARANTINE_SHORT_HOURS);
           const updateRes = await env.DB.prepare(
             `UPDATE donated_outbounds
              SET quarantine_until = ?,
                  consecutive_failures = COALESCE(consecutive_failures, 0) + 1,
-                 client_fail_reports = COALESCE(client_fail_reports, 0) + ?,
+                 client_fail_reports = COALESCE(client_fail_reports, 0) + 1,
                  updated_at = CURRENT_TIMESTAMP
              WHERE id = ?`
           )
-            .bind(quarantineUntilIso, agg.count, nodeId)
+            .bind(quarantineUntilIso, nodeId)
             .run();
 
+          if ((updateRes.meta?.changes ?? 0) > 0) {
+            await invalidateNodesCache(env.DB, env.SENTRA_KV, request);
+            await rebuildNodesSnapshot(env, request);
+          }
+        } else {
+          // Immediately record real-user failure report so weighted scoring drops the node in Top-5
+          const updateRes = await env.DB.prepare(
+            `UPDATE donated_outbounds
+             SET client_fail_reports = COALESCE(client_fail_reports, 0) + 1,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE id = ?`
+          )
+            .bind(nodeId)
+            .run();
           if ((updateRes.meta?.changes ?? 0) > 0) {
             await invalidateNodesCache(env.DB, env.SENTRA_KV, request);
             await rebuildNodesSnapshot(env, request);
@@ -3206,6 +3243,13 @@ export async function routeRequest(
       isNewUser = ensured.isNewUser;
       telegramUsername = verified.data.user.username || null;
       authSource = 'telegram_miniapp';
+      if (isNewUser && verified.data.startParam && user.telegram_id) {
+        await creditReferralIfEligible(env.DB, {
+          newUserId: user.id,
+          newUserTelegramId: user.telegram_id,
+          rawStartParam: verified.data.startParam,
+        }).catch(() => undefined);
+      }
     } else if (clientToken) {
       const found = await getSubscriptionWithUser(env.DB, clientToken);
       if (!found) {
@@ -3318,6 +3362,7 @@ export async function routeRequest(
       online_nodes: snapshot.healthy_count,
       healthy_count: snapshot.healthy_count,
       countries_count: snapshot.countries_count,
+      avg_ping_ms: Number(snapshot.avg_ping_ms || 0),
       has_active_gaming: snapshot.has_active_gaming,
       locations: snapshot.locations,
       checked_at: snapshot.updated_at,
@@ -3477,6 +3522,8 @@ export async function routeRequest(
         referral: {
           bot_username: botUsername,
           invite_link: referralLink,
+          referral_count: Number(user.referral_count || 0),
+          referral_bonus_days: Number(user.referral_bonus_days || 0),
         },
       },
       200,
@@ -3520,9 +3567,23 @@ export async function routeRequest(
 
     const tgUser = verified.data.user;
     const { user, sub, isNewUser } = await ensureMiniAppUserAndSubscription(env.DB, tgUser, env);
+    if (isNewUser && verified.data.startParam) {
+      await creditReferralIfEligible(env.DB, {
+        newUserId: user.id,
+        newUserTelegramId: tgUser.id,
+        rawStartParam: verified.data.startParam,
+      }).catch(() => undefined);
+    }
     const planTier = resolvePlanTier(sub);
     const freeQuotas = await getFreeQuotaSettings(env.DB, env.SENTRA_KV);
     const activePool = await getCachedActiveNodesPool(env.DB, env.SENTRA_KV);
+    const validPings = activePool.donated
+      .map((d) => Number(d.latency_ms))
+      .filter((ms) => Number.isFinite(ms) && ms > 0 && ms < 9999);
+    const avgPingMs =
+      validPings.length > 0
+        ? Math.round(validPings.reduce((acc, ms) => acc + ms, 0) / validPings.length)
+        : 0;
 
     const webUsedBytes = Math.max(
       Number(sub.web_used_bytes || 0),
@@ -3621,6 +3682,7 @@ export async function routeRequest(
       servers: {
         online_nodes: activePool.donated.length + activePool.core.length,
         countries_count: activePool.locations.length,
+        avg_ping_ms: avgPingMs,
         checked_at: new Date().toISOString(),
       },
       downloads: {
@@ -3634,6 +3696,8 @@ export async function routeRequest(
       referral: {
         bot_username: botUsername,
         invite_link: referralLink,
+        referral_count: Number(user.referral_count || 0),
+        referral_bonus_days: Number(user.referral_bonus_days || 0),
       },
     });
   }

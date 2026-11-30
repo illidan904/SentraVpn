@@ -222,7 +222,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 ? 'border-emerald-500/55 bg-emerald-500/10 shadow-2xl shadow-emerald-500/25'
                 : isConnecting
                 ? 'border-emerald-500/45 bg-emerald-500/6'
-                : 'border-slate-300/80 dark:border-slate-700/80 bg-white/60 dark:bg-slate-900/60 shadow-xl shadow-slate-950/10 dark:shadow-black/30'
+                : 'border-emerald-500/35 dark:border-slate-700/80 bg-emerald-50/75 dark:bg-slate-900/60 shadow-lg shadow-emerald-600/10 dark:shadow-black/30'
             }`}
           >
             {/* Dual bridge-signal orbital arcs while connecting or connected */}
@@ -274,7 +274,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   ? 'bg-emerald-600 text-white shadow-lg shadow-emerald-600/35 hover:bg-emerald-500 active:scale-[0.96]'
                   : isConnecting
                   ? 'bg-emerald-600/90 text-white active:scale-[0.97]'
-                  : 'bg-slate-900 dark:bg-white text-white dark:text-slate-950 hover:scale-[1.03] active:scale-[0.96]'
+                  : 'bg-gradient-to-b from-white to-emerald-50 dark:bg-none dark:bg-white border border-emerald-600/35 dark:border-transparent text-emerald-800 dark:text-slate-950 shadow-lg shadow-emerald-600/15 dark:shadow-none hover:from-emerald-50/90 hover:to-emerald-100/70 dark:hover:from-white dark:hover:to-white hover:scale-[1.03] active:scale-[0.96]'
               }`}
             >
               {/* Specular light sweep across the orb on connect/connected */}
@@ -298,20 +298,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 {isConnected || isConnecting ? (
                   <SentraLogo variant="icon" size={50} tone="light" />
                 ) : (
-                  <>
-                    <SentraLogo
-                      variant="icon"
-                      size={50}
-                      tone="light"
-                      className="inline-flex dark:hidden"
-                    />
-                    <SentraLogo
-                      variant="icon"
-                      size={50}
-                      tone="dark"
-                      className="hidden dark:inline-flex"
-                    />
-                  </>
+                  <SentraLogo variant="icon" size={50} tone="dark" />
                 )}
               </div>
 

@@ -10,10 +10,26 @@ export const CLIENT_REPORT_WINDOW_SECONDS = 600; // 10 minutes in KV
 export const CLIENT_REPORT_QUARANTINE_THRESHOLD = 5;
 export const QUARANTINE_SHORT_HOURS = 2; // 2 hours (2-4 consecutive failures or 5+ client reports)
 export const QUARANTINE_LONG_HOURS = 12; // 12 hours (5+ consecutive failures)
+export const CLIENT_FAIL_REPORT_SCORE_PENALTY = 15; // Strong real-user failure penalty per unique report
 
 export function clampScore(value: number): number {
   if (!Number.isFinite(value)) return 0;
   return Math.max(0, Math.min(100, Math.round(value)));
+}
+
+/**
+ * Computes a node's effective health score by applying a strong penalty for
+ * real-world client failure reports so nodes experiencing ISP disruption drop
+ * quickly in Top-5 country rankings even before quarantine triggers.
+ */
+export function computeEffectiveNodeScore(
+  healthScore: number,
+  clientFailReports?: number | null
+): number {
+  const base = clampScore(Number(healthScore) || 0);
+  const fails = Math.max(0, Math.floor(Number(clientFailReports) || 0));
+  if (fails <= 0) return base;
+  return clampScore(base - fails * CLIENT_FAIL_REPORT_SCORE_PENALTY);
 }
 
 /**
@@ -137,11 +153,12 @@ export function evaluateCircuitBreakerOnQualityResult(params: {
     quarantineUntil = computeQuarantineUntilIso(QUARANTINE_SHORT_HOURS, nowMs);
   }
 
+  const clientFails = Math.max(0, Math.floor(params.currentClientFailReports || 0));
   return {
-    healthScore: movingAvg.averageScore,
+    healthScore: computeEffectiveNodeScore(movingAvg.averageScore, clientFails),
     scoreHistoryJson: movingAvg.historyJson,
     consecutiveFailures: nextFailures,
-    clientFailReports: Math.max(0, Math.floor(params.currentClientFailReports || 0)),
+    clientFailReports: clientFails,
     quarantineUntil,
     quarantineHours,
     isQuarantined: quarantineUntil !== null,

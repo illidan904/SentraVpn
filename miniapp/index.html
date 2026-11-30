@@ -318,6 +318,16 @@
                 <span id="online-nodes-count" class="font-mono text-3xl font-bold">0</span>
                 <span class="text-sm" style="color: var(--text-secondary);">سرور فعال و سالم</span>
               </div>
+              <div class="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs tabular-nums">
+                <span style="color: var(--text-secondary);">
+                  میانگین پینگ:
+                  <strong id="server-avg-ping" dir="ltr" class="font-mono" style="color: var(--text-primary);">-- ms</strong>
+                </span>
+                <span aria-hidden="true" style="color: var(--text-muted);">·</span>
+                <span id="server-stability-label" class="font-semibold" style="color: var(--emerald);">
+                  پایداری عالی
+                </span>
+              </div>
               <p id="server-countries-note" class="text-xs mt-1.5" style="color: var(--text-muted);">
                 پایش خودکار کیفیت اتصال در چند موقعیت جغرافیایی
               </p>
@@ -556,8 +566,25 @@
             <div>
               <h2 class="text-sm font-bold">دعوت دوستان و پشتیبانی</h2>
               <p class="text-xs mt-0.5 leading-relaxed" style="color: var(--text-secondary);">
-                لینک دعوت اختصاصی خود را برای دوستانتان بفرستید یا برای دریافت راهنمایی مستقیم به چت ربات برگردید.
+                با دعوت هر دوست جدید، ۳ روز اشتراک هدیه به حساب شما اضافه می‌شود.
               </p>
+            </div>
+
+            <div
+              class="grid grid-cols-2 gap-2.5 text-xs tabular-nums"
+            >
+              <div class="rounded-xl px-3 py-2.5" style="background-color: var(--bg-elevated);">
+                <p class="text-[11px]" style="color: var(--text-muted);">دوستان دعوت‌شده</p>
+                <p id="referral-count-value" class="font-mono text-base font-bold mt-0.5" style="color: var(--text-primary);">
+                  0 نفر
+                </p>
+              </div>
+              <div class="rounded-xl px-3 py-2.5" style="background-color: var(--bg-elevated);">
+                <p class="text-[11px]" style="color: var(--text-muted);">پاداش دریافتی</p>
+                <p id="referral-bonus-value" class="font-mono text-base font-bold mt-0.5" style="color: var(--emerald);">
+                  0 روز
+                </p>
+              </div>
             </div>
 
             <div class="rounded-xl px-3.5 py-2.5" style="background-color: var(--bg-elevated);">
@@ -700,6 +727,8 @@
           btnCopyCodeLabel: document.getElementById('btn-copy-code-label'),
           onlineNodes: document.getElementById('online-nodes-count'),
           serverLiveLabel: document.getElementById('server-live-label'),
+          serverAvgPing: document.getElementById('server-avg-ping'),
+          serverStabilityLabel: document.getElementById('server-stability-label'),
           serverCountriesNote: document.getElementById('server-countries-note'),
           summaryPlanTier: document.getElementById('summary-plan-tier'),
           summaryWebUsername: document.getElementById('summary-web-username'),
@@ -724,6 +753,8 @@
           inputConfirm: document.getElementById('input-confirm'),
           credsFeedback: document.getElementById('creds-feedback'),
           btnSaveCreds: document.getElementById('btn-save-creds'),
+          referralCountValue: document.getElementById('referral-count-value'),
+          referralBonusValue: document.getElementById('referral-bonus-value'),
           referralText: document.getElementById('referral-link-text'),
           btnCopyReferral: document.getElementById('btn-copy-referral'),
           btnSupportClose: document.getElementById('btn-support-close'),
@@ -899,8 +930,23 @@
               : data.servers && data.servers.online_nodes
           ) || 0;
           const countriesCount = Number(data.servers && data.servers.countries_count) || 0;
+          const avgPingMs = Number(data.servers && data.servers.avg_ping_ms) || 0;
           el.onlineNodes.textContent = String(onlineNodes);
           el.serverLiveLabel.textContent = onlineNodes > 0 ? 'آنلاین' : 'در حال بروزرسانی';
+          el.serverAvgPing.textContent = avgPingMs > 0 ? avgPingMs + ' ms' : '-- ms';
+          if (onlineNodes <= 0) {
+            el.serverStabilityLabel.textContent = 'در حال بهینه‌سازی';
+            el.serverStabilityLabel.style.color = 'var(--amber)';
+          } else if (avgPingMs > 0 && avgPingMs <= 160) {
+            el.serverStabilityLabel.textContent = 'پایداری عالی';
+            el.serverStabilityLabel.style.color = 'var(--emerald)';
+          } else if (avgPingMs > 0 && avgPingMs <= 300) {
+            el.serverStabilityLabel.textContent = 'پایداری مناسب';
+            el.serverStabilityLabel.style.color = 'var(--accent)';
+          } else {
+            el.serverStabilityLabel.textContent = 'پایش فعال';
+            el.serverStabilityLabel.style.color = 'var(--emerald)';
+          }
           el.serverCountriesNote.textContent =
             countriesCount > 0
               ? 'آماده اتصال در ' + countriesCount + ' موقعیت جغرافیایی فعال'
@@ -925,15 +971,21 @@
             el.verWindows.textContent = data.downloads.windows_version || 'latest';
           }
 
-          if (data.user.username) {
-            el.inputUsername.value = data.user.username;
+          if (userObj.username) {
+            el.inputUsername.value = userObj.username;
             el.credsHeading.textContent = 'تغییر نام کاربری و رمز عبور نرم‌افزار';
           } else {
             el.credsHeading.textContent = 'تنظیم نام کاربری و رمز عبور نرم‌افزار';
           }
 
-          if (data.referral && isSafeHttpsUrl(data.referral.invite_link)) {
-            el.referralText.textContent = data.referral.invite_link;
+          if (data.referral) {
+            if (isSafeHttpsUrl(data.referral.invite_link)) {
+              el.referralText.textContent = data.referral.invite_link;
+            }
+            const refCount = Math.max(0, Number(data.referral.referral_count) || 0);
+            const refBonus = Math.max(0, Number(data.referral.referral_bonus_days) || 0);
+            el.referralCountValue.textContent = refCount + ' نفر';
+            el.referralBonusValue.textContent = '+' + refBonus + ' روز';
           }
 
           el.statePanel.classList.add('hidden');

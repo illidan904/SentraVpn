@@ -25,10 +25,12 @@ import {
   buildSupportTopicTitle,
   bumpSubscriptionAccountRev,
   closeSupportSession,
+  creditReferralIfEligible,
   ensureSchemaColumns,
   getOpenSupportSessionByTopic,
   getOpenSupportSessionByUser,
   recordSupportSessionActivity,
+  REFERRAL_BONUS_DAYS,
   SUPPORT_TOPIC_ESCALATION_THRESHOLD,
   type SupportSessionRow,
 } from './supportSessions.ts';
@@ -100,6 +102,12 @@ interface TelegramMessage {
   caption?: string;
   photo?: TelegramPhotoSize[];
   document?: TelegramDocument;
+  video?: { file_id?: string };
+  audio?: { file_id?: string };
+  voice?: { file_id?: string };
+  sticker?: { file_id?: string };
+  animation?: { file_id?: string };
+  video_note?: { file_id?: string };
   reply_to_message?: TelegramReplyMessage;
 }
 
@@ -489,6 +497,327 @@ async function tgDeleteMessage(
   } catch {
     return false;
   }
+}
+
+const BROADCAST_BATCH_SIZE = 20;
+let broadcastBatchDelayMs = 1000;
+
+export function _setBroadcastBatchDelayMsForTests(ms: number): void {
+  broadcastBatchDelayMs = Math.max(0, Math.floor(ms));
+}
+
+function sleepMs(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+interface QuietTgCallResult {
+  ok: boolean;
+  status: number;
+  errorCode?: number;
+  description?: string;
+  messageId?: number;
+}
+
+/**
+ * Quiet Telegram API helper for Broadcast, Pin/Unpin, and non-critical user DMs.
+ * Never logs `console.error` or dispatches `sendErrorAlert` on 403/blocked/deactivated/
+ * chat-not-found/unpin-not-found responses.
+ */
+async function tgCallQuiet(
+  env: Env,
+  method: string,
+  payload: Record<string, unknown>
+): Promise<QuietTgCallResult> {
+  const botToken = resolveBotToken(env);
+  if (!botToken) {
+    return { ok: false, status: 0, description: 'MISSING_BOT_TOKEN' };
+  }
+  try {
+    const resp = await fetch(`https://api.telegram.org/bot${botToken}/${method}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const rawText = await resp.text();
+    let parsed: {
+      ok?: boolean;
+      error_code?: number;
+      description?: string;
+      result?: { message_id?: number };
+    } | null = null;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      parsed = null;
+    }
+    const ok = Boolean(resp.ok && parsed && parsed.ok === true);
+    const messageId =
+      typeof parsed?.result?.message_id === 'number' ? parsed.result.message_id : undefined;
+    return {
+      ok,
+      status: resp.status,
+      errorCode: parsed?.error_code,
+      description: parsed?.description ?? (ok ? undefined : rawText.slice(0, 200)),
+      messageId,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 0,
+      description: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+interface BroadcastDraftState {
+  fromChatId?: number;
+  sourceMessageId?: number;
+  pinMessage: boolean;
+  buttonText?: string | null;
+  buttonUrl?: string | null;
+}
+
+function validateBroadcastButtonUrl(rawUrl: string): { ok: true; url: string } | { ok: false; error: string } {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 512) {
+    return { ok: false, error: 'آدرس لینک خالی یا بیش از حد طولانی است.' };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: 'فرمت آدرس URL معتبر نیست. مثال: https://example.com' };
+  }
+  if (parsed.protocol !== 'https:') {
+    return { ok: false, error: 'فقط لینک‌های امن با پروتکل https:// مجاز هستند.' };
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (
+    !host ||
+    !host.includes('.') ||
+    host === 'localhost' ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    /^(\d{1,3}\.){3}\d{1,3}$/.test(host) ||
+    host.startsWith('[')
+  ) {
+    return { ok: false, error: 'دامنه لینک باید عمومی و معتبر باشد (مثل t.me یا *.pages.dev).' };
+  }
+  return { ok: true, url: parsed.toString() };
+}
+
+function parseBroadcastButtonInput(
+  rawInput: string
+): { ok: true; clear: boolean; text?: string; url?: string } | { ok: false; error: string } {
+  const trimmed = rawInput.trim();
+  if (/^(حذف|remove|clear|none)$/i.test(trimmed)) {
+    return { ok: true, clear: true };
+  }
+  const pipeIdx = trimmed.indexOf('|');
+  if (pipeIdx <= 0) {
+    return {
+      ok: false,
+      error: 'فرمت صحیح نیست. لطفاً به شکل «متن دکمه | https://...» ارسال کنید یا برای حذف کلمه «حذف» را بفرستید.',
+    };
+  }
+  const btnText = trimmed.slice(0, pipeIdx).trim();
+  const rawUrl = trimmed.slice(pipeIdx + 1).trim();
+  if (!btnText || btnText.length > 64) {
+    return { ok: false, error: 'متن دکمه باید بین ۱ تا ۶۴ کاراکتر باشد.' };
+  }
+  const urlCheck = validateBroadcastButtonUrl(rawUrl);
+  if (!urlCheck.ok) {
+    return { ok: false, error: urlCheck.error };
+  }
+  return { ok: true, clear: false, text: btnText, url: urlCheck.url };
+}
+
+function buildBroadcastPreviewMarkup(draft: BroadcastDraftState): Record<string, unknown> {
+  const rows: Array<Array<{ text: string; callback_data?: string; url?: string }>> = [];
+  if (draft.buttonText && draft.buttonUrl) {
+    rows.push([{ text: `🔗 پیش‌نمایش: ${draft.buttonText}`, url: draft.buttonUrl }]);
+  }
+  rows.push([
+    {
+      text: draft.pinMessage ? '📌 پین کردن در چت: روشن' : '📌 پین کردن در چت: خاموش',
+      callback_data: 'admin_broadcast_toggle_pin',
+    },
+  ]);
+  rows.push([
+    {
+      text: draft.buttonText ? '✏️ ویرایش دکمه شیشه‌ای' : '🔗 افزودن دکمه شیشه‌ای',
+      callback_data: 'admin_broadcast_set_btn',
+    },
+  ]);
+  rows.push([{ text: '✅ ارسال به همه کاربران', callback_data: 'admin_broadcast_confirm:all' }]);
+  rows.push([
+    { text: '💎 فقط کاربران دارای اشتراک فعال', callback_data: 'admin_broadcast_confirm:active' },
+  ]);
+  rows.push([{ text: '❌ انصراف', callback_data: 'admin_broadcast_cancel' }]);
+  return { inline_keyboard: rows };
+}
+
+function buildBroadcastPreviewText(draft: BroadcastDraftState): string {
+  const pinLabel = draft.pinMessage ? '🟢 روشن (پین خودکار در چت کاربران)' : '⚪️ خاموش';
+  const btnLabel =
+    draft.buttonText && draft.buttonUrl
+      ? `<b>${escapeHtml(draft.buttonText)}</b> → <code>${escapeHtml(draft.buttonUrl)}</code>`
+      : '<i>بدون دکمه شیشه‌ای</i>';
+  return (
+    `📢 <b>پیش‌نمایش و تنظیمات پیام همگانی</b>\n\n` +
+    `📌 <b>پین خودکار:</b> ${pinLabel}\n` +
+    `🔗 <b>دکمه شیشه‌ای:</b> ${btnLabel}\n\n` +
+    `در صورت تأیید، گروه مخاطبان هدف را از دکمه‌های زیر انتخاب کنید:`
+  );
+}
+
+async function runAsyncBroadcastDelivery(
+  env: Env,
+  adminChatId: number,
+  draft: BroadcastDraftState,
+  audience: 'all' | 'active'
+): Promise<void> {
+  if (!draft.fromChatId || !draft.sourceMessageId) {
+    await tgSendMessage(env, adminChatId, '❌ پیش‌نویس پیام همگانی نامعتبر یا منقضی شده است.');
+    return;
+  }
+
+  await ensureSchemaColumns(env.DB);
+
+  const query =
+    audience === 'active'
+      ? `SELECT DISTINCT u.telegram_id
+         FROM users u
+         JOIN subscriptions s ON s.user_id = u.id
+         WHERE u.telegram_id IS NOT NULL
+           AND u.status != 'banned'
+           AND s.status = 'active'
+           AND datetime(s.expires_at) > datetime('now')`
+      : `SELECT DISTINCT telegram_id
+         FROM users
+         WHERE telegram_id IS NOT NULL
+           AND status != 'banned'`;
+
+  const recipientsRes = await env.DB.prepare(query).all<{ telegram_id: number }>();
+  const recipientIds = (recipientsRes.results || [])
+    .map((r) => Number(r.telegram_id))
+    .filter((id) => Number.isSafeInteger(id) && id > 0);
+
+  const attachedMarkup =
+    draft.buttonText && draft.buttonUrl
+      ? { inline_keyboard: [[{ text: draft.buttonText, url: draft.buttonUrl }]] }
+      : undefined;
+
+  let sent = 0;
+  let pinned = 0;
+  let skipped = 0;
+
+  for (let i = 0; i < recipientIds.length; i += BROADCAST_BATCH_SIZE) {
+    const batch = recipientIds.slice(i, i + BROADCAST_BATCH_SIZE);
+    const pinInsertStmts: D1PreparedStatement[] = [];
+
+    for (const targetId of batch) {
+      const copyPayload: Record<string, unknown> = {
+        chat_id: targetId,
+        from_chat_id: draft.fromChatId,
+        message_id: draft.sourceMessageId,
+      };
+      if (attachedMarkup) {
+        copyPayload.reply_markup = attachedMarkup;
+      }
+
+      const copyRes = await tgCallQuiet(env, 'copyMessage', copyPayload);
+      if (copyRes.ok) {
+        sent += 1;
+        if (draft.pinMessage && copyRes.messageId) {
+          const pinRes = await tgCallQuiet(env, 'pinChatMessage', {
+            chat_id: targetId,
+            message_id: copyRes.messageId,
+            disable_notification: true,
+          });
+          if (pinRes.ok) {
+            pinned += 1;
+            pinInsertStmts.push(
+              env.DB.prepare(
+                `INSERT OR IGNORE INTO broadcast_pins (chat_id, message_id) VALUES (?, ?)`
+              ).bind(targetId, copyRes.messageId)
+            );
+          }
+        }
+      } else {
+        skipped += 1;
+      }
+    }
+
+    if (pinInsertStmts.length > 0) {
+      await executeD1Batch(env.DB, pinInsertStmts).catch(() => undefined);
+    }
+
+    if (i + BROADCAST_BATCH_SIZE < recipientIds.length) {
+      await sleepMs(broadcastBatchDelayMs);
+    }
+  }
+
+  const audienceLabel = audience === 'active' ? 'کاربران دارای اشتراک فعال' : 'همه کاربران';
+  await tgSendMessage(
+    env,
+    adminChatId,
+    `✅ <b>ارسال پیام همگانی به پایان رسید</b>\n\n` +
+      `🎯 مخاطبان: <b>${audienceLabel}</b>\n` +
+      `👥 کل گیرندگان: <b>${recipientIds.length}</b>\n` +
+      `📨 ارسال موفق: <b>${sent}</b>\n` +
+      `📌 پین‌شده: <b>${pinned}</b>\n` +
+      `⏭ ردشده (مسدود/نامعتبر): <b>${skipped}</b>`,
+    { inline_keyboard: [[{ text: '🔙 بازگشت به پنل مدیریت', callback_data: 'adm_panel_home' }]] }
+  );
+}
+
+async function runAsyncUnpinBroadcasts(env: Env, adminChatId: number): Promise<void> {
+  await ensureSchemaColumns(env.DB);
+  const rowsRes = await env.DB.prepare(
+    `SELECT id, chat_id, message_id FROM broadcast_pins ORDER BY id ASC`
+  ).all<{ id: number; chat_id: number; message_id: number }>();
+
+  const rows = rowsRes.results || [];
+  let unpinned = 0;
+  let skipped = 0;
+
+  for (let i = 0; i < rows.length; i += BROADCAST_BATCH_SIZE) {
+    const batch = rows.slice(i, i + BROADCAST_BATCH_SIZE);
+    const deleteStmts: D1PreparedStatement[] = [];
+
+    for (const row of batch) {
+      const res = await tgCallQuiet(env, 'unpinChatMessage', {
+        chat_id: row.chat_id,
+        message_id: row.message_id,
+      });
+      if (res.ok) {
+        unpinned += 1;
+      } else {
+        skipped += 1;
+      }
+      deleteStmts.push(env.DB.prepare('DELETE FROM broadcast_pins WHERE id = ?').bind(row.id));
+    }
+
+    if (deleteStmts.length > 0) {
+      await executeD1Batch(env.DB, deleteStmts).catch(() => undefined);
+    }
+
+    if (i + BROADCAST_BATCH_SIZE < rows.length) {
+      await sleepMs(broadcastBatchDelayMs);
+    }
+  }
+
+  await tgSendMessage(
+    env,
+    adminChatId,
+    `🧹 <b>عملیات برداشتن پین همگانی‌ها تکمیل شد</b>\n\n` +
+      `📌 کل پیام‌های ثبت‌شده: <b>${rows.length}</b>\n` +
+      `✅ پین برداشته شد: <b>${unpinned}</b>\n` +
+      `⏭ از قبل حذف/ناموجود: <b>${skipped}</b>`,
+    { inline_keyboard: [[{ text: '🔙 بازگشت به پنل مدیریت', callback_data: 'adm_panel_home' }]] }
+  );
 }
 
 function isUnifiedRegisteredAccount(user: UserRow | null | undefined): boolean {
@@ -1168,6 +1497,10 @@ function buildAdminPanelHomeView(): { text: string; replyMarkup: Record<string, 
         [
           { text: '📥 نودهای اهدایی (در انتظار)', callback_data: 'adm_pending_nodes' },
           { text: '💳 فیش‌های مالی (در انتظار)', callback_data: 'adm_pending_donations' },
+        ],
+        [
+          { text: '📢 پیام همگانی', callback_data: 'admin_broadcast' },
+          { text: '🧹 برداشتن پین همگانی‌ها', callback_data: 'admin_unpin_broadcasts' },
         ],
         [
           { text: '📦 بروزرسانی فایل نصبی ربات', callback_data: 'adm_update_release_file' },
@@ -2048,6 +2381,13 @@ async function buildUserAccountView(
   ]);
   inlineRows.push([{ text: '🔙 منوی اصلی', callback_data: 'user_menu_home' }]);
 
+  const botUsername = (env.BOT_USERNAME || 'sentraconnect_bot').replace(/^@/, '').trim();
+  const referralCount = Math.max(0, Number(user.referral_count || 0));
+  const referralBonusDays = Math.max(0, Number(user.referral_bonus_days || 0));
+  const referralLink = user.telegram_id
+    ? `https://t.me/${botUsername}?start=ref_${user.telegram_id}`
+    : `https://t.me/${botUsername}`;
+
   return {
     text:
       `👤 <b>حساب کاربری SentraVPN</b>\n\n` +
@@ -2058,6 +2398,9 @@ async function buildUserAccountView(
       `📅 <b>تاریخ انقضا:</b> <code>${escapeHtml(sub.expires_at.slice(0, 10))}</code>\n` +
       `📱 <b>حداکثر دستگاه هم‌زمان:</b> <b>${sub.max_concurrent_devices}</b>\n\n` +
       `${quotaSection}\n\n` +
+      `🎁 <b>دعوت دوستان (+${REFERRAL_BONUS_DAYS} روز هدیه برای هر دعوت):</b>\n` +
+      `   • تعداد دعوت موفق: <b>${referralCount}</b> نفر (پاداش: <b>+${referralBonusDays} روز</b>)\n` +
+      `   • لینک دعوت: <code>${escapeHtml(referralLink)}</code>\n\n` +
       `💡 <i>این کد ۸ رقمی را مستقیماً داخل اپلیکیشن رسمی SentraVPN وارد کنید.</i>`,
     replyMarkup: { inline_keyboard: inlineRows },
   };
@@ -2662,7 +3005,7 @@ async function handleCallbackQuery(
     }
 
     // --- User Upgrade & Payment Receipt ---
-    if (data === 'user_upgrade') {
+    if (data === 'user_upgrade' || data === 'user_quick_renew') {
       const record = await getUserAndSubByTelegramId(env.DB, telegramId);
       await sendOrEditView(env, chatId, messageId, buildUserUpgradeView(record?.sub || null));
       return;
@@ -2793,6 +3136,167 @@ async function handleCallbackQuery(
       if (data === 'adm_panel_home' || data === 'admin_panel_home') {
         await clearBotState(env.DB, telegramId);
         await sendOrEditView(env, chatId, messageId, buildAdminPanelHomeView());
+        return;
+      }
+
+      // --- Broadcast & Unpin Broadcasts Management ---
+      if (data === 'admin_broadcast') {
+        const initialDraft: BroadcastDraftState = {
+          pinMessage: false,
+          buttonText: null,
+          buttonUrl: null,
+        };
+        await setBotState(env.DB, telegramId, 'admin_awaiting_broadcast', initialDraft as unknown as Record<string, unknown>);
+        await tgSendMessage(
+          env,
+          chatId,
+          `📢 <b>ارسال پیام همگانی جدید</b>\n\n` +
+            `لطفاً پیام مورد نظر خود (متن، عکس، ویدیو، فایل، ویس، استیکر یا پیام فورواردی) را همینجا ارسال کنید:`,
+          { inline_keyboard: [[{ text: '❌ انصراف', callback_data: 'admin_broadcast_cancel' }]] }
+        );
+        return;
+      }
+
+      if (data === 'admin_broadcast_cancel') {
+        await clearBotState(env.DB, telegramId);
+        await sendOrEditView(env, chatId, messageId, buildAdminPanelHomeView());
+        return;
+      }
+
+      if (data === 'admin_broadcast_toggle_pin') {
+        const curState = await getBotState(env.DB, telegramId);
+        if (!curState || curState.state_type !== 'admin_broadcast_preview') {
+          await tgSendMessage(
+            env,
+            chatId,
+            '⚠️ پیش‌نویس پیام همگانی منقضی شده است. لطفاً دوباره از «📢 پیام همگانی» شروع کنید.',
+            buildAdminPanelHomeView().replyMarkup
+          );
+          return;
+        }
+        const draft = JSON.parse(curState.payload_json || '{}') as BroadcastDraftState;
+        draft.pinMessage = !draft.pinMessage;
+        await setBotState(env.DB, telegramId, 'admin_broadcast_preview', draft as unknown as Record<string, unknown>);
+        const nextMarkup = buildBroadcastPreviewMarkup(draft);
+        if (messageId) {
+          await tgApi(env, 'editMessageReplyMarkup', {
+            chat_id: chatId,
+            message_id: messageId,
+            reply_markup: nextMarkup,
+          });
+        } else {
+          await tgSendMessage(env, chatId, buildBroadcastPreviewText(draft), nextMarkup);
+        }
+        return;
+      }
+
+      if (data === 'admin_broadcast_set_btn') {
+        const curState = await getBotState(env.DB, telegramId);
+        if (!curState || curState.state_type !== 'admin_broadcast_preview') {
+          await tgSendMessage(
+            env,
+            chatId,
+            '⚠️ پیش‌نویس پیام همگانی منقضی شده است. لطفاً دوباره از «📢 پیام همگانی» شروع کنید.',
+            buildAdminPanelHomeView().replyMarkup
+          );
+          return;
+        }
+        const draft = JSON.parse(curState.payload_json || '{}') as BroadcastDraftState;
+        await setBotState(
+          env.DB,
+          telegramId,
+          'admin_awaiting_broadcast_button',
+          draft as unknown as Record<string, unknown>
+        );
+        await tgSendMessage(
+          env,
+          chatId,
+          `🔗 <b>تنظیم دکمه شیشه‌ای (URL Button)</b>\n\n` +
+            `عنوان دکمه و لینک امن <code>https://</code> را با علامت <code>|</code> جدا کرده و ارسال کنید:\n` +
+            `مثال: <code>ورود به پنل | https://sentra.pages.dev</code>\n\n` +
+            `برای حذف دکمه فعلی، کلمه <code>حذف</code> را ارسال کنید:`,
+          { inline_keyboard: [[{ text: '❌ انصراف', callback_data: 'admin_broadcast_cancel' }]] }
+        );
+        return;
+      }
+
+      if (data === 'admin_broadcast_confirm:all' || data === 'admin_broadcast_confirm:active') {
+        const audience: 'all' | 'active' =
+          data === 'admin_broadcast_confirm:active' ? 'active' : 'all';
+        const curState = await getBotState(env.DB, telegramId);
+        if (!curState || curState.state_type !== 'admin_broadcast_preview') {
+          await tgSendMessage(
+            env,
+            chatId,
+            '⚠️ پیش‌نویس پیام همگانی یافت نشد. لطفاً دوباره از «📢 پیام همگانی» شروع کنید.',
+            buildAdminPanelHomeView().replyMarkup
+          );
+          return;
+        }
+        const draft = JSON.parse(curState.payload_json || '{}') as BroadcastDraftState;
+        await clearBotState(env.DB, telegramId);
+        await tgSendMessage(
+          env,
+          chatId,
+          `🚀 <b>ارسال پیام همگانی در پس‌زمینه آغاز شد...</b>\n` +
+            `پس از اتمام دسته‌بندی‌ها، گزارش کامل ارسال برایتان فرستاده خواهد شد.`
+        );
+        const deliveryTask = runAsyncBroadcastDelivery(env, chatId, draft, audience);
+        if (ctx && typeof ctx.waitUntil === 'function') {
+          ctx.waitUntil(deliveryTask);
+        } else {
+          await deliveryTask;
+        }
+        return;
+      }
+
+      if (data === 'admin_unpin_broadcasts') {
+        await ensureSchemaColumns(env.DB);
+        const countRow = await env.DB.prepare('SELECT COUNT(*) AS cnt FROM broadcast_pins').first<{
+          cnt: number;
+        }>();
+        const totalPins = Number(countRow?.cnt || 0);
+        if (totalPins === 0) {
+          await sendOrEditView(env, chatId, messageId, {
+            text: '🧹 <b>برداشتن پین همگانی‌ها</b>\n\nدر حال حاضر هیچ پیام همگانی پین‌شده‌ای در دیتابیس ثبت نشده است.',
+            replyMarkup: {
+              inline_keyboard: [[{ text: '🔙 بازگشت به پنل مدیریت', callback_data: 'adm_panel_home' }]],
+            },
+          });
+          return;
+        }
+        await sendOrEditView(env, chatId, messageId, {
+          text:
+            `🧹 <b>تأیید برداشتن پین پیام‌های همگانی</b>\n\n` +
+            `تعداد <b>${totalPins}</b> پیام همگانی پین‌شده در چت کاربران ثبت شده است.\n` +
+            `آیا مطمئن هستید که پین همه این پیام‌ها برداشته شود؟`,
+          replyMarkup: {
+            inline_keyboard: [
+              [
+                {
+                  text: '✅ بله، همه پین‌ها برداشته شوند',
+                  callback_data: 'admin_unpin_broadcasts_confirm',
+                },
+              ],
+              [{ text: '❌ انصراف', callback_data: 'admin_broadcast_cancel' }],
+            ],
+          },
+        });
+        return;
+      }
+
+      if (data === 'admin_unpin_broadcasts_confirm') {
+        await tgSendMessage(
+          env,
+          chatId,
+          '🧹 <b>عملیات برداشتن پین‌ها در پس‌زمینه آغاز شد...</b>\nپس از اتمام، گزارش نتیجه ارسال می‌شود.'
+        );
+        const unpinTask = runAsyncUnpinBroadcasts(env, chatId);
+        if (ctx && typeof ctx.waitUntil === 'function') {
+          ctx.waitUntil(unpinTask);
+        } else {
+          await unpinTask;
+        }
         return;
       }
 
@@ -3853,11 +4357,36 @@ async function handleTextMessage(
         );
         const isAdmin = envAdmin || user.role === 'admin';
         const connectCode = await ensureSubscriptionConnectCode(env.DB, sub);
+
+        // Credit referrer (+3 days) ONLY for brand-new users joining via `/start ref_<TG_ID>`
+        const startPayload = text.replace(/^\/start(?:@[A-Za-z0-9_]+)?\s*/i, '').trim();
+        let referralWelcomeNote = '';
+        if (isNewUser && startPayload) {
+          const refResult = await creditReferralIfEligible(env.DB, {
+            newUserId: user.id,
+            newUserTelegramId: telegramId,
+            rawStartParam: startPayload,
+          }).catch(() => ({ credited: false as const }));
+          if (refResult.credited && refResult.referrerTelegramId) {
+            referralWelcomeNote = `\n🤝 دعوت شما از طریق لینک معرف ثبت شد!\n`;
+            await tgCallQuiet(env, 'sendMessage', {
+              chat_id: refResult.referrerTelegramId,
+              text:
+                `🎉 <b>پاداش دعوت دوستان فعال شد!</b>\n\n` +
+                `کاربر جدیدی با لینک دعوت اختصاصی شما عضو SentraVPN شد.\n` +
+                `🎁 <b>+${refResult.bonusDays ?? REFERRAL_BONUS_DAYS} روز</b> اشتراک هدیه به حساب شما اضافه شد!\n` +
+                `👥 مجموع دعوت‌های موفق شما: <b>${refResult.newReferralCount ?? 1} نفر</b>`,
+              parse_mode: 'HTML',
+              disable_web_page_preview: true,
+            });
+          }
+        }
+
         const welcome = isNewUser
           ? `👋 به <b>SentraVPN</b> خوش آمدید <b>${escapeHtml(user.first_name)}</b>!\n\n` +
             `✅ حساب شما به‌صورت خودکار ایجاد و فعال شد:\n` +
             `🔑 <b>کد اتصال ۸ رقمی شما:</b> <code>${escapeHtml(connectCode)}</code>\n` +
-            `💎 <b>پلن اولیه:</b> رایگان (Free)\n\n` +
+            `💎 <b>پلن اولیه:</b> رایگان (Free)${referralWelcomeNote}\n` +
             `از دکمه «👤 حساب کاربری» کد اتصال و وضعیت حجم خود را ببینید و اپلیکیشن رسمی SentraVPN را از «📥 دانلود اپلیکیشن» دریافت کنید.`
           : `👋 خوش آمدید <b>${escapeHtml(user.first_name)}</b>!\n\n` +
             `حساب شما متصل و آماده استفاده است.\n` +
@@ -4618,6 +5147,85 @@ async function handleTextMessage(
         if (!isAdmin) {
           await clearBotState(env.DB, telegramId);
           await tgSendMessage(env, chatId, '⛔ دسترسی غیرمجاز');
+          return;
+        }
+
+        if (state.state_type === 'admin_awaiting_broadcast') {
+          const hasMedia = Boolean(
+            (Array.isArray(msg.photo) && msg.photo.length > 0) ||
+              msg.video ||
+              msg.document ||
+              msg.audio ||
+              msg.voice ||
+              msg.sticker ||
+              msg.animation ||
+              msg.video_note
+          );
+          if (!text && !hasMedia) {
+            await tgSendMessage(
+              env,
+              chatId,
+              '❌ لطفاً متن، عکس، ویدیو، فایل، ویس یا استیکر مورد نظر خود را ارسال کنید:',
+              { inline_keyboard: [[{ text: '❌ انصراف', callback_data: 'admin_broadcast_cancel' }]] }
+            );
+            return;
+          }
+          const prevDraft = JSON.parse(state.payload_json || '{}') as Partial<BroadcastDraftState>;
+          const draft: BroadcastDraftState = {
+            fromChatId: chatId,
+            sourceMessageId: msg.message_id,
+            pinMessage: Boolean(prevDraft.pinMessage),
+            buttonText: prevDraft.buttonText ?? null,
+            buttonUrl: prevDraft.buttonUrl ?? null,
+          };
+          await setBotState(
+            env.DB,
+            telegramId,
+            'admin_broadcast_preview',
+            draft as unknown as Record<string, unknown>
+          );
+          await tgCallQuiet(env, 'copyMessage', {
+            chat_id: chatId,
+            from_chat_id: chatId,
+            message_id: msg.message_id,
+          });
+          await tgSendMessage(
+            env,
+            chatId,
+            buildBroadcastPreviewText(draft),
+            buildBroadcastPreviewMarkup(draft)
+          );
+          return;
+        }
+
+        if (state.state_type === 'admin_awaiting_broadcast_button') {
+          const draft = JSON.parse(state.payload_json || '{}') as BroadcastDraftState;
+          const parsedBtn = parseBroadcastButtonInput(text);
+          if (!parsedBtn.ok) {
+            await tgSendMessage(env, chatId, `❌ ${escapeHtml(parsedBtn.error)}`, {
+              inline_keyboard: [[{ text: '❌ انصراف', callback_data: 'admin_broadcast_cancel' }]],
+            });
+            return;
+          }
+          if (parsedBtn.clear) {
+            draft.buttonText = null;
+            draft.buttonUrl = null;
+          } else {
+            draft.buttonText = parsedBtn.text ?? null;
+            draft.buttonUrl = parsedBtn.url ?? null;
+          }
+          await setBotState(
+            env.DB,
+            telegramId,
+            'admin_broadcast_preview',
+            draft as unknown as Record<string, unknown>
+          );
+          await tgSendMessage(
+            env,
+            chatId,
+            buildBroadcastPreviewText(draft),
+            buildBroadcastPreviewMarkup(draft)
+          );
           return;
         }
 

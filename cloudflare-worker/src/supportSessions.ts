@@ -190,23 +190,101 @@ export async function ensureSchemaColumns(db: D1Database): Promise<void> {
       );
     }
 
-    // 3. Ensure `subscriptions.account_rev` exists for O(1) ETag / 304 Not Modified sync
+    // 3. Ensure `subscriptions.account_rev`, `expiry_warned_at`, and `quota_warned_at` exist
     try {
       const subInfo = await db
         .prepare(`SELECT name FROM pragma_table_info('subscriptions')`)
         .all<{ name: string }>();
       const subCols = new Set((subInfo.results || []).map((r) => String(r.name)));
-      if (subCols.size > 0 && !subCols.has('account_rev')) {
-        await runIdempotentSchemaStatement(
-          db,
-          `ALTER TABLE subscriptions ADD COLUMN account_rev INTEGER NOT NULL DEFAULT 1`
-        );
+      if (subCols.size > 0) {
+        if (!subCols.has('account_rev')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE subscriptions ADD COLUMN account_rev INTEGER NOT NULL DEFAULT 1`
+          );
+        }
+        if (!subCols.has('expiry_warned_at')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE subscriptions ADD COLUMN expiry_warned_at TEXT`
+          );
+        }
+        if (!subCols.has('quota_warned_at')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE subscriptions ADD COLUMN quota_warned_at TEXT`
+          );
+        }
       }
     } catch (err) {
       if (isIgnorableSchemaSyncError(err)) {
         return;
       }
       // Best-effort column reconciliation
+    }
+
+    // 3b. Ensure `users` referral columns exist (`referred_by`, `referral_count`, `referral_bonus_days`)
+    try {
+      const userInfo = await db
+        .prepare(`SELECT name FROM pragma_table_info('users')`)
+        .all<{ name: string }>();
+      const userCols = new Set((userInfo.results || []).map((r) => String(r.name)));
+      if (userCols.size > 0) {
+        if (!userCols.has('referred_by')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE users ADD COLUMN referred_by INTEGER`
+          );
+        }
+        if (!userCols.has('referral_count')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE users ADD COLUMN referral_count INTEGER NOT NULL DEFAULT 0`
+          );
+        }
+        if (!userCols.has('referral_bonus_days')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE users ADD COLUMN referral_bonus_days INTEGER NOT NULL DEFAULT 0`
+          );
+        }
+      }
+    } catch (err) {
+      if (isIgnorableSchemaSyncError(err)) {
+        return;
+      }
+      // Best-effort column reconciliation
+    }
+
+    // 3c. Ensure `broadcast_pins` table & index exist for batch broadcast unpinning
+    let pinsTableExists = false;
+    try {
+      const pinsInfo = await db
+        .prepare(`SELECT name FROM pragma_table_info('broadcast_pins')`)
+        .all<{ name: string }>();
+      if ((pinsInfo.results || []).length > 0) {
+        pinsTableExists = true;
+      }
+    } catch (err) {
+      if (isIgnorableSchemaSyncError(err)) {
+        return;
+      }
+    }
+    if (!pinsTableExists) {
+      await runIdempotentSchemaStatement(
+        db,
+        `CREATE TABLE IF NOT EXISTS broadcast_pins (
+          id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+          chat_id                 INTEGER NOT NULL,
+          message_id              INTEGER NOT NULL,
+          created_at              TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          UNIQUE(chat_id, message_id)
+        )`
+      );
+      await runIdempotentSchemaStatement(
+        db,
+        `CREATE INDEX IF NOT EXISTS idx_broadcast_pins_created ON broadcast_pins(created_at)`
+      );
     }
 
     // 4. Ensure `donated_outbounds` migration 004 & 008 columns exist
@@ -461,4 +539,131 @@ export function buildSupportTopicTitle(params: {
   const maxNameLen = Math.max(8, 128 - prefix.length - suffix.length);
   const clipped = display.length > maxNameLen ? `${display.slice(0, maxNameLen - 1)}…` : display;
   return `${prefix}${clipped}${suffix}`;
+}
+
+export const REFERRAL_BONUS_DAYS = 3;
+
+export function parseReferralStartParam(rawParam?: string | null): number | null {
+  if (!rawParam || typeof rawParam !== 'string') return null;
+  const trimmed = rawParam.trim();
+  const match = /^ref[_-](\d{4,20})$/i.exec(trimmed);
+  if (!match) return null;
+  const id = Number(match[1]);
+  if (!Number.isSafeInteger(id) || id <= 0) return null;
+  return id;
+}
+
+export interface ReferralCreditResult {
+  credited: boolean;
+  referrerTelegramId?: number;
+  referrerUserId?: number;
+  referrerFirstName?: string;
+  newReferralCount?: number;
+  newReferralBonusDays?: number;
+  bonusDays?: number;
+  newExpiresAt?: string;
+}
+
+/**
+ * Idempotently credits a referrer with +3 days subscription extension when a brand-new user
+ * joins via `ref_<REFERRER_TG_ID>`. Strictly guards self-referrals, invalid IDs, and duplicate credits.
+ */
+export async function creditReferralIfEligible(
+  db: D1Database,
+  params: {
+    newUserId: number;
+    newUserTelegramId: number;
+    rawStartParam?: string | null;
+    nowMs?: number;
+  }
+): Promise<ReferralCreditResult> {
+  const referrerTgId = parseReferralStartParam(params.rawStartParam);
+  if (!referrerTgId || referrerTgId === params.newUserTelegramId) {
+    return { credited: false };
+  }
+
+  await ensureSchemaColumns(db);
+
+  const referrer = await db
+    .prepare(
+      `SELECT id, telegram_id, first_name, referral_count, referral_bonus_days
+       FROM users
+       WHERE telegram_id = ? AND status != 'banned'
+       LIMIT 1`
+    )
+    .bind(referrerTgId)
+    .first<{
+      id: number;
+      telegram_id: number;
+      first_name: string;
+      referral_count?: number;
+      referral_bonus_days?: number;
+    }>();
+
+  if (!referrer || referrer.id === params.newUserId) {
+    return { credited: false };
+  }
+
+  // Atomic guard: only credit if this user has never been attributed to a referrer before
+  const bindRes = await db
+    .prepare(
+      `UPDATE users
+       SET referred_by = ?, updated_at = CURRENT_TIMESTAMP
+       WHERE id = ? AND referred_by IS NULL`
+    )
+    .bind(referrer.telegram_id, params.newUserId)
+    .run();
+
+  if (Number(bindRes.meta?.changes ?? 0) === 0) {
+    return { credited: false };
+  }
+
+  const nextCount = Number(referrer.referral_count ?? 0) + 1;
+  const nextBonusDays = Number(referrer.referral_bonus_days ?? 0) + REFERRAL_BONUS_DAYS;
+
+  await db
+    .prepare(
+      `UPDATE users
+       SET referral_count = COALESCE(referral_count, 0) + 1,
+           referral_bonus_days = COALESCE(referral_bonus_days, 0) + ?,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = ?`
+    )
+    .bind(REFERRAL_BONUS_DAYS, referrer.id)
+    .run();
+
+  const refSub = await db
+    .prepare('SELECT id, expires_at FROM subscriptions WHERE user_id = ? ORDER BY id DESC LIMIT 1')
+    .bind(referrer.id)
+    .first<{ id: number; expires_at: string }>();
+
+  let newExpiresAt: string | undefined;
+  if (refSub) {
+    const nowMs = params.nowMs ?? Date.now();
+    const currentExpMs = Date.parse(refSub.expires_at);
+    const baseMs = Number.isFinite(currentExpMs) ? Math.max(nowMs, currentExpMs) : nowMs;
+    newExpiresAt = new Date(baseMs + REFERRAL_BONUS_DAYS * 24 * 60 * 60 * 1000).toISOString();
+    await db
+      .prepare(
+        `UPDATE subscriptions
+         SET expires_at = ?,
+             status = 'active',
+             account_rev = COALESCE(account_rev, 1) + 1,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = ?`
+      )
+      .bind(newExpiresAt, refSub.id)
+      .run();
+  }
+
+  return {
+    credited: true,
+    referrerTelegramId: referrer.telegram_id,
+    referrerUserId: referrer.id,
+    referrerFirstName: referrer.first_name,
+    newReferralCount: nextCount,
+    newReferralBonusDays: nextBonusDays,
+    bonusDays: REFERRAL_BONUS_DAYS,
+    newExpiresAt,
+  };
 }

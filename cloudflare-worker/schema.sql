@@ -21,6 +21,9 @@ CREATE TABLE IF NOT EXISTS users (
     link_code               TEXT,
     link_code_expires_at    TEXT,
     outbound_reward_banned  INTEGER NOT NULL DEFAULT 0,
+    referred_by             INTEGER,
+    referral_count          INTEGER NOT NULL DEFAULT 0,
+    referral_bonus_days     INTEGER NOT NULL DEFAULT 0,
     created_at              TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at              TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
@@ -59,6 +62,8 @@ CREATE TABLE IF NOT EXISTS subscriptions (
     special_used_bytes      INTEGER NOT NULL DEFAULT 0,
     has_used_special_trial  INTEGER NOT NULL DEFAULT 0,
     account_rev             INTEGER NOT NULL DEFAULT 1,
+    expiry_warned_at        TEXT,
+    quota_warned_at         TEXT,
     last_quota_reset        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     starts_at               TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     expires_at              TEXT NOT NULL,
@@ -362,3 +367,14 @@ CREATE TABLE IF NOT EXISTS support_sessions (
 
 CREATE INDEX IF NOT EXISTS idx_support_sessions_user_status ON support_sessions(user_id, status);
 CREATE INDEX IF NOT EXISTS idx_support_sessions_topic_status ON support_sessions(topic_thread_id, status);
+
+-- 13. BROADCAST_PINS (Pinned Telegram Broadcast Messages for Batch Unpin)
+CREATE TABLE IF NOT EXISTS broadcast_pins (
+    id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id                 INTEGER NOT NULL,
+    message_id              INTEGER NOT NULL,
+    created_at              TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(chat_id, message_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_broadcast_pins_created ON broadcast_pins(created_at);

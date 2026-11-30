@@ -41,6 +41,9 @@ export interface UserRow {
   link_code: string | null;
   link_code_expires_at: string | null;
   outbound_reward_banned: number;
+  referred_by?: number | null;
+  referral_count?: number;
+  referral_bonus_days?: number;
   created_at: string;
   updated_at: string;
 }
@@ -67,6 +70,8 @@ export interface SubscriptionRow {
   special_used_bytes?: number;
   has_used_special_trial?: number;
   account_rev?: number;
+  expiry_warned_at?: string | null;
+  quota_warned_at?: string | null;
   last_quota_reset: string;
   starts_at: string;
   expires_at: string;

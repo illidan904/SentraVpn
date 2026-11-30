@@ -5,6 +5,7 @@ import {
   getDefaultEdgeCache,
   invalidateEdgeNodesCache,
 } from './edgeCache.ts';
+import { computeEffectiveNodeScore } from './circuitBreaker.ts';
 import type { CachedLocationSummary } from './kvCache.ts';
 import { compilePlanTierSingboxConfig } from './singboxCompiler.ts';
 import { executeD1Batch } from './workerCache.ts';
@@ -57,6 +58,7 @@ export interface NodesSnapshot {
   updated_at: string;
   healthy_count: number;
   countries_count: number;
+  avg_ping_ms: number;
   has_active_gaming: boolean;
   locations: CachedLocationSummary[];
   tiers: {
@@ -114,6 +116,7 @@ function fnv1aHex(input: string): string {
 
 function summarizeNode(row: DonatedOutboundRow): SnapshotNodeSummary {
   const countryName = row.country_name || 'Global 🌐';
+  const effectiveScore = computeEffectiveNodeScore(row.health_score, row.client_fail_reports);
   return {
     id: `donated_${row.id}`,
     db_id: row.id,
@@ -125,13 +128,26 @@ function summarizeNode(row: DonatedOutboundRow): SnapshotNodeSummary {
     country_name: countryName,
     flag: countryName.split(' ').pop() || '🌍',
     latency_ms: Math.max(0, Number(row.latency_ms) || 0),
-    health_score: Math.max(0, Number(row.health_score) || 0),
+    health_score: effectiveScore,
     is_official: Number(row.is_official || 0) === 1,
     allow_web: Number(row.allow_web ?? 1) === 1,
     allow_download: Number(row.allow_download ?? 1) === 1,
     allow_gaming: Number(row.allow_gaming ?? 0) === 1,
     allow_static_ip: Number(row.allow_static_ip ?? 0) === 1,
   };
+}
+
+function computeAveragePingMs(donated: DonatedOutboundRow[]): number {
+  let sum = 0;
+  let count = 0;
+  for (const row of donated) {
+    const ping = Number(row.latency_ms);
+    if (Number.isFinite(ping) && ping > 0 && ping < 9999) {
+      sum += ping;
+      count += 1;
+    }
+  }
+  return count > 0 ? Math.round(sum / count) : 0;
 }
 
 function computeLocations(donated: DonatedOutboundRow[]): CachedLocationSummary[] {
@@ -245,7 +261,19 @@ function buildSnapshotPayload(
   nowMs: number,
   forceUniqueNonce = false
 ): NodesSnapshot {
-  const summaries = donated.map(summarizeNode);
+  const sortedDonated = [...donated].sort((a, b) => {
+    const scoreA = computeEffectiveNodeScore(a.health_score, a.client_fail_reports);
+    const scoreB = computeEffectiveNodeScore(b.health_score, b.client_fail_reports);
+    if (scoreB !== scoreA) return scoreB - scoreA;
+    if ((b.is_official || 0) !== (a.is_official || 0)) {
+      return (b.is_official || 0) - (a.is_official || 0);
+    }
+    const pingA = Number(a.latency_ms) > 0 ? Number(a.latency_ms) : 9999;
+    const pingB = Number(b.latency_ms) > 0 ? Number(b.latency_ms) : 9999;
+    return pingA - pingB;
+  });
+
+  const summaries = sortedDonated.map(summarizeNode);
   const freeNodes = summaries.filter(
     (n) => n.allow_web || n.allow_download || n.category === 'web_browsing' || n.category === 'download'
   );
@@ -256,13 +284,19 @@ function buildSnapshotPayload(
     (n) => n.allow_static_ip || n.allow_gaming || n.category === 'static_ip' || n.category === 'gaming'
   );
 
-  const locations = computeLocations(donated);
-  const hasActiveGaming = donated.some(
+  const locations = computeLocations(sortedDonated);
+  const avgPingMs = computeAveragePingMs(sortedDonated);
+  const hasActiveGaming = sortedDonated.some(
     (n) => Number(n.allow_gaming || 0) === 1 || n.assigned_tier === 'gaming'
   );
 
   const fingerprintSeed = [
-    donated.map((d) => `${d.id}:${d.health_score}:${d.latency_ms}:${d.updated_at || ''}`).join(','),
+    sortedDonated
+      .map(
+        (d) =>
+          `${d.id}:${computeEffectiveNodeScore(d.health_score, d.client_fail_reports)}:${d.latency_ms}:${d.updated_at || ''}`
+      )
+      .join(','),
     core.map((c) => `${c.id}:${c.weight}`).join(','),
     forceUniqueNonce ? String(nowMs) : '',
   ].join('|');
@@ -274,25 +308,26 @@ function buildSnapshotPayload(
   return {
     nodes_rev: nodesRev,
     updated_at: new Date(nowMs).toISOString(),
-    healthy_count: donated.length + core.length,
+    healthy_count: sortedDonated.length + core.length,
     countries_count: locations.length,
+    avg_ping_ms: avgPingMs,
     has_active_gaming: hasActiveGaming,
     locations,
     tiers: {
       free: {
         node_count: freeNodes.length,
         nodes: freeNodes,
-        singbox_config: safeCompileTierConfig('free', donated, core),
+        singbox_config: safeCompileTierConfig('free', sortedDonated, core),
       },
       pro: {
         node_count: proNodes.length,
         nodes: proNodes,
-        singbox_config: safeCompileTierConfig('pro', donated, core),
+        singbox_config: safeCompileTierConfig('pro', sortedDonated, core),
       },
       special: {
         node_count: specialNodes.length,
         nodes: specialNodes,
-        singbox_config: safeCompileTierConfig('flow_plus', donated, core),
+        singbox_config: safeCompileTierConfig('flow_plus', sortedDonated, core),
       },
     },
   };

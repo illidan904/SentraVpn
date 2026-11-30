@@ -2,10 +2,12 @@ import React, { useState } from 'react';
 import {
   BatteryWarning,
   Check,
+  CheckCircle2,
   ChevronDown,
   Copy,
   Globe,
   Link2,
+  Loader2,
   LogOut,
   Moon,
   Network,
@@ -14,15 +16,22 @@ import {
   Shield,
   SlidersHorizontal,
   Smartphone,
+  Stethoscope,
   Sun,
   Trash2,
+  XCircle,
 } from 'lucide-react';
 import type {
   ConnectionModeId,
+  LiveOutboundNode,
   RoutingMode,
   ThemeMode,
   UserDeviceItem,
 } from '../types/sentra';
+import {
+  type ConnectionDoctorReport,
+  runConnectionDoctorChecks,
+} from '../services/api';
 import { type Language, type TranslationKey, t } from '../i18n/translations';
 import type { BatteryOptimizationStatus } from '../utils/reconnectPolicy';
 import { NetworkSpeedTestCard } from './NetworkSpeedTestCard';
@@ -42,6 +51,7 @@ interface SettingsViewProps {
   useWarp: boolean;
   customDns: string;
   devices: UserDeviceItem[];
+  outbounds?: LiveOutboundNode[];
   maxDevices: number;
   botUsername: string;
   username: string;
@@ -82,6 +92,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   useWarp,
   customDns,
   devices,
+  outbounds = [],
   maxDevices,
   botUsername,
   username,
@@ -103,6 +114,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [linkLoading, setLinkLoading] = useState(false);
   const [linkError, setLinkError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [doctorRunning, setDoctorRunning] = useState(false);
+  const [doctorReport, setDoctorReport] = useState<ConnectionDoctorReport | null>(null);
 
   const isStaticIp = selectedMode === 'static_ip';
   const isGaming = selectedMode === 'gaming';
@@ -130,6 +143,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       setTimeout(() => setCopied(false), 1800);
     } catch {
       // ignore clipboard errors
+    }
+  };
+
+  const handleRunDoctor = async () => {
+    if (doctorRunning) return;
+    setDoctorRunning(true);
+    onLogEvent?.('[Doctor] Starting Connection Doctor health checks...');
+    try {
+      const report = await runConnectionDoctorChecks(outbounds);
+      setDoctorReport(report);
+      onLogEvent?.(
+        `[Doctor] Completed: internet=${report.internet.ok ? `${report.internet.latencyMs}ms` : 'fail'}, api=${report.api.ok ? `${report.api.latencyMs}ms` : 'fail'}, core=${report.core.ok ? (report.core.version || 'ok') : 'missing'}, nodes=${report.nodes.reachableCount}/${report.nodes.testedCount}`
+      );
+    } finally {
+      setDoctorRunning(false);
     }
   };
 
@@ -482,6 +510,144 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               )}
             </div>
           </div>
+        </section>
+
+        {/* Connection Doctor (Quick 4-Step Health Diagnostics) */}
+        <section
+          data-testid="connection-doctor-section"
+          className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-5 space-y-4"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
+                <Stethoscope size={18} />
+              </div>
+              <div className="min-w-0">
+                <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                  {t(lang, 'doctorTitle')}
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {t(lang, 'doctorDesc')}
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              data-testid="connection-doctor-run-btn"
+              disabled={doctorRunning}
+              onClick={() => void handleRunDoctor()}
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:scale-[0.97] disabled:opacity-60 px-3.5 py-2 text-xs font-semibold text-white shadow-sm shadow-emerald-600/20 transition"
+            >
+              {doctorRunning ? (
+                <Loader2 size={14} className="animate-spin" />
+              ) : (
+                <Stethoscope size={14} />
+              )}
+              <span>
+                {doctorRunning
+                  ? t(lang, 'doctorRunningBtn')
+                  : doctorReport
+                  ? t(lang, 'doctorRerunBtn')
+                  : t(lang, 'doctorRunBtn')}
+              </span>
+            </button>
+          </div>
+
+          {doctorReport && (
+            <div
+              data-testid="connection-doctor-results"
+              className="divide-y divide-slate-200/70 dark:divide-slate-800 rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/40 px-4"
+            >
+              {[
+                {
+                  id: 'internet',
+                  label: t(lang, 'doctorCheckInternet'),
+                  ok: doctorReport.internet.ok,
+                  detail: doctorReport.internet.ok
+                    ? t(lang, 'doctorInternetOk', { ms: doctorReport.internet.latencyMs ?? 1 })
+                    : t(lang, 'doctorInternetFail'),
+                  hint: doctorReport.internet.ok ? null : t(lang, 'doctorInternetHint'),
+                },
+                {
+                  id: 'api',
+                  label: t(lang, 'doctorCheckApi'),
+                  ok: doctorReport.api.ok,
+                  detail: doctorReport.api.ok
+                    ? t(lang, 'doctorApiOk', { ms: doctorReport.api.latencyMs ?? 1 })
+                    : t(lang, 'doctorApiFail'),
+                  hint: doctorReport.api.ok ? null : t(lang, 'doctorApiHint'),
+                },
+                {
+                  id: 'core',
+                  label: t(lang, 'doctorCheckCore'),
+                  ok: doctorReport.core.ok,
+                  detail: doctorReport.core.webPreview
+                    ? t(lang, 'doctorCoreWeb')
+                    : doctorReport.core.ok
+                    ? t(lang, 'doctorCoreOk', {
+                        version: doctorReport.core.version || 'sing-box',
+                      })
+                    : t(lang, 'doctorCoreFail'),
+                  hint: doctorReport.core.ok ? null : t(lang, 'doctorCoreHint'),
+                },
+                {
+                  id: 'nodes',
+                  label: t(lang, 'doctorCheckNodes'),
+                  ok: doctorReport.nodes.ok,
+                  detail:
+                    doctorReport.nodes.testedCount === 0
+                      ? t(lang, 'doctorNodesEmpty')
+                      : doctorReport.nodes.ok && doctorReport.nodes.bestName
+                      ? t(lang, 'doctorNodesOk', {
+                          name: doctorReport.nodes.bestName,
+                          ms: doctorReport.nodes.bestLatencyMs ?? 1,
+                          ok: doctorReport.nodes.reachableCount,
+                          total: doctorReport.nodes.testedCount,
+                        })
+                      : t(lang, 'doctorNodesFail', { total: doctorReport.nodes.testedCount }),
+                  hint: doctorReport.nodes.ok ? null : t(lang, 'doctorNodesHint'),
+                },
+              ].map((item) => (
+                <div key={item.id} className="py-3 space-y-1">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-2 min-w-0">
+                      {item.ok ? (
+                        <CheckCircle2
+                          size={15}
+                          aria-hidden="true"
+                          className="shrink-0 text-emerald-500"
+                        />
+                      ) : (
+                        <XCircle
+                          size={15}
+                          aria-hidden="true"
+                          className="shrink-0 text-rose-500"
+                        />
+                      )}
+                      <span className="text-xs font-semibold text-slate-900 dark:text-white truncate">
+                        {item.label}
+                      </span>
+                    </div>
+                    <span
+                      className={`text-[11px] font-medium tabular-nums shrink-0 ${
+                        item.ok
+                          ? 'text-emerald-700 dark:text-emerald-400'
+                          : 'text-rose-600 dark:text-rose-400'
+                      }`}
+                    >
+                      {item.detail}
+                    </span>
+                  </div>
+                  {item.hint && (
+                    <p className="ps-6 text-[11px] text-amber-700 dark:text-amber-300">
+                      {item.hint}
+                    </p>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
         </section>
 
         {/* Real Connected Devices */}

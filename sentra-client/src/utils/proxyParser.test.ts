@@ -18,6 +18,8 @@ import {
   validateOtpCode,
   computeUsagePercent,
   countryCodeToFlag,
+  isFreeUnlimitedExpiryPlan,
+  resolveSubscriptionQuotas,
 } from './proxyParser';
 import { translations, t } from '../i18n/translations';
 
@@ -153,12 +155,12 @@ test('selectFastestHealthyServer picks lowest positive latency and skips offline
 });
 
 test('compares semver versions and validates GitHub Release URLs safely', () => {
-  assert.equal(APP_VERSION, '1.0.0');
-  assert.equal(compareSemver('v1.2.0', '1.0.0'), 1);
-  assert.equal(compareSemver('1.0.0', 'v1.0.0'), 0);
-  assert.equal(compareSemver('0.9.9', '1.0.0'), -1);
-  assert.equal(isNewerVersion('1.0.0', 'v1.0.1'), true);
-  assert.equal(isNewerVersion('1.0.0', 'v1.0.0'), false);
+  assert.equal(APP_VERSION, '1.0.7');
+  assert.equal(compareSemver('v1.2.0', '1.0.7'), 1);
+  assert.equal(compareSemver('1.0.7', 'v1.0.7'), 0);
+  assert.equal(compareSemver('0.9.9', '1.0.7'), -1);
+  assert.equal(isNewerVersion('1.0.7', 'v1.0.8'), true);
+  assert.equal(isNewerVersion('1.0.7', 'v1.0.7'), false);
   assert.equal(isNewerVersion('1.2.0', 'v1.1.9'), false);
 
   assert.equal(
@@ -168,6 +170,54 @@ test('compares semver versions and validates GitHub Release URLs safely', () => 
   assert.equal(isSafeReleaseUrl('javascript:alert(1)'), false);
   assert.equal(isSafeReleaseUrl('https://evil.example.com/parsa904/SentraVpn/releases'), false);
   assert.equal(isSafeReleaseUrl('http://github.com/parsa904/SentraVpn/releases'), false);
+});
+
+test('formats Sentra Lite / free plans as No Expiry and resolves Web/Download split quotas', () => {
+  assert.equal(isFreeUnlimitedExpiryPlan('free', 'Sentra Lite'), true);
+  assert.equal(isFreeUnlimitedExpiryPlan(undefined, 'Sentra Lite'), true);
+  assert.equal(isFreeUnlimitedExpiryPlan('pro', 'Sentra Pro'), false);
+
+  assert.equal(
+    formatRemainingDays(0, 'en', { planTier: 'free', tier: 'Sentra Lite' }),
+    'No Expiry'
+  );
+  assert.equal(
+    formatRemainingDays(0, 'fa', { planTier: 'free', tier: 'Sentra Lite' }),
+    'بدون محدودیت زمانی'
+  );
+  assert.equal(
+    formatRemainingDays(10, 'en', { planTier: 'pro', tier: 'Sentra Pro' }),
+    '10d left'
+  );
+
+  const liteQuotas = resolveSubscriptionQuotas(
+    {
+      tier: 'Sentra Lite',
+      plan_tier: 'free',
+      token: 'tok',
+      status: 'active',
+      upload_bytes: 0,
+      download_bytes: 0,
+      used_bytes: 0,
+      traffic_limit_bytes: 5 * 1024 ** 3,
+      remaining_bytes: 5 * 1024 ** 3,
+      web_browsing_used_mb: 256,
+      download_used_mb: 512,
+      static_ip_used_mb: 0,
+      active_devices_count: 1,
+      max_concurrent_devices: 2,
+      remaining_days: 0,
+      expires_at: '',
+    },
+    []
+  );
+  assert.equal(liteQuotas.hasSplitQuota, true);
+  assert.equal(liteQuotas.webLimitBytes, 2 * 1024 ** 3);
+  assert.equal(liteQuotas.downloadLimitBytes, 3 * 1024 ** 3);
+  assert.equal(liteQuotas.webUsedBytes, 256 * 1024 ** 2);
+  assert.equal(liteQuotas.downloadUsedBytes, 512 * 1024 ** 2);
+  assert.equal(liteQuotas.totalUsedBytes, 768 * 1024 ** 2);
+  assert.equal(liteQuotas.totalLimitBytes, 5 * 1024 ** 3);
 });
 
 test('validates credentials (6-char register rule, confirmPassword, optional email) and 8-digit OTP in both EN and FA', () => {

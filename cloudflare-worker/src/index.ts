@@ -2,6 +2,8 @@ import { routeRequest } from './routes.ts';
 import {
   dispatchErrorAlert,
   pruneStaleRecords,
+  runAutomatedDonorRewards,
+  runAutomatedSubscriptionWarnings,
   sendDatabaseBackup,
   sendErrorAlert,
 } from './telegramTopics.ts';
@@ -124,6 +126,20 @@ export default {
         } catch (pruneErr) {
           console.error('[Sentra Scheduled Prune Error]', pruneErr);
           await sendErrorAlert(env, 'index.ts (scheduled prune)', pruneErr);
+        }
+
+        try {
+          await runAutomatedSubscriptionWarnings(env);
+        } catch (warnErr) {
+          console.error('[Sentra Scheduled Warnings Error]', warnErr);
+          await sendErrorAlert(env, 'index.ts (scheduled warnings)', warnErr);
+        }
+
+        try {
+          await runAutomatedDonorRewards(env);
+        } catch (rewardErr) {
+          console.error('[Sentra Scheduled Donor Rewards Error]', rewardErr);
+          await sendErrorAlert(env, 'index.ts (scheduled donor rewards)', rewardErr);
         }
 
         const res = await sendDatabaseBackup(env);

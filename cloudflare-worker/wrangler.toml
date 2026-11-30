@@ -40,5 +40,5 @@ WIREGUARD_PORT = "51820"
 # - TURSO_AUTH_TOKEN          (Optional: Turso auth token for HTTP Pipeline API)
 
 [triggers]
-crons = ["0 */12 * * *"]
+crons = ["0 3 * * *"]
 

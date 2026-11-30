@@ -8,6 +8,8 @@ import {
   getOrLoadSystemSettingsCache,
   updateSystemSettingsKvCache,
 } from './kvCache.ts';
+import { resolvePlanTier } from './singboxCompiler.ts';
+import { ensureSchemaColumns } from './supportSessions.ts';
 import { saveD1BackupMirrorToTurso } from './tursoClient.ts';
 import {
   executeD1Batch,
@@ -766,12 +768,17 @@ export async function sendDatabaseBackup(
     const topicTarget = config
       ? resolveTopicThreadId(config, 'backups')
       : { configured: false, threadId: null };
-    const canSendTelegram =
+    const canSendToForumTopic =
       Boolean(botToken) &&
       Boolean(config?.logGroupId) &&
       Number.isFinite(groupId) &&
       groupId !== 0 &&
       topicTarget.configured;
+
+    // If no forum group is configured at all, fall back cleanly to primary Admin DM
+    const fallbackAdminId = !config?.logGroupId ? resolvePrimaryAdminTelegramId(env) : null;
+    const canSendToAdminDm = Boolean(botToken) && fallbackAdminId !== null;
+    const canSendTelegram = canSendToForumTopic || canSendToAdminDm;
 
     // If Telegram cannot run, still attempt Turso Cloud Mirror if configured
     if (!canSendTelegram) {
@@ -810,9 +817,10 @@ export async function sendDatabaseBackup(
       `📊 مجموع ردیف‌ها: <b>${totalRows}</b>\n` +
       `📄 فایل: <code>${escapeTelegramHtml(filename)}</code>`;
 
+    const targetChatId = canSendToForumTopic ? groupId : fallbackAdminId!;
     const form = new FormData();
-    form.append('chat_id', String(groupId));
-    if (topicTarget.threadId !== null) {
+    form.append('chat_id', String(targetChatId));
+    if (canSendToForumTopic && topicTarget.threadId !== null) {
       form.append('message_thread_id', String(topicTarget.threadId));
     }
     form.append('caption', caption);
@@ -915,5 +923,362 @@ export async function pruneStaleRecords(db: D1Database): Promise<StalePruneResul
     deletedStates,
     deletedOutbounds,
     deletedIpRegistrations,
+  };
+}
+
+function resolvePrimaryAdminTelegramId(env: Env): number | null {
+  const candidates = [
+    ...(env.ADMIN_TELEGRAM_ID ? env.ADMIN_TELEGRAM_ID.split(',') : []),
+    ...(env.ADMIN_TELEGRAM_IDS ? env.ADMIN_TELEGRAM_IDS.split(',') : []),
+    ...(env.ADMIN_CHAT_ID ? env.ADMIN_CHAT_ID.split(',') : []),
+  ]
+    .map((s) => Number(s.trim()))
+    .filter((n) => Number.isSafeInteger(n) && n > 0);
+  return candidates.length > 0 ? candidates[0] : null;
+}
+
+async function sendQuietTelegramDm(
+  env: Env,
+  chatId: number,
+  text: string,
+  replyMarkup?: Record<string, unknown>
+): Promise<boolean> {
+  const botToken = (env.TELEGRAM_BOT_TOKEN || '').trim();
+  if (!botToken || !Number.isSafeInteger(chatId) || chatId <= 0) return false;
+  try {
+    const resp = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        chat_id: chatId,
+        text,
+        parse_mode: 'HTML',
+        disable_web_page_preview: true,
+        ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+      }),
+    });
+    if (!resp.ok) return false;
+    const parsed = (await resp.json().catch(() => null)) as TelegramApiResponse | null;
+    return Boolean(parsed && parsed.ok === true);
+  } catch {
+    return false;
+  }
+}
+
+export interface AutomatedWarningsResult {
+  expiryWarningsSent: number;
+  quotaWarningsSent: number;
+}
+
+const GIB_BYTES = 1024 * 1024 * 1024;
+const MIB_BYTES = 1024 * 1024;
+const PRO_SPECIAL_QUOTA_DEFAULT = 30 * GIB_BYTES;
+const FLOW_PLUS_SPECIAL_QUOTA_DEFAULT = 50 * GIB_BYTES;
+
+/**
+ * Nightly idempotent subscription notifications:
+ * 1. Expiry warning when < 3 days remain on a paid subscription.
+ * 2. Quota warning when >= 80% of active quota is consumed.
+ * Each warning sends a Telegram DM with a `🔄 تمدید سریع اشتراک` button and
+ * records `expiry_warned_at` / `quota_warned_at` to prevent duplicate alerts.
+ */
+export async function runAutomatedSubscriptionWarnings(
+  env: Env,
+  now: Date = new Date()
+): Promise<AutomatedWarningsResult> {
+  if (!env.DB || !(env.TELEGRAM_BOT_TOKEN || '').trim()) {
+    return { expiryWarningsSent: 0, quotaWarningsSent: 0 };
+  }
+
+  await ensureSchemaColumns(env.DB);
+
+  const nowMs = now.getTime();
+  const nowSql = now.toISOString().replace('T', ' ').slice(0, 19);
+  const threeDaysMs = 3 * 24 * 60 * 60 * 1000;
+  const repeatGuardMs = 20 * 24 * 60 * 60 * 1000;
+  const freeQuotas = await getFreeQuotaSettings(env.DB, env.SENTRA_KV);
+
+  const rows = await env.DB.prepare(
+    `SELECT s.id, s.user_id, s.tier, s.plan_tier, s.status, s.expires_at,
+            s.upload_bytes, s.download_bytes, s.traffic_limit_bytes,
+            s.web_used_bytes, s.download_used_bytes, s.special_used_bytes, s.special_quota_bytes,
+            s.web_browsing_used_mb, s.download_used_mb, s.static_ip_used_mb,
+            s.expiry_warned_at, s.quota_warned_at,
+            u.telegram_id, u.first_name
+     FROM subscriptions s
+     JOIN users u ON u.id = s.user_id
+     WHERE s.status = 'active'
+       AND u.status = 'active'
+       AND u.telegram_id IS NOT NULL
+     LIMIT 500`
+  ).all<{
+    id: number;
+    user_id: number;
+    tier: string;
+    plan_tier: string | null;
+    status: string;
+    expires_at: string;
+    upload_bytes: number;
+    download_bytes: number;
+    traffic_limit_bytes: number;
+    web_used_bytes: number;
+    download_used_bytes: number;
+    special_used_bytes: number;
+    special_quota_bytes: number;
+    web_browsing_used_mb: number;
+    download_used_mb: number;
+    static_ip_used_mb: number;
+    expiry_warned_at: string | null;
+    quota_warned_at: string | null;
+    telegram_id: number;
+    first_name: string;
+  }>();
+
+  let expiryWarningsSent = 0;
+  let quotaWarningsSent = 0;
+  const renewMarkup = {
+    inline_keyboard: [[{ text: '🔄 تمدید سریع اشتراک', callback_data: 'user_quick_renew' }]],
+  };
+
+  for (const row of rows.results || []) {
+    const planTier = resolvePlanTier({ tier: row.tier, plan_tier: row.plan_tier as any });
+
+    // 1. Expiry warning (< 3 days remaining for paid plans)
+    if (planTier !== 'free') {
+      const expMs = Date.parse(row.expires_at);
+      const lastWarnMs = row.expiry_warned_at ? Date.parse(row.expiry_warned_at) : NaN;
+      const recentlyWarned = Number.isFinite(lastWarnMs) && nowMs - lastWarnMs < repeatGuardMs;
+      if (Number.isFinite(expMs) && expMs > nowMs && expMs - nowMs <= threeDaysMs && !recentlyWarned) {
+        const remainingHours = Math.max(1, Math.ceil((expMs - nowMs) / (60 * 60 * 1000)));
+        const remainingLabel =
+          remainingHours >= 24
+            ? `${Math.ceil(remainingHours / 24)} روز`
+            : `${remainingHours} ساعت`;
+
+        await sendQuietTelegramDm(
+          env,
+          row.telegram_id,
+          `⏳ <b>هشدار نزدیک شدن به پایان اشتراک SentraVPN</b>\n\n` +
+            `سلام <b>${escapeTelegramHtml(row.first_name || 'کاربر')}</b>،\n` +
+            `کمتر از <b>${remainingLabel}</b> تا پایان اشتراک <b>${escapeTelegramHtml(row.tier)}</b> شما باقی مانده است.\n` +
+            `برای جلوگیری از قطع شدن دسترسی به سرورهای ویژه، همین حالا اشتراک خود را تمدید کنید:`,
+          renewMarkup
+        );
+        await env.DB.prepare(
+          `UPDATE subscriptions SET expiry_warned_at = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`
+        )
+          .bind(nowSql, row.id)
+          .run();
+        expiryWarningsSent += 1;
+      }
+    }
+
+    // 2. 80% Quota warning
+    const lastQuotaWarnMs = row.quota_warned_at ? Date.parse(row.quota_warned_at) : NaN;
+    const recentlyQuotaWarned =
+      Number.isFinite(lastQuotaWarnMs) && nowMs - lastQuotaWarnMs < repeatGuardMs;
+    if (!recentlyQuotaWarned) {
+      let highestRatio = 0;
+      let warningScope = '';
+
+      if (planTier === 'free') {
+        const webUsed = Math.max(
+          Number(row.web_used_bytes || 0),
+          Math.round(Number(row.web_browsing_used_mb || 0) * MIB_BYTES)
+        );
+        const dlUsed = Math.max(
+          Number(row.download_used_bytes || 0),
+          Math.round(Number(row.download_used_mb || 0) * MIB_BYTES)
+        );
+        const webRatio = freeQuotas.webQuotaBytes > 0 ? webUsed / freeQuotas.webQuotaBytes : 0;
+        const dlRatio = freeQuotas.downloadQuotaBytes > 0 ? dlUsed / freeQuotas.downloadQuotaBytes : 0;
+        if (webRatio >= dlRatio) {
+          highestRatio = webRatio;
+          warningScope = 'سهمیه وبگردی';
+        } else {
+          highestRatio = dlRatio;
+          warningScope = 'سهمیه دانلود';
+        }
+      } else {
+        const specialUsed = Math.max(
+          Number(row.special_used_bytes || 0),
+          Math.round(Number(row.static_ip_used_mb || 0) * MIB_BYTES)
+        );
+        const specialLimit =
+          Number(row.special_quota_bytes || 0) > 0
+            ? Number(row.special_quota_bytes)
+            : planTier === 'flow_plus'
+            ? FLOW_PLUS_SPECIAL_QUOTA_DEFAULT
+            : PRO_SPECIAL_QUOTA_DEFAULT;
+        const specialRatio = specialLimit > 0 ? specialUsed / specialLimit : 0;
+        const totalLimit = Number(row.traffic_limit_bytes || 0);
+        const totalUsed = Number(row.upload_bytes || 0) + Number(row.download_bytes || 0);
+        const totalRatio = totalLimit > 0 ? totalUsed / totalLimit : 0;
+        if (specialRatio >= totalRatio) {
+          highestRatio = specialRatio;
+          warningScope = 'سهمیه بخش ویژه';
+        } else {
+          highestRatio = totalRatio;
+          warningScope = 'حجم کل اشتراک';
+        }
+      }
+
+      if (highestRatio >= 0.8) {
+        const pct = Math.min(100, Math.round(highestRatio * 100));
+        await sendQuietTelegramDm(
+          env,
+          row.telegram_id,
+          `📊 <b>هشدار مصرف ۸۰٪ سهمیه ترافیک</b>\n\n` +
+            `سلام <b>${escapeTelegramHtml(row.first_name || 'کاربر')}</b>،\n` +
+            `تا این لحظه <b>${pct}٪</b> از <b>${warningScope}</b> شما مصرف شده است.\n` +
+            `برای دسترسی بدون محدودیت به سرورهای پرسرعت، می‌توانید اشتراک خود را تمدید یا ارتقا دهید:`,
+          renewMarkup
+        );
+        await env.DB.prepare(
+          `UPDATE subscriptions SET quota_warned_at = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`
+        )
+          .bind(nowSql, row.id)
+          .run();
+        quotaWarningsSent += 1;
+      }
+    }
+  }
+
+  return { expiryWarningsSent, quotaWarningsSent };
+}
+
+export interface AutomatedDonorRewardsResult {
+  rewardedNodes: number;
+  rewardedUsers: number;
+}
+
+const DONOR_REWARD_DAYS = 7;
+
+/**
+ * Nightly idempotent reward engine for community donated nodes:
+ * Grants +7 days of Sentra Pro to donors whose donated node has stayed
+ * active & online (`offline_since IS NULL`, `health_score > 80`) for > 48 hours
+ * and has not yet been rewarded (`reward_granted = 0`).
+ */
+export async function runAutomatedDonorRewards(
+  env: Env,
+  now: Date = new Date()
+): Promise<AutomatedDonorRewardsResult> {
+  if (!env.DB) {
+    return { rewardedNodes: 0, rewardedUsers: 0 };
+  }
+
+  await ensureSchemaColumns(env.DB);
+  const nowMs = now.getTime();
+  const cutoffSql = new Date(nowMs - 48 * 60 * 60 * 1000)
+    .toISOString()
+    .replace('T', ' ')
+    .slice(0, 19);
+
+  const candidates = await env.DB.prepare(
+    `SELECT d.id, d.tag, d.donor_user_id, d.health_score, d.created_at,
+            u.telegram_id, u.first_name
+     FROM donated_outbounds d
+     JOIN users u ON u.id = d.donor_user_id
+     WHERE d.donor_user_id IS NOT NULL
+       AND COALESCE(d.is_official, 0) = 0
+       AND d.status = 'active'
+       AND COALESCE(d.reward_granted, 0) = 0
+       AND d.offline_since IS NULL
+       AND d.health_score > 80
+       AND COALESCE(u.outbound_reward_banned, 0) = 0
+       AND u.status = 'active'
+       AND datetime(d.created_at) <= datetime(?)
+     LIMIT 100`
+  )
+    .bind(cutoffSql)
+    .all<{
+      id: number;
+      tag: string;
+      donor_user_id: number;
+      health_score: number;
+      created_at: string;
+      telegram_id: number | null;
+      first_name: string;
+    }>();
+
+  let rewardedNodes = 0;
+  const rewardedUserIds = new Set<number>();
+
+  for (const node of candidates.results || []) {
+    // Atomic idempotency guard: claim reward_granted = 1 only once
+    const claimRes = await env.DB.prepare(
+      `UPDATE donated_outbounds
+       SET reward_granted = 1, updated_at = CURRENT_TIMESTAMP
+       WHERE id = ? AND COALESCE(reward_granted, 0) = 0`
+    )
+      .bind(node.id)
+      .run();
+
+    if (Number(claimRes.meta?.changes ?? 0) === 0) {
+      continue;
+    }
+
+    const sub = await env.DB.prepare(
+      `SELECT id, tier, plan_tier, special_quota_bytes, expires_at
+       FROM subscriptions
+       WHERE user_id = ?
+       ORDER BY id DESC
+       LIMIT 1`
+    )
+      .bind(node.donor_user_id)
+      .first<{
+        id: number;
+        tier: string;
+        plan_tier: string | null;
+        special_quota_bytes: number;
+        expires_at: string;
+      }>();
+
+    if (sub) {
+      const currentPlan = resolvePlanTier({ tier: sub.tier, plan_tier: sub.plan_tier as any });
+      const currentExpMs = Date.parse(sub.expires_at);
+      const baseMs = Number.isFinite(currentExpMs) ? Math.max(nowMs, currentExpMs) : nowMs;
+      const nextExpires = new Date(baseMs + DONOR_REWARD_DAYS * 24 * 60 * 60 * 1000).toISOString();
+      const nextTier = currentPlan === 'free' ? 'Sentra Pro' : sub.tier;
+      const nextPlanTier = currentPlan === 'free' ? 'pro' : currentPlan;
+      const nextSpecialQuota =
+        currentPlan === 'free'
+          ? Math.max(Number(sub.special_quota_bytes || 0), PRO_SPECIAL_QUOTA_DEFAULT)
+          : Number(sub.special_quota_bytes || 0);
+
+      await env.DB.prepare(
+        `UPDATE subscriptions
+         SET tier = ?,
+             plan_tier = ?,
+             special_quota_bytes = ?,
+             status = 'active',
+             expires_at = ?,
+             account_rev = COALESCE(account_rev, 1) + 1,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = ?`
+      )
+        .bind(nextTier, nextPlanTier, nextSpecialQuota, nextExpires, sub.id)
+        .run();
+    }
+
+    rewardedNodes += 1;
+    rewardedUserIds.add(node.donor_user_id);
+
+    if (node.telegram_id) {
+      await sendQuietTelegramDm(
+        env,
+        node.telegram_id,
+        `🎉 <b>پاداش اهدای نود پایدار فعال شد!</b>\n\n` +
+          `سلام <b>${escapeTelegramHtml(node.first_name || 'کاربر')}</b>،\n` +
+          `نود اهدایی شما (<b>${escapeTelegramHtml(node.tag)}</b>) بیش از ۴۸ ساعت با امتیاز سلامت بالای ۸۰ پایدار بوده است.\n` +
+          `🎁 به‌پاس حمایت ارزشمند شما، <b>+${DONOR_REWARD_DAYS} روز اشتراک Sentra Pro</b> به حساب کاربری شما اضافه شد!`
+      );
+    }
+  }
+
+  return {
+    rewardedNodes,
+    rewardedUsers: rewardedUserIds.size,
   };
 }

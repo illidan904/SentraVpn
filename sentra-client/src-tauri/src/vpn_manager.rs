@@ -467,23 +467,17 @@ impl VpnManager {
                 }
             }
 
-            // Handle Split Tunneling
-            if !split_tunneling {
-                if let Some(rules) = target_sb
-                    .get_mut("route")
-                    .and_then(|r| r.get_mut("rules"))
-                    .and_then(|r| r.as_array_mut())
-                {
-                    rules.retain(|rule| {
-                        if let Some(outbound) = rule.get("outbound").and_then(|o| o.as_str()) {
-                            if outbound == "direct" && rule.get("domain_suffix").is_some() {
-                                return false;
-                            }
-                        }
-                        true
-                    });
-                }
-            }
+            // Handle Split Tunneling (modern sing-box 1.14+ domain_suffix + domain_keyword, zero geosite/geoip)
+            crate::config_manager::ConfigManager::apply_iran_split_tunneling(
+                target_sb,
+                split_tunneling,
+            );
+            // Ensure Top-5 country/pool urltest automatic failover outbound
+            crate::config_manager::ConfigManager::ensure_top5_urltest_failover(
+                target_sb,
+                selected_mode,
+                selected_location,
+            );
 
             // Strict Leak Protection for Static IP (sing-box 1.14+ typed DNS & reject rule action)
             if selected_mode == "static_ip" {
@@ -747,46 +741,7 @@ impl VpnManager {
 
     /// Generate complete Sing-box v1.14+ config conforming to PROTOCOL_SPEC.md (Shared Desktop & Android)
     pub fn generate_fallback_config(selected_mode: &str, split_tunneling: bool) -> Value {
-        let mut rules = vec![
-            json!({
-                "action": "sniff",
-                "timeout": "300ms"
-            }),
-            json!({
-                "protocol": "dns",
-                "action": "hijack-dns"
-            }),
-            json!({
-                "ip_is_private": true,
-                "outbound": "direct"
-            }),
-        ];
-
-        if split_tunneling {
-            rules.push(json!({
-                "domain_suffix": [
-                    ".ir",
-                    ".gov.ir",
-                    ".co.ir",
-                    "shaparak.ir",
-                    "divar.ir",
-                    "digikala.com",
-                    "snapp.ir"
-                ],
-                "outbound": "direct"
-            }));
-        }
-
-        rules.push(json!({
-            "clash_mode": "Direct",
-            "outbound": "direct"
-        }));
-        rules.push(json!({
-            "clash_mode": "Global",
-            "outbound": "Sentra Select"
-        }));
-
-        json!({
+        let mut cfg = json!({
             "log": {
                 "level": "info",
                 "timestamp": true
@@ -813,7 +768,6 @@ impl VpnManager {
                     }
                 ],
                 "rules": [
-                    { "domain_suffix": [".ir", ".gov.ir", ".co.ir", "shaparak.ir"], "server": "dns-direct" },
                     { "clash_mode": "Direct", "server": "dns-direct" },
                     { "clash_mode": "Global", "server": "dns-fakeip" },
                     { "query_type": ["A", "AAAA"], "server": "dns-fakeip" }
@@ -850,10 +804,18 @@ impl VpnManager {
             "route": {
                 "auto_detect_interface": true,
                 "default_domain_resolver": "dns-direct",
-                "rules": rules,
+                "rules": [
+                    { "action": "sniff", "timeout": "300ms" },
+                    { "protocol": "dns", "action": "hijack-dns" },
+                    { "ip_is_private": true, "outbound": "direct" },
+                    { "clash_mode": "Direct", "outbound": "direct" },
+                    { "clash_mode": "Global", "outbound": "Sentra Select" }
+                ],
                 "final": "Sentra Select"
             }
-        })
+        });
+        crate::config_manager::ConfigManager::apply_iran_split_tunneling(&mut cfg, split_tunneling);
+        cfg
     }
 
     /// Start VPN connection: routes through Android plugin or Desktop sidecar runner

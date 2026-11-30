@@ -221,7 +221,8 @@ pub fn run() {
             commands::fetch_client_state_from_server,
             commands::sync_client_state_to_server,
             commands::report_usage_heartbeat,
-            commands::open_external_url
+            commands::open_external_url,
+            commands::check_singbox_health
         ])
         .on_window_event(move |window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {

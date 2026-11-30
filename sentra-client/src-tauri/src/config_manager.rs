@@ -11,6 +11,19 @@ pub const LAST_KNOWN_GOOD_CONFIG_FILE: &str = "last_known_good_config.json";
 pub const CANDIDATE_CONFIG_FILE: &str = "candidate_config.json";
 pub const STABILITY_WINDOW_SECS: u64 = 5;
 
+pub const IR_SPLIT_DOMAIN_SUFFIXES: &[&str] = &[
+    ".ir",
+    ".bankmellat.ir",
+    ".bmi.ir",
+    ".shaparak.ir",
+    ".digikala.com",
+    ".snapp.ir",
+    ".divar.ir",
+    ".aparat.com",
+];
+
+pub const IR_SPLIT_DOMAIN_KEYWORDS: &[&str] = &["bank", "shaparak"];
+
 pub struct ConfigManager;
 
 impl ConfigManager {
@@ -66,26 +79,273 @@ impl ConfigManager {
             }
         };
 
-        // Adjust split tunneling rule if disabled by user
-        if !split_tunneling {
-            if let Some(rules) = config_json
-                .get_mut("route")
-                .and_then(|r| r.get_mut("rules"))
-                .and_then(|r| r.as_array_mut())
-            {
-                rules.retain(|rule| {
-                    if let Some(outbound) = rule.get("outbound").and_then(|o| o.as_str()) {
-                        if outbound == "direct" && rule.get("domain_suffix").is_some() {
-                            return false;
-                        }
-                    }
-                    true
-                });
+        Self::apply_iran_split_tunneling(&mut config_json, split_tunneling);
+        Self::ensure_top5_urltest_failover(&mut config_json, "web_browsing", None);
+        Self::sanitize_singbox_config(&mut config_json);
+        Ok(config_json)
+    }
+
+    fn is_ir_split_rule(rule: &Value, target_key: &str, target_val: &str) -> bool {
+        if rule.get(target_key).and_then(|v| v.as_str()) != Some(target_val) {
+            return false;
+        }
+        let has_ir_suffix = rule
+            .get("domain_suffix")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter().any(|item| {
+                    item.as_str()
+                        .map(|s| {
+                            let l = s.to_ascii_lowercase();
+                            l == ".ir"
+                                || l.ends_with(".ir")
+                                || l.contains("shaparak")
+                                || l.contains("digikala")
+                                || l.contains("aparat")
+                                || l.contains("snapp")
+                                || l.contains("divar")
+                        })
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false);
+        let has_ir_keyword = rule
+            .get("domain_keyword")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter().any(|item| {
+                    item.as_str()
+                        .map(|s| {
+                            let l = s.to_ascii_lowercase();
+                            l == "bank" || l == "shaparak"
+                        })
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false);
+        has_ir_suffix || has_ir_keyword
+    }
+
+    /// Applies or removes modern sing-box 1.12+/1.14+ Iranian Split Tunneling rules
+    /// strictly using `domain_suffix` and `domain_keyword` (NEVER deprecated `geosite`/`geoip`).
+    pub fn apply_iran_split_tunneling(config: &mut Value, enabled: bool) {
+        // Strip any deprecated geosite/geoip fields from route.rules and dns.rules
+        if let Some(rules) = config
+            .get_mut("route")
+            .and_then(|r| r.get_mut("rules"))
+            .and_then(|r| r.as_array_mut())
+        {
+            for rule in rules.iter_mut() {
+                if let Some(obj) = rule.as_object_mut() {
+                    obj.remove("geosite");
+                    obj.remove("geoip");
+                }
+            }
+            rules.retain(|rule| !Self::is_ir_split_rule(rule, "outbound", "direct"));
+
+            if enabled {
+                let insert_idx = rules
+                    .iter()
+                    .take_while(|r| {
+                        r.get("action").and_then(|a| a.as_str()) == Some("sniff")
+                            || r.get("action").and_then(|a| a.as_str()) == Some("hijack-dns")
+                            || r.get("ip_is_private").and_then(|v| v.as_bool()) == Some(true)
+                            || r.get("action").and_then(|a| a.as_str()) == Some("reject")
+                    })
+                    .count();
+                rules.insert(
+                    insert_idx,
+                    json!({
+                        "domain_suffix": IR_SPLIT_DOMAIN_SUFFIXES,
+                        "domain_keyword": IR_SPLIT_DOMAIN_KEYWORDS,
+                        "outbound": "direct"
+                    }),
+                );
             }
         }
 
-        Self::sanitize_singbox_config(&mut config_json);
-        Ok(config_json)
+        let has_dns_direct = config
+            .get("dns")
+            .and_then(|d| d.get("servers"))
+            .and_then(|s| s.as_array())
+            .map(|servers| {
+                servers
+                    .iter()
+                    .any(|s| s.get("tag").and_then(|t| t.as_str()) == Some("dns-direct"))
+            })
+            .unwrap_or(false);
+
+        if let Some(dns_rules) = config
+            .get_mut("dns")
+            .and_then(|d| d.get_mut("rules"))
+            .and_then(|r| r.as_array_mut())
+        {
+            for rule in dns_rules.iter_mut() {
+                if let Some(obj) = rule.as_object_mut() {
+                    obj.remove("geosite");
+                    obj.remove("geoip");
+                }
+            }
+            dns_rules.retain(|rule| !Self::is_ir_split_rule(rule, "server", "dns-direct"));
+
+            if enabled && has_dns_direct {
+                dns_rules.insert(
+                    0,
+                    json!({
+                        "domain_suffix": IR_SPLIT_DOMAIN_SUFFIXES,
+                        "domain_keyword": IR_SPLIT_DOMAIN_KEYWORDS,
+                        "server": "dns-direct"
+                    }),
+                );
+            }
+        }
+    }
+
+    /// Ensures up to Top 5 proxy nodes for the selected country/pool are wired into a
+    /// `urltest` automatic failover outbound (`https://www.gstatic.com/generate_204`,
+    /// interval `2m`, tolerance `80`; gaming mode keeps `1m`/`15`).
+    pub fn ensure_top5_urltest_failover(
+        config: &mut Value,
+        selected_mode: &str,
+        selected_location: Option<&str>,
+    ) {
+        let Some(outbounds) = config.get_mut("outbounds").and_then(|o| o.as_array_mut()) else {
+            return;
+        };
+
+        let is_concrete_proxy = |ob: &Value| -> bool {
+            let ob_type = ob.get("type").and_then(|t| t.as_str()).unwrap_or("");
+            let tag = ob.get("tag").and_then(|t| t.as_str()).unwrap_or("");
+            !tag.is_empty()
+                && !matches!(
+                    ob_type,
+                    "selector" | "urltest" | "direct" | "block" | "dns" | ""
+                )
+        };
+
+        let all_proxy_tags: Vec<String> = outbounds
+            .iter()
+            .filter(|ob| is_concrete_proxy(ob))
+            .filter_map(|ob| ob.get("tag").and_then(|t| t.as_str()).map(|s| s.to_string()))
+            .collect();
+
+        if all_proxy_tags.is_empty() {
+            return;
+        }
+
+        let loc_filter = selected_location
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty() && s != "AUTO");
+
+        let mut selected_tags: Vec<String> = if let Some(ref loc) = loc_filter {
+            let matched: Vec<String> = all_proxy_tags
+                .iter()
+                .filter(|tag| {
+                    let upper = tag.to_ascii_uppercase();
+                    upper.contains(loc.as_str())
+                })
+                .take(5)
+                .cloned()
+                .collect();
+            if matched.is_empty() {
+                all_proxy_tags.iter().take(5).cloned().collect()
+            } else {
+                matched
+            }
+        } else {
+            all_proxy_tags.iter().take(5).cloned().collect()
+        };
+
+        selected_tags.dedup();
+        if selected_tags.is_empty() {
+            return;
+        }
+
+        let keep_set: std::collections::HashSet<&str> =
+            selected_tags.iter().map(|s| s.as_str()).collect();
+
+        // Retain non-concrete outbounds + Top-5 selected concrete proxy nodes
+        outbounds.retain(|ob| {
+            if !is_concrete_proxy(ob) {
+                return true;
+            }
+            ob.get("tag")
+                .and_then(|t| t.as_str())
+                .map(|tag| keep_set.contains(tag))
+                .unwrap_or(false)
+        });
+
+        let (interval, tolerance) = if selected_mode == "gaming" {
+            ("1m", 15u64)
+        } else {
+            ("2m", 80u64)
+        };
+
+        let mut urltest_tag: Option<String> = None;
+        for ob in outbounds.iter_mut() {
+            if ob.get("type").and_then(|t| t.as_str()) == Some("urltest") {
+                let tag = ob
+                    .get("tag")
+                    .and_then(|t| t.as_str())
+                    .unwrap_or("Sentra Auto")
+                    .to_string();
+                ob["outbounds"] = json!(selected_tags);
+                ob["url"] = json!("https://www.gstatic.com/generate_204");
+                ob["interval"] = json!(interval);
+                ob["tolerance"] = json!(tolerance);
+                urltest_tag = Some(tag);
+                break;
+            }
+        }
+
+        let resolved_urltest_tag = if let Some(existing_tag) = urltest_tag {
+            existing_tag
+        } else {
+            let new_tag = "Sentra Auto".to_string();
+            let insert_pos = outbounds
+                .iter()
+                .position(|ob| ob.get("type").and_then(|t| t.as_str()) == Some("selector"))
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            outbounds.insert(
+                insert_pos,
+                json!({
+                    "type": "urltest",
+                    "tag": new_tag,
+                    "outbounds": selected_tags,
+                    "url": "https://www.gstatic.com/generate_204",
+                    "interval": interval,
+                    "tolerance": tolerance
+                }),
+            );
+            new_tag
+        };
+
+        // Ensure selector outbound includes the urltest failover tag + valid concrete nodes
+        for ob in outbounds.iter_mut() {
+            if ob.get("type").and_then(|t| t.as_str()) == Some("selector") {
+                let mut next_list: Vec<String> = vec![resolved_urltest_tag.clone()];
+                for tag in &selected_tags {
+                    if !next_list.contains(tag) {
+                        next_list.push(tag.clone());
+                    }
+                }
+                if let Some(existing_arr) = ob.get("outbounds").and_then(|v| v.as_array()) {
+                    for item in existing_arr {
+                        if let Some(s) = item.as_str() {
+                            if (s == "direct" || keep_set.contains(s)) && !next_list.iter().any(|x| x == s) {
+                                next_list.push(s.to_string());
+                            }
+                        }
+                    }
+                }
+                ob["outbounds"] = json!(next_list);
+                let current_default = ob.get("default").and_then(|v| v.as_str()).unwrap_or("");
+                if !next_list.iter().any(|x| x == current_default) {
+                    ob["default"] = json!(resolved_urltest_tag);
+                }
+            }
+        }
     }
 
     /// Normalizes outbound TLS fields to strictly match sing-box 1.12+ / 1.14+ Go structs.
@@ -298,7 +558,11 @@ impl ConfigManager {
                     }
                 ],
                 "rules": [
-                    { "domain_suffix": [".ir", ".gov.ir", ".co.ir", "shaparak.ir", "divar.ir", "digikala.com", "snapp.ir"], "server": "dns-direct" },
+                    {
+                        "domain_suffix": IR_SPLIT_DOMAIN_SUFFIXES,
+                        "domain_keyword": IR_SPLIT_DOMAIN_KEYWORDS,
+                        "server": "dns-direct"
+                    },
                     { "clash_mode": "Direct", "server": "dns-direct" },
                     { "clash_mode": "Global", "server": "dns-fakeip" },
                     { "query_type": ["A", "AAAA"], "server": "dns-fakeip" }
@@ -334,7 +598,11 @@ impl ConfigManager {
                     { "action": "sniff", "timeout": "300ms" },
                     { "protocol": "dns", "action": "hijack-dns" },
                     { "ip_is_private": true, "outbound": "direct" },
-                    { "domain_suffix": [".ir", ".gov.ir", ".co.ir", "shaparak.ir", "divar.ir", "digikala.com", "snapp.ir"], "outbound": "direct" },
+                    {
+                        "domain_suffix": IR_SPLIT_DOMAIN_SUFFIXES,
+                        "domain_keyword": IR_SPLIT_DOMAIN_KEYWORDS,
+                        "outbound": "direct"
+                    },
                     { "clash_mode": "Direct", "outbound": "direct" },
                     { "clash_mode": "Global", "outbound": "Sentra Select" }
                 ],
@@ -390,5 +658,76 @@ mod tests {
         assert_eq!(outbounds[2]["tls"]["fragment"], Value::Bool(true));
         assert_eq!(outbounds[2]["tls"]["fragment_fallback_delay"], json!("500ms"));
         assert_eq!(outbounds[3]["tls"]["fragment"], Value::Bool(false));
+    }
+
+    #[test]
+    fn apply_iran_split_tunneling_adds_and_strips_modern_rules_without_deprecated_geosite() {
+        let mut cfg = ConfigManager::get_local_fallback_template();
+        cfg["route"]["rules"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "geosite": "ir", "outbound": "direct" }));
+
+        ConfigManager::apply_iran_split_tunneling(&mut cfg, true);
+        let route_rules = cfg["route"]["rules"].as_array().unwrap();
+        assert!(route_rules.iter().all(|r| r.get("geosite").is_none() && r.get("geoip").is_none()));
+        let direct_ir = route_rules
+            .iter()
+            .find(|r| r.get("outbound").and_then(|v| v.as_str()) == Some("direct") && r.get("domain_suffix").is_some())
+            .expect("missing IR direct route rule");
+        assert!(direct_ir["domain_suffix"].as_array().unwrap().contains(&json!(".bankmellat.ir")));
+        assert!(direct_ir["domain_suffix"].as_array().unwrap().contains(&json!(".aparat.com")));
+        assert_eq!(direct_ir["domain_keyword"], json!(["bank", "shaparak"]));
+
+        let dns_rules = cfg["dns"]["rules"].as_array().unwrap();
+        let dns_ir = dns_rules
+            .iter()
+            .find(|r| r.get("server").and_then(|v| v.as_str()) == Some("dns-direct") && r.get("domain_suffix").is_some())
+            .expect("missing IR dns-direct rule");
+        assert_eq!(dns_ir["domain_keyword"], json!(["bank", "shaparak"]));
+
+        // Disabling split tunneling removes both route and dns bypass rules
+        ConfigManager::apply_iran_split_tunneling(&mut cfg, false);
+        assert!(cfg["route"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r.get("domain_suffix").is_none()));
+        assert!(cfg["dns"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r.get("domain_suffix").is_none()));
+    }
+
+    #[test]
+    fn ensure_top5_urltest_failover_caps_nodes_and_sets_gstatic_urltest() {
+        let mut cfg = json!({
+            "inbounds": [{ "type": "tun", "tag": "tun-in" }],
+            "outbounds": [
+                { "type": "selector", "tag": "Sentra Select", "outbounds": ["DE-1"] },
+                { "type": "vless", "tag": "DE-1", "server": "1.1.1.1", "server_port": 443 },
+                { "type": "vless", "tag": "DE-2", "server": "1.1.1.2", "server_port": 443 },
+                { "type": "vless", "tag": "DE-3", "server": "1.1.1.3", "server_port": 443 },
+                { "type": "vless", "tag": "DE-4", "server": "1.1.1.4", "server_port": 443 },
+                { "type": "vless", "tag": "DE-5", "server": "1.1.1.5", "server_port": 443 },
+                { "type": "vless", "tag": "DE-6", "server": "1.1.1.6", "server_port": 443 },
+                { "type": "direct", "tag": "direct" }
+            ],
+            "route": { "final": "Sentra Select" }
+        });
+
+        ConfigManager::ensure_top5_urltest_failover(&mut cfg, "web_browsing", Some("DE"));
+
+        let outbounds = cfg["outbounds"].as_array().unwrap();
+        let urltest = outbounds
+            .iter()
+            .find(|o| o.get("type").and_then(|t| t.as_str()) == Some("urltest"))
+            .expect("urltest failover outbound must exist");
+        assert_eq!(urltest["url"], json!("https://www.gstatic.com/generate_204"));
+        assert_eq!(urltest["interval"], json!("2m"));
+        assert_eq!(urltest["tolerance"], json!(80));
+        assert_eq!(urltest["outbounds"].as_array().unwrap().len(), 5);
+        assert!(!urltest["outbounds"].as_array().unwrap().contains(&json!("DE-6")));
     }
 }

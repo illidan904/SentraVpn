@@ -1,3 +1,4 @@
+import { computeEffectiveNodeScore } from './circuitBreaker.ts';
 import {
   compileClientSingboxConfig,
   compilePlanTierSingboxConfig,
@@ -322,8 +323,10 @@ export function filterPoolForMode(
     return true;
   });
 
-  // Sort identically to SQL: is_official DESC, speed_score DESC, latency_ms ASC
-  donated.sort((a, b) => {
+  const compareNodes = (a: DonatedOutboundRow, b: DonatedOutboundRow): number => {
+    const effA = computeEffectiveNodeScore(a.health_score, a.client_fail_reports);
+    const effB = computeEffectiveNodeScore(b.health_score, b.client_fail_reports);
+    if (effB !== effA) return effB - effA;
     if ((b.is_official || 0) !== (a.is_official || 0)) {
       return (b.is_official || 0) - (a.is_official || 0);
     }
@@ -331,18 +334,12 @@ export function filterPoolForMode(
       return (b.speed_score || 0) - (a.speed_score || 0);
     }
     return (a.latency_ms ?? 9999) - (b.latency_ms ?? 9999);
-  });
+  };
+
+  donated.sort(compareNodes);
 
   if (donated.length === 0 && (mode === 'web_browsing' || mode === 'download')) {
-    donated = [...pool.donated].sort((a, b) => {
-      if ((b.is_official || 0) !== (a.is_official || 0)) {
-        return (b.is_official || 0) - (a.is_official || 0);
-      }
-      if ((b.speed_score || 0) !== (a.speed_score || 0)) {
-        return (b.speed_score || 0) - (a.speed_score || 0);
-      }
-      return (a.latency_ms ?? 9999) - (b.latency_ms ?? 9999);
-    });
+    donated = [...pool.donated].sort(compareNodes);
   }
 
   const core = pool.core.filter(
@@ -615,7 +612,7 @@ interface IpWindowEntry {
 const RATE_LIMIT_CONFIG: Record<RateLimitBucket, { maxRequests: number; windowMs: number }> = {
   sub: { maxRequests: 30, windowMs: 60_000 },
   logs: { maxRequests: 15, windowMs: 60_000 },
-  node_report: { maxRequests: 20, windowMs: 60_000 },
+  node_report: { maxRequests: 3, windowMs: 60_000 },
 };
 
 const ipRateLimitStore = new Map<string, IpWindowEntry>();
@@ -664,4 +661,36 @@ export function checkPublicIpRateLimit(
 
   ipRateLimitStore.set(key, { windowStartMs: nowMs, count: 1 });
   return { allowed: true, retryAfterSec: 0 };
+}
+
+export const NODE_REPORT_MAX_PER_MINUTE = 3;
+
+/**
+ * Enforces max 3 failure reports per minute per connect_code or client IP,
+ * backed by Cloudflare KV (`SENTRA_KV`) with seamless in-memory fallback.
+ */
+export async function checkNodeReportRateLimit(
+  kv: KVNamespace | undefined,
+  identityKey: string,
+  nowMs: number = Date.now()
+): Promise<{ allowed: boolean; retryAfterSec: number }> {
+  const safeIdentity = (identityKey || 'unknown').trim().slice(0, 80) || 'unknown';
+  if (kv) {
+    try {
+      const minuteBucket = Math.floor(nowMs / 60_000);
+      const kvKey = `rl:node_report:${safeIdentity}:${minuteBucket}`;
+      const raw = await kv.get(kvKey);
+      const currentCount = raw ? Math.max(0, parseInt(raw, 10) || 0) : 0;
+      const elapsedInMinuteMs = nowMs % 60_000;
+      const retryAfterSec = Math.max(1, Math.ceil((60_000 - elapsedInMinuteMs) / 1000));
+      if (currentCount >= NODE_REPORT_MAX_PER_MINUTE) {
+        return { allowed: false, retryAfterSec };
+      }
+      await kv.put(kvKey, String(currentCount + 1), { expirationTtl: 65 });
+      return { allowed: true, retryAfterSec: 0 };
+    } catch {
+      // Fall through to in-memory limiter if KV is unavailable
+    }
+  }
+  return checkPublicIpRateLimit('node_report', safeIdentity, nowMs);
 }

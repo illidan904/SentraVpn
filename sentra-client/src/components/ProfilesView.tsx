@@ -24,6 +24,7 @@ import {
   resolveOutboundLatency,
   sortOutboundsByLatency,
 } from '../utils/pingOptimization';
+import { buildGroupedCountryServers } from '../utils/serverGrouping';
 
 interface ProfilesViewProps {
   lang: Language;
@@ -128,6 +129,11 @@ export const ProfilesView: React.FC<ProfilesViewProps> = ({
     });
     return pingOptimizationEnabled ? sortOutboundsByLatency(matched, livePings) : matched;
   }, [outbounds, search, protocolFilter, pingOptimizationEnabled, livePings]);
+
+  const groupedServers = useMemo(
+    () => buildGroupedCountryServers(filteredOutbounds, livePings),
+    [filteredOutbounds, livePings]
+  );
 
   const elapsedSeconds = getElapsedSecondsSinceOptimization(lastPingOptimizedAt, nowMs);
   const intervalSeconds = Math.round(PING_OPT_INTERVAL_MS / 1000);
@@ -327,8 +333,8 @@ export const ProfilesView: React.FC<ProfilesViewProps> = ({
             </div>
           )}
 
-          {/* Outbounds List */}
-          {filteredOutbounds.length === 0 ? (
+          {/* Outbounds List (Grouped by Country, Top 5 Healthy Servers per Country) */}
+          {groupedServers.groups.length === 0 ? (
             <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-slate-300 dark:border-slate-800 bg-white/60 dark:bg-slate-900/40 px-6 py-12 text-center">
               <Server size={26} className="text-slate-400" />
               <p className="mt-3 text-sm font-semibold text-slate-800 dark:text-slate-200">
@@ -354,101 +360,140 @@ export const ProfilesView: React.FC<ProfilesViewProps> = ({
               )}
             </div>
           ) : (
-            <div
-              data-testid="outbounds-list"
-              className="grid grid-cols-1 md:grid-cols-2 gap-3"
-            >
-              {filteredOutbounds.map((node, index) => {
-                const isSelected =
-                  !autoMode && activeServer?.kind === 'server' && activeServer.id === node.id;
-                const tested = node.id in livePings;
-                const resolved = resolveOutboundLatency(node, livePings);
-                const ping = resolved.latencyMs;
-                const isPinging = Boolean(pingingIds[node.id]);
-                const tier = getLatencyTier(ping, tested);
-                const isTopFastest =
-                  pingOptimizationEnabled &&
-                  index === 0 &&
-                  node.is_online !== false &&
-                  ping !== null &&
-                  filteredOutbounds.length > 1;
-
-                return (
-                  <div
-                    key={node.id}
-                    data-testid="outbound-card"
-                    data-outbound-id={node.id}
-                    className={`flex items-center justify-between gap-3 rounded-2xl border p-4 transition duration-150 ${
-                      isSelected
-                        ? 'border-emerald-500 bg-emerald-500/[0.06] dark:bg-emerald-500/[0.08]'
-                        : 'border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900/80 hover:border-slate-300 dark:hover:border-slate-700'
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => onSelectServerOutbound(node)}
-                      className="flex min-w-0 flex-1 items-center gap-3 text-start active:scale-[0.99] transition-transform duration-150"
-                    >
-                      <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-slate-100 dark:bg-slate-800 text-xl">
-                        {node.flag || '🌐'}
+            <div data-testid="outbounds-list" className="space-y-5">
+              {groupedServers.groups.map((group) => (
+                <div
+                  key={group.countryCode}
+                  data-testid="country-group"
+                  data-country-code={group.countryCode}
+                  className="space-y-2.5"
+                >
+                  <div className="flex items-center justify-between gap-2 px-1">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="text-lg leading-none" aria-hidden="true">
+                        {group.flag}
                       </span>
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2">
-                          <span className="truncate text-sm font-bold text-slate-900 dark:text-white">
-                            {node.name}
-                          </span>
-                          {isSelected && (
-                            <Check size={15} className="shrink-0 text-emerald-500" />
-                          )}
-                        </div>
-                        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-                          <span className="font-mono font-semibold uppercase text-emerald-600 dark:text-emerald-400">
-                            {node.protocol}
-                          </span>
-                          <span aria-hidden="true">·</span>
-                          <span>{node.country_name || node.country_code}</span>
-                          <span aria-hidden="true">·</span>
-                          <span>
-                            {node.is_official
-                              ? t(lang, 'officialServer')
-                              : t(lang, 'communityServer')}
-                          </span>
-                          {isTopFastest && (
-                            <>
-                              <span aria-hidden="true">·</span>
-                              <span
-                                data-testid="outbound-fastest-label"
-                                className="font-semibold text-emerald-600 dark:text-emerald-400"
-                              >
-                                {t(lang, 'pingOptFastestTag')}
-                              </span>
-                            </>
-                          )}
-                        </div>
-                      </div>
-                    </button>
-
-                    <div className="flex items-center gap-2 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => onPingServerOutbound(node)}
-                        disabled={isPinging}
-                        aria-label={t(lang, 'pingNodeAria', { name: node.name })}
-                        className={`inline-flex min-w-[74px] items-center justify-center gap-1 rounded-lg border px-2.5 py-1.5 font-mono text-[11px] font-semibold tabular-nums transition duration-150 active:scale-95 ${latencyBadgeClasses(
-                          isPinging ? 'idle' : tier
-                        )}`}
-                        dir="ltr"
-                      >
-                        <Activity
-                          size={12}
-                          className={isPinging ? 'animate-pulse text-emerald-500' : ''}
-                        />
-                        <span>{isPinging ? '...' : formatPing(ping, lang, tested)}</span>
-                      </button>
+                      <h3 className="truncate text-xs font-bold tracking-tight text-slate-800 dark:text-slate-100">
+                        {group.countryName}
+                      </h3>
                     </div>
+                    <span className="shrink-0 text-[11px] font-medium tabular-nums text-slate-500 dark:text-slate-400">
+                      {group.totalHealthyCount > group.nodes.length
+                        ? t(lang, 'countryTopNodes', {
+                            shown: group.nodes.length,
+                            total: group.totalHealthyCount,
+                          })
+                        : t(lang, 'countryNodesCount', { count: group.nodes.length })}
+                    </span>
                   </div>
-                );
-              })}
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    {group.nodes.map((node) => {
+                      const isSelected =
+                        !autoMode &&
+                        activeServer?.kind === 'server' &&
+                        activeServer.id === node.id;
+                      const tested = node.id in livePings;
+                      const resolved = resolveOutboundLatency(node, livePings);
+                      const ping = resolved.latencyMs;
+                      const isPinging = Boolean(pingingIds[node.id]);
+                      const tier = getLatencyTier(ping, tested);
+                      const isTopFastest =
+                        pingOptimizationEnabled &&
+                        groupedServers.fastestNodeId === node.id &&
+                        groupedServers.totalVisibleNodes > 1;
+                      const hasHealthScore =
+                        typeof node.health_score === 'number' &&
+                        Number.isFinite(node.health_score) &&
+                        node.health_score > 0;
+
+                      return (
+                        <div
+                          key={node.id}
+                          data-testid="outbound-card"
+                          data-outbound-id={node.id}
+                          className={`flex items-center justify-between gap-3 rounded-2xl border p-4 transition duration-150 ${
+                            isSelected
+                              ? 'border-emerald-500 bg-emerald-500/[0.06] dark:bg-emerald-500/[0.08]'
+                              : 'border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900/80 hover:border-slate-300 dark:hover:border-slate-700'
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => onSelectServerOutbound(node)}
+                            className="flex min-w-0 flex-1 items-center gap-3 text-start active:scale-[0.99] transition-transform duration-150"
+                          >
+                            <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-slate-100 dark:bg-slate-800 text-xl">
+                              {node.flag || group.flag || '🌐'}
+                            </span>
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-2">
+                                <span className="truncate text-sm font-bold text-slate-900 dark:text-white">
+                                  {node.name}
+                                </span>
+                                {isSelected && (
+                                  <Check size={15} className="shrink-0 text-emerald-500" />
+                                )}
+                              </div>
+                              <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                                <span className="font-mono font-semibold uppercase text-emerald-600 dark:text-emerald-400">
+                                  {node.protocol}
+                                </span>
+                                <span aria-hidden="true">·</span>
+                                <span>
+                                  {node.is_official
+                                    ? t(lang, 'officialServer')
+                                    : t(lang, 'communityServer')}
+                                </span>
+                                {hasHealthScore && (
+                                  <>
+                                    <span aria-hidden="true">·</span>
+                                    <span className="font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                                      {t(lang, 'healthScoreLabel', {
+                                        score: Math.round(node.health_score),
+                                      })}
+                                    </span>
+                                  </>
+                                )}
+                                {isTopFastest && (
+                                  <>
+                                    <span aria-hidden="true">·</span>
+                                    <span
+                                      data-testid="outbound-fastest-label"
+                                      className="font-semibold text-emerald-600 dark:text-emerald-400"
+                                    >
+                                      {t(lang, 'pingOptFastestTag')}
+                                    </span>
+                                  </>
+                                )}
+                              </div>
+                            </div>
+                          </button>
+
+                          <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => onPingServerOutbound(node)}
+                              disabled={isPinging}
+                              aria-label={t(lang, 'pingNodeAria', { name: node.name })}
+                              className={`inline-flex min-w-[74px] items-center justify-center gap-1 rounded-lg border px-2.5 py-1.5 font-mono text-[11px] font-semibold tabular-nums transition duration-150 active:scale-95 ${latencyBadgeClasses(
+                                isPinging ? 'idle' : tier
+                              )}`}
+                              dir="ltr"
+                            >
+                              <Activity
+                                size={12}
+                                className={isPinging ? 'animate-pulse text-emerald-500' : ''}
+                              />
+                              <span>{isPinging ? '...' : formatPing(ping, lang, tested)}</span>
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
             </div>
           )}
         </section>

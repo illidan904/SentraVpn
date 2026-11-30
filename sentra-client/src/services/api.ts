@@ -3,6 +3,8 @@ import type {
   ConnectionModeId,
   DonatedOutboundRecord,
   HeartbeatVerdictResponse,
+  LatestAppInfo,
+  LiveOutboundNode,
   PersistedSession,
   PersonalConfigItem,
   RoutingMode,
@@ -102,6 +104,51 @@ async function invokeTauri<T>(cmd: string, args?: Record<string, unknown>): Prom
     throw new Error('محیط بومی Tauri در دسترس نیست.');
   }
   return invoker<T>(cmd, args);
+}
+
+export function detectClientPlatform(): 'android' | 'windows' | undefined {
+  if (typeof navigator === 'undefined') return undefined;
+  const ua = (navigator.userAgent || '').toLowerCase();
+  if (ua.includes('android')) return 'android';
+  if (ua.includes('windows') || ua.includes('win64') || ua.includes('win32')) return 'windows';
+  return undefined;
+}
+
+export async function openExternalUrl(rawUrl: string): Promise<boolean> {
+  const clean = (rawUrl || '').trim();
+  if (!clean) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(clean);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'https:' || !parsed.hostname.includes('.')) {
+    return false;
+  }
+  const safeHref = parsed.toString();
+
+  if (isTauriRuntime()) {
+    try {
+      const ok = await invokeTauri<boolean>('open_external_url', { url: safeHref });
+      if (ok) return true;
+    } catch {
+      // Fallback to browser anchor launch below
+    }
+  }
+
+  if (typeof document !== 'undefined') {
+    const a = document.createElement('a');
+    a.href = safeHref;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    return true;
+  }
+  return false;
 }
 
 function getOrCreateWebDeviceId(): string {
@@ -1033,6 +1080,7 @@ function mergeUnifiedMetadataIntoBootstrap(
   return {
     ...base,
     server_time: unified.sync?.updated_at || base.server_time,
+    latest_app: unified.latest_app ?? base.latest_app,
     user: usr
       ? {
           ...base.user,
@@ -1123,19 +1171,28 @@ export async function fetchBootstrap(token: string): Promise<BootstrapResponse> 
   const fetchHttpWithEtag = async (): Promise<BootstrapResponse> => {
     const persistedSession = loadLocalSession();
     let shouldBypassClientEtag = false;
+    let latestAppFromUnified: LatestAppInfo | undefined;
     try {
-      const unified = await fetchUnifiedBootstrap(token, persistedSession?.connect_code ?? null);
+      const unified = await fetchUnifiedBootstrap(
+        token,
+        persistedSession?.connect_code ?? null,
+        detectClientPlatform()
+      );
+      latestAppFromUnified = unified.data.latest_app;
       const hasCachedNodes = Boolean(
         persistedOfflineBootstrap && persistedOfflineBootstrap.outbounds.length > 0
       );
 
       // 304 Not Modified: reuse local cache with zero extra downloads or processing
       if (unified.notModified && persistedOfflineBootstrap) {
+        const hydrated = latestAppFromUnified
+          ? { ...persistedOfflineBootstrap, latest_app: latestAppFromUnified }
+          : persistedOfflineBootstrap;
         clientBootstrapEtagCache.set(token, {
           etag: cachedEntry?.etag ?? null,
-          data: persistedOfflineBootstrap,
+          data: hydrated,
         });
-        return persistedOfflineBootstrap;
+        return hydrated;
       }
 
       const nextPlanTier =
@@ -1171,7 +1228,10 @@ export async function fetchBootstrap(token: string): Promise<BootstrapResponse> 
       // Fall through to full /api/v1/client/bootstrap if /api/v1/bootstrap is unavailable
     }
 
-    return await fetchFullClientBootstrapHttp(shouldBypassClientEtag);
+    const full = await fetchFullClientBootstrapHttp(shouldBypassClientEtag);
+    return latestAppFromUnified && !full.latest_app
+      ? { ...full, latest_app: latestAppFromUnified }
+      : full;
   };
 
   if (isTauriRuntime()) {
@@ -1619,6 +1679,183 @@ export async function openBatteryOptimizationSettingsNative(): Promise<boolean> 
 export async function disconnectVpnNative(): Promise<void> {
   if (!isTauriRuntime()) return;
   await invokeTauri('disconnect_vpn');
+}
+
+export interface SingboxHealthResult {
+  ok: boolean;
+  available: boolean;
+  webPreview?: boolean;
+  version: string | null;
+  binaryPath?: string | null;
+  message?: string;
+}
+
+export async function checkSingboxHealthNative(): Promise<SingboxHealthResult> {
+  if (!isTauriRuntime()) {
+    return {
+      ok: true,
+      available: false,
+      webPreview: true,
+      version: null,
+      message: 'web_preview',
+    };
+  }
+  try {
+    const res = await invokeTauri<Partial<SingboxHealthResult>>('check_singbox_health');
+    return {
+      ok: Boolean(res?.ok),
+      available: Boolean(res?.available ?? res?.ok),
+      version: typeof res?.version === 'string' && res.version.trim() ? res.version.trim() : null,
+      binaryPath: typeof res?.binaryPath === 'string' ? res.binaryPath : null,
+      message: typeof res?.message === 'string' ? res.message : undefined,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      available: false,
+      version: null,
+      message: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export interface ConnectionDoctorReport {
+  checkedAt: string;
+  internet: {
+    ok: boolean;
+    latencyMs: number | null;
+  };
+  api: {
+    ok: boolean;
+    latencyMs: number | null;
+    status?: number;
+  };
+  core: SingboxHealthResult;
+  nodes: {
+    ok: boolean;
+    testedCount: number;
+    reachableCount: number;
+    bestName: string | null;
+    bestLatencyMs: number | null;
+  };
+}
+
+async function probeUrlLatency(url: string, timeoutMs: number, noCorsFallback = false): Promise<number | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const start = performance.now();
+  try {
+    const resp = await fetch(url, {
+      method: 'GET',
+      cache: 'no-store',
+      signal: controller.signal,
+      ...(noCorsFallback ? { mode: 'no-cors' as RequestMode } : {}),
+    });
+    clearTimeout(timer);
+    if (noCorsFallback || resp.ok || resp.status < 500) {
+      return Math.max(1, Math.round(performance.now() - start));
+    }
+    return null;
+  } catch {
+    clearTimeout(timer);
+    return null;
+  }
+}
+
+export async function runConnectionDoctorChecks(
+  outbounds: readonly LiveOutboundNode[]
+): Promise<ConnectionDoctorReport> {
+  const internetPromise = (async () => {
+    const primary = await probeUrlLatency('https://1.1.1.1/cdn-cgi/trace', 4000, !isTauriRuntime());
+    if (primary !== null) return { ok: true, latencyMs: primary };
+    const secondary = await probeUrlLatency(
+      'https://dns.google/resolve?name=cloudflare.com',
+      4000,
+      !isTauriRuntime()
+    );
+    return secondary !== null
+      ? { ok: true, latencyMs: secondary }
+      : { ok: false, latencyMs: null };
+  })();
+
+  const apiPromise = (async () => {
+    for (const baseUrl of getActiveBackendUrls()) {
+      const target = baseUrl ? `${baseUrl.replace(/\/$/, '')}/api/v1/bootstrap` : '/api/v1/bootstrap';
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 6000);
+      const start = performance.now();
+      try {
+        const resp = await fetch(target, {
+          method: 'GET',
+          cache: 'no-store',
+          signal: controller.signal,
+          headers: { 'X-Sentra-Client': SENTRA_CLIENT_HEADER_VALUE },
+        });
+        clearTimeout(timer);
+        if (resp.ok || resp.status === 304) {
+          return {
+            ok: true,
+            latencyMs: Math.max(1, Math.round(performance.now() - start)),
+            status: resp.status,
+          };
+        }
+      } catch {
+        clearTimeout(timer);
+      }
+    }
+    return { ok: false, latencyMs: null };
+  })();
+
+  const corePromise = checkSingboxHealthNative();
+
+  const nodesPromise = (async () => {
+    const targets = outbounds
+      .filter((node) => node.is_online !== false && node.server_address)
+      .slice(0, 5);
+    if (targets.length === 0) {
+      return {
+        ok: false,
+        testedCount: 0,
+        reachableCount: 0,
+        bestName: null,
+        bestLatencyMs: null,
+      };
+    }
+
+    const results = await Promise.all(
+      targets.map(async (node) => ({
+        name: node.name,
+        ms: await pingServerNode(node.server_address, node.server_port),
+      }))
+    );
+
+    const reachable = results.filter((r): r is { name: string; ms: number } => r.ms !== null && r.ms > 0);
+    reachable.sort((a, b) => a.ms - b.ms);
+    const best = reachable[0] ?? null;
+
+    return {
+      ok: reachable.length > 0,
+      testedCount: targets.length,
+      reachableCount: reachable.length,
+      bestName: best?.name ?? null,
+      bestLatencyMs: best?.ms ?? null,
+    };
+  })();
+
+  const [internet, api, core, nodes] = await Promise.all([
+    internetPromise,
+    apiPromise,
+    corePromise,
+    nodesPromise,
+  ]);
+
+  return {
+    checkedAt: new Date().toISOString(),
+    internet,
+    api,
+    core,
+    nodes,
+  };
 }
 
 export interface GithubReleaseUpdate {

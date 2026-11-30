@@ -1,17 +1,19 @@
 import React from 'react';
 import { CalendarClock, HardDrive, Plus, RefreshCw, Smartphone } from 'lucide-react';
-import type { BootstrapSubscription } from '../types/sentra';
+import type { BootstrapSubscription, ConnectionModeItem } from '../types/sentra';
 import { type Language, t } from '../i18n/translations';
 import {
   computeUsagePercent,
   formatBytes,
   formatRemainingDays,
+  resolveSubscriptionQuotas,
 } from '../utils/proxyParser';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface TopSubscriptionBarProps {
   lang: Language;
   subscription: BootstrapSubscription | null;
+  modes?: ConnectionModeItem[];
   syncing: boolean;
   onSync: () => void;
   onOpenAddConfig: () => void;
@@ -20,12 +22,14 @@ interface TopSubscriptionBarProps {
 export const TopSubscriptionBar: React.FC<TopSubscriptionBarProps> = ({
   lang,
   subscription,
+  modes = [],
   syncing,
   onSync,
   onOpenAddConfig,
 }) => {
-  const usedBytes = subscription?.used_bytes ?? 0;
-  const limitBytes = subscription?.traffic_limit_bytes ?? 0;
+  const quotas = resolveSubscriptionQuotas(subscription, modes);
+  const usedBytes = quotas.totalUsedBytes;
+  const limitBytes = quotas.totalLimitBytes;
   const usagePct = computeUsagePercent(usedBytes, limitBytes);
 
   return (
@@ -43,8 +47,8 @@ export const TopSubscriptionBar: React.FC<TopSubscriptionBarProps> = ({
 
         <div className="h-6 md:h-7 w-px bg-slate-200 dark:bg-slate-800 shrink-0" />
 
-        {/* Real Volume Bar */}
-        <div className="flex flex-col gap-1 min-w-[96px] sm:min-w-[144px]">
+        {/* Real Volume Bar + Unboxed Web/Download Quota Breakdown */}
+        <div className="flex flex-col gap-1 min-w-[118px] sm:min-w-[184px]">
           <div className="flex items-center justify-between gap-2 text-[10px] md:text-[11px] text-slate-600 dark:text-slate-300">
             <span className="hidden sm:inline-flex items-center gap-1 text-slate-500 dark:text-slate-400">
               <HardDrive size={13} />
@@ -62,15 +66,42 @@ export const TopSubscriptionBar: React.FC<TopSubscriptionBarProps> = ({
               style={{ width: `${usagePct}%` }}
             />
           </div>
+          {subscription && quotas.hasSplitQuota && (
+            <div
+              data-testid="quota-breakdown"
+              className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] leading-tight text-slate-500 dark:text-slate-400 tabular-nums"
+            >
+              <span>
+                {t(lang, 'quotaBreakdownWeb', {
+                  used: formatBytes(quotas.webUsedBytes),
+                  limit: formatBytes(quotas.webLimitBytes),
+                })}
+              </span>
+              <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">
+                ·
+              </span>
+              <span>
+                {t(lang, 'quotaBreakdownDownload', {
+                  used: formatBytes(quotas.downloadUsedBytes),
+                  limit: formatBytes(quotas.downloadLimitBytes),
+                })}
+              </span>
+            </div>
+          )}
         </div>
 
         <div className="hidden lg:block h-7 w-px bg-slate-200 dark:bg-slate-800" />
 
-        {/* Real Remaining Days */}
+        {/* Real Remaining Days (No Expiry for Sentra Lite / Free) */}
         <div className="hidden lg:flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300 whitespace-nowrap">
           <CalendarClock size={14} className="text-slate-400 shrink-0" />
           <span className="tabular-nums">
-            {subscription ? formatRemainingDays(subscription.remaining_days, lang) : '—'}
+            {subscription
+              ? formatRemainingDays(subscription.remaining_days, lang, {
+                  planTier: subscription.plan_tier,
+                  tier: subscription.tier,
+                })
+              : '—'}
           </span>
         </div>
 
