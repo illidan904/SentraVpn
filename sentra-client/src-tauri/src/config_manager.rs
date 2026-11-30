@@ -15,6 +15,11 @@ pub const STABILITY_WINDOW_SECS: u64 = 5;
 
 static TUN_SESSION_COUNTER: AtomicU32 = AtomicU32::new(0);
 
+#[cfg(target_os = "android")]
+const IS_ANDROID_TARGET: bool = true;
+#[cfg(not(target_os = "android"))]
+const IS_ANDROID_TARGET: bool = false;
+
 pub const IR_SPLIT_DOMAIN_SUFFIXES: &[&str] = &[
     ".ir",
     ".bankmellat.ir",
@@ -148,6 +153,25 @@ impl ConfigManager {
         fallback
     }
 
+    /// Removes Netlink-dependent routing and TUN fields (`route.auto_detect_interface`,
+    /// `route.default_interface`, and inbound `auto_route`, `strict_route`, `interface_name`)
+    /// that trigger `NETLINK_ROUTE` syscalls banned on unrooted Android devices.
+    pub fn strip_android_netlink_fields(config: &mut Value) {
+        if let Some(route) = config.get_mut("route").and_then(|r| r.as_object_mut()) {
+            route.remove("auto_detect_interface");
+            route.remove("default_interface");
+        }
+        if let Some(inbounds) = config.get_mut("inbounds").and_then(|i| i.as_array_mut()) {
+            for ib in inbounds.iter_mut() {
+                if let Some(obj) = ib.as_object_mut() {
+                    obj.remove("auto_route");
+                    obj.remove("strict_route");
+                    obj.remove("interface_name");
+                }
+            }
+        }
+    }
+
     /// Configures sing-box `inbounds` according to the active routing mode (`system_proxy`,
     /// `proxy`, or `tunnel`) and dynamic `active_proxy_port`.
     pub fn configure_routing_inbounds(
@@ -155,6 +179,24 @@ impl ConfigManager {
         routing_mode: &str,
         active_proxy_port: u16,
         is_windows: bool,
+    ) {
+        Self::configure_routing_inbounds_for_target(
+            config,
+            routing_mode,
+            active_proxy_port,
+            is_windows,
+            IS_ANDROID_TARGET,
+        );
+    }
+
+    /// Platform-parameterized inbound configurator used by both production code (via
+    /// `IS_ANDROID_TARGET`) and cross-platform unit tests.
+    pub fn configure_routing_inbounds_for_target(
+        config: &mut Value,
+        routing_mode: &str,
+        active_proxy_port: u16,
+        is_windows: bool,
+        is_android: bool,
     ) {
         let mode_norm = routing_mode.trim().to_ascii_lowercase();
         let port = if active_proxy_port > 0 {
@@ -170,7 +212,7 @@ impl ConfigManager {
                     "tag": "mixed-in",
                     "listen": "127.0.0.1",
                     "listen_port": port,
-                    "set_system_proxy": true
+                    "set_system_proxy": !is_android
                 }
             ]);
             return;
@@ -189,7 +231,8 @@ impl ConfigManager {
             return;
         }
 
-        // Tunnel (TUN) mode: enforce modern sing-box TUN schema with gvisor stack on Windows
+        // Tunnel (TUN) mode: enforce modern sing-box TUN schema with gvisor stack on Windows,
+        // and strictly omit Netlink-dependent fields (`auto_route`, `strict_route`, `interface_name`) on Android.
         let mut inbounds = config
             .get("inbounds")
             .and_then(|v| v.as_array())
@@ -202,9 +245,17 @@ impl ConfigManager {
             let ib_type = ib.get("type").and_then(|t| t.as_str()).unwrap_or("");
             if ib_type == "tun" {
                 has_tun = true;
-                ib["auto_route"] = json!(true);
-                ib["strict_route"] = json!(true);
-                if is_windows {
+                if is_android {
+                    if let Some(obj) = ib.as_object_mut() {
+                        obj.remove("auto_route");
+                        obj.remove("strict_route");
+                        obj.remove("interface_name");
+                    }
+                } else {
+                    ib["auto_route"] = json!(true);
+                    ib["strict_route"] = json!(true);
+                }
+                if is_windows && !is_android {
                     ib["stack"] = json!("gvisor");
                 }
                 if ib.get("address").is_none() {
@@ -226,9 +277,16 @@ impl ConfigManager {
         }
 
         if !has_tun {
-            let stack = if is_windows { "gvisor" } else { "mixed" };
-            inbounds.insert(
-                0,
+            let stack = if is_windows && !is_android { "gvisor" } else { "mixed" };
+            let tun_inbound = if is_android {
+                json!({
+                    "type": "tun",
+                    "tag": "tun-in",
+                    "address": ["172.19.0.1/30"],
+                    "mtu": 1400,
+                    "stack": stack
+                })
+            } else {
                 json!({
                     "type": "tun",
                     "tag": "tun-in",
@@ -238,8 +296,9 @@ impl ConfigManager {
                     "auto_route": true,
                     "strict_route": true,
                     "stack": stack
-                }),
-            );
+                })
+            };
+            inbounds.insert(0, tun_inbound);
         }
 
         if !has_mixed {
@@ -325,7 +384,8 @@ impl ConfigManager {
 
     /// End-to-end sing-box 1.12+/1.14+ routing, inbound, DNS, and Clash API normalizer:
     /// - Configures `inbounds` (`mixed` on `active_proxy_port` for System Proxy, or Windows `gvisor` TUN)
-    /// - Sets `route.auto_detect_interface = true` and guarantees `route.final` matches an existing active outbound
+    /// - Sets `route.auto_detect_interface = true` on desktop (and strips Netlink fields on Android)
+    /// - Guarantees `route.final` matches an existing active outbound
     /// - Routes default remote DNS (`https://1.1.1.1/dns-query`) through `detour: <active_proxy_tag>`
     ///   while preserving `dns-direct` for `default_domain_resolver` & Iranian split-tunneling
     /// - Enables local Clash API on `127.0.0.1:{active_clash_port}` for live traffic telemetry
@@ -336,12 +396,38 @@ impl ConfigManager {
         active_clash_port: u16,
         is_windows: bool,
     ) {
+        Self::normalize_routing_and_dns_for_target(
+            config,
+            routing_mode,
+            active_proxy_port,
+            active_clash_port,
+            is_windows,
+            IS_ANDROID_TARGET,
+        );
+    }
+
+    /// Platform-parameterized routing/DNS normalizer used by `normalize_routing_and_dns`
+    /// and unit tests covering both Android and Windows targets.
+    pub fn normalize_routing_and_dns_for_target(
+        config: &mut Value,
+        routing_mode: &str,
+        active_proxy_port: u16,
+        active_clash_port: u16,
+        is_windows: bool,
+        is_android: bool,
+    ) {
         let mode_norm = routing_mode.trim().to_ascii_lowercase();
         let is_proxy_mode =
             mode_norm == "system_proxy" || mode_norm == "system proxy" || mode_norm == "proxy";
 
         // 1. Configure inbounds according to routing mode & dynamic free proxy port
-        Self::configure_routing_inbounds(config, routing_mode, active_proxy_port, is_windows);
+        Self::configure_routing_inbounds_for_target(
+            config,
+            routing_mode,
+            active_proxy_port,
+            is_windows,
+            is_android,
+        );
 
         // 2. Ensure `outbounds` has a `direct` outbound and strip legacy `type: "dns"` outbound
         if let Some(outbounds) = config.get_mut("outbounds").and_then(|o| o.as_array_mut()) {
@@ -480,7 +566,12 @@ impl ConfigManager {
             config["route"] = json!({});
         }
         if let Some(route) = config.get_mut("route").and_then(|r| r.as_object_mut()) {
-            route.insert("auto_detect_interface".to_string(), json!(true));
+            if is_android {
+                route.remove("auto_detect_interface");
+                route.remove("default_interface");
+            } else {
+                route.insert("auto_detect_interface".to_string(), json!(true));
+            }
             route.insert("default_domain_resolver".to_string(), json!("dns-direct"));
             route.insert("final".to_string(), json!(active_proxy_tag));
 
@@ -571,6 +662,9 @@ impl ConfigManager {
         }
 
         Self::sanitize_singbox_config(config);
+        if is_android {
+            Self::strip_android_netlink_fields(config);
+        }
     }
 
     fn is_ir_split_rule(rule: &Value, target_key: &str, target_val: &str) -> bool {
@@ -841,6 +935,9 @@ impl ConfigManager {
     /// into a boolean (`true`/`false`) so `sing-box check` never fails with:
     /// `cannot unmarshal object into Go struct field OutboundTLSOptions.tls.fragment of type bool`.
     pub fn sanitize_singbox_config(config: &mut Value) {
+        #[cfg(target_os = "android")]
+        Self::strip_android_netlink_fields(config);
+
         let Some(outbounds) = config.get_mut("outbounds").and_then(|o| o.as_array_mut()) else {
             return;
         };
@@ -1019,7 +1116,7 @@ impl ConfigManager {
 
     /// Local embedded fallback Sing-box v1.14+ template (Zero-VPS compatible)
     fn get_local_fallback_template() -> Value {
-        json!({
+        let mut cfg = json!({
             "log": {
                 "level": "info",
                 "timestamp": true
@@ -1096,7 +1193,10 @@ impl ConfigManager {
                 ],
                 "final": "Sentra Select"
             }
-        })
+        });
+        #[cfg(target_os = "android")]
+        Self::strip_android_netlink_fields(&mut cfg);
+        cfg
     }
 }
 
@@ -1295,5 +1395,74 @@ mod tests {
         assert!(rules
             .iter()
             .any(|r| r.get("action").and_then(|v| v.as_str()) == Some("hijack-dns")));
+    }
+
+    #[test]
+    fn android_config_omits_netlink_route_and_tun_fields_while_windows_keeps_them() {
+        let base_cfg = json!({
+            "inbounds": [
+                {
+                    "type": "tun",
+                    "tag": "tun-in",
+                    "interface_name": "sentra-tun",
+                    "address": ["172.19.0.1/30"],
+                    "auto_route": true,
+                    "strict_route": true,
+                    "stack": "mixed"
+                }
+            ],
+            "outbounds": [
+                { "type": "urltest", "tag": "proxy-auto", "outbounds": ["node-1"] },
+                { "type": "vless", "tag": "node-1", "server": "1.2.3.4", "server_port": 443 },
+                { "type": "direct", "tag": "direct" }
+            ],
+            "dns": {
+                "servers": [
+                    { "type": "https", "tag": "dns-doh", "server": "1.1.1.1", "server_port": 443, "path": "/dns-query" },
+                    { "type": "local", "tag": "dns-direct" }
+                ],
+                "final": "dns-doh"
+            },
+            "route": {
+                "auto_detect_interface": true,
+                "default_interface": "wlan0",
+                "rules": [],
+                "final": "proxy-auto"
+            }
+        });
+
+        // Android target must NEVER emit Netlink-triggering fields
+        let mut android_cfg = base_cfg.clone();
+        ConfigManager::normalize_routing_and_dns_for_target(
+            &mut android_cfg,
+            "tunnel",
+            2180,
+            9190,
+            false,
+            true,
+        );
+        assert!(android_cfg["route"].get("auto_detect_interface").is_none());
+        assert!(android_cfg["route"].get("default_interface").is_none());
+        for ib in android_cfg["inbounds"].as_array().unwrap() {
+            assert!(ib.get("auto_route").is_none());
+            assert!(ib.get("strict_route").is_none());
+            assert!(ib.get("interface_name").is_none());
+        }
+
+        // Windows desktop target preserves auto_detect_interface, auto_route, strict_route, and gvisor stack
+        let mut windows_cfg = base_cfg;
+        ConfigManager::normalize_routing_and_dns_for_target(
+            &mut windows_cfg,
+            "tunnel",
+            2180,
+            9190,
+            true,
+            false,
+        );
+        assert_eq!(windows_cfg["route"]["auto_detect_interface"], json!(true));
+        assert_eq!(windows_cfg["inbounds"][0]["auto_route"], json!(true));
+        assert_eq!(windows_cfg["inbounds"][0]["strict_route"], json!(true));
+        assert_eq!(windows_cfg["inbounds"][0]["interface_name"], json!("sentra-tun"));
+        assert_eq!(windows_cfg["inbounds"][0]["stack"], json!("gvisor"));
     }
 }

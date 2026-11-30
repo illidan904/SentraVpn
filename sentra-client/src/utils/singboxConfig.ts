@@ -4,6 +4,36 @@ export interface SingboxConfigValidationResult {
   config: Record<string, unknown>;
 }
 
+export interface SingboxNormalizeOptions {
+  platform?: 'desktop' | 'android';
+}
+
+/**
+ * Removes Netlink-dependent fields (`route.auto_detect_interface`, `route.default_interface`,
+ * and `inbounds[*].auto_route`, `strict_route`, `interface_name`) that fail on unrooted Android.
+ */
+export function stripAndroidNetlinkFields(
+  rawConfig: Record<string, unknown>
+): Record<string, unknown> {
+  const config = structuredClone(rawConfig);
+  if (config.route && typeof config.route === 'object' && !Array.isArray(config.route)) {
+    const route = config.route as Record<string, unknown>;
+    delete route.auto_detect_interface;
+    delete route.default_interface;
+  }
+  if (Array.isArray(config.inbounds)) {
+    config.inbounds = config.inbounds.map((ib) => {
+      if (!ib || typeof ib !== 'object' || Array.isArray(ib)) return ib;
+      const obj = { ...(ib as Record<string, unknown>) };
+      delete obj.auto_route;
+      delete obj.strict_route;
+      delete obj.interface_name;
+      return obj;
+    });
+  }
+  return config;
+}
+
 /**
  * Translates raw Fetch / Network / HTTP errors into clear Persian user-facing messages.
  */
@@ -91,7 +121,8 @@ export function extractSingboxConfig(payload: unknown): Record<string, unknown> 
  * - Removes deprecated `block` outbound and replaces `{ outbound: "block" }` with `action: "reject"`
  */
 export function normalizeToSingbox114(
-  rawConfig: Record<string, unknown>
+  rawConfig: Record<string, unknown>,
+  options?: SingboxNormalizeOptions
 ): Record<string, unknown> {
   const config = structuredClone(rawConfig);
 
@@ -251,6 +282,10 @@ export function normalizeToSingbox114(
     }
   }
 
+  if (options?.platform === 'android') {
+    return stripAndroidNetlinkFields(config);
+  }
+
   return config;
 }
 
@@ -258,9 +293,10 @@ export function normalizeToSingbox114(
  * Validates that a sing-box configuration strictly conforms to sing-box 1.14+ requirements.
  */
 export function validateSingbox114Config(
-  rawConfig: Record<string, unknown>
+  rawConfig: Record<string, unknown>,
+  options?: SingboxNormalizeOptions
 ): SingboxConfigValidationResult {
-  const config = normalizeToSingbox114(rawConfig);
+  const config = normalizeToSingbox114(rawConfig, options);
   const errors: string[] = [];
 
   if (!Array.isArray(config.outbounds) || config.outbounds.length === 0) {

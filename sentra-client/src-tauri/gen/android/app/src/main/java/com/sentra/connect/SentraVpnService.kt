@@ -452,7 +452,11 @@ class SentraVpnService : VpnService() {
         }
 
         return try {
-            val goodJson = lastGoodFile.readText(Charsets.UTF_8)
+            val rawGoodJson = lastGoodFile.readText(Charsets.UTF_8)
+            val goodJson = sanitizeSingboxConfigJson(rawGoodJson)
+            if (goodJson != rawGoodJson) {
+                FileOutputStream(lastGoodFile).use { it.write(goodJson.toByteArray(Charsets.UTF_8)) }
+            }
             val structuralErr = validateSingboxConfigJson(goodJson)
             if (structuralErr != null) {
                 throw IllegalStateException(structuralErr)
@@ -483,53 +487,89 @@ class SentraVpnService : VpnService() {
     private fun sanitizeSingboxConfigJson(configJson: String): String {
         return try {
             val root = org.json.JSONObject(configJson)
-            val outbounds = root.optJSONArray("outbounds") ?: return configJson
             var modified = false
-            for (i in 0 until outbounds.length()) {
-                val ob = outbounds.optJSONObject(i) ?: continue
-                val tls = ob.optJSONObject("tls") ?: continue
-                if (tls.has("fragment")) {
-                    val rawFrag = tls.opt("fragment")
-                    when (rawFrag) {
-                        is Boolean -> {}
-                        is org.json.JSONObject -> {
-                            val enabled = if (rawFrag.has("enabled")) rawFrag.optBoolean("enabled", true) else true
-                            tls.put("fragment", enabled)
-                            if (enabled && (!tls.has("fragment_fallback_delay") || tls.opt("fragment_fallback_delay") !is String)) {
-                                tls.put("fragment_fallback_delay", "500ms")
-                            }
-                            modified = true
-                        }
-                        is String -> {
-                            when (rawFrag.trim().lowercase()) {
-                                "true", "1" -> tls.put("fragment", true)
-                                "false", "0" -> tls.put("fragment", false)
-                                else -> tls.remove("fragment")
-                            }
-                            modified = true
-                        }
-                        else -> {
-                            tls.remove("fragment")
-                            modified = true
-                        }
-                    }
+
+            // 1. Strip Netlink-dependent route keys banned on unrooted Android
+            //    (`NETLINK_ROUTE` triggers fatal `create network monitor: netlink socket in Android is banned`)
+            root.optJSONObject("route")?.let { route ->
+                if (route.has("auto_detect_interface")) {
+                    route.remove("auto_detect_interface")
+                    modified = true
                 }
-                if (tls.has("record_fragment")) {
-                    val rawRec = tls.opt("record_fragment")
-                    if (rawRec !is Boolean) {
-                        if (rawRec is org.json.JSONObject) {
-                            tls.put("record_fragment", rawRec.optBoolean("enabled", true))
-                        } else {
-                            tls.remove("record_fragment")
-                        }
-                        modified = true
-                    }
-                }
-                if (tls.has("fragment_fallback_delay") && tls.opt("fragment_fallback_delay") !is String) {
-                    tls.remove("fragment_fallback_delay")
+                if (route.has("default_interface")) {
+                    route.remove("default_interface")
                     modified = true
                 }
             }
+
+            // 2. Strip Netlink/interface auto-route keys from all inbounds (especially `tun`)
+            root.optJSONArray("inbounds")?.let { inbounds ->
+                for (i in 0 until inbounds.length()) {
+                    val ib = inbounds.optJSONObject(i) ?: continue
+                    if (ib.has("auto_route")) {
+                        ib.remove("auto_route")
+                        modified = true
+                    }
+                    if (ib.has("strict_route")) {
+                        ib.remove("strict_route")
+                        modified = true
+                    }
+                    if (ib.has("interface_name")) {
+                        ib.remove("interface_name")
+                        modified = true
+                    }
+                }
+            }
+
+            // 3. Normalize outbound TLS fragment options to strict sing-box 1.12+/1.14+ boolean schema
+            root.optJSONArray("outbounds")?.let { outbounds ->
+                for (i in 0 until outbounds.length()) {
+                    val ob = outbounds.optJSONObject(i) ?: continue
+                    val tls = ob.optJSONObject("tls") ?: continue
+                    if (tls.has("fragment")) {
+                        val rawFrag = tls.opt("fragment")
+                        when (rawFrag) {
+                            is Boolean -> {}
+                            is org.json.JSONObject -> {
+                                val enabled = if (rawFrag.has("enabled")) rawFrag.optBoolean("enabled", true) else true
+                                tls.put("fragment", enabled)
+                                if (enabled && (!tls.has("fragment_fallback_delay") || tls.opt("fragment_fallback_delay") !is String)) {
+                                    tls.put("fragment_fallback_delay", "500ms")
+                                }
+                                modified = true
+                            }
+                            is String -> {
+                                when (rawFrag.trim().lowercase()) {
+                                    "true", "1" -> tls.put("fragment", true)
+                                    "false", "0" -> tls.put("fragment", false)
+                                    else -> tls.remove("fragment")
+                                }
+                                modified = true
+                            }
+                            else -> {
+                                tls.remove("fragment")
+                                modified = true
+                            }
+                        }
+                    }
+                    if (tls.has("record_fragment")) {
+                        val rawRec = tls.opt("record_fragment")
+                        if (rawRec !is Boolean) {
+                            if (rawRec is org.json.JSONObject) {
+                                tls.put("record_fragment", rawRec.optBoolean("enabled", true))
+                            } else {
+                                tls.remove("record_fragment")
+                            }
+                            modified = true
+                        }
+                    }
+                    if (tls.has("fragment_fallback_delay") && tls.opt("fragment_fallback_delay") !is String) {
+                        tls.remove("fragment_fallback_delay")
+                        modified = true
+                    }
+                }
+            }
+
             if (modified) root.toString() else configJson
         } catch (_: Exception) {
             configJson

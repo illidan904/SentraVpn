@@ -162,3 +162,50 @@ test('validateSingbox114Config normalizes legacy Xray-style object tls.fragment 
   assert.strictEqual(outbounds[3].tls.fragment, false);
 });
 
+test('validateSingbox114Config strips Android-banned Netlink fields when platform is android while preserving desktop fields', () => {
+  const baseCfg = {
+    inbounds: [
+      {
+        type: 'tun',
+        tag: 'tun-in',
+        interface_name: 'sentra-tun',
+        address: ['172.19.0.1/30'],
+        auto_route: true,
+        strict_route: true,
+        stack: 'gvisor',
+      },
+    ],
+    outbounds: [
+      { type: 'selector', tag: 'Sentra Select', outbounds: ['direct'], default: 'direct' },
+      { type: 'direct', tag: 'direct' },
+    ],
+    route: {
+      auto_detect_interface: true,
+      default_interface: 'wlan0',
+      default_domain_resolver: 'dns-direct',
+      rules: [{ protocol: 'dns', action: 'hijack-dns' }],
+      final: 'Sentra Select',
+    },
+  };
+
+  const androidRes = validateSingbox114Config(baseCfg, { platform: 'android' });
+  assert.equal(androidRes.valid, true);
+  const androidRoute = androidRes.config.route as Record<string, unknown>;
+  const androidInbounds = androidRes.config.inbounds as Array<Record<string, unknown>>;
+  assert.equal('auto_detect_interface' in androidRoute, false);
+  assert.equal('default_interface' in androidRoute, false);
+  assert.equal('auto_route' in androidInbounds[0], false);
+  assert.equal('strict_route' in androidInbounds[0], false);
+  assert.equal('interface_name' in androidInbounds[0], false);
+
+  const desktopRes = validateSingbox114Config(baseCfg, { platform: 'desktop' });
+  assert.equal(desktopRes.valid, true);
+  const desktopRoute = desktopRes.config.route as Record<string, unknown>;
+  const desktopInbounds = desktopRes.config.inbounds as Array<Record<string, unknown>>;
+  assert.equal(desktopRoute.auto_detect_interface, true);
+  assert.equal(desktopInbounds[0].auto_route, true);
+  assert.equal(desktopInbounds[0].strict_route, true);
+  assert.equal(desktopInbounds[0].interface_name, 'sentra-tun');
+});
+
+

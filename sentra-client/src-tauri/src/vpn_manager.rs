@@ -641,12 +641,21 @@ impl VpnManager {
                             ib["stack"] = json!("system");
                             ib["endpoint_independent_nat"] = json!(true);
                             ib["udp_timeout"] = json!("5m");
-                            ib["strict_route"] = json!(true);
+                            #[cfg(not(target_os = "android"))]
+                            {
+                                ib["strict_route"] = json!(true);
+                            }
                             if let Some(obj) = ib.as_object_mut() {
                                 obj.remove("inet4_address");
                                 obj.remove("inet6_address");
                                 obj.remove("sniff");
                                 obj.remove("sniff_override_destination");
+                                #[cfg(target_os = "android")]
+                                {
+                                    obj.remove("auto_route");
+                                    obj.remove("strict_route");
+                                    obj.remove("interface_name");
+                                }
                             }
                         }
                     }
@@ -916,6 +925,8 @@ impl VpnManager {
             }
         });
         crate::config_manager::ConfigManager::apply_iran_split_tunneling(&mut cfg, split_tunneling);
+        #[cfg(target_os = "android")]
+        crate::config_manager::ConfigManager::strip_android_netlink_fields(&mut cfg);
         cfg
     }
 
@@ -1160,7 +1171,9 @@ impl VpnManager {
             );
 
             // Use normalized sing-box 1.14+ config JSON (valid route.final, DNS detour, dynamic Clash API port)
-            let singbox_payload = staged_sb_cfg.clone();
+            // and strip Netlink-dependent route/TUN fields banned on unrooted Android.
+            let mut singbox_payload = staged_sb_cfg.clone();
+            crate::config_manager::ConfigManager::strip_android_netlink_fields(&mut singbox_payload);
             let active_server_label = selected_outbound_id
                 .clone()
                 .or_else(|| {
