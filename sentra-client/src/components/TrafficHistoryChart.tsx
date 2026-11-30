@@ -174,8 +174,8 @@ export const TrafficHistoryChart: React.FC<TrafficHistoryChartProps> = ({
               <span className="text-slate-400 dark:text-slate-600">·</span>
               <span className="font-sans font-normal text-slate-500 dark:text-slate-400">
                 {hoveredAgeSec === 0
-                  ? t(lang, 'latencyNowLabel')
-                  : t(lang, 'latencySecondsAgo', { sec: hoveredAgeSec ?? 0 })}
+                  ? t(lang, 'trafficNowLabel')
+                  : t(lang, 'trafficSecondsAgo', { sec: hoveredAgeSec ?? 0 })}
               </span>
             </span>
           ) : (
@@ -267,7 +267,7 @@ export const TrafficHistoryChart: React.FC<TrafficHistoryChartProps> = ({
               textAnchor="end"
               className="fill-slate-400 dark:fill-slate-500 text-[9px] font-medium"
             >
-              {t(lang, 'latencyNowLabel')}
+              {t(lang, 'trafficNowLabel')}
             </text>
 
             {/* Upload area & line */}

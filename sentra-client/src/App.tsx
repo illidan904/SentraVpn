@@ -26,11 +26,6 @@ import {
   selectFastestHealthyServer,
 } from './utils/proxyParser';
 import {
-  type LatencyPoint,
-  appendLatencySample,
-  pruneLatencyHistory,
-} from './utils/latencyHistory';
-import {
   type TrafficPoint,
   appendTrafficSample,
   pruneTrafficHistory,
@@ -294,8 +289,6 @@ export const App: React.FC = () => {
     loadPersistedSessionTimer()
   );
   const [sessionNowMs, setSessionNowMs] = useState<number>(() => Date.now());
-  const [latencyHistory, setLatencyHistory] = useState<LatencyPoint[]>([]);
-  const [latencyNowMs, setLatencyNowMs] = useState<number>(() => Date.now());
   const [trafficHistory, setTrafficHistory] = useState<TrafficPoint[]>([]);
   const [trafficNowMs, setTrafficNowMs] = useState<number>(() => Date.now());
   const [logs, setLogs] = useState<LogEntry[]>([]);
@@ -313,7 +306,6 @@ export const App: React.FC = () => {
   sessionRef.current = session;
   const activeServerRef = useRef<ActiveServerSelection | null>(activeServer);
   activeServerRef.current = activeServer;
-  const lastNativePingAtRef = useRef<number>(0);
   const lastTrafficUpdateAtRef = useRef<number>(0);
   const userWantsConnectedRef = useRef<boolean>(false);
   const isReconnectingRef = useRef<boolean>(false);
@@ -1222,11 +1214,6 @@ export const App: React.FC = () => {
           setSessionNowMs(now);
           setSessionTimer((prev) => reconcileWithNativeUptime(prev, snap.uptime_seconds, now));
         }
-        if (snap.ping_ms !== null && snap.ping_ms > 0) {
-          lastNativePingAtRef.current = now;
-          setLatencyNowMs(now);
-          setLatencyHistory((prev) => appendLatencySample(prev, snap.ping_ms, now));
-        }
         setTrafficNowMs(now);
         setTrafficHistory((prev) =>
           appendTrafficSample(prev, snap.download_speed_bps, snap.upload_speed_bps, now)
@@ -1295,19 +1282,7 @@ export const App: React.FC = () => {
     return () => window.clearInterval(timer);
   }, [isSessionTimerRunning]);
 
-  // Smoothly advance and prune the 60-second rolling latency & traffic windows every second (paused when hidden)
-  const hasLatencyHistory = latencyHistory.length > 0;
-  useEffect(() => {
-    if (connectionStatus !== 'connected' && !hasLatencyHistory) return;
-    const timer = window.setInterval(() => {
-      if (document.hidden) return;
-      const now = Date.now();
-      setLatencyNowMs(now);
-      setLatencyHistory((prev) => pruneLatencyHistory(prev, now));
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [connectionStatus, hasLatencyHistory]);
-
+  // Smoothly advance and prune the 60-second rolling traffic window every second (paused when hidden)
   const hasTrafficHistory = trafficHistory.length > 0;
   useEffect(() => {
     if (connectionStatus !== 'connected' && !hasTrafficHistory) return;
@@ -1320,46 +1295,15 @@ export const App: React.FC = () => {
     return () => window.clearInterval(timer);
   }, [connectionStatus, hasTrafficHistory]);
 
-  // Reset latency & traffic chart histories when switching to a different server so histories never mix
+  // Reset traffic chart history when switching to a different server so histories never mix
   const activeServerId = activeServer?.id ?? null;
-  const activeServerAddress = activeServer?.server_address ?? '';
-  const activeServerPort = activeServer?.server_port ?? 0;
   const prevServerIdRef = useRef<string | null>(activeServerId);
   useEffect(() => {
     if (prevServerIdRef.current && prevServerIdRef.current !== activeServerId) {
-      setLatencyHistory([]);
       setTrafficHistory([]);
     }
     prevServerIdRef.current = activeServerId;
   }, [activeServerId]);
-
-  // While connected, probe real active-server RTT every 3s if native telemetry isn't emitting ping_ms
-  useEffect(() => {
-    if (connectionStatus !== 'connected' || !activeServerId || !activeServerAddress || activeServerPort <= 0) return;
-    let cancelled = false;
-
-    const sampleNow = async () => {
-      if (cancelled) return;
-      if (Date.now() - lastNativePingAtRef.current < 2500) return;
-      const ms = await pingServerNode(activeServerAddress, activeServerPort);
-      if (cancelled) return;
-      const now = Date.now();
-      setLatencyNowMs(now);
-      setLatencyHistory((prev) => appendLatencySample(prev, ms, now));
-      setLivePings((prev) => ({ ...prev, [activeServerId]: ms }));
-      setActiveServer((curr) => (curr && curr.id === activeServerId ? { ...curr, latency_ms: ms } : curr));
-    };
-
-    void sampleNow();
-    const interval = window.setInterval(() => {
-      void sampleNow();
-    }, 3000);
-
-    return () => {
-      cancelled = true;
-      window.clearInterval(interval);
-    };
-  }, [connectionStatus, activeServerId, activeServerAddress, activeServerPort]);
 
   const handleAuthenticated = async (newSession: PersistedSession) => {
     setAuthNotice(null);
@@ -1405,7 +1349,6 @@ export const App: React.FC = () => {
     setTelemetry(EMPTY_TELEMETRY);
     setSessionTimer(EMPTY_SESSION_TIMER);
     clearPersistedSessionTimer();
-    setLatencyHistory([]);
     setTrafficHistory([]);
     setLastPingOptimizedAt(null);
     setPingOptimizing(false);
@@ -1445,12 +1388,7 @@ export const App: React.FC = () => {
         const ms = await pingServerNode(host, port);
         setLivePings((prev) => ({ ...prev, [id]: ms }));
         setActiveServer((curr) => (curr && curr.id === id ? { ...curr, latency_ms: ms } : curr));
-        if (activeServerRef.current?.id === id) {
-          const now = Date.now();
-          setLatencyNowMs(now);
-          setLatencyHistory((prev) => appendLatencySample(prev, ms, now));
-        }
-        pushLog('INFO', `Ping ${host}:${port} = ${ms ? `${ms} ms` : 'Timeout'}`);
+        pushLog('INFO', `Ping result = ${ms ? `${ms} ms` : 'Timeout'}`);
         return ms;
       } finally {
         setPingingIds((prev) => ({ ...prev, [id]: false }));
@@ -1724,7 +1662,7 @@ export const App: React.FC = () => {
     userWantsConnectedRef.current = true;
     reconnectAttemptsRef.current = 0;
     setConnectionStatus('connecting');
-    pushLog('INFO', `Connecting to ${targetServer.name} (${targetServer.protocol})...`);
+    pushLog('INFO', `Connecting to ${targetServer.name}...`);
     try {
       await connectVpnNative();
       const now = Date.now();
@@ -1755,7 +1693,7 @@ export const App: React.FC = () => {
     );
     setActiveServer(selection);
     void setActiveOutboundNative(node.id, null);
-    pushLog('INFO', `Active server set to ${node.name} (${node.protocol}).`);
+    pushLog('INFO', `Active server set to ${node.name}.`);
     showToast('success', t(lang, 'serverSelectedToast', { name: node.name }));
   };
 
@@ -1970,8 +1908,6 @@ export const App: React.FC = () => {
               telemetry={telemetry}
               sessionSeconds={computeSessionDurationSeconds(sessionTimer, sessionNowMs)}
               isSessionTimerRunning={isSessionTimerRunning}
-              latencyHistory={latencyHistory}
-              latencyNowMs={latencyNowMs}
               trafficHistory={trafficHistory}
               trafficNowMs={trafficNowMs}
               pingingActive={Boolean(activeServer && pingingIds[activeServer.id])}
@@ -1988,6 +1924,7 @@ export const App: React.FC = () => {
                   );
                 }
               }}
+              onLogEvent={pushLog}
             />
           )}
 

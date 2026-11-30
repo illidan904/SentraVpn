@@ -30,10 +30,9 @@ import {
 } from '../utils/proxyParser';
 import { SentraLogo } from './SentraLogo';
 import { WorldMapBackdrop } from './WorldMapBackdrop';
-import { LatencyHistoryChart } from './LatencyHistoryChart';
 import { TrafficHistoryChart } from './TrafficHistoryChart';
 import { QuickConnectWidget } from './QuickConnectWidget';
-import type { LatencyPoint } from '../utils/latencyHistory';
+import { SitePingCard } from './SitePingCard';
 import type { TrafficPoint } from '../utils/trafficHistory';
 
 interface HomeViewProps {
@@ -48,8 +47,6 @@ interface HomeViewProps {
   telemetry: TelemetrySnapshot;
   sessionSeconds: number;
   isSessionTimerRunning: boolean;
-  latencyHistory: LatencyPoint[];
-  latencyNowMs: number;
   trafficHistory: TrafficPoint[];
   trafficNowMs: number;
   pingingActive: boolean;
@@ -58,6 +55,7 @@ interface HomeViewProps {
   onSelectMode: (mode: ConnectionModeId) => void;
   onOpenProfiles: () => void;
   onPingActiveServer: () => void;
+  onLogEvent?: (level: 'INFO' | 'WARN' | 'ERROR', message: string) => void;
 }
 
 const MODE_DEFINITIONS: Array<{
@@ -83,8 +81,6 @@ export const HomeView: React.FC<HomeViewProps> = ({
   telemetry,
   sessionSeconds,
   isSessionTimerRunning,
-  latencyHistory,
-  latencyNowMs,
   trafficHistory,
   trafficNowMs,
   pingingActive,
@@ -93,6 +89,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
   onSelectMode,
   onOpenProfiles,
   onPingActiveServer,
+  onLogEvent,
 }) => {
   const isConnected = connectionStatus === 'connected';
   const isConnecting = connectionStatus === 'connecting' || autoResolving;
@@ -350,15 +347,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
         </div>
       </div>
 
-      {/* Bottom Stack: Real-Time 60s Latency Chart + Active Server Bar */}
+      {/* Bottom Stack: Active Server Bar + Site Accessibility Test */}
       <div className="relative z-10 mx-auto w-full max-w-2xl shrink-0 space-y-3">
-        <LatencyHistoryChart
-          lang={lang}
-          history={latencyHistory}
-          nowMs={latencyNowMs}
-          isConnected={isConnected}
-        />
-
         <div className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 px-4 py-3.5 shadow-sm">
           {/* Active Server Info + Switch Server */}
           <div className="flex items-center justify-between gap-3">
@@ -381,15 +371,10 @@ export const HomeView: React.FC<HomeViewProps> = ({
                       ? activeServer.name
                       : t(lang, 'noServerSelected')}
                   </span>
-                  {activeServer && (
-                    <span className="shrink-0 font-mono text-[11px] font-semibold uppercase text-emerald-600 dark:text-emerald-400">
-                      {activeServer.protocol}
-                    </span>
-                  )}
                 </div>
                 <div className="mt-0.5 truncate text-xs text-slate-500 dark:text-slate-400">
                   {activeServer
-                    ? `${activeServer.country_name || activeServer.country_code} · ${activeServer.server_address}`
+                    ? activeServer.country_name || activeServer.country_code
                     : autoMode
                     ? t(lang, 'autoFastestSub')
                     : t(lang, 'selectServerHint')}
@@ -465,6 +450,9 @@ export const HomeView: React.FC<HomeViewProps> = ({
             isConnected={isConnected}
           />
         </div>
+
+        {/* Site Accessibility / Site Ping Card (Gemini, TradingView, Binance, YouTube & Custom) */}
+        <SitePingCard lang={lang} onLogEvent={onLogEvent} />
       </div>
     </section>
   );

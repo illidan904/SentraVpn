@@ -36,10 +36,10 @@ impl Default for AntiDpiSettings {
     fn default() -> Self {
         Self {
             preset: "normal".to_string(),
-            tls_fragment: true,
+            tls_fragment: false,
             fragment_length: "10-30".to_string(),
             fragment_interval: "10-20ms".to_string(),
-            mux_padding: true,
+            mux_padding: false,
             dns_mode: "cloudflare".to_string(),
             mtu: 1400,
         }

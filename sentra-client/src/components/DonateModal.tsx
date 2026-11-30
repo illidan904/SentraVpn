@@ -80,11 +80,8 @@ export const DonateModal: React.FC<DonateModalProps> = ({
               <div className="truncate text-xs font-bold text-slate-900 dark:text-white">
                 {config.name}
               </div>
-              <div
-                className="mt-0.5 font-mono text-[11px] text-slate-500 dark:text-slate-400"
-                dir="ltr"
-              >
-                {config.protocol} · {config.server_address}:{config.server_port}
+              <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                {t(lang, 'personalCountry')}
               </div>
             </div>
           </div>

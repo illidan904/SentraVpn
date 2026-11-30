@@ -738,23 +738,10 @@ impl VpnManager {
             }
         }
 
-        // 2. Mux + Padding
-        if anti_dpi.mux_padding || anti_dpi.preset == "severe_filtering" || anti_dpi.preset == "national_disruption" {
-            if let Some(outbounds) = config.get_mut("outbounds").and_then(|o| o.as_array_mut()) {
-                for ob in outbounds {
-                    let ob_type = ob.get("type").and_then(|t| t.as_str()).unwrap_or("");
-                    if ob_type == "vless" || ob_type == "trojan" || ob_type == "socks" {
-                        ob["multiplex"] = json!({
-                            "enabled": true,
-                            "protocol": "h2mux",
-                            "max_connections": 4,
-                            "min_streams": 4,
-                            "padding": true
-                        });
-                    }
-                }
-            }
-        }
+        // 2. Preserve original outbound multiplex settings: NEVER force-inject `multiplex` (`mux`)
+        // onto donated or core nodes that did not explicitly include it in their original config,
+        // as forced h2mux severely degrades throughput and breaks direct Reality/Vision flows.
+        let _ = anti_dpi.mux_padding;
 
         // 3. Anti-Poisoning DNS (sing-box 1.14+ typed DNS server fields)
         let doh_server = match anti_dpi.dns_mode.as_str() {
@@ -2027,7 +2014,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn apply_anti_dpi_settings_emits_boolean_tls_fragment() {
+    fn apply_anti_dpi_settings_preserves_original_outbound_and_never_injects_mux() {
         let mut cfg = json!({
             "inbounds": [{ "type": "tun", "tag": "tun-in", "mtu": 9000 }],
             "outbounds": [
@@ -2038,22 +2025,41 @@ mod tests {
                     "tag": "node-1",
                     "server": "1.2.3.4",
                     "server_port": 443,
+                    "uuid": "11111111-2222-3333-4444-555555555555",
                     "tls": {
                         "enabled": true,
-                        "server_name": "example.com"
+                        "server_name": "example.com",
+                        "utls": { "enabled": true, "fingerprint": "firefox" }
                     }
                 }
             ],
             "route": { "final": "Sentra Select" }
         });
 
-        let anti_dpi = crate::state::AntiDpiSettings::default();
-        VpnManager::apply_anti_dpi_settings(&mut cfg, &anti_dpi);
+        // Default preset must leave original TLS/Reality/Fingerprint untouched and NEVER inject multiplex
+        let default_dpi = crate::state::AntiDpiSettings::default();
+        VpnManager::apply_anti_dpi_settings(&mut cfg, &default_dpi);
         crate::config_manager::ConfigManager::sanitize_singbox_config(&mut cfg);
 
         let ob = &cfg["outbounds"][2];
-        assert_eq!(ob["tls"]["fragment"], Value::Bool(true));
-        assert!(!ob["tls"]["fragment"].is_object());
-        assert_eq!(ob["tls"]["fragment_fallback_delay"], json!("500ms"));
+        assert!(ob.get("multiplex").is_none(), "multiplex must never be injected onto nodes without mux");
+        assert!(ob["tls"].get("fragment").is_none(), "default preset must not mutate original TLS settings");
+        assert_eq!(ob["tls"]["server_name"], json!("example.com"));
+        assert_eq!(ob["tls"]["utls"]["fingerprint"], json!("firefox"));
+
+        // Even with severe_filtering & mux_padding=true, multiplex must still NEVER be force-injected,
+        // while explicit tls_fragment emits strictly boolean `fragment: true`
+        let mut explicit_dpi = crate::state::AntiDpiSettings::default();
+        explicit_dpi.preset = "severe_filtering".to_string();
+        explicit_dpi.tls_fragment = true;
+        explicit_dpi.mux_padding = true;
+        VpnManager::apply_anti_dpi_settings(&mut cfg, &explicit_dpi);
+        crate::config_manager::ConfigManager::sanitize_singbox_config(&mut cfg);
+
+        let ob_after = &cfg["outbounds"][2];
+        assert!(ob_after.get("multiplex").is_none(), "multiplex must never be injected even under severe_filtering");
+        assert_eq!(ob_after["tls"]["fragment"], Value::Bool(true));
+        assert!(!ob_after["tls"]["fragment"].is_object());
+        assert_eq!(ob_after["tls"]["fragment_fallback_delay"], json!("500ms"));
     }
 }

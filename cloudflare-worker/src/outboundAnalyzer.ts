@@ -20,7 +20,7 @@ export interface SingboxTlsConfig {
 }
 
 export interface SingboxTransportConfig {
-  type: 'ws' | 'grpc' | 'httpupgrade' | 'http';
+  type: 'ws' | 'grpc' | 'httpupgrade' | 'http' | 'quic';
   path?: string;
   headers?: Record<string, string>;
   host?: string[];
@@ -29,14 +29,25 @@ export interface SingboxTransportConfig {
   early_data_header_name?: string;
 }
 
+export interface SingboxMultiplexConfig {
+  enabled: boolean;
+  protocol?: string;
+  max_connections?: number;
+  min_streams?: number;
+  max_streams?: number;
+  padding?: boolean;
+}
+
 export interface SingboxOutboundConfig {
-  type: 'vless' | 'vmess' | 'trojan' | 'hysteria2' | 'tuic' | 'shadowsocks';
+  type: 'vless' | 'vmess' | 'trojan' | 'hysteria2' | 'tuic' | 'shadowsocks' | 'wireguard';
   tag: string;
   server: string;
   server_port: number;
   uuid?: string;
   password?: string;
   method?: string;
+  plugin?: string;
+  plugin_opts?: string;
   flow?: string;
   alter_id?: number;
   security?: string;
@@ -44,12 +55,20 @@ export interface SingboxOutboundConfig {
   congestion_control?: 'cubic' | 'new_reno' | 'bbr';
   udp_relay_mode?: 'native' | 'quic';
   zero_rtt_handshake?: boolean;
+  local_address?: string[];
+  private_key?: string;
+  peer_public_key?: string;
+  pre_shared_key?: string;
+  reserved?: number[];
+  mtu?: number;
+  peers?: Array<Record<string, unknown>>;
   obfs?: {
     type: 'salamander';
     password: string;
   };
   tls?: SingboxTlsConfig;
   transport?: SingboxTransportConfig;
+  multiplex?: SingboxMultiplexConfig;
 }
 
 export interface ParsedProxy {
@@ -71,9 +90,10 @@ export type AllowedProtocol =
   | 'trojan'
   | 'hysteria2'
   | 'tuic'
-  | 'shadowsocks';
+  | 'shadowsocks'
+  | 'wireguard';
 
-export type AllowedTransport = 'tcp' | 'ws' | 'grpc' | 'httpupgrade' | 'http';
+export type AllowedTransport = 'tcp' | 'ws' | 'grpc' | 'httpupgrade' | 'http' | 'quic';
 
 export const ALLOWED_PROTOCOLS = new Set<AllowedProtocol>([
   'vless',
@@ -82,6 +102,7 @@ export const ALLOWED_PROTOCOLS = new Set<AllowedProtocol>([
   'hysteria2',
   'tuic',
   'shadowsocks',
+  'wireguard',
 ]);
 
 export const ALLOWED_TRANSPORTS = new Set<AllowedTransport>([
@@ -90,6 +111,7 @@ export const ALLOWED_TRANSPORTS = new Set<AllowedTransport>([
   'grpc',
   'httpupgrade',
   'http',
+  'quic',
 ]);
 
 export const INCOMPATIBLE_TRANSPORTS = new Set<string>([
@@ -97,7 +119,6 @@ export const INCOMPATIBLE_TRANSPORTS = new Set<string>([
   'splithttp',
   'kcp',
   'mkcp',
-  'quic',
   'h3',
   'http3',
   'domainsocket',
@@ -138,6 +159,7 @@ export function normalizeProtocolName(rawProtocol: string): AllowedProtocol | nu
   const clean = (rawProtocol || '').trim().toLowerCase();
   if (clean === 'hy2' || clean === 'hysteria2') return 'hysteria2';
   if (clean === 'ss' || clean === 'shadowsocks') return 'shadowsocks';
+  if (clean === 'wg' || clean === 'wireguard') return 'wireguard';
   if (ALLOWED_PROTOCOLS.has(clean as AllowedProtocol)) {
     return clean as AllowedProtocol;
   }
@@ -157,11 +179,11 @@ export function normalizeAndValidateTransport(rawTransport: string | null | unde
   }
   if (INCOMPATIBLE_TRANSPORTS.has(clean)) {
     throw new Error(
-      `ترنسپورت «${clean}» در هسته فعلی sing-box 1.14+ پشتیبانی نمی‌شود. ترنسپورت‌های مجاز: tcp (raw)، ws، grpc، httpupgrade و http.`
+      `ترنسپورت «${clean}» در هسته فعلی sing-box 1.14+ پشتیبانی نمی‌شود. ترنسپورت‌های مجاز: tcp (raw)، ws، grpc، httpupgrade، quic و http.`
     );
   }
   throw new Error(
-    `ترنسپورت ناشناخته یا ناسازگار «${clean}» در هسته فعلی پشتیبانی نمی‌شود. ترنسپورت‌های مجاز: tcp (raw)، ws، grpc، httpupgrade و http.`
+    `ترنسپورت ناشناخته یا ناسازگار «${clean}» در هسته فعلی پشتیبانی نمی‌شود. ترنسپورت‌های مجاز: tcp (raw)، ws، grpc، httpupgrade، quic و http.`
   );
 }
 
@@ -297,7 +319,7 @@ export function validateSingboxOutboundStrict(
     if (!protocol) {
       return {
         ok: false,
-        error: `پروتکل «${rawProto || 'نامشخص'}» در لیست سفید هسته sing-box 1.14+ پشتیبانی نمی‌شود. پروتکل‌های مجاز: vless، vmess، trojan، hysteria2، tuic و shadowsocks.`,
+        error: `پروتکل «${rawProto || 'نامشخص'}» در لیست سفید هسته sing-box 1.14+ پشتیبانی نمی‌شود. پروتکل‌های مجاز: vless، vmess، trojan، hysteria2، tuic، shadowsocks و wireguard.`,
       };
     }
 
@@ -399,6 +421,53 @@ export function validateSingboxOutboundStrict(
       }
       canonical.method = method;
       canonical.password = password;
+      if (typeof obj.plugin === 'string' && obj.plugin.trim()) {
+        canonical.plugin = obj.plugin.trim();
+      }
+      if (typeof obj.plugin_opts === 'string' && obj.plugin_opts.trim()) {
+        canonical.plugin_opts = obj.plugin_opts.trim();
+      }
+    } else if (protocol === 'wireguard') {
+      const privateKey = String(obj.private_key || '').trim();
+      const peerPublicKey = String(obj.peer_public_key || '').trim();
+      const peers = Array.isArray(obj.peers)
+        ? (obj.peers.filter((p) => p && typeof p === 'object') as Array<Record<string, unknown>>)
+        : [];
+      if (!privateKey) {
+        return { ok: false, error: 'کانفیگ WireGuard فاقد کلید خصوصی (private_key) است.' };
+      }
+      if (!peerPublicKey && peers.length === 0) {
+        return { ok: false, error: 'کانفیگ WireGuard فاقد کلید عمومی سرور (peer_public_key) است.' };
+      }
+      canonical.private_key = privateKey;
+      if (peerPublicKey) {
+        canonical.peer_public_key = peerPublicKey;
+      }
+      if (peers.length > 0) {
+        canonical.peers = peers;
+      }
+      if (Array.isArray(obj.local_address)) {
+        const addrs = obj.local_address.map((a) => String(a || '').trim()).filter(Boolean);
+        if (addrs.length > 0) canonical.local_address = addrs;
+      } else if (typeof obj.local_address === 'string' && obj.local_address.trim()) {
+        canonical.local_address = obj.local_address
+          .split(',')
+          .map((a) => a.trim())
+          .filter(Boolean);
+      }
+      if (typeof obj.pre_shared_key === 'string' && obj.pre_shared_key.trim()) {
+        canonical.pre_shared_key = obj.pre_shared_key.trim();
+      }
+      if (Array.isArray(obj.reserved)) {
+        const resBytes = obj.reserved
+          .map((n) => Number(n))
+          .filter((n) => Number.isInteger(n) && n >= 0 && n <= 255);
+        if (resBytes.length === 3) canonical.reserved = resBytes;
+      }
+      const mtuNum = Number(obj.mtu);
+      if (Number.isInteger(mtuNum) && mtuNum >= 576 && mtuNum <= 9000) {
+        canonical.mtu = mtuNum;
+      }
     }
 
     // Strict Transport Whitelist (only for protocols supporting V2Ray transport in sing-box 1.14+)
@@ -416,7 +485,12 @@ export function validateSingboxOutboundStrict(
     if (rawTransportStr) {
       const normalizedTransport = normalizeAndValidateTransport(rawTransportStr);
       if (normalizedTransport !== 'tcp') {
-        if (protocol === 'hysteria2' || protocol === 'tuic' || protocol === 'shadowsocks') {
+        if (
+          protocol === 'hysteria2' ||
+          protocol === 'tuic' ||
+          protocol === 'shadowsocks' ||
+          protocol === 'wireguard'
+        ) {
           return {
             ok: false,
             error: `ترنسپورت «${normalizedTransport}» برای پروتکل «${protocol}» در هسته sing-box 1.14+ مجاز نیست.`,
@@ -582,6 +656,26 @@ export function validateSingboxOutboundStrict(
       };
     }
 
+    // Preserve explicit multiplex ONLY if the original donated outbound had multiplex enabled;
+    // NEVER force-inject multiplex onto nodes that did not define it.
+    if (obj.multiplex && typeof obj.multiplex === 'object' && !Array.isArray(obj.multiplex)) {
+      const rawMux = obj.multiplex as Record<string, unknown>;
+      if (rawMux.enabled === true) {
+        const mux: SingboxMultiplexConfig = { enabled: true };
+        if (typeof rawMux.protocol === 'string' && rawMux.protocol.trim()) {
+          mux.protocol = rawMux.protocol.trim();
+        }
+        const maxConn = Number(rawMux.max_connections);
+        if (Number.isInteger(maxConn) && maxConn > 0) mux.max_connections = maxConn;
+        const minStreams = Number(rawMux.min_streams);
+        if (Number.isInteger(minStreams) && minStreams > 0) mux.min_streams = minStreams;
+        const maxStreams = Number(rawMux.max_streams);
+        if (Number.isInteger(maxStreams) && maxStreams > 0) mux.max_streams = maxStreams;
+        if (typeof rawMux.padding === 'boolean') mux.padding = rawMux.padding;
+        canonical.multiplex = mux;
+      }
+    }
+
     // VLESS requires TLS or Reality
     if (protocol === 'vless' && !canonical.tls?.enabled) {
       return {
@@ -622,6 +716,7 @@ export async function computeOutboundFingerprint(
   const secret =
     (typeof config.uuid === 'string' && config.uuid) ||
     (typeof config.password === 'string' && config.password) ||
+    (typeof config.private_key === 'string' && config.private_key) ||
     (typeof config.tls?.reality?.public_key === 'string' && config.tls.reality.public_key) ||
     '';
 
@@ -672,9 +767,9 @@ function parseStandardUri(raw: string): {
 
   const scheme = url.protocol.replace(':', '').toLowerCase();
   const protocol = normalizeProtocolName(scheme);
-  if (!protocol || protocol === 'vmess' || protocol === 'shadowsocks') {
+  if (!protocol || protocol === 'vmess' || protocol === 'shadowsocks' || protocol === 'wireguard') {
     throw new Error(
-      `پروتکل «${scheme}» در لیست سفید هسته sing-box 1.14+ پشتیبانی نمی‌شود. پروتکل‌های مجاز: vless، vmess، trojan، hysteria2، tuic و shadowsocks.`
+      `پروتکل «${scheme}» در لیست سفید هسته sing-box 1.14+ پشتیبانی نمی‌شود. پروتکل‌های مجاز: vless، vmess، trojan، hysteria2، tuic، shadowsocks و wireguard.`
     );
   }
 
@@ -736,7 +831,14 @@ function parseStandardUri(raw: string): {
       if (pathParam) transport.path = pathParam;
       if (hostParam) transport.host = [hostParam];
       rawConfig.transport = transport;
+    } else if (normalizedTransport === 'quic') {
+      rawConfig.transport = { type: 'quic' };
     }
+  }
+
+  const muxParam = (url.searchParams.get('mux') || '').trim().toLowerCase();
+  if (muxParam === '1' || muxParam === 'true') {
+    rawConfig.multiplex = { enabled: true };
   }
 
   const securityParam = (url.searchParams.get('security') || '').trim().toLowerCase();
@@ -865,6 +967,17 @@ function parseVmessUri(raw: string): {
     if (fp) {
       tls.utls = { enabled: true, fingerprint: normalizeFingerprint(fp) };
     }
+    if (typeof json.alpn === 'string' && json.alpn.trim()) {
+      const alpnList = json.alpn
+        .split(',')
+        .map((a) => a.trim())
+        .filter(Boolean);
+      if (alpnList.length > 0) tls.alpn = alpnList;
+    }
+    const insecureRaw = String(json.insecure ?? json.allowInsecure ?? '').trim().toLowerCase();
+    if (insecureRaw === '1' || insecureRaw === 'true') {
+      tls.insecure = true;
+    }
     rawConfig.tls = tls;
   }
 
@@ -883,6 +996,8 @@ function parseVmessUri(raw: string): {
     if (json.path) transport.path = String(json.path).trim();
     if (json.host) transport.host = [String(json.host).trim()];
     rawConfig.transport = transport;
+  } else if (normalizedTransport === 'quic') {
+    rawConfig.transport = { type: 'quic' };
   }
 
   const validated = validateSingboxOutboundStrict(rawConfig);
@@ -970,6 +1085,23 @@ function parseShadowsocksUri(raw: string): {
     server_port = assertValidServerPort(parsedHost.port ? Number(parsedHost.port) : 443);
   }
 
+  let plugin: string | undefined;
+  let plugin_opts: string | undefined;
+  if (queryIdx >= 0) {
+    const queryStr = mainPart.slice(queryIdx + 1);
+    const params = new URLSearchParams(queryStr);
+    const rawPlugin = (params.get('plugin') || '').trim();
+    if (rawPlugin) {
+      const semiIdx = rawPlugin.indexOf(';');
+      if (semiIdx >= 0) {
+        plugin = rawPlugin.slice(0, semiIdx).trim() || undefined;
+        plugin_opts = rawPlugin.slice(semiIdx + 1).trim() || undefined;
+      } else {
+        plugin = rawPlugin;
+      }
+    }
+  }
+
   const validated = validateSingboxOutboundStrict({
     type: 'shadowsocks',
     tag,
@@ -977,7 +1109,90 @@ function parseShadowsocksUri(raw: string): {
     server_port,
     method,
     password,
+    ...(plugin ? { plugin } : {}),
+    ...(plugin_opts ? { plugin_opts } : {}),
   });
+  if (!validated.ok) {
+    throw new Error(validated.error);
+  }
+
+  return {
+    tag: validated.outbound.tag,
+    protocol: validated.outbound.type,
+    server_address: validated.outbound.server,
+    server_port: validated.outbound.server_port,
+    config_json: validated.outbound,
+    compiled_outbound_json: validated.compiledJson,
+  };
+}
+
+function parseWireguardUri(raw: string): {
+  tag: string;
+  protocol: AllowedProtocol;
+  server_address: string;
+  server_port: number;
+  config_json: SingboxOutboundConfig;
+  compiled_outbound_json: string;
+} {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error('لینک WireGuard ساختار URL معتبر ندارد.');
+  }
+
+  const server_address = assertValidServerHost(url.hostname);
+  const server_port = assertValidServerPort(url.port ? Number(url.port) : 51820);
+  const tag = url.hash ? safeDecodeURIComponent(url.hash.slice(1)).trim() || 'sentra-wg' : 'sentra-wg';
+  const private_key = safeDecodeURIComponent(url.username || '').trim();
+  const peer_public_key = (
+    url.searchParams.get('publickey') ||
+    url.searchParams.get('peer_public_key') ||
+    url.searchParams.get('pubkey') ||
+    ''
+  ).trim();
+  const pre_shared_key = (
+    url.searchParams.get('presharedkey') ||
+    url.searchParams.get('pre_shared_key') ||
+    url.searchParams.get('psk') ||
+    ''
+  ).trim();
+  const addressRaw = (
+    url.searchParams.get('address') ||
+    url.searchParams.get('local_address') ||
+    '10.66.0.2/32'
+  ).trim();
+  const local_address = addressRaw
+    .split(',')
+    .map((a) => a.trim())
+    .filter(Boolean);
+  const mtuParam = Number(url.searchParams.get('mtu'));
+  const reservedRaw = (url.searchParams.get('reserved') || '').trim();
+  const reserved = reservedRaw
+    ? reservedRaw
+        .split(',')
+        .map((n) => Number(n.trim()))
+        .filter((n) => Number.isInteger(n) && n >= 0 && n <= 255)
+    : [];
+
+  const rawConfig: Record<string, unknown> = {
+    type: 'wireguard',
+    tag,
+    server: server_address,
+    server_port,
+    private_key,
+    peer_public_key,
+    local_address,
+  };
+  if (pre_shared_key) rawConfig.pre_shared_key = pre_shared_key;
+  if (Number.isInteger(mtuParam) && mtuParam >= 576 && mtuParam <= 9000) {
+    rawConfig.mtu = mtuParam;
+  }
+  if (reserved.length === 3) {
+    rawConfig.reserved = reserved;
+  }
+
+  const validated = validateSingboxOutboundStrict(rawConfig);
   if (!validated.ok) {
     throw new Error(validated.error);
   }
@@ -1049,16 +1264,18 @@ export async function parseOutboundInput(rawInput: string): Promise<ParsedProxy>
     parsed = parseVmessUri(trimmed);
   } else if (/^ss:\/\//i.test(trimmed)) {
     parsed = parseShadowsocksUri(trimmed);
+  } else if (/^(wireguard|wg):\/\//i.test(trimmed)) {
+    parsed = parseWireguardUri(trimmed);
   } else if (/^(vless|trojan|hy2|hysteria2|tuic):\/\//i.test(trimmed)) {
     parsed = parseStandardUri(trimmed);
   } else if (/^([a-z0-9+.-]+):\/\//i.test(trimmed)) {
     const scheme = trimmed.split('://')[0].toLowerCase();
     throw new Error(
-      `پروتکل «${scheme}» در لیست سفید هسته sing-box 1.14+ پشتیبانی نمی‌شود. پروتکل‌های مجاز: vless، vmess، trojan، hysteria2، tuic و shadowsocks.`
+      `پروتکل «${scheme}» در لیست سفید هسته sing-box 1.14+ پشتیبانی نمی‌شود. پروتکل‌های مجاز: vless، vmess، trojan، hysteria2، tuic، shadowsocks و wireguard.`
     );
   } else {
     throw new Error(
-      'فرمت لینک پشتیبانی نمی‌شود. پروتکل‌های مجاز: vless://، vmess://، trojan://، hy2://، tuic://، ss:// یا JSON استاندارد sing-box.'
+      'فرمت لینک پشتیبانی نمی‌شود. پروتکل‌های مجاز: vless://، vmess://، trojan://، hy2://، tuic://، ss://، wireguard:// یا JSON استاندارد sing-box.'
     );
   }
 
@@ -1089,7 +1306,7 @@ export async function parseSubscriptionPayload(rawBody: string): Promise<{
   rejectionReasons: string[];
 }> {
   let text = rawBody.trim();
-  const looksLikeUriList = /^(vless|vmess|trojan|hy2|hysteria2|tuic|ss):\/\//im.test(text);
+  const looksLikeUriList = /^(vless|vmess|trojan|hy2|hysteria2|tuic|ss|wireguard|wg):\/\//im.test(text);
   if (!looksLikeUriList && !text.startsWith('{')) {
     try {
       const decoded = decodeBase64Flexible(text);

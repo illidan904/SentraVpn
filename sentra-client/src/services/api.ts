@@ -43,6 +43,11 @@ import {
   validateSingbox114Config,
 } from '../utils/singboxConfig';
 import { reportClientError } from '../utils/errorReporter';
+import {
+  type SitePingResult,
+  classifySitePingStatus,
+  normalizeSitePingUrl,
+} from '../utils/sitePing';
 
 import {
   API_BASE_URL,
@@ -2054,3 +2059,88 @@ export async function subscribeNativeTelemetry(
     return () => {};
   }
 }
+
+export async function checkSitePing(rawUrl: string): Promise<SitePingResult> {
+  const normalized = normalizeSitePingUrl(rawUrl);
+  if (!normalized.ok) {
+    return {
+      url: rawUrl,
+      ok: false,
+      status_code: null,
+      latency_ms: null,
+      category: 'unreachable',
+      message: normalized.error,
+    };
+  }
+
+  const targetUrl = normalized.url;
+
+  if (isTauriRuntime()) {
+    try {
+      const res = await invokeTauri<SitePingResult>('check_site_ping', { url: targetUrl });
+      return res;
+    } catch {
+      return {
+        url: targetUrl,
+        ok: false,
+        status_code: null,
+        latency_ms: null,
+        category: 'unreachable',
+        message: 'عدم دسترسی / تایم‌اوت',
+      };
+    }
+  }
+
+  // Browser preview fallback (6s timeout)
+  const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 6000);
+  try {
+    const resp = await fetch(targetUrl, {
+      method: 'HEAD',
+      mode: 'no-cors',
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    const elapsed = Math.max(
+      1,
+      Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt)
+    );
+    if (resp.type === 'opaque') {
+      return {
+        url: targetUrl,
+        ok: true,
+        status_code: 200,
+        latency_ms: elapsed,
+        category: 'reachable',
+        message: `قابل دسترس (${elapsed} ms)`,
+      };
+    }
+    const { category, ok } = classifySitePingStatus(resp.status);
+    return {
+      url: targetUrl,
+      ok,
+      status_code: resp.status,
+      latency_ms: elapsed,
+      category,
+      message:
+        category === 'reachable'
+          ? `قابل دسترس (${elapsed} ms)`
+          : category === 'restricted'
+          ? `محدودیت IP/تحریم (HTTP ${resp.status})`
+          : `عدم دسترسی (HTTP ${resp.status})`,
+    };
+  } catch {
+    clearTimeout(timer);
+    return {
+      url: targetUrl,
+      ok: false,
+      status_code: null,
+      latency_ms: null,
+      category: 'unreachable',
+      message: 'عدم دسترسی / تایم‌اوت',
+    };
+  }
+}
+

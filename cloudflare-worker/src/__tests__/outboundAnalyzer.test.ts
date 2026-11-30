@@ -100,3 +100,28 @@ test('parseSubscriptionPayload decodes Base64 subscriptions and deduplicates nod
   assert.equal(result.nodes[0].config_json.tls?.utls?.fingerprint, 'chrome');
   assert.equal(result.nodes[1].config_json.tls?.utls?.fingerprint, 'safari');
 });
+
+test('parseOutboundInput preserves original SNI, Host, Path, Fingerprint, Reality/TLS and never injects multiplex unless explicitly present', async () => {
+  const wsUri =
+    'vless://11111111-2222-3333-4444-555555555555@203.0.113.77:8443?security=tls&sni=edge.example.org&host=cdn.example.org&path=%2Fws%2Fsentra&type=ws&fp=safari&alpn=http%2F1.1#NL-WS-Exact';
+  const parsedWs = await parseOutboundInput(wsUri);
+  assert.equal(parsedWs.protocol, 'vless');
+  assert.equal(parsedWs.config_json.transport?.type, 'ws');
+  assert.equal(parsedWs.config_json.transport?.path, '/ws/sentra');
+  assert.equal(parsedWs.config_json.transport?.headers?.Host, 'cdn.example.org');
+  assert.equal(parsedWs.config_json.tls?.server_name, 'edge.example.org');
+  assert.equal(parsedWs.config_json.tls?.utls?.fingerprint, 'safari');
+  assert.deepEqual(parsedWs.config_json.tls?.alpn, ['http/1.1']);
+  assert.equal(parsedWs.config_json.multiplex, undefined);
+
+  const muxUri =
+    'trojan://mysecret@203.0.113.78:443?sni=tr.example.org&fp=edge&mux=1#DE-Trojan-Mux';
+  const parsedMux = await parseOutboundInput(muxUri);
+  assert.deepEqual(parsedMux.config_json.multiplex, { enabled: true });
+
+  const noMuxTrojan = await parseOutboundInput(
+    'trojan://mysecret@203.0.113.79:443?sni=tr.example.org&fp=edge#DE-Trojan-NoMux'
+  );
+  assert.equal(noMuxTrojan.config_json.multiplex, undefined);
+});
+

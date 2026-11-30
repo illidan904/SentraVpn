@@ -125,18 +125,20 @@ class MemoryKv {
 // Layer 1: Strict Whitelist & sing-box 1.14+ Canonicalization
 // ---------------------------------------------------------------------------
 
-test('Layer 1: strict whitelist accepts all 6 allowed protocols and 5 allowed transports', async () => {
+test('Layer 1: strict whitelist accepts all 7 allowed protocols and 6 allowed transports without injecting mux', async () => {
   const vlessReality = await parseOutboundInput(
     'vless://11111111-2222-3333-4444-555555555555@203.0.113.10:443?security=reality&sni=www.microsoft.com&pbk=AbCdEf1234567890&sid=a1b2&type=tcp#DE-VLESS'
   );
   assert.equal(vlessReality.protocol, 'vless');
   assert.ok(vlessReality.compiled_outbound_json);
   assert.equal(JSON.parse(vlessReality.compiled_outbound_json).type, 'vless');
+  assert.equal(vlessReality.config_json.multiplex, undefined);
 
   const vlessWs = await parseOutboundInput(
     'vless://11111111-2222-3333-4444-555555555555@203.0.113.11:443?security=tls&sni=cdn.example.com&type=ws&path=/ws&host=cdn.example.com#NL-WS'
   );
   assert.equal(vlessWs.config_json.transport?.type, 'ws');
+  assert.equal(vlessWs.config_json.multiplex, undefined);
 
   const vlessGrpc = await parseOutboundInput(
     'vless://11111111-2222-3333-4444-555555555555@203.0.113.12:443?security=tls&sni=grpc.example.com&type=grpc&serviceName=tun#FI-GRPC'
@@ -152,6 +154,12 @@ test('Layer 1: strict whitelist accepts all 6 allowed protocols and 5 allowed tr
     'vless://11111111-2222-3333-4444-555555555555@203.0.113.14:443?security=tls&sni=h2.example.com&type=h2&path=/h2#FR-H2'
   );
   assert.equal(vlessH2.config_json.transport?.type, 'http');
+
+  const vlessQuic = await parseOutboundInput(
+    'vless://11111111-2222-3333-4444-555555555555@203.0.113.24:443?security=tls&sni=q.example.com&type=quic#DE-QUIC'
+  );
+  assert.equal(vlessQuic.config_json.transport?.type, 'quic');
+  assert.equal(vlessQuic.config_json.tls?.server_name, 'q.example.com');
 
   const vmessJson = Buffer.from(
     JSON.stringify({
@@ -190,9 +198,17 @@ test('Layer 1: strict whitelist accepts all 6 allowed protocols and 5 allowed tr
   const ssCreds = Buffer.from('chacha20-ietf-poly1305:mysecretpass', 'utf8').toString('base64');
   const ss = await parseOutboundInput(`ss://${ssCreds}@203.0.113.19:8388#SG-SS`);
   assert.equal(ss.protocol, 'shadowsocks');
+
+  const wg = await parseOutboundInput(
+    'wireguard://cHJpdmF0ZWtleQ==@203.0.113.25:51820?publickey=cHVibGlja2V5&address=10.66.0.2/32&mtu=1280#DE-WG'
+  );
+  assert.equal(wg.protocol, 'wireguard');
+  assert.equal(wg.config_json.private_key, 'cHJpdmF0ZWtleQ==');
+  assert.equal(wg.config_json.peer_public_key, 'cHVibGlja2V5');
+  assert.equal(wg.config_json.mtu, 1280);
 });
 
-test('Layer 1: explicitly rejects xhttp, splithttp, kcp, mkcp, quic, wireguard, and incomplete Reality with Persian errors', async () => {
+test('Layer 1: explicitly rejects xhttp, splithttp, kcp, mkcp, and incomplete Reality with Persian errors', async () => {
   const incompatibleLinks = [
     {
       label: 'xhttp',
@@ -213,16 +229,6 @@ test('Layer 1: explicitly rejects xhttp, splithttp, kcp, mkcp, quic, wireguard, 
       label: 'mkcp',
       uri: 'vless://11111111-2222-3333-4444-555555555555@203.0.113.23:443?security=tls&sni=x.example.com&type=mkcp#MKCP',
       pattern: /mkcp|سازگار نیست/,
-    },
-    {
-      label: 'quic',
-      uri: 'vless://11111111-2222-3333-4444-555555555555@203.0.113.24:443?security=tls&sni=x.example.com&type=quic#QUIC',
-      pattern: /quic|سازگار نیست/,
-    },
-    {
-      label: 'wireguard',
-      uri: 'wireguard://privkey@203.0.113.25:51820#WG',
-      pattern: /پشتیبانی نمی‌شود|لیست سفید/,
     },
     {
       label: 'Reality missing pbk',

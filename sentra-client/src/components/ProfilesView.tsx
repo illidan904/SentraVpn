@@ -94,7 +94,6 @@ export const ProfilesView: React.FC<ProfilesViewProps> = ({
   onTogglePingOptimization,
 }) => {
   const [search, setSearch] = useState('');
-  const [protocolFilter, setProtocolFilter] = useState<string>('ALL');
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   useEffect(() => {
@@ -106,29 +105,18 @@ export const ProfilesView: React.FC<ProfilesViewProps> = ({
     return () => window.clearInterval(timer);
   }, [pingOptimizationEnabled, lastPingOptimizedAt]);
 
-  const availableProtocols = useMemo(() => {
-    const set = new Set<string>();
-    outbounds.forEach((o) => set.add(o.protocol.toUpperCase()));
-    return ['ALL', ...Array.from(set)];
-  }, [outbounds]);
-
   const filteredOutbounds = useMemo(() => {
     const q = search.trim().toLowerCase();
     const matched = outbounds.filter((node) => {
-      if (protocolFilter !== 'ALL' && node.protocol.toUpperCase() !== protocolFilter) {
-        return false;
-      }
       if (!q) return true;
       return (
         node.name.toLowerCase().includes(q) ||
         node.country_name.toLowerCase().includes(q) ||
-        node.country_code.toLowerCase().includes(q) ||
-        node.protocol.toLowerCase().includes(q) ||
-        node.server_address.toLowerCase().includes(q)
+        node.country_code.toLowerCase().includes(q)
       );
     });
     return pingOptimizationEnabled ? sortOutboundsByLatency(matched, livePings) : matched;
-  }, [outbounds, search, protocolFilter, pingOptimizationEnabled, livePings]);
+  }, [outbounds, search, pingOptimizationEnabled, livePings]);
 
   const groupedServers = useMemo(
     () => buildGroupedCountryServers(filteredOutbounds, livePings),
@@ -221,7 +209,7 @@ export const ProfilesView: React.FC<ProfilesViewProps> = ({
             ) : null}
           </button>
 
-          {/* Search & Protocol Filter */}
+          {/* Search Servers */}
           <div className="flex flex-col sm:flex-row gap-3">
             <div className="relative flex-1">
               <Search
@@ -237,25 +225,6 @@ export const ProfilesView: React.FC<ProfilesViewProps> = ({
                 className="w-full rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 ps-10 pe-3.5 py-2.5 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
               />
             </div>
-
-            {availableProtocols.length > 2 && (
-              <div className="flex items-center gap-1 overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-1">
-                {availableProtocols.map((proto) => (
-                  <button
-                    key={proto}
-                    type="button"
-                    onClick={() => setProtocolFilter(proto)}
-                    className={`rounded-lg px-2.5 py-1.5 font-mono text-[11px] font-semibold whitespace-nowrap transition duration-150 active:scale-95 ${
-                      protocolFilter === proto
-                        ? 'bg-emerald-600 text-white'
-                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                    }`}
-                  >
-                    {proto === 'ALL' ? t(lang, 'filterAll') : proto}
-                  </button>
-                ))}
-              </div>
-            )}
           </div>
 
           {/* Automated Ping Optimization Control Bar */}
@@ -436,10 +405,6 @@ export const ProfilesView: React.FC<ProfilesViewProps> = ({
                                 )}
                               </div>
                               <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-                                <span className="font-mono font-semibold uppercase text-emerald-600 dark:text-emerald-400">
-                                  {node.protocol}
-                                </span>
-                                <span aria-hidden="true">·</span>
                                 <span>
                                   {node.is_official
                                     ? t(lang, 'officialServer')
@@ -568,13 +533,7 @@ export const ProfilesView: React.FC<ProfilesViewProps> = ({
                             )}
                           </div>
                           <div className="mt-1 flex items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400">
-                            <span className="font-mono font-semibold text-emerald-600 dark:text-emerald-400">
-                              {cfg.protocol}
-                            </span>
-                            <span aria-hidden="true">·</span>
-                            <span className="font-mono truncate" dir="ltr">
-                              {cfg.server_address}:{cfg.server_port}
-                            </span>
+                            <span>{t(lang, 'personalCountry')}</span>
                           </div>
                         </div>
                       </button>

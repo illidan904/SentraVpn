@@ -202,7 +202,11 @@ export const DonateOutboundView: React.FC<DonateOutboundViewProps> = ({
                 dir="ltr"
                 value={uri}
                 onChange={(e) => setUri(e.target.value)}
-                placeholder="vless://... | vmess://... | trojan://... | hy2://... | ss://... | tuic://... | wireguard://..."
+                placeholder={
+                  lang === 'fa'
+                    ? 'لینک کانفیگ خود را اینجا وارد کنید...'
+                    : 'Paste your server config link here...'
+                }
                 className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-950/60 p-3 font-mono text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
               />
             </div>
@@ -304,15 +308,8 @@ export const DonateOutboundView: React.FC<DonateOutboundViewProps> = ({
                         <span className="truncate text-sm font-bold text-slate-900 dark:text-white">
                           {rec.name}
                         </span>
-                        <span className="font-mono text-[11px] font-semibold uppercase text-emerald-600 dark:text-emerald-400">
-                          {rec.protocol}
-                        </span>
                       </div>
                       <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[11px] text-slate-500 dark:text-slate-400">
-                        <span className="font-mono" dir="ltr">
-                          {rec.server_address}:{rec.server_port}
-                        </span>
-                        <span>·</span>
                         <span className="font-mono tabular-nums" dir="ltr">
                           {formatPing(rec.latency_ms, lang)}
                         </span>

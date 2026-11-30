@@ -1256,3 +1256,286 @@ pub async fn check_singbox_health(app: AppHandle) -> Result<serde_json::Value, S
         }
     }
 }
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SitePingResult {
+    pub url: String,
+    pub ok: bool,
+    pub status_code: Option<u16>,
+    pub latency_ms: Option<u64>,
+    pub category: String, // "reachable" | "restricted" | "unreachable"
+    pub message: String,
+}
+
+fn is_disallowed_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 64) // 100.64.0.0/10 CGNAT
+        || octets[0] == 0
+}
+
+fn is_disallowed_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4() {
+        return is_disallowed_ipv4(v4);
+    }
+    let seg0 = ip.segments()[0];
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || (seg0 & 0xfe00) == 0xfc00 // fc00::/7 unique local
+        || (seg0 & 0xffc0) == 0xfe80 // fe80::/10 link-local
+}
+
+pub fn validate_site_ping_url(raw: &str) -> Result<reqwest::Url, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 1024 {
+        return Err("آدرس سایت نامعتبر است.".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("آدرس سایت شامل کاراکتر غیرمجاز است.".to_string());
+    }
+
+    let normalized = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("https://{}", trimmed)
+    };
+
+    let parsed = reqwest::Url::parse(&normalized)
+        .map_err(|_| "فرمت آدرس سایت معتبر نیست.".to_string())?;
+
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err("فقط آدرس‌های http و https مجاز هستند.".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("آدرس سایت نباید شامل نام کاربری یا رمز عبور باشد.".to_string());
+    }
+
+    let host_raw = parsed
+        .host_str()
+        .ok_or_else(|| "دامنه سایت معتبر نیست.".to_string())?;
+    let host_unbracketed = host_raw.trim_start_matches('[').trim_end_matches(']');
+
+    if let Ok(ip) = host_unbracketed.parse::<std::net::IpAddr>() {
+        let disallowed = match ip {
+            std::net::IpAddr::V4(v4) => is_disallowed_ipv4(v4),
+            std::net::IpAddr::V6(v6) => is_disallowed_ipv6(v6),
+        };
+        if disallowed {
+            return Err("آی‌پی‌های محلی و خصوصی قابل تست نیستند.".to_string());
+        }
+    } else {
+        let lower = host_unbracketed.trim_end_matches('.').to_ascii_lowercase();
+        if lower.is_empty()
+            || !lower.contains('.')
+            || lower == "localhost"
+            || lower.ends_with(".localhost")
+            || lower.ends_with(".local")
+            || lower.ends_with(".internal")
+            || lower.ends_with(".home.arpa")
+        {
+            return Err("آدرس‌های داخلی و محلی قابل تست نیستند.".to_string());
+        }
+    }
+
+    Ok(parsed)
+}
+
+pub fn classify_site_ping_status(code: u16) -> (&'static str, bool) {
+    if (200..=399).contains(&code) {
+        ("reachable", true)
+    } else if code == 403 || code == 451 {
+        ("restricted", false)
+    } else {
+        ("unreachable", false)
+    }
+}
+
+async fn detect_active_local_proxy(routing_mode: &str, local_http_port: u16) -> Option<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    if routing_mode == "system_proxy" || routing_mode == "proxy" {
+        candidates.push("127.0.0.1:2080".to_string());
+        if local_http_port > 0 && local_http_port != 2080 {
+            candidates.push(format!("127.0.0.1:{}", local_http_port));
+        }
+    } else {
+        // Even in tunnel mode, check if sing-box mixed fallback proxy is active on 2080
+        candidates.push("127.0.0.1:2080".to_string());
+    }
+
+    for addr in candidates {
+        let probe = tokio::time::timeout(
+            std::time::Duration::from_millis(150),
+            tokio::net::TcpStream::connect(&addr),
+        )
+        .await;
+        if let Ok(Ok(_)) = probe {
+            return Some(format!("http://{}", addr));
+        }
+    }
+    None
+}
+
+#[tauri::command]
+pub async fn check_site_ping(
+    url: String,
+    state: State<'_, AppState>,
+) -> Result<SitePingResult, String> {
+    let parsed_url = validate_site_ping_url(&url)?;
+    let target_url = parsed_url.to_string();
+
+    let (is_vpn_connected, routing_mode, local_http_port) = {
+        let s = state.lock().await;
+        (
+            matches!(s.status, crate::state::ConnectionStatus::Connected),
+            s.routing_mode.clone(),
+            s.local_http_port,
+        )
+    };
+
+    let total_timeout = std::time::Duration::from_secs(6);
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.stop();
+        }
+        if validate_site_ping_url(attempt.url().as_str()).is_err() {
+            return attempt.error("Blocked redirect to disallowed host");
+        }
+        attempt.follow()
+    });
+
+    let mut builder = reqwest::Client::builder()
+        .timeout(total_timeout)
+        .connect_timeout(total_timeout)
+        .redirect(redirect_policy)
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36");
+
+    if is_vpn_connected {
+        if let Some(proxy_url) = detect_active_local_proxy(&routing_mode, local_http_port).await {
+            if let Ok(proxy) = reqwest::Proxy::all(&proxy_url) {
+                builder = builder.proxy(proxy);
+            }
+        }
+    }
+
+    let client = builder.build().map_err(|e| format!("خطا در ساخت کلاینت تست: {}", e))?;
+
+    let start = std::time::Instant::now();
+    let head_res = tokio::time::timeout(total_timeout, client.head(parsed_url.clone()).send()).await;
+
+    let final_resp = match head_res {
+        Ok(Ok(resp)) => {
+            let status = resp.status().as_u16();
+            if status == 405 || status == 501 {
+                let remaining = total_timeout.saturating_sub(start.elapsed());
+                if remaining.as_millis() > 100 {
+                    match tokio::time::timeout(
+                        remaining,
+                        client
+                            .get(parsed_url)
+                            .header(reqwest::header::RANGE, "bytes=0-0")
+                            .send(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(get_resp)) => Ok(get_resp),
+                        Ok(Err(e)) => Err(e.to_string()),
+                        Err(_) => Err("timeout".to_string()),
+                    }
+                } else {
+                    Ok(resp)
+                }
+            } else {
+                Ok(resp)
+            }
+        }
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err("timeout".to_string()),
+    };
+
+    let elapsed_ms = start.elapsed().as_millis().max(1) as u64;
+
+    match final_resp {
+        Ok(resp) => {
+            let code = resp.status().as_u16();
+            drop(resp);
+            let (category, ok) = classify_site_ping_status(code);
+            let message = match category {
+                "reachable" => format!("قابل دسترس ({} ms)", elapsed_ms),
+                "restricted" => format!("محدودیت IP/تحریم (HTTP {})", code),
+                _ => format!("عدم دسترسی (HTTP {})", code),
+            };
+            Ok(SitePingResult {
+                url: target_url,
+                ok,
+                status_code: Some(code),
+                latency_ms: Some(elapsed_ms),
+                category: category.to_string(),
+                message,
+            })
+        }
+        Err(_) => Ok(SitePingResult {
+            url: target_url,
+            ok: false,
+            status_code: None,
+            latency_ms: None,
+            category: "unreachable".to_string(),
+            message: "عدم دسترسی / تایم‌اوت".to_string(),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod site_ping_tests {
+    use super::*;
+
+    #[test]
+    fn validates_public_urls_and_normalizes_missing_scheme() {
+        let u1 = validate_site_ping_url("gemini.google.com").expect("domain without scheme");
+        assert_eq!(u1.as_str(), "https://gemini.google.com/");
+
+        let u2 = validate_site_ping_url("https://www.tradingview.com/chart").expect("full https url");
+        assert_eq!(u2.scheme(), "https");
+        assert_eq!(u2.host_str(), Some("www.tradingview.com"));
+    }
+
+    #[test]
+    fn blocks_non_http_schemes_and_private_or_metadata_hosts() {
+        for bad in [
+            "",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "ftp://example.com",
+            "https://user:pass@example.com",
+            "http://localhost:3000",
+            "http://127.0.0.1:2080",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1",
+            "http://192.168.1.1",
+            "http://[::1]/",
+            "http://intranet",
+        ] {
+            assert!(
+                validate_site_ping_url(bad).is_err(),
+                "Expected URL to be blocked: {}",
+                bad
+            );
+        }
+    }
+
+    #[test]
+    fn classifies_http_status_codes_correctly() {
+        assert_eq!(classify_site_ping_status(200), ("reachable", true));
+        assert_eq!(classify_site_ping_status(302), ("reachable", true));
+        assert_eq!(classify_site_ping_status(403), ("restricted", false));
+        assert_eq!(classify_site_ping_status(451), ("restricted", false));
+        assert_eq!(classify_site_ping_status(503), ("unreachable", false));
+    }
+}
+

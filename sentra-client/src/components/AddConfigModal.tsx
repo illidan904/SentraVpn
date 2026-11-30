@@ -120,7 +120,11 @@ export const AddConfigModal: React.FC<AddConfigModalProps> = ({
                 setRawInput(e.target.value);
                 setError(null);
               }}
-              placeholder="vless://uuid@host:443?security=reality#MyServer"
+              placeholder={
+                lang === 'fa'
+                  ? 'لینک کانفیگ یا لینک اشتراک را اینجا بچسبانید...'
+                  : 'Paste config link or subscription URL...'
+              }
               className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950/60 p-3 font-mono text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
             />
           </div>
@@ -164,11 +168,8 @@ export const AddConfigModal: React.FC<AddConfigModalProps> = ({
                   {preview.name}
                 </span>
               </div>
-              <span
-                className="shrink-0 font-mono text-[11px] font-semibold text-emerald-700 dark:text-emerald-300"
-                dir="ltr"
-              >
-                {preview.protocol} · {preview.server_address}:{preview.server_port}
+              <span className="shrink-0 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                {t(lang, 'personalCountry')}
               </span>
             </div>
           )}
