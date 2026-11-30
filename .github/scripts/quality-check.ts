@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
+import { evaluateCircuitBreakerOnQualityResult } from '../../cloudflare-worker/src/circuitBreaker.ts';
 import {
   parseSubscriptionPayload,
   validateSingboxOutboundStrict,
@@ -15,7 +16,6 @@ import {
   compilePlanTierSingboxConfig,
   compileSingleNodeCheckConfig,
 } from '../../cloudflare-worker/src/singboxCompiler.ts';
-import { computeCircuitBreakerTransition } from '../../cloudflare-worker/src/snapshot.ts';
 import type {
   BundleCheckSummary,
   DonatedOutboundRow,
@@ -63,8 +63,10 @@ export interface NodeHealthResult {
   speed_mbps: number;
   speed_score: number;
   health_score: number;
-  raw_health_score?: number;
-  score_history?: number[];
+  raw_score?: number;
+  score_history_json?: string;
+  consecutive_failures?: number;
+  quarantine_until?: string | null;
   gemini_ok: boolean;
   trading_safe: boolean;
   is_healthy: boolean;
@@ -699,15 +701,15 @@ async function evaluateNode(
       };
     }
   } catch (err) {
-    const failedTransition = computeCircuitBreakerTransition({
+    const failedCb = evaluateCircuitBreakerOnQualityResult({
       isHealthy: false,
       currentConsecutiveFailures: Math.max(
-        Number(node.consecutive_failures ?? 0),
-        Number(node.fail_count ?? 0)
+        Number(node.consecutive_failures || 0),
+        Number(node.fail_count || 0)
       ),
-      currentClientFailReports: Number(node.client_fail_reports ?? 0),
-      rawScore: 0,
-      existingScoreHistoryJson: node.score_history_json,
+      currentScoreHistoryJson: node.score_history_json,
+      currentClientFailReports: Number(node.client_fail_reports || 0),
+      latestRawScore: 0,
     });
     return {
       outbound_id: node.id,
@@ -715,9 +717,11 @@ async function evaluateNode(
       jitter_ms: 9999,
       speed_mbps: 0,
       speed_score: 0,
-      health_score: failedTransition.averageScore,
-      raw_health_score: 0,
-      score_history: failedTransition.scoreHistory,
+      health_score: failedCb.healthScore,
+      raw_score: 0,
+      score_history_json: failedCb.scoreHistoryJson,
+      consecutive_failures: failedCb.consecutiveFailures,
+      quarantine_until: failedCb.quarantineUntil,
       gemini_ok: false,
       trading_safe: false,
       is_healthy: false,
@@ -731,22 +735,24 @@ async function evaluateNode(
 
   const netStats = await measureNetworkQuality(node.protocol, resolvedIp, node.server_port);
   if (!netStats.is_healthy) {
-    const failedTransition = computeCircuitBreakerTransition({
+    const failedCb = evaluateCircuitBreakerOnQualityResult({
       isHealthy: false,
       currentConsecutiveFailures: Math.max(
-        Number(node.consecutive_failures ?? 0),
-        Number(node.fail_count ?? 0)
+        Number(node.consecutive_failures || 0),
+        Number(node.fail_count || 0)
       ),
-      currentClientFailReports: Number(node.client_fail_reports ?? 0),
-      rawScore: 0,
-      existingScoreHistoryJson: node.score_history_json,
+      currentScoreHistoryJson: node.score_history_json,
+      currentClientFailReports: Number(node.client_fail_reports || 0),
+      latestRawScore: 0,
     });
     return {
       outbound_id: node.id,
       ...netStats,
-      health_score: failedTransition.averageScore,
-      raw_health_score: 0,
-      score_history: failedTransition.scoreHistory,
+      health_score: failedCb.healthScore,
+      raw_score: 0,
+      score_history_json: failedCb.scoreHistoryJson,
+      consecutive_failures: failedCb.consecutiveFailures,
+      quarantine_until: failedCb.quarantineUntil,
       gemini_ok: false,
       trading_safe: false,
       security_passed: true,
@@ -764,16 +770,16 @@ async function evaluateNode(
   );
 
   const bonus = (targetReadiness.gemini_ok ? 5 : 0) + (targetReadiness.trading_safe ? 5 : 0);
-  const rawHealthScore = Math.min(100, netStats.speed_score + bonus);
-  const healthyTransition = computeCircuitBreakerTransition({
+  const rawScore = Math.min(100, netStats.speed_score + bonus);
+  const healthyCb = evaluateCircuitBreakerOnQualityResult({
     isHealthy: true,
     currentConsecutiveFailures: Math.max(
-      Number(node.consecutive_failures ?? 0),
-      Number(node.fail_count ?? 0)
+      Number(node.consecutive_failures || 0),
+      Number(node.fail_count || 0)
     ),
-    currentClientFailReports: Number(node.client_fail_reports ?? 0),
-    rawScore: rawHealthScore,
-    existingScoreHistoryJson: node.score_history_json,
+    currentScoreHistoryJson: node.score_history_json,
+    currentClientFailReports: Number(node.client_fail_reports || 0),
+    latestRawScore: rawScore,
   });
 
   return {
@@ -782,9 +788,11 @@ async function evaluateNode(
     jitter_ms: netStats.jitter_ms,
     speed_mbps: netStats.speed_mbps,
     speed_score: netStats.speed_score,
-    health_score: healthyTransition.averageScore,
-    raw_health_score: rawHealthScore,
-    score_history: healthyTransition.scoreHistory,
+    health_score: healthyCb.healthScore,
+    raw_score: rawScore,
+    score_history_json: healthyCb.scoreHistoryJson,
+    consecutive_failures: 0,
+    quarantine_until: null,
     gemini_ok: targetReadiness.gemini_ok,
     trading_safe: targetReadiness.trading_safe,
     is_healthy: true,

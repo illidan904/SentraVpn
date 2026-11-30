@@ -167,7 +167,7 @@ export async function ensureSchemaColumns(db: D1Database): Promise<void> {
       // Best-effort column reconciliation
     }
 
-    // 4. Ensure `donated_outbounds.compiled_outbound_json` and `validation_error` exist
+    // 4. Ensure `donated_outbounds` migration 004 & 008 columns exist
     try {
       const donatedInfo = await db
         .prepare(`SELECT name FROM pragma_table_info('donated_outbounds')`)
@@ -182,6 +182,26 @@ export async function ensureSchemaColumns(db: D1Database): Promise<void> {
         if (!donatedCols.has('validation_error')) {
           await db
             .prepare(`ALTER TABLE donated_outbounds ADD COLUMN validation_error TEXT`)
+            .run();
+        }
+        if (!donatedCols.has('consecutive_failures')) {
+          await db
+            .prepare(`ALTER TABLE donated_outbounds ADD COLUMN consecutive_failures INTEGER NOT NULL DEFAULT 0`)
+            .run();
+        }
+        if (!donatedCols.has('quarantine_until')) {
+          await db
+            .prepare(`ALTER TABLE donated_outbounds ADD COLUMN quarantine_until TEXT DEFAULT NULL`)
+            .run();
+        }
+        if (!donatedCols.has('score_history_json')) {
+          await db
+            .prepare(`ALTER TABLE donated_outbounds ADD COLUMN score_history_json TEXT NOT NULL DEFAULT '[]'`)
+            .run();
+        }
+        if (!donatedCols.has('client_fail_reports')) {
+          await db
+            .prepare(`ALTER TABLE donated_outbounds ADD COLUMN client_fail_reports INTEGER NOT NULL DEFAULT 0`)
             .run();
         }
       }

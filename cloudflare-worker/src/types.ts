@@ -110,6 +110,10 @@ export interface DonatedOutboundRow {
   health_score: number;
   status: 'pending' | 'active' | 'inactive' | 'rejected' | 'quarantined';
   fail_count: number;
+  consecutive_failures?: number;
+  quarantine_until?: string | null;
+  score_history_json?: string | null;
+  client_fail_reports?: number;
   raw_link: string | null;
   rejection_reason: string | null;
   fingerprint_sha256: string | null;
@@ -128,10 +132,6 @@ export interface DonatedOutboundRow {
   jitter_ms: number;
   last_online_at: string | null;
   allocation_mode: string;
-  consecutive_failures?: number;
-  quarantine_until?: string | null;
-  score_history_json?: string | null;
-  client_fail_reports?: number;
   last_checked_at: string;
   reward_granted?: number;
   created_at?: string;
@@ -145,8 +145,10 @@ export interface HealthReportNodeResult {
   speed_mbps: number;
   speed_score: number;
   health_score: number;
-  raw_health_score?: number;
-  score_history?: number[];
+  raw_score?: number;
+  score_history_json?: string | null;
+  consecutive_failures?: number;
+  quarantine_until?: string | null;
   gemini_ok: boolean;
   trading_safe: boolean;
   is_healthy: boolean;

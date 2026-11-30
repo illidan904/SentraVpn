@@ -191,11 +191,13 @@ async function queryActiveNodesFromDb(
       db.prepare(
         `SELECT id, tag, protocol, server_address, server_port, config_json,
                 compiled_outbound_json, latency_ms, health_score, status,
+                consecutive_failures, quarantine_until, score_history_json, client_fail_reports,
                 is_official, label, country_code, country_name, assigned_tier,
                 allow_web, allow_download, allow_gaming, allow_static_ip,
                 gemini_ok, trading_safe, speed_score, jitter_ms, updated_at
          FROM donated_outbounds
          WHERE status = 'active'
+           AND (quarantine_until IS NULL OR datetime(quarantine_until) <= datetime('now'))
          ORDER BY is_official DESC, health_score DESC, latency_ms ASC
          LIMIT 200`
       ),
@@ -213,7 +215,7 @@ async function queryActiveNodesFromDb(
     donated = ((donatedRes?.results || []) as unknown) as DonatedOutboundRow[];
     core = ((coreRes?.results || []) as unknown) as OutboundRow[];
   } catch {
-    // Fallback for schemas without migration 004 `compiled_outbound_json` or `outbounds`
+    // Fallback for schemas without migration 004/008 columns or `outbounds`
     try {
       const res = await db
         .prepare(

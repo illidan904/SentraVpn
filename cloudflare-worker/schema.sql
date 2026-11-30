@@ -145,6 +145,10 @@ CREATE TABLE IF NOT EXISTS donated_outbounds (
     status                  TEXT NOT NULL DEFAULT 'active'
                             CHECK(status IN ('pending', 'active', 'inactive', 'rejected', 'quarantined')),
     fail_count              INTEGER NOT NULL DEFAULT 0,
+    consecutive_failures    INTEGER NOT NULL DEFAULT 0,
+    quarantine_until        TEXT DEFAULT NULL,
+    score_history_json      TEXT NOT NULL DEFAULT '[]',
+    client_fail_reports     INTEGER NOT NULL DEFAULT 0,
     reward_granted          INTEGER NOT NULL DEFAULT 0,
     raw_link                TEXT,
     rejection_reason        TEXT,

@@ -719,7 +719,7 @@ class SentraVpnService : VpnService() {
 
                     try {
                         Log.i(TAG, "Auto-reconnect attempt ${attemptIdx + 1}/${retryDelaysMs.size} ($reason)...")
-                        startCoreEngine(cfg)
+                        startCoreEngine(cfg, activeMode)
                         isServiceRunning.set(true)
                         isVpnActive = true
                         lastHeartbeatWallMs = System.currentTimeMillis()

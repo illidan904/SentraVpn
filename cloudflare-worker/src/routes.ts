@@ -57,6 +57,15 @@ import {
   verifyTelegramInitData,
 } from './miniAppAuth.ts';
 import {
+  CLIENT_REPORT_QUARANTINE_THRESHOLD,
+  CLIENT_REPORT_WINDOW_SECONDS,
+  QUARANTINE_SHORT_HOURS,
+  computeQuarantineUntilIso,
+  evaluateCircuitBreakerOnQualityResult,
+  isNodeQuarantined,
+  parseScoreHistory,
+} from './circuitBreaker.ts';
+import {
   getOrBuildNodesSnapshot,
   rebuildNodesSnapshot,
   selectSnapshotTierForPlan,
@@ -373,6 +382,179 @@ export async function routeRequest(
     );
   }
 
+  // 2c. Lightweight Crowd-Sourced Node Failure Telemetry (POST /api/v1/telemetry/node-report)
+  // Aggregates unique client reports in SENTRA_KV (10-min TTL) inside ctx.waitUntil(...) and
+  // quarantines the node in D1 + rebuilds SENTRA_NODES_SNAPSHOT only once >= 5 unique reports arrive.
+  if (method === 'POST' && path === '/api/v1/telemetry/node-report') {
+    const clientIp = extractClientIp(request);
+    const ipLimit = checkPublicIpRateLimit('node_report', clientIp);
+    if (!ipLimit.allowed) {
+      return jsonResponse(
+        {
+          success: false,
+          error: 'تعداد گزارش‌های وضعیت نود بیش از حد مجاز است.',
+          code: 'RATE_LIMITED',
+        },
+        429,
+        { 'Retry-After': String(ipLimit.retryAfterSec) }
+      );
+    }
+
+    let rawBody = '';
+    try {
+      rawBody = await request.text();
+    } catch {
+      return errorResponse(400, 'خواندن بدنه درخواست ناموفق بود.');
+    }
+    if (rawBody.length > 2_048) {
+      return errorResponse(413, 'حجم بدنه گزارش نود بیش از حد مجاز است.');
+    }
+
+    let body: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(rawBody);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return errorResponse(400, 'فرمت JSON گزارش نود معتبر نیست.');
+      }
+      body = parsed as Record<string, unknown>;
+    } catch {
+      return errorResponse(400, 'فرمت JSON گزارش نود معتبر نیست.');
+    }
+
+    const rawNodeId = body.node_id;
+    let nodeId = 0;
+    if (typeof rawNodeId === 'number' && Number.isInteger(rawNodeId) && rawNodeId > 0) {
+      nodeId = rawNodeId;
+    } else if (typeof rawNodeId === 'string') {
+      const match = /^(?:donated_)?(\d+)$/.exec(rawNodeId.trim());
+      if (match) {
+        nodeId = Number(match[1]);
+      }
+    }
+    if (!Number.isInteger(nodeId) || nodeId <= 0) {
+      return errorResponse(400, 'شناسه نود (node_id) معتبر نیست.', 'INVALID_NODE_ID');
+    }
+
+    const errorCode =
+      typeof body.error_code === 'string' && body.error_code.trim()
+        ? body.error_code.trim().slice(0, 64)
+        : '';
+    if (!errorCode) {
+      return errorResponse(400, 'کد خطا (error_code) الزامی است.', 'INVALID_ERROR_CODE');
+    }
+
+    const connectCodeHeader =
+      (request.headers.get('X-Connect-Code') || '').trim() ||
+      (typeof body.connect_code === 'string' ? body.connect_code.trim() : '');
+    const deviceIdHeader = (request.headers.get('X-Device-Id') || '').trim();
+    const authToken = extractAuthToken(request);
+    const reporterIdentityRaw = connectCodeHeader
+      ? `code:${connectCodeHeader}`
+      : authToken
+      ? `tok:${authToken.slice(0, 16)}`
+      : deviceIdHeader
+      ? `dev:${deviceIdHeader.slice(0, 32)}:${clientIp}`
+      : `ip:${clientIp}`;
+    const reporterKey = computeWeakEtag([reporterIdentityRaw]).replace(/^W\/"|"$/g, '');
+
+    const processReportAsync = async (): Promise<void> => {
+      try {
+        const kvKey = `node_fail_agg:${nodeId}`;
+        interface NodeFailAggregate {
+          count: number;
+          reporters: string[];
+          quarantined: boolean;
+          last_error_code: string;
+          updated_at: string;
+        }
+
+        let agg: NodeFailAggregate = {
+          count: 0,
+          reporters: [],
+          quarantined: false,
+          last_error_code: errorCode,
+          updated_at: new Date().toISOString(),
+        };
+
+        if (env.SENTRA_KV) {
+          const stored = await env.SENTRA_KV.get(kvKey, 'json').catch(() => null);
+          if (stored && typeof stored === 'object') {
+            const parsedStored = stored as Partial<NodeFailAggregate>;
+            agg = {
+              count: Number(parsedStored.count) || 0,
+              reporters: Array.isArray(parsedStored.reporters)
+                ? parsedStored.reporters.filter((r): r is string => typeof r === 'string').slice(0, 64)
+                : [],
+              quarantined: Boolean(parsedStored.quarantined),
+              last_error_code: errorCode,
+              updated_at: new Date().toISOString(),
+            };
+          }
+        }
+
+        // Prevent duplicate counting of the same IP/user within the 10-minute KV window
+        if (agg.reporters.includes(reporterKey)) {
+          return;
+        }
+
+        agg.reporters.push(reporterKey);
+        agg.count = agg.reporters.length;
+        agg.last_error_code = errorCode;
+        agg.updated_at = new Date().toISOString();
+
+        const shouldQuarantineNow =
+          agg.count >= CLIENT_REPORT_QUARANTINE_THRESHOLD && !agg.quarantined;
+
+        if (shouldQuarantineNow) {
+          agg.quarantined = true;
+        }
+
+        if (env.SENTRA_KV) {
+          await env.SENTRA_KV.put(kvKey, JSON.stringify(agg), {
+            expirationTtl: CLIENT_REPORT_WINDOW_SECONDS,
+          });
+        }
+
+        if (shouldQuarantineNow) {
+          await ensureSchemaColumns(env.DB);
+          const quarantineUntilIso = computeQuarantineUntilIso(QUARANTINE_SHORT_HOURS);
+          const updateRes = await env.DB.prepare(
+            `UPDATE donated_outbounds
+             SET quarantine_until = ?,
+                 consecutive_failures = COALESCE(consecutive_failures, 0) + 1,
+                 client_fail_reports = COALESCE(client_fail_reports, 0) + ?,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE id = ?`
+          )
+            .bind(quarantineUntilIso, agg.count, nodeId)
+            .run();
+
+          if ((updateRes.meta?.changes ?? 0) > 0) {
+            await invalidateNodesCache(env.DB, env.SENTRA_KV, request);
+            await rebuildNodesSnapshot(env, request);
+          }
+        }
+      } catch (err) {
+        console.warn('[Sentra Node Telemetry Error]', err);
+      }
+    };
+
+    if (ctx && typeof ctx.waitUntil === 'function') {
+      ctx.waitUntil(processReportAsync());
+    } else {
+      await processReportAsync();
+    }
+
+    return jsonResponse(
+      {
+        success: true,
+        accepted: true,
+        node_id: nodeId,
+      },
+      202
+    );
+  }
+
   // 2c. Dedicated Sentry Webhook Endpoint (Routes to Telegram Logs Topic with #Sentry_Error | 🚨 [SENTRY])
   if (
     method === 'POST' &&
@@ -488,7 +670,9 @@ export async function routeRequest(
           env.DB.prepare(
             `SELECT id, tag, protocol, server_address, server_port, config_json,
                     compiled_outbound_json, validation_error,
-                    country_code, status, fail_count, is_official, allocation_mode,
+                    country_code, status, fail_count,
+                    consecutive_failures, quarantine_until, score_history_json, client_fail_reports,
+                    is_official, allocation_mode,
                     assigned_tier, allow_web, allow_download, allow_gaming, allow_static_ip,
                     fingerprint_sha256
              FROM donated_outbounds
@@ -520,7 +704,7 @@ export async function routeRequest(
           error: batchErr,
           context: {
             fallback_activated: true,
-            hint: 'Run wrangler d1 migrations apply sentra-db --remote (migrations 003/004)',
+            hint: 'Run wrangler d1 migrations apply sentra-db --remote (migrations 003/004/008)',
           },
         });
 
@@ -584,6 +768,10 @@ export async function routeRequest(
           country_code: row.country_code || 'XX',
           status: row.status,
           fail_count: Number(row.fail_count || 0),
+          consecutive_failures: Number(row.consecutive_failures || 0),
+          quarantine_until: row.quarantine_until || null,
+          score_history_json: row.score_history_json || '[]',
+          client_fail_reports: Number(row.client_fail_reports || 0),
           is_official: Number(row.is_official || 0) === 1,
           allocation_mode: row.allocation_mode || 'auto',
           assigned_tier: row.assigned_tier || 'web_browsing',
@@ -697,6 +885,7 @@ export async function routeRequest(
       readStmts.push(
         env.DB.prepare(
           `SELECT id, tag, protocol, status, health_score, fail_count,
+                  consecutive_failures, quarantine_until, score_history_json, client_fail_reports,
                   gemini_ok, trading_safe, allow_static_ip, offline_since, allocation_mode,
                   compiled_outbound_json, validation_error
            FROM donated_outbounds
@@ -739,6 +928,10 @@ export async function routeRequest(
       status: string;
       health_score: number;
       fail_count: number;
+      consecutive_failures?: number;
+      quarantine_until?: string | null;
+      score_history_json?: string | null;
+      client_fail_reports?: number;
       gemini_ok: number;
       trading_safe: number;
       allow_static_ip: number;
@@ -886,6 +1079,18 @@ export async function routeRequest(
         continue;
       }
 
+      const rawScoreInput = Math.max(
+        0,
+        Math.min(
+          100,
+          Math.round(
+            item.raw_score !== undefined && Number.isFinite(Number(item.raw_score))
+              ? Number(item.raw_score)
+              : Number(item.health_score) || speedScore
+          )
+        )
+      );
+
       if (item.is_healthy) {
         if (geminiOk === 1) geminiReady += 1;
         const autoStatic =
@@ -897,10 +1102,31 @@ export async function routeRequest(
             ? item.compiled_outbound_json.trim()
             : null;
 
+        const existingHistory = parseScoreHistory(existing.score_history_json);
+        const cb = evaluateCircuitBreakerOnQualityResult({
+          isHealthy: true,
+          currentConsecutiveFailures: Math.max(
+            Number(existing.consecutive_failures || 0),
+            Number(existing.fail_count || 0)
+          ),
+          currentScoreHistoryJson: existing.score_history_json,
+          currentClientFailReports: Number(existing.client_fail_reports || 0),
+          latestRawScore: rawScoreInput,
+        });
+
+        const scoreHistoryChanged =
+          existingHistory.length > 0 &&
+          cb.scoreHistoryJson !== (existing.score_history_json || '[]') &&
+          existingHistory[0] !== rawScoreInput;
+
         const changed =
           existing.status !== 'active' ||
-          Number(existing.health_score) !== healthScore ||
+          Number(existing.health_score) !== cb.healthScore ||
+          scoreHistoryChanged ||
           Number(existing.fail_count || 0) !== 0 ||
+          Number(existing.consecutive_failures || 0) !== 0 ||
+          Number(existing.client_fail_reports || 0) !== 0 ||
+          Boolean(existing.quarantine_until) ||
           Number(existing.gemini_ok || 0) !== geminiOk ||
           Number(existing.trading_safe || 0) !== tradingSafe ||
           Number(existing.allow_static_ip || 0) !== nextAllowStatic ||
@@ -912,8 +1138,11 @@ export async function routeRequest(
             env.DB.prepare(
               `UPDATE donated_outbounds
                SET latency_ms = ?, jitter_ms = ?, speed_mbps = ?, speed_score = ?,
-                   health_score = ?, gemini_ok = ?, trading_safe = ?,
-                   status = 'active', fail_count = 0, offline_since = NULL,
+                   health_score = ?, score_history_json = ?,
+                   gemini_ok = ?, trading_safe = ?,
+                   status = 'active', fail_count = 0,
+                   consecutive_failures = 0, client_fail_reports = 0,
+                   quarantine_until = NULL, offline_since = NULL,
                    validation_error = NULL,
                    compiled_outbound_json = COALESCE(?, compiled_outbound_json),
                    allow_static_ip = COALESCE(?, allow_static_ip),
@@ -925,7 +1154,8 @@ export async function routeRequest(
               jitterMs,
               speedMbps,
               speedScore,
-              healthScore,
+              cb.healthScore,
+              cb.scoreHistoryJson,
               geminiOk,
               tradingSafe,
               compiledJson,
@@ -938,10 +1168,21 @@ export async function routeRequest(
           writesSkipped += 1;
         }
       } else {
-        const nextFailCount = Math.min(3, (Number(existing.fail_count) || 0) + 1);
-        const nextStatus = nextFailCount >= 3 ? 'inactive' : 'active';
-        const nextHealthScore = Math.max(0, 100 - nextFailCount * 35);
-        if (nextStatus === 'inactive' && existing.status !== 'inactive') {
+        const wasQuarantined = isNodeQuarantined(existing.quarantine_until);
+        const cb = evaluateCircuitBreakerOnQualityResult({
+          isHealthy: false,
+          currentConsecutiveFailures: Math.max(
+            Number(existing.consecutive_failures || 0),
+            Number(existing.fail_count || 0)
+          ),
+          currentScoreHistoryJson: existing.score_history_json,
+          currentClientFailReports: Number(existing.client_fail_reports || 0),
+          latestRawScore: 0,
+        });
+
+        // Keep status = 'active' (temporary quarantine via quarantine_until instead of permanent removal)
+        const nextStatus = existing.status === 'inactive' ? 'inactive' : 'active';
+        if (cb.isQuarantined && !wasQuarantined) {
           deactivated += 1;
           if (deactivatedNodeTags.length < 8) {
             deactivatedNodeTags.push(
@@ -952,8 +1193,11 @@ export async function routeRequest(
 
         const changed =
           existing.status !== nextStatus ||
-          Number(existing.fail_count || 0) !== nextFailCount ||
-          Number(existing.health_score) !== nextHealthScore ||
+          Number(existing.fail_count || 0) !== cb.consecutiveFailures ||
+          Number(existing.consecutive_failures || 0) !== cb.consecutiveFailures ||
+          (existing.quarantine_until || null) !== cb.quarantineUntil ||
+          Number(existing.health_score) !== cb.healthScore ||
+          (existing.score_history_json || '[]') !== cb.scoreHistoryJson ||
           Number(existing.gemini_ok || 0) !== 0 ||
           Number(existing.trading_safe || 0) !== 0;
 
@@ -962,17 +1206,22 @@ export async function routeRequest(
             env.DB.prepare(
               `UPDATE donated_outbounds
                SET latency_ms = ?, jitter_ms = ?, speed_mbps = 0, speed_score = 0,
-                   health_score = ?, gemini_ok = 0, trading_safe = 0,
-                   status = ?, fail_count = ?,
+                   health_score = ?, score_history_json = ?,
+                   gemini_ok = 0, trading_safe = 0,
+                   status = ?, fail_count = ?, consecutive_failures = ?,
+                   quarantine_until = ?,
                    offline_since = COALESCE(offline_since, CURRENT_TIMESTAMP),
                    last_checked_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
                WHERE id = ?`
             ).bind(
               latencyMs,
               jitterMs,
-              nextHealthScore,
+              cb.healthScore,
+              cb.scoreHistoryJson,
               nextStatus,
-              nextFailCount,
+              cb.consecutiveFailures,
+              cb.consecutiveFailures,
+              cb.quarantineUntil,
               nodeId
             )
           );

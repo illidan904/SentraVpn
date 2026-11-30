@@ -182,6 +182,7 @@ export async function getCachedActiveNodesPool(
         `SELECT id, tag, protocol, server_address, server_port, config_json,
                 compiled_outbound_json,
                 latency_ms, speed_mbps, assigned_tier, health_score, status, fail_count,
+                consecutive_failures, quarantine_until, score_history_json, client_fail_reports,
                 raw_link, fingerprint_sha256, is_official, label, country_code, country_name,
                 allow_web, allow_download, allow_gaming, allow_static_ip,
                 gemini_ok, trading_safe, speed_score, jitter_ms, allocation_mode,
