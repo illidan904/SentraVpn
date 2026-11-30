@@ -1412,7 +1412,8 @@ export async function routeRequest(
              COALESCE(SUM(CASE WHEN allow_web = 1 OR allow_download = 1 OR allow_static_ip = 1 THEN 1 ELSE 0 END), 0) AS pro_cnt,
              COALESCE(SUM(CASE WHEN allow_web = 1 OR allow_download = 1 OR allow_static_ip = 1 OR allow_gaming = 1 THEN 1 ELSE 0 END), 0) AS flow_cnt
            FROM donated_outbounds
-           WHERE status = 'active'`
+           WHERE status = 'active'
+             AND (quarantine_until IS NULL OR datetime(quarantine_until) <= datetime('now'))`
         ).first<{
           cnt: number;
           free_cnt: number;

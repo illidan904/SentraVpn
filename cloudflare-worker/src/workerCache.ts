@@ -185,8 +185,7 @@ export async function getCachedActiveNodesPool(
                 consecutive_failures, quarantine_until, score_history_json, client_fail_reports,
                 raw_link, fingerprint_sha256, is_official, label, country_code, country_name,
                 allow_web, allow_download, allow_gaming, allow_static_ip,
-                gemini_ok, trading_safe, speed_score, jitter_ms, allocation_mode,
-                consecutive_failures, quarantine_until, score_history_json, client_fail_reports
+                gemini_ok, trading_safe, speed_score, jitter_ms, allocation_mode
          FROM donated_outbounds
          WHERE status = 'active'
            AND (quarantine_until IS NULL OR datetime(quarantine_until) <= datetime('now'))

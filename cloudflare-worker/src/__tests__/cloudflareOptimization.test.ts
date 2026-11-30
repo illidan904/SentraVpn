@@ -30,10 +30,19 @@ function createInstrumentedSqliteD1(): InstrumentedDb {
   const sqlite = new DatabaseSync(':memory:');
   const schemaPath = path.resolve(import.meta.dirname, '../../schema.sql');
   const migrationPath = path.resolve(import.meta.dirname, '../../migrations/002_add_indexes.sql');
-  for (const filePath of [schemaPath, migrationPath]) {
-    const sql = fs.readFileSync(filePath, 'utf8');
-    for (const stmt of sql.split(';').map((s) => s.trim()).filter(Boolean)) {
+  const schemaSql = fs.readFileSync(schemaPath, 'utf8');
+  for (const stmt of schemaSql.split(';').map((s) => s.trim()).filter(Boolean)) {
+    sqlite.exec(stmt);
+  }
+  const migrationSql = fs.readFileSync(migrationPath, 'utf8');
+  for (const stmt of migrationSql.split(';').map((s) => s.trim()).filter(Boolean)) {
+    try {
       sqlite.exec(stmt);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!/duplicate column name|already exists/i.test(msg)) {
+        throw err;
+      }
     }
   }
 
