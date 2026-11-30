@@ -27,6 +27,21 @@ export function resetSupportSessionsSchemaCacheForTests(): void {
   // Keeping this exported hook for symmetry with other Worker cache reset helpers.
 }
 
+function isIgnorableSchemaSyncError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return /duplicate column name|already exists|database is locked/i.test(msg);
+}
+
+async function runIdempotentSchemaStatement(db: D1Database, sql: string): Promise<void> {
+  try {
+    await db.prepare(sql).run();
+  } catch (err) {
+    if (!isIgnorableSchemaSyncError(err)) {
+      throw err;
+    }
+  }
+}
+
 /**
  * Ensures the `support_sessions` table, required columns, and indexes exist in D1.
  * Cached per D1Database instance in isolate RAM so it runs at most once per isolate
@@ -46,43 +61,51 @@ export async function ensureSchemaColumns(db: D1Database): Promise<void> {
       if (cols.size > 0) {
         supportTableExists = true;
         if (!cols.has('topic_thread_id')) {
-          await db.prepare(`ALTER TABLE support_sessions ADD COLUMN topic_thread_id INTEGER`).run();
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE support_sessions ADD COLUMN topic_thread_id INTEGER`
+          );
         }
         if (!cols.has('message_count')) {
-          await db
-            .prepare(`ALTER TABLE support_sessions ADD COLUMN message_count INTEGER NOT NULL DEFAULT 0`)
-            .run();
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE support_sessions ADD COLUMN message_count INTEGER NOT NULL DEFAULT 0`
+          );
         }
         if (!cols.has('last_user_message_id')) {
-          await db
-            .prepare(`ALTER TABLE support_sessions ADD COLUMN last_user_message_id INTEGER`)
-            .run();
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE support_sessions ADD COLUMN last_user_message_id INTEGER`
+          );
         }
         if (!cols.has('status')) {
-          await db
-            .prepare(`ALTER TABLE support_sessions ADD COLUMN status TEXT NOT NULL DEFAULT 'open'`)
-            .run();
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE support_sessions ADD COLUMN status TEXT NOT NULL DEFAULT 'open'`
+          );
         }
       }
-    } catch {
+    } catch (err) {
+      if (isIgnorableSchemaSyncError(err)) {
+        return;
+      }
       // pragma_table_info or column reconciliation is best-effort
     }
 
     if (!supportTableExists) {
-      await db
-        .prepare(
-          `CREATE TABLE IF NOT EXISTS support_sessions (
-            id                      INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id                 INTEGER NOT NULL,
-            topic_thread_id         INTEGER,
-            message_count           INTEGER NOT NULL DEFAULT 0,
-            last_user_message_id    INTEGER,
-            status                  TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open', 'closed')),
-            created_at              TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            updated_at              TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-          )`
-        )
-        .run();
+      await runIdempotentSchemaStatement(
+        db,
+        `CREATE TABLE IF NOT EXISTS support_sessions (
+          id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+          user_id                 INTEGER NOT NULL,
+          topic_thread_id         INTEGER,
+          message_count           INTEGER NOT NULL DEFAULT 0,
+          last_user_message_id    INTEGER,
+          status                  TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open', 'closed')),
+          created_at              TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          updated_at              TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )`
+      );
     }
 
     let existingSupportIndexes = new Set<string>();
@@ -93,23 +116,24 @@ export async function ensureSchemaColumns(db: D1Database): Promise<void> {
         )
         .all<{ name: string }>();
       existingSupportIndexes = new Set((idxRes.results || []).map((r) => String(r.name)));
-    } catch {
+    } catch (err) {
+      if (isIgnorableSchemaSyncError(err)) {
+        return;
+      }
       // Fallback to CREATE INDEX IF NOT EXISTS below
     }
 
     if (!existingSupportIndexes.has('idx_support_sessions_user_status')) {
-      await db
-        .prepare(
-          `CREATE INDEX IF NOT EXISTS idx_support_sessions_user_status ON support_sessions(user_id, status)`
-        )
-        .run();
+      await runIdempotentSchemaStatement(
+        db,
+        `CREATE INDEX IF NOT EXISTS idx_support_sessions_user_status ON support_sessions(user_id, status)`
+      );
     }
     if (!existingSupportIndexes.has('idx_support_sessions_topic_status')) {
-      await db
-        .prepare(
-          `CREATE INDEX IF NOT EXISTS idx_support_sessions_topic_status ON support_sessions(topic_thread_id, status)`
-        )
-        .run();
+      await runIdempotentSchemaStatement(
+        db,
+        `CREATE INDEX IF NOT EXISTS idx_support_sessions_topic_status ON support_sessions(topic_thread_id, status)`
+      );
     }
 
     // 2. Ensure `app_release_files` table & required columns exist for instant Telegram file_id downloads
@@ -122,34 +146,48 @@ export async function ensureSchemaColumns(db: D1Database): Promise<void> {
       if (relCols.size > 0) {
         releaseTableExists = true;
         if (!relCols.has('version')) {
-          await db.prepare(`ALTER TABLE app_release_files ADD COLUMN version TEXT NOT NULL DEFAULT 'latest'`).run();
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE app_release_files ADD COLUMN version TEXT NOT NULL DEFAULT 'latest'`
+          );
         }
         if (!relCols.has('github_url')) {
-          await db.prepare(`ALTER TABLE app_release_files ADD COLUMN github_url TEXT NOT NULL DEFAULT ''`).run();
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE app_release_files ADD COLUMN github_url TEXT NOT NULL DEFAULT ''`
+          );
         }
         if (!relCols.has('telegram_file_id')) {
-          await db.prepare(`ALTER TABLE app_release_files ADD COLUMN telegram_file_id TEXT`).run();
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE app_release_files ADD COLUMN telegram_file_id TEXT`
+          );
         }
         if (!relCols.has('updated_at')) {
-          await db.prepare(`ALTER TABLE app_release_files ADD COLUMN updated_at DATETIME DEFAULT CURRENT_TIMESTAMP`).run();
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE app_release_files ADD COLUMN updated_at DATETIME DEFAULT CURRENT_TIMESTAMP`
+          );
         }
       }
-    } catch {
+    } catch (err) {
+      if (isIgnorableSchemaSyncError(err)) {
+        return;
+      }
       // Best-effort column reconciliation
     }
 
     if (!releaseTableExists) {
-      await db
-        .prepare(
-          `CREATE TABLE IF NOT EXISTS app_release_files (
-            platform                TEXT PRIMARY KEY CHECK(platform IN ('android', 'windows')),
-            version                 TEXT NOT NULL,
-            github_url              TEXT NOT NULL,
-            telegram_file_id        TEXT,
-            updated_at              DATETIME DEFAULT CURRENT_TIMESTAMP
-          )`
-        )
-        .run();
+      await runIdempotentSchemaStatement(
+        db,
+        `CREATE TABLE IF NOT EXISTS app_release_files (
+          platform                TEXT PRIMARY KEY CHECK(platform IN ('android', 'windows')),
+          version                 TEXT NOT NULL,
+          github_url              TEXT NOT NULL,
+          telegram_file_id        TEXT,
+          updated_at              DATETIME DEFAULT CURRENT_TIMESTAMP
+        )`
+      );
     }
 
     // 3. Ensure `subscriptions.account_rev` exists for O(1) ETag / 304 Not Modified sync
@@ -159,11 +197,15 @@ export async function ensureSchemaColumns(db: D1Database): Promise<void> {
         .all<{ name: string }>();
       const subCols = new Set((subInfo.results || []).map((r) => String(r.name)));
       if (subCols.size > 0 && !subCols.has('account_rev')) {
-        await db
-          .prepare(`ALTER TABLE subscriptions ADD COLUMN account_rev INTEGER NOT NULL DEFAULT 1`)
-          .run();
+        await runIdempotentSchemaStatement(
+          db,
+          `ALTER TABLE subscriptions ADD COLUMN account_rev INTEGER NOT NULL DEFAULT 1`
+        );
       }
-    } catch {
+    } catch (err) {
+      if (isIgnorableSchemaSyncError(err)) {
+        return;
+      }
       // Best-effort column reconciliation
     }
 
@@ -175,43 +217,54 @@ export async function ensureSchemaColumns(db: D1Database): Promise<void> {
       const donatedCols = new Set((donatedInfo.results || []).map((r) => String(r.name)));
       if (donatedCols.size > 0) {
         if (!donatedCols.has('compiled_outbound_json')) {
-          await db
-            .prepare(`ALTER TABLE donated_outbounds ADD COLUMN compiled_outbound_json TEXT`)
-            .run();
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE donated_outbounds ADD COLUMN compiled_outbound_json TEXT`
+          );
         }
         if (!donatedCols.has('validation_error')) {
-          await db
-            .prepare(`ALTER TABLE donated_outbounds ADD COLUMN validation_error TEXT`)
-            .run();
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE donated_outbounds ADD COLUMN validation_error TEXT`
+          );
         }
         if (!donatedCols.has('consecutive_failures')) {
-          await db
-            .prepare(`ALTER TABLE donated_outbounds ADD COLUMN consecutive_failures INTEGER NOT NULL DEFAULT 0`)
-            .run();
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE donated_outbounds ADD COLUMN consecutive_failures INTEGER NOT NULL DEFAULT 0`
+          );
         }
         if (!donatedCols.has('quarantine_until')) {
-          await db
-            .prepare(`ALTER TABLE donated_outbounds ADD COLUMN quarantine_until TEXT DEFAULT NULL`)
-            .run();
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE donated_outbounds ADD COLUMN quarantine_until TEXT DEFAULT NULL`
+          );
         }
         if (!donatedCols.has('score_history_json')) {
-          await db
-            .prepare(`ALTER TABLE donated_outbounds ADD COLUMN score_history_json TEXT NOT NULL DEFAULT '[]'`)
-            .run();
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE donated_outbounds ADD COLUMN score_history_json TEXT NOT NULL DEFAULT '[]'`
+          );
         }
         if (!donatedCols.has('client_fail_reports')) {
-          await db
-            .prepare(`ALTER TABLE donated_outbounds ADD COLUMN client_fail_reports INTEGER NOT NULL DEFAULT 0`)
-            .run();
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE donated_outbounds ADD COLUMN client_fail_reports INTEGER NOT NULL DEFAULT 0`
+          );
         }
       }
-    } catch {
+    } catch (err) {
+      if (isIgnorableSchemaSyncError(err)) {
+        return;
+      }
       // Best-effort column reconciliation
     }
 
     ensuredDbs.add(db);
   } catch (err) {
-    console.warn('[Sentra ensureSchemaColumns warning]', err);
+    if (!isIgnorableSchemaSyncError(err)) {
+      console.warn('[Sentra ensureSchemaColumns warning]', err);
+    }
   }
 }
 
