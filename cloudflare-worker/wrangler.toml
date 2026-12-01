@@ -38,6 +38,7 @@ WIREGUARD_PORT = "51820"
 # - SENTRY_DSN_WORKER         (Optional: Sentry DSN for lightweight Worker Envelope error reporting)
 # - TURSO_DATABASE_URL        (Optional: libsql:// or https:// Turso database URL for telemetry & D1 cloud mirror)
 # - TURSO_AUTH_TOKEN          (Optional: Turso auth token for HTTP Pipeline API)
+# - GITHUB_TOKEN              (Optional: GitHub PAT to raise Releases API rate limit)
 
 [triggers]
 crons = ["0 3 * * *"]

@@ -21,6 +21,7 @@ export interface Env {
   MINIAPP_URL?: string;
   TURSO_DATABASE_URL?: string;
   TURSO_AUTH_TOKEN?: string;
+  GITHUB_TOKEN?: string;
 }
 
 export type ConnectionMode = 'web_browsing' | 'download' | 'gaming' | 'static_ip';

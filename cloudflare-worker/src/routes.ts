@@ -70,6 +70,12 @@ import {
   verifyTelegramInitData,
 } from './miniAppAuth.ts';
 import {
+  GITHUB_LATEST_RELEASE_PAGE_URL,
+  getLatestGithubRelease,
+  isAllowedGithubDownloadUrl,
+  sanitizeDownloadFilename,
+} from './githubReleases.ts';
+import {
   CLIENT_REPORT_QUARANTINE_THRESHOLD,
   CLIENT_REPORT_WINDOW_SECONDS,
   QUARANTINE_SHORT_HOURS,
@@ -2569,6 +2575,94 @@ export async function routeRequest(
     });
   }
 
+  // 7d. Lightweight GitHub Release Direct Download Proxy: GET /api/v1/download/:platform (android | windows)
+  if (method === 'GET' && path.startsWith('/api/v1/download/')) {
+    const rawPlatform = path.slice('/api/v1/download/'.length).trim().toLowerCase();
+    if (rawPlatform !== 'android' && rawPlatform !== 'windows') {
+      return errorResponse(
+        400,
+        'پلتفرم درخواستی نامعتبر است. فقط android یا windows پشتیبانی می‌شود.',
+        'INVALID_PLATFORM'
+      );
+    }
+
+    const release = await getLatestGithubRelease(env, ctx);
+    const assetUrl = rawPlatform === 'android' ? release.androidUrl : release.windowsUrl;
+    const rawFilename =
+      rawPlatform === 'android' ? release.androidFilename : release.windowsFilename;
+    const fallbackFilename =
+      rawPlatform === 'android'
+        ? 'SentraVPN-Android.apk'
+        : 'SentraVPN-Windows-Setup-x64.exe';
+    const safeFilename = sanitizeDownloadFilename(rawFilename, fallbackFilename);
+
+    // If GitHub API temporarily failed or asset is missing, redirect cleanly to the Releases page
+    if (
+      release.isFallback ||
+      assetUrl === GITHUB_LATEST_RELEASE_PAGE_URL ||
+      !isAllowedGithubDownloadUrl(assetUrl)
+    ) {
+      return new Response(null, {
+        status: 302,
+        headers: {
+          Location: GITHUB_LATEST_RELEASE_PAGE_URL,
+          'Cache-Control': 'no-store',
+        },
+      });
+    }
+
+    try {
+      const upstream = await fetch(assetUrl, {
+        method: 'GET',
+        redirect: 'follow',
+        headers: {
+          'User-Agent': 'SentraVPN-Worker',
+        },
+      });
+
+      if (!upstream.ok || !upstream.body) {
+        return errorResponse(
+          502,
+          'دریافت فایل نصب از گیتهاب با خطای موقت مواجه شد. لطفاً دقایقی دیگر تلاش کنید.',
+          'UPSTREAM_DOWNLOAD_FAILED'
+        );
+      }
+
+      const headers = new Headers();
+      const defaultContentType =
+        rawPlatform === 'android'
+          ? 'application/vnd.android.package-archive'
+          : 'application/octet-stream';
+      const upstreamContentType = (upstream.headers.get('Content-Type') || '').trim();
+      headers.set(
+        'Content-Type',
+        upstreamContentType && !upstreamContentType.toLowerCase().includes('text/html')
+          ? upstreamContentType
+          : defaultContentType
+      );
+      headers.set('Content-Disposition', `attachment; filename="${safeFilename}"`);
+      headers.set('Cache-Control', 'public, max-age=600');
+      headers.set('X-Content-Type-Options', 'nosniff');
+      headers.set('X-Sentra-Release-Version', release.version);
+
+      const contentLength = upstream.headers.get('Content-Length');
+      if (contentLength && /^\d+$/.test(contentLength.trim())) {
+        headers.set('Content-Length', contentLength.trim());
+      }
+
+      return new Response(upstream.body, {
+        status: 200,
+        headers,
+      });
+    } catch {
+      return errorResponse(
+        502,
+        'اتصال به سرور دانلود گیتهاب با خطای موقت مواجه شد. لطفاً مجدداً تلاش کنید.',
+        'UPSTREAM_DOWNLOAD_ERROR'
+      );
+    }
+  }
+
   // 8. Client Modes Catalog: GET /api/v1/client/modes (Served from L1 RAM / L2 KV Cache)
   if (method === 'GET' && path === '/api/v1/client/modes') {
     const token = extractAuthToken(request);
@@ -4192,6 +4286,24 @@ export async function routeRequest(
       }
     }
 
+    const githubRelease = await getLatestGithubRelease(env, ctx);
+    const publicOrigin = resolvePublicWorkerOrigin(env);
+    const latestReleasePayload = {
+      version: githubRelease.version,
+      published_at: githubRelease.publishedAt,
+      release_url: githubRelease.releasePageUrl,
+      release_notes: githubRelease.releaseNotes,
+      is_fallback: githubRelease.isFallback,
+      android_url: `${publicOrigin}/api/v1/download/android`,
+      android_github_url: githubRelease.androidUrl,
+      android_size_mb: githubRelease.androidSizeMb,
+      android_filename: githubRelease.androidFilename,
+      windows_url: `${publicOrigin}/api/v1/download/windows`,
+      windows_github_url: githubRelease.windowsUrl,
+      windows_size_mb: githubRelease.windowsSizeMb,
+      windows_filename: githubRelease.windowsFilename,
+    };
+
     const serversPayload = {
       online_nodes: snapshot.healthy_count,
       healthy_count: snapshot.healthy_count,
@@ -4219,6 +4331,7 @@ export async function routeRequest(
           nodes_rev: snapshot.nodes_rev,
           healthy_count: snapshot.healthy_count,
           latest_app: latestApp,
+          latest_release: latestReleasePayload,
           notice,
           account: null,
           sync: {
@@ -4328,6 +4441,7 @@ export async function routeRequest(
         nodes_rev: snapshot.nodes_rev,
         healthy_count: snapshot.healthy_count,
         latest_app: latestApp,
+        latest_release: latestReleasePayload,
         notice,
         account: accountPayload,
         sync: {
@@ -4551,6 +4665,25 @@ export async function routeRequest(
         windows_version: windowsVersion,
         windows_portable_zip: `${baseDownloadUrl}/SentraVPN-Windows-Portable-x64.zip`,
       },
+      latest_release: await (async () => {
+        const gh = await getLatestGithubRelease(env, ctx);
+        const pubOrigin = resolvePublicWorkerOrigin(env);
+        return {
+          version: gh.version,
+          published_at: gh.publishedAt,
+          release_url: gh.releasePageUrl,
+          release_notes: gh.releaseNotes,
+          is_fallback: gh.isFallback,
+          android_url: `${pubOrigin}/api/v1/download/android`,
+          android_github_url: gh.androidUrl,
+          android_size_mb: gh.androidSizeMb,
+          android_filename: gh.androidFilename,
+          windows_url: `${pubOrigin}/api/v1/download/windows`,
+          windows_github_url: gh.windowsUrl,
+          windows_size_mb: gh.windowsSizeMb,
+          windows_filename: gh.windowsFilename,
+        };
+      })(),
       referral: {
         bot_username: botUsername,
         invite_link: referralLink,

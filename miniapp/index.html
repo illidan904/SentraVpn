@@ -489,7 +489,7 @@
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <a
                   id="btn-dl-android"
-                  href="https://github.com/parsa904/SentraVpn/releases/latest/download/SentraVPN-Android-Universal.apk"
+                  href="https://pol.cyberservice.sbs/api/v1/download/android"
                   target="_blank"
                   rel="noopener noreferrer"
                   class="min-h-[48px] px-4 py-3 rounded-xl surface-elevated flex items-center justify-between gap-2 text-xs font-bold transition-transform active:scale-[0.98]"
@@ -502,7 +502,7 @@
 
                 <a
                   id="btn-dl-windows"
-                  href="https://github.com/parsa904/SentraVpn/releases/latest/download/SentraVPN-Windows-Setup-x64.exe"
+                  href="https://pol.cyberservice.sbs/api/v1/download/windows"
                   target="_blank"
                   rel="noopener noreferrer"
                   class="min-h-[48px] px-4 py-3 rounded-xl surface-elevated flex items-center justify-between gap-2 text-xs font-bold transition-transform active:scale-[0.98]"
@@ -1374,7 +1374,28 @@
           updateProgressBar(el.trafficDlText, el.trafficDlBar, trafficObj.download, false);
           updateProgressBar(el.trafficSpecialText, el.trafficSpecialBar, trafficObj.special, true);
 
-          if (data.downloads) {
+          const latestRel = data.latest_release || null;
+          if (latestRel) {
+            const relVersion = String(latestRel.version || 'latest').trim() || 'latest';
+            if (isSafeHttpsUrl(latestRel.android_url)) {
+              el.btnDlAndroid.href = latestRel.android_url;
+            } else if (data.downloads && isSafeHttpsUrl(data.downloads.android_apk)) {
+              el.btnDlAndroid.href = data.downloads.android_apk;
+            }
+            if (isSafeHttpsUrl(latestRel.windows_url)) {
+              el.btnDlWindows.href = latestRel.windows_url;
+            } else if (data.downloads && isSafeHttpsUrl(data.downloads.windows_exe)) {
+              el.btnDlWindows.href = data.downloads.windows_exe;
+            }
+            el.verAndroid.textContent =
+              typeof latestRel.android_size_mb === 'number' && latestRel.android_size_mb > 0
+                ? relVersion + ' · ' + latestRel.android_size_mb + ' MB'
+                : relVersion;
+            el.verWindows.textContent =
+              typeof latestRel.windows_size_mb === 'number' && latestRel.windows_size_mb > 0
+                ? relVersion + ' · ' + latestRel.windows_size_mb + ' MB'
+                : relVersion;
+          } else if (data.downloads) {
             if (isSafeHttpsUrl(data.downloads.android_apk)) {
               el.btnDlAndroid.href = data.downloads.android_apk;
             }

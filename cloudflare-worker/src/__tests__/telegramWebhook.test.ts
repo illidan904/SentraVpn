@@ -439,6 +439,31 @@ test('User panel reply buttons, inline callbacks, and multi-step telegram_states
 
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
+    if (url.startsWith('https://api.github.com/')) {
+      return new Response(
+        JSON.stringify({
+          tag_name: 'v1.0.14',
+          published_at: '2026-12-01T09:00:00Z',
+          html_url: 'https://github.com/parsa904/SentraVpn/releases/tag/v1.0.14',
+          body: 'Release notes',
+          assets: [
+            {
+              name: 'SentraVPN-Android-arm64-v8a.apk',
+              browser_download_url:
+                'https://github.com/parsa904/SentraVpn/releases/download/v1.0.14/SentraVPN-Android-arm64-v8a.apk',
+              size: 44_040_192,
+            },
+            {
+              name: 'SentraVPN-Windows-Setup-x64.exe',
+              browser_download_url:
+                'https://github.com/parsa904/SentraVpn/releases/download/v1.0.14/SentraVPN-Windows-Setup-x64.exe',
+              size: 19_922_944,
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
     const method = url.split('/').pop() || '';
     const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
     calls.push({ method, body });

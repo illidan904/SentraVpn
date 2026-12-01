@@ -97,6 +97,7 @@ import {
   invalidateAppReleaseVersionsCache,
   invalidateNodesCache,
 } from './workerCache.ts';
+import { getLatestGithubRelease } from './githubReleases.ts';
 import type { AppReleaseFileRow, Env, SubscriptionRow, UserRow } from './types.ts';
 
 interface TelegramUser {
@@ -2837,47 +2838,75 @@ function buildUserGuideView(
   };
 }
 
+function formatReleasePublishedDate(iso: string | null): string | null {
+  if (!iso) return null;
+  const parsed = Date.parse(iso);
+  if (!Number.isFinite(parsed)) return null;
+  return new Date(parsed).toISOString().slice(0, 10);
+}
+
 async function buildUserDownloadAppView(
   env: Env
 ): Promise<{ text: string; replyMarkup: Record<string, unknown> }> {
-  let rows: AppReleaseFileRow[] = [];
-  try {
-    await ensureSchemaColumns(env.DB);
-    const res = await env.DB.prepare(
-      'SELECT platform, version, github_url, telegram_file_id, updated_at FROM app_release_files ORDER BY platform ASC'
-    ).all<AppReleaseFileRow>();
-    rows = res.results || [];
-  } catch {
-    rows = [];
-  }
+  const release = await getLatestGithubRelease(env);
+  const publicBaseUrl = resolveIosPublicOrigin(env);
+  const versionLabel = release.version || 'latest';
+  const publishedDate = formatReleasePublishedDate(release.publishedAt);
+  const androidSizeText =
+    release.androidSizeMb !== null ? `${release.androidSizeMb} MB` : null;
+  const windowsSizeText =
+    release.windowsSizeMb !== null ? `${release.windowsSizeMb} MB` : null;
 
-  const andr = rows.find((r) => r.platform === 'android');
-  const win = rows.find((r) => r.platform === 'windows');
+  const androidBtnLabel = androidSizeText
+    ? `🤖 دانلود نسخه اندروید (${versionLabel} - ${androidSizeText})`
+    : `🤖 دانلود نسخه اندروید (${versionLabel})`;
+  const windowsBtnLabel = windowsSizeText
+    ? `💻 دانلود نسخه ویندوز (${versionLabel} - ${windowsSizeText})`
+    : `💻 دانلود نسخه ویندوز (${versionLabel})`;
 
-  const lines: string[] = [
-    `🤖 <b>اندروید (Android):</b> ` +
-      (andr
-        ? `نسخه <code>${escapeHtml(andr.version)}</code>${andr.telegram_file_id ? ' — ارسال فوری از سرور تلگرام ⚡️' : ' — دانلود مستقیم از گیتهاب'}`
-        : 'دانلود مستقیم آخرین نسخه از گیتهاب (Universal / ARMv8 / ARMv7 / x64)'),
-    `🪟 <b>ویندوز (Windows):</b> ` +
-      (win
-        ? `نسخه <code>${escapeHtml(win.version)}</code>${win.telegram_file_id ? ' — ارسال فوری از سرور تلگرام ⚡️' : ' — دانلود مستقیم از گیتهاب'}`
-        : 'دانلود مستقیم آخرین نسخه از گیتهاب (Setup x64 / Portable x64)'),
+  const androidDownloadUrl = `${publicBaseUrl}/api/v1/download/android`;
+  const windowsDownloadUrl = `${publicBaseUrl}/api/v1/download/windows`;
+
+  const metaLines: string[] = [
+    `🏷 <b>آخرین نسخه رسمی:</b> <code>${escapeHtml(versionLabel)}</code>`,
   ];
+  if (publishedDate) {
+    metaLines.push(`📅 <b>تاریخ انتشار:</b> <code>${escapeHtml(publishedDate)}</code>`);
+  }
+  metaLines.push(
+    `🤖 <b>اندروید (Android):</b> ${
+      androidSizeText
+        ? `حجم <code>${escapeHtml(androidSizeText)}</code> · فایل <code>${escapeHtml(release.androidFilename)}</code>`
+        : 'آماده دانلود مستقیم (APK)'
+    }`,
+    `💻 <b>ویندوز (Windows):</b> ${
+      windowsSizeText
+        ? `حجم <code>${escapeHtml(windowsSizeText)}</code> · فایل <code>${escapeHtml(release.windowsFilename)}</code>`
+        : 'آماده دانلود مستقیم (EXE / MSI)'
+    }`
+  );
 
   return {
     text:
       `📥 <b>دانلود اپلیکیشن رسمی SentraVPN</b>\n\n` +
-      `${lines.join('\n\n')}\n\n` +
-      `سیستم‌عامل خود را انتخاب کنید تا فایل نصبی (با نهایت سرعت از سرور تلگرام یا لینک مستقیم گیتهاب) برای شما ارسال شود:`,
+      `${metaLines.join('\n')}\n\n` +
+      `⚡️ لینک‌های زیر به‌صورت مستقیم از طریق سرور اختصاصی SentraVPN (بدون نیاز به فیلترشکن یا دسترسی مستقیم به گیتهاب) دانلود می‌شوند:`,
     replyMarkup: {
       inline_keyboard: [
         [
-          { text: '🤖 اندروید (Android)', callback_data: 'user_dl_android' },
-          { text: '🪟 ویندوز (Windows)', callback_data: 'user_dl_windows' },
+          {
+            text: androidBtnLabel,
+            url: androidDownloadUrl,
+          },
         ],
         [
-          { text: '🍎 اتصال آیفون (iOS) — نصب پروفایل یک‌لمسی', callback_data: 'ios_connect_guide' },
+          {
+            text: windowsBtnLabel,
+            url: windowsDownloadUrl,
+          },
+        ],
+        [
+          { text: '🍎 اتصال آیفون (iOS)', callback_data: 'ios_connect_guide' },
         ],
         [
           { text: '👤 مشاهده کد اتصال ۸ رقمی', callback_data: 'user_account' },
