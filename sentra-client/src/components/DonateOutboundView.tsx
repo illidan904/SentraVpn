@@ -204,8 +204,8 @@ export const DonateOutboundView: React.FC<DonateOutboundViewProps> = ({
                 onChange={(e) => setUri(e.target.value)}
                 placeholder={
                   lang === 'fa'
-                    ? 'لینک کانفیگ خود را اینجا وارد کنید...'
-                    : 'Paste your server config link here...'
+                    ? 'لینک اوتباند یا سابلینک خود را اینجا وارد کنید...'
+                    : 'Paste your outbound or sublink URI here...'
                 }
                 className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-950/60 p-3 font-mono text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
               />

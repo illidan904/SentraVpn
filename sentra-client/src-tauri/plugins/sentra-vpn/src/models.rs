@@ -27,6 +27,8 @@ pub struct DisconnectResponse {
 pub struct VpnStatusResponse {
     pub is_active: bool,
     pub mode: String,
+    #[serde(default)]
+    pub active_clash_port: u16,
     pub download_speed_bps: u64,
     pub upload_speed_bps: u64,
     pub total_down_bytes: u64,

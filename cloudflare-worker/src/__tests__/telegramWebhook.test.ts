@@ -942,7 +942,7 @@ test('Admin panel guard, official node ingestion, subscription sources CRUD, pen
         data: 'adm_pending_nodes',
       },
     });
-    assert.ok(listPendingNodes.some((c) => String(c.body.text || '').includes('نودهای اهدایی')));
+    assert.ok(listPendingNodes.some((c) => String(c.body.text || '').includes('اوتباندهای اهدایی')));
 
     const approveNodeCalls = await sendUpdate({
       update_id: 617,

@@ -50,6 +50,8 @@ CREATE TABLE IF NOT EXISTS subscriptions (
                             CHECK(status IN ('active', 'expired', 'depleted', 'disabled')),
     upload_bytes            INTEGER NOT NULL DEFAULT 0,
     download_bytes          INTEGER NOT NULL DEFAULT 0,
+    used_bytes              INTEGER NOT NULL DEFAULT 0,
+    quota_bytes             INTEGER NOT NULL DEFAULT 0,
     traffic_limit_bytes     INTEGER NOT NULL DEFAULT 10737418240,
     speed_limit_bps         INTEGER NOT NULL DEFAULT 0,
     max_concurrent_devices  INTEGER NOT NULL DEFAULT 3,
@@ -64,6 +66,7 @@ CREATE TABLE IF NOT EXISTS subscriptions (
     account_rev             INTEGER NOT NULL DEFAULT 1,
     expiry_warned_at        TEXT,
     quota_warned_at         TEXT,
+    quota_exceeded_warned_at TEXT,
     last_quota_reset        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     starts_at               TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     expires_at              TEXT NOT NULL,
@@ -419,4 +422,16 @@ CREATE TABLE IF NOT EXISTS license_keys (
 
 CREATE INDEX IF NOT EXISTS idx_license_keys_key ON license_keys(license_key);
 CREATE INDEX IF NOT EXISTS idx_license_keys_status ON license_keys(status);
+
+-- 17. USAGE_SYNC_RECEIPTS (Idempotent Real-Time Client Traffic Telemetry Receipts)
+CREATE TABLE IF NOT EXISTS usage_sync_receipts (
+    session_id              TEXT NOT NULL,
+    seq                     INTEGER NOT NULL,
+    code                    TEXT NOT NULL,
+    delta_bytes             INTEGER NOT NULL,
+    created_at              TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (session_id, seq)
+);
+
+CREATE INDEX IF NOT EXISTS idx_usage_sync_receipts_created ON usage_sync_receipts(created_at);
 

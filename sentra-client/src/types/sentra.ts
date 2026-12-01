@@ -34,6 +34,8 @@ export interface BootstrapSubscription {
   upload_bytes: number;
   download_bytes: number;
   used_bytes: number;
+  quota_bytes?: number;
+  quota_exceeded?: boolean;
   traffic_limit_bytes: number;
   remaining_bytes: number;
   web_used_bytes?: number;

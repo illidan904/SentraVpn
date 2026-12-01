@@ -3,19 +3,24 @@ import {
   Activity,
   ArrowDown,
   ArrowUp,
+  Check,
   ChevronLeft,
   ChevronRight,
   Clock,
+  Copy,
+  Crown,
   Download,
   Gamepad2,
   Globe,
   Lock,
   Power,
   ShieldCheck,
+  User,
   Zap,
 } from 'lucide-react';
 import type {
   ActiveServerSelection,
+  BootstrapSubscription,
   ConnectionModeId,
   ConnectionModeItem,
   ConnectionStatus,
@@ -23,11 +28,15 @@ import type {
 } from '../types/sentra';
 import { type Language, type TranslationKey, t } from '../i18n/translations';
 import {
+  computeUsagePercent,
   formatBytes,
   formatDuration,
   formatPing,
+  formatRemainingDays,
   formatSpeed,
   getLatencyTier,
+  isFreeUnlimitedExpiryPlan,
+  resolveSubscriptionQuotas,
 } from '../utils/proxyParser';
 import { SentraLogo } from './SentraLogo';
 import { WorldMapBackdrop } from './WorldMapBackdrop';
@@ -38,6 +47,9 @@ import type { TrafficPoint } from '../utils/trafficHistory';
 
 interface HomeViewProps {
   lang: Language;
+  username?: string;
+  subscription?: BootstrapSubscription | null;
+  connectCode?: string | null;
   connectionStatus: ConnectionStatus;
   connectionError: string | null;
   selectedMode: ConnectionModeId;
@@ -55,6 +67,7 @@ interface HomeViewProps {
   onToggleConnect: () => void;
   onSelectMode: (mode: ConnectionModeId) => void;
   onOpenProfiles: () => void;
+  onOpenUpgrade: () => void;
   onPingActiveServer: () => void;
   onLogEvent?: (level: 'INFO' | 'WARN' | 'ERROR', message: string) => void;
 }
@@ -72,6 +85,9 @@ const MODE_DEFINITIONS: Array<{
 
 export const HomeView: React.FC<HomeViewProps> = ({
   lang,
+  username,
+  subscription,
+  connectCode,
   connectionStatus,
   connectionError,
   selectedMode,
@@ -89,13 +105,47 @@ export const HomeView: React.FC<HomeViewProps> = ({
   onToggleConnect,
   onSelectMode,
   onOpenProfiles,
+  onOpenUpgrade,
   onPingActiveServer,
   onLogEvent,
 }) => {
+  const [copiedCode, setCopiedCode] = React.useState(false);
   const isConnected = connectionStatus === 'connected';
   const isConnecting = connectionStatus === 'connecting' || autoResolving;
   const isRtl = lang === 'fa';
   const ChevronIcon = isRtl ? ChevronLeft : ChevronRight;
+
+  const effectiveConnectCode = subscription?.connect_code ?? connectCode ?? null;
+  const formattedConnectCode =
+    effectiveConnectCode && /^\d{8}$/.test(effectiveConnectCode.trim())
+      ? `${effectiveConnectCode.trim().slice(0, 4)} ${effectiveConnectCode.trim().slice(4)}`
+      : effectiveConnectCode || '—';
+
+  const quotas = resolveSubscriptionQuotas(subscription, modes);
+  const usedBytes = quotas.totalUsedBytes;
+  const limitBytes = quotas.totalLimitBytes;
+  const usagePct = computeUsagePercent(usedBytes, limitBytes);
+  const remainingBytes = limitBytes > 0 ? Math.max(0, limitBytes - usedBytes) : 0;
+  const isFreePlan = isFreeUnlimitedExpiryPlan(subscription?.plan_tier, subscription?.tier);
+  const remainingDaysText = subscription
+    ? formatRemainingDays(subscription.remaining_days, lang, {
+        planTier: subscription.plan_tier,
+        tier: subscription.tier,
+      })
+    : '—';
+  const expiryDateShort =
+    !isFreePlan && subscription?.expires_at ? String(subscription.expires_at).slice(0, 10) : null;
+
+  const handleCopyConnectCode = async () => {
+    if (!effectiveConnectCode) return;
+    try {
+      await navigator.clipboard.writeText(effectiveConnectCode.trim());
+      setCopiedCode(true);
+      window.setTimeout(() => setCopiedCode(false), 1800);
+    } catch {
+      // Clipboard may be restricted in non-secure context
+    }
+  };
 
   const modeById = new Map(modes.map((m) => [m.id, m]));
 
@@ -127,8 +177,130 @@ export const HomeView: React.FC<HomeViewProps> = ({
         isConnected={isConnected}
       />
 
-      {/* Top Control Bar: Quick Connect Widget + Mode Selector (Web, Download, Gaming, Static IP) */}
-      <div className="relative z-10 mx-auto w-full max-w-3xl shrink-0">
+      {/* Account Hero Card (حساب کاربری) + Top Control Bar */}
+      <div className="relative z-10 mx-auto w-full max-w-3xl shrink-0 space-y-3">
+        <section
+          data-testid="account-hero-card"
+          aria-label={t(lang, 'accountHeroTitle')}
+          className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 p-4 sm:p-5 shadow-sm space-y-3.5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-emerald-500/12 text-emerald-600 dark:text-emerald-400">
+                <User size={20} />
+              </div>
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                  <h2 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white truncate">
+                    {t(lang, 'accountHeroTitle')}
+                    {username ? ` · ${username}` : ''}
+                  </h2>
+                </div>
+                <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                  <span className="font-semibold text-slate-800 dark:text-slate-200 capitalize">
+                    {subscription?.tier || t(lang, 'syncing')}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>{remainingDaysText}</span>
+                  {expiryDateShort && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span dir="ltr">{t(lang, 'accountExpiryDate', { date: expiryDateShort })}</span>
+                    </>
+                  )}
+                  {subscription && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span>
+                        {t(lang, 'devicesRatio', {
+                          used: subscription.active_devices_count ?? 0,
+                          max: subscription.max_concurrent_devices ?? 0,
+                        })}
+                      </span>
+                    </>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              data-testid="open-upgrade-btn"
+              onClick={onOpenUpgrade}
+              className="inline-flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:scale-[0.98] px-4 py-2 text-xs font-bold text-white shadow-sm shadow-emerald-600/20 transition"
+            >
+              <Crown size={15} />
+              <span>{t(lang, 'upgradeSubscriptionBtn')}</span>
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 pt-1">
+            {/* 8-Digit Connect Code Box */}
+            <div className="sm:col-span-5 flex items-center justify-between gap-2 rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-950/60 px-3.5 py-2.5">
+              <div className="min-w-0">
+                <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                  {t(lang, 'accountConnectCodeLabel')}
+                </div>
+                <div
+                  dir="ltr"
+                  data-testid="account-connect-code"
+                  className="font-mono text-base sm:text-lg font-bold tracking-widest text-slate-900 dark:text-white tabular-nums"
+                >
+                  {formattedConnectCode}
+                </div>
+              </div>
+
+              {effectiveConnectCode && (
+                <button
+                  type="button"
+                  onClick={() => void handleCopyConnectCode()}
+                  className="inline-flex min-h-[40px] shrink-0 items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:border-emerald-500/50 active:scale-95 transition"
+                >
+                  {copiedCode ? (
+                    <>
+                      <Check size={13} className="text-emerald-500" />
+                      <span>{t(lang, 'accountCodeCopied')}</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy size={13} />
+                      <span>{t(lang, 'accountCopyCode')}</span>
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
+
+            {/* Unified Quota Bar */}
+            <div className="sm:col-span-7 flex flex-col justify-center gap-1.5 rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-950/60 px-3.5 py-2.5">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="font-semibold text-slate-700 dark:text-slate-200">
+                  {limitBytes > 0
+                    ? t(lang, 'accountQuotaRemaining', { remaining: formatBytes(remainingBytes) })
+                    : t(lang, 'accountQuotaUnlimited')}
+                </span>
+                <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums" dir="ltr">
+                  {subscription
+                    ? limitBytes > 0
+                      ? `${formatBytes(usedBytes)} / ${formatBytes(limitBytes)} (${usagePct}%)`
+                      : `${formatBytes(usedBytes)} · ${t(lang, 'accountQuotaUnlimited')}`
+                    : '—'}
+                </span>
+              </div>
+              <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                <div
+                  className={`h-full w-full origin-left rounded-full transition-transform duration-300 ${
+                    usagePct >= 90 ? 'bg-rose-500' : 'bg-emerald-500'
+                  }`}
+                  style={{
+                    transform: `scaleX(${limitBytes > 0 ? Math.max(0, Math.min(1, usagePct / 100)) : 0.2})`,
+                  }}
+                />
+              </div>
+            </div>
+          </div>
+        </section>
+
         <div className="flex flex-col lg:flex-row lg:items-stretch gap-2.5">
           <div className="lg:flex-1 lg:min-w-[248px] min-w-0">
             <QuickConnectWidget

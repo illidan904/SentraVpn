@@ -7,7 +7,8 @@ import {
 } from './edgeCache.ts';
 import { computeEffectiveNodeScore } from './circuitBreaker.ts';
 import type { CachedLocationSummary } from './kvCache.ts';
-import { compilePlanTierSingboxConfig } from './singboxCompiler.ts';
+import { compilePlanTierSingboxConfig, resolveCleanCountryName } from './singboxCompiler.ts';
+export { resolveCleanCountryName };
 import { executeD1Batch } from './workerCache.ts';
 import type { DonatedOutboundRow, Env, OutboundRow, PlanTier } from './types.ts';
 
@@ -114,66 +115,7 @@ function fnv1aHex(input: string): string {
   return (hash >>> 0).toString(16).padStart(8, '0');
 }
 
-const COUNTRY_DISPLAY_NAMES: Record<string, string> = {
-  DE: 'Germany',
-  NL: 'Netherlands',
-  US: 'United States',
-  GB: 'United Kingdom',
-  UK: 'United Kingdom',
-  FR: 'France',
-  FI: 'Finland',
-  SE: 'Sweden',
-  NO: 'Norway',
-  DK: 'Denmark',
-  CH: 'Switzerland',
-  AT: 'Austria',
-  PL: 'Poland',
-  IT: 'Italy',
-  ES: 'Spain',
-  PT: 'Portugal',
-  IE: 'Ireland',
-  BE: 'Belgium',
-  CZ: 'Czechia',
-  RO: 'Romania',
-  BG: 'Bulgaria',
-  HU: 'Hungary',
-  UA: 'Ukraine',
-  TR: 'Turkey',
-  AE: 'UAE',
-  SG: 'Singapore',
-  JP: 'Japan',
-  KR: 'South Korea',
-  HK: 'Hong Kong',
-  TW: 'Taiwan',
-  IN: 'India',
-  AU: 'Australia',
-  CA: 'Canada',
-  BR: 'Brazil',
-  RU: 'Russia',
-  LV: 'Latvia',
-  LT: 'Lithuania',
-  EE: 'Estonia',
-  MD: 'Moldova',
-  GR: 'Greece',
-  IR: 'Iran',
-  XX: 'Global',
-};
-
-export function resolveCleanCountryName(
-  countryCode?: string | null,
-  countryName?: string | null
-): string {
-  const code = String(countryCode || '').trim().toUpperCase();
-  if (code && COUNTRY_DISPLAY_NAMES[code]) {
-    return COUNTRY_DISPLAY_NAMES[code];
-  }
-  const stripped = String(countryName || '')
-    .replace(/[\u{1F1E6}-\u{1F1FF}\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-  if (stripped) return stripped;
-  return code && code !== 'XX' ? code : 'Global';
-}
+// Clean country names are provided by `resolveCleanCountryName` in `./singboxCompiler.ts`
 
 export function assignStandardizedNodeNames<
   T extends { country_code?: string | null; country_name?: string | null; name: string }

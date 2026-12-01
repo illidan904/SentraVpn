@@ -190,7 +190,7 @@ export async function ensureSchemaColumns(db: D1Database): Promise<void> {
       );
     }
 
-    // 3. Ensure `subscriptions.account_rev`, `expiry_warned_at`, and `quota_warned_at` exist
+    // 3. Ensure `subscriptions` telemetry/warning columns and `usage_sync_receipts` exist
     try {
       const subInfo = await db
         .prepare(`SELECT name FROM pragma_table_info('subscriptions')`)
@@ -215,6 +215,44 @@ export async function ensureSchemaColumns(db: D1Database): Promise<void> {
             `ALTER TABLE subscriptions ADD COLUMN quota_warned_at TEXT`
           );
         }
+        if (!subCols.has('used_bytes')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE subscriptions ADD COLUMN used_bytes INTEGER NOT NULL DEFAULT 0`
+          );
+        }
+        if (!subCols.has('quota_bytes')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE subscriptions ADD COLUMN quota_bytes INTEGER NOT NULL DEFAULT 0`
+          );
+        }
+        if (!subCols.has('quota_exceeded_warned_at')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE subscriptions ADD COLUMN quota_exceeded_warned_at TEXT`
+          );
+        }
+      }
+      const receiptInfo = await db
+        .prepare(`SELECT name FROM pragma_table_info('usage_sync_receipts')`)
+        .all<{ name: string }>();
+      if ((receiptInfo.results || []).length === 0) {
+        await runIdempotentSchemaStatement(
+          db,
+          `CREATE TABLE IF NOT EXISTS usage_sync_receipts (
+            session_id TEXT NOT NULL,
+            seq INTEGER NOT NULL,
+            code TEXT NOT NULL,
+            delta_bytes INTEGER NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (session_id, seq)
+          )`
+        );
+        await runIdempotentSchemaStatement(
+          db,
+          `CREATE INDEX IF NOT EXISTS idx_usage_sync_receipts_created ON usage_sync_receipts(created_at)`
+        );
       }
     } catch (err) {
       if (isIgnorableSchemaSyncError(err)) {

@@ -129,6 +129,8 @@ pub fn run() {
         initial_state.is_authenticated = true;
         initial_state.auth_token = Some(session.auth_token);
         initial_state.subscription_token = Some(session.subscription_token);
+        initial_state.connect_code = session.connect_code;
+        initial_state.plan_tier = session.plan_tier;
         initial_state.tier = session.tier;
         initial_state.username = session.username;
         initial_state.remaining_bytes = session.remaining_bytes;

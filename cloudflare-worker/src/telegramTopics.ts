@@ -96,6 +96,7 @@ export interface StalePruneResult {
   deletedStates: number;
   deletedOutbounds: number;
   deletedIpRegistrations: number;
+  deletedUsageReceipts: number;
 }
 
 export function escapeTelegramHtml(input: string): string {
@@ -1013,12 +1014,17 @@ export async function pruneStaleRecords(db: D1Database): Promise<StalePruneResul
       `DELETE FROM ip_registrations
        WHERE created_at < datetime('now', '-7 days')`
     ),
+    db.prepare(
+      `DELETE FROM usage_sync_receipts
+       WHERE created_at < datetime('now', '-7 days')`
+    ),
   ];
 
-  const [statesRes, outboundsRes, ipRes] = await executeD1Batch(db, statements);
+  const [statesRes, outboundsRes, ipRes, usageReceiptsRes] = await executeD1Batch(db, statements);
   const deletedStates = Number(statesRes?.meta?.changes ?? 0);
   const deletedOutbounds = Number(outboundsRes?.meta?.changes ?? 0);
   const deletedIpRegistrations = Number(ipRes?.meta?.changes ?? 0);
+  const deletedUsageReceipts = Number(usageReceiptsRes?.meta?.changes ?? 0);
 
   if (deletedOutbounds > 0) {
     // Only inactive/rejected outbounds are pruned; clear local L1 RAM without consuming a KV write
@@ -1029,6 +1035,7 @@ export async function pruneStaleRecords(db: D1Database): Promise<StalePruneResul
     deletedStates,
     deletedOutbounds,
     deletedIpRegistrations,
+    deletedUsageReceipts,
   };
 }
 
@@ -1043,7 +1050,7 @@ function resolvePrimaryAdminTelegramId(env: Env): number | null {
   return candidates.length > 0 ? candidates[0] : null;
 }
 
-async function sendQuietTelegramDm(
+export async function sendQuietTelegramDm(
   env: Env,
   chatId: number,
   text: string,
@@ -1375,9 +1382,9 @@ export async function runAutomatedDonorRewards(
       await sendQuietTelegramDm(
         env,
         node.telegram_id,
-        `🎉 <b>پاداش اهدای نود پایدار فعال شد!</b>\n\n` +
+        `🎉 <b>پاداش اهدای اوتباند/سابلینک پایدار فعال شد!</b>\n\n` +
           `سلام <b>${escapeTelegramHtml(node.first_name || 'کاربر')}</b>،\n` +
-          `نود اهدایی شما (<b>${escapeTelegramHtml(node.tag)}</b>) بیش از ۴۸ ساعت با امتیاز سلامت بالای ۸۰ پایدار بوده است.\n` +
+          `اوتباند/سابلینک اهدایی شما (<b>${escapeTelegramHtml(node.tag)}</b>) بیش از ۴۸ ساعت با امتیاز سلامت بالای ۸۰ پایدار بوده است.\n` +
           `🎁 به‌پاس حمایت ارزشمند شما، <b>+${DONOR_REWARD_DAYS} روز اشتراک Sentra Pro</b> به حساب کاربری شما اضافه شد!`
       );
     }

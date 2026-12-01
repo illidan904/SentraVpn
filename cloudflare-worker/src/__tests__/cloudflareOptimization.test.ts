@@ -528,12 +528,22 @@ test('pruneStaleRecords deletes old telegram_states (>24h), dead outbounds (>14d
       )
       .run();
 
+    // Old & fresh usage_sync_receipts
+    sqlite
+      .prepare(
+        `INSERT INTO usage_sync_receipts (session_id, seq, code, delta_bytes, created_at)
+         VALUES ('sess-old', 1, '12345678', 1024, datetime('now', '-8 days')),
+                ('sess-fresh', 1, '12345678', 2048, datetime('now', '-2 days'))`
+      )
+      .run();
+
     inst.resetCounters();
     const res = await pruneStaleRecords(db);
     assert.equal(inst.batchCalls, 1, 'pruneStaleRecords must execute in 1 db.batch() call');
     assert.equal(res.deletedStates, 1);
     assert.equal(res.deletedOutbounds, 2);
     assert.equal(res.deletedIpRegistrations, 1);
+    assert.equal(res.deletedUsageReceipts, 1);
 
     const remainingStates = sqlite.prepare('SELECT telegram_id FROM telegram_states').all() as Array<{
       telegram_id: number;
@@ -544,6 +554,11 @@ test('pruneStaleRecords deletes old telegram_states (>24h), dead outbounds (>14d
       .prepare('SELECT tag FROM donated_outbounds ORDER BY tag ASC')
       .all() as Array<{ tag: string }>;
     assert.deepEqual(remainingNodes.map((r) => r.tag), ['OldActive', 'RecentDead']);
+
+    const remainingReceipts = sqlite
+      .prepare('SELECT session_id FROM usage_sync_receipts ORDER BY session_id ASC')
+      .all() as Array<{ session_id: string }>;
+    assert.deepEqual(remainingReceipts.map((r) => r.session_id), ['sess-fresh']);
   } finally {
     sqlite.close();
   }

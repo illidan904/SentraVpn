@@ -360,21 +360,29 @@ test('Telegram Bot omits removed Mini App graphic panel button from main menu an
       env
     );
     assert.equal(startRes.status, 200);
-    const startKeyboard = (
+    const startRows = (
       sentCalls[0].body.reply_markup as {
         keyboard: Array<Array<{ text: string; web_app?: { url: string } }>>;
       }
-    ).keyboard.flat();
+    ).keyboard;
+    const startKeyboard = startRows.flat();
     const miniAppMainBtn = startKeyboard.find(
       (b) => b.web_app?.url || b.text.includes('پنل گرافیکی')
     );
     assert.equal(miniAppMainBtn, undefined, 'Main keyboard must not contain graphic panel button');
-    assert.ok(
+    assert.equal(startRows[0].length, 1, 'Row 1 must be a full-width single button');
+    assert.equal(startRows[0][0].text, '👤 حساب کاربری', 'Row 1 must be 👤 حساب کاربری');
+    assert.equal(
       startKeyboard.some((b) => b.text.includes('فعال‌سازی کد لایسنس')),
-      'Main keyboard must include license redemption button'
+      false,
+      'Main keyboard must NOT include standalone license redemption button'
+    );
+    assert.ok(
+      startKeyboard.some((b) => b.text === '🤝 اهدای اوتباند / سابلینک'),
+      'Main keyboard must use اهدای اوتباند / سابلینک wording'
     );
 
-    // 2. Account view inline keyboard must NOT contain graphic panel button either
+    // 2. Account view inline keyboard must NOT contain graphic panel button and must show full account details
     sqlite
       .prepare("UPDATE users SET username = 'mina_u', password_hash = 'pbkdf2_sha256$15000$a$b' WHERE telegram_id = 600123")
       .run();
@@ -397,6 +405,12 @@ test('Telegram Bot omits removed Mini App graphic panel button from main menu an
       env
     );
     assert.equal(acctRes.status, 200);
+    const acctText = String(sentCalls[0].body.text || '');
+    assert.ok(acctText.includes('👤 <b>حساب کاربری'), 'Account view must show header');
+    assert.ok(acctText.includes('600123'), 'Account view must include numeric Telegram ID');
+    assert.ok(acctText.includes('کد اتصال'), 'Account view must include 8-digit connect code');
+    assert.ok(acctText.includes('اعتبار زمانی'), 'Account view must include validity info');
+    assert.ok(acctText.includes('مصرف') && acctText.includes('باقیمانده'), 'Account view must include quota info');
     const acctInlineFlat = (
       sentCalls[0].body.reply_markup as {
         inline_keyboard: Array<Array<{ text: string; web_app?: { url: string } }>>;
@@ -408,15 +422,178 @@ test('Telegram Bot omits removed Mini App graphic panel button from main menu an
       'Account view must not contain graphic panel button'
     );
 
-    // 3. Static miniapp/index.html still remains intact if hosted separately
+    // 3. Upgrade Subscription view MUST contain 🔑 فعال‌سازی کد لایسنس (user_redeem_license)
+    sentCalls.length = 0;
+    const upgradeRes = await routeRequest(
+      new Request('https://sentra-core.kziepr.workers.dev/api/v1/telegram/webhook', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          update_id: 903,
+          message: {
+            message_id: 3,
+            chat: { id: 600123, type: 'private' },
+            from: { id: 600123, first_name: 'Mina' },
+            text: '💎 ارتقای اشتراک',
+          },
+        }),
+      }),
+      env
+    );
+    assert.equal(upgradeRes.status, 200);
+    const upgradeInlineFlat = (
+      sentCalls[0].body.reply_markup as {
+        inline_keyboard: Array<Array<{ text: string; callback_data?: string }>>;
+      }
+    ).inline_keyboard.flat();
+    const licenseInsideUpgrade = upgradeInlineFlat.find(
+      (b) => b.callback_data === 'user_redeem_license'
+    );
+    assert.ok(licenseInsideUpgrade, 'Upgrade view must contain user_redeem_license inline button');
+    assert.ok(
+      licenseInsideUpgrade.text.includes('فعال‌سازی کد لایسنس'),
+      'License button inside Upgrade must read فعال‌سازی کد لایسنس'
+    );
+
+    // 4. Static miniapp/index.html & sentra-client Hero + Upgrade Modal safety checks
     const miniappHtml = fs.readFileSync(
       new URL('../../../miniapp/index.html', import.meta.url),
       'utf-8'
     );
     assert.ok(miniappHtml.includes('dir="rtl"'));
     assert.ok(!miniappHtml.includes('innerHTML'), 'Mini App must avoid innerHTML for XSS safety');
+    assert.ok(miniappHtml.includes('id="upgrade-modal"'), 'Mini App must have Upgrade Modal');
+    assert.ok(miniappHtml.includes('id="input-license-key"'), 'Mini App must put license input inside Upgrade Modal');
+    assert.ok(miniappHtml.includes('id="account-hero-title"'), 'Mini App must render Account Hero Card');
+
+    const clientHome = fs.readFileSync(
+      new URL('../../../sentra-client/src/components/HomeView.tsx', import.meta.url),
+      'utf-8'
+    );
+    const clientUpgradeModal = fs.readFileSync(
+      new URL('../../../sentra-client/src/components/UpgradeModal.tsx', import.meta.url),
+      'utf-8'
+    );
+    const clientTranslations = fs.readFileSync(
+      new URL('../../../sentra-client/src/i18n/translations.ts', import.meta.url),
+      'utf-8'
+    );
+    assert.ok(clientHome.includes('data-testid="account-hero-card"'), 'Client HomeView must render Account Hero Card');
+    assert.ok(clientHome.includes('data-testid="open-upgrade-btn"'), 'Client HomeView must include Upgrade button');
+    assert.ok(clientUpgradeModal.includes('data-testid="upgrade-license-input"'), 'Client UpgradeModal must contain license input');
+    assert.ok(clientTranslations.includes('اهدای اوتباند / سابلینک'), 'Client translations must use اهدای اوتباند / سابلینک');
+    assert.equal(clientTranslations.includes('اهدای نود'), false, 'Client translations must not say اهدای نود');
   } finally {
     globalThis.fetch = originalFetch;
+    sqlite.close();
+  }
+});
+
+test('POST /api/v1/license/redeem authenticates Mini App & Client sessions, upgrades plan atomically, and rejects invalid/duplicate keys', async () => {
+  const sqlite = setupDb();
+  const db = createSqliteD1(sqlite);
+  resetAllWorkerCachesForTests();
+
+  const botToken = '777888:license-redeem-test-token';
+  const env: Env = {
+    DB: db,
+    TELEGRAM_BOT_TOKEN: botToken,
+    BOT_USERNAME: 'SentraVPNBot',
+  };
+
+  try {
+    sqlite
+      .prepare(
+        `INSERT INTO users (id, user_uuid, telegram_id, first_name, username, role)
+         VALUES (101, 'uuid-lic-101', 919191, 'Sara', 'sara_user', 'user')`
+      )
+      .run();
+    sqlite
+      .prepare(
+        `INSERT INTO subscriptions (user_id, token, connect_code, tier, plan_tier, status, expires_at, quota_bytes, used_bytes, account_rev)
+         VALUES (101, 'tok-lic-client-101', '87654321', 'Sentra Lite', 'free', 'active', '2099-01-01T00:00:00Z', 5368709120, 0, 1)`
+      )
+      .run();
+    sqlite
+      .prepare(
+        `INSERT INTO license_keys (license_key, plan_tier, duration_days, status)
+         VALUES
+           ('SENTRA-PRO1-2026', 'pro', 30, 'active'),
+           ('SENTRA-FLOW-2026', 'flow_plus', 30, 'active')`
+      )
+      .run();
+
+    // 1. Unauthenticated request must fail 401
+    const unauthRes = await routeRequest(
+      new Request('https://sentra-core.kziepr.workers.dev/api/v1/license/redeem', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ license_key: 'SENTRA-PRO1-2026' }),
+      }),
+      env
+    );
+    assert.equal(unauthRes.status, 401);
+
+    // 2. Client token auth redeems SENTRA-PRO1-2026 and upgrades subscription to Pro
+    const clientRedeem = await routeRequest(
+      new Request('https://sentra-core.kziepr.workers.dev/api/v1/license/redeem', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Subscription-Token': 'tok-lic-client-101',
+        },
+        body: JSON.stringify({ license_key: 'SENTRA-PRO1-2026' }),
+      }),
+      env
+    );
+    assert.equal(clientRedeem.status, 200);
+    const clientBody = (await clientRedeem.json()) as Record<string, any>;
+    assert.equal(clientBody.success, true);
+    assert.equal(clientBody.plan_tier, 'pro');
+    assert.equal(clientBody.duration_days, 30);
+
+    // 3. Reusing the same key must fail 400 (atomic single-use)
+    const dupRes = await routeRequest(
+      new Request('https://sentra-core.kziepr.workers.dev/api/v1/license/redeem', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Subscription-Token': 'tok-lic-client-101',
+        },
+        body: JSON.stringify({ license_key: 'SENTRA-PRO1-2026' }),
+      }),
+      env
+    );
+    assert.equal(dupRes.status, 400);
+
+    // 4. Mini App initData auth redeems SENTRA-FLOW-2026
+    const initData = await signTelegramInitDataForTests(
+      {
+        auth_date: String(Math.floor(Date.now() / 1000)),
+        user: JSON.stringify({
+          id: 919191,
+          first_name: 'Sara',
+          username: 'sara_tg',
+        }),
+      },
+      botToken
+    );
+    const tmaRedeem = await routeRequest(
+      new Request('https://sentra-core.kziepr.workers.dev/api/v1/license/redeem', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Telegram-Init-Data': initData,
+        },
+        body: JSON.stringify({ license_key: 'SENTRA-FLOW-2026' }),
+      }),
+      env
+    );
+    assert.equal(tmaRedeem.status, 200);
+    const tmaBody = (await tmaRedeem.json()) as Record<string, any>;
+    assert.equal(tmaBody.success, true);
+    assert.equal(tmaBody.plan_tier, 'flow_plus');
+  } finally {
     sqlite.close();
   }
 });

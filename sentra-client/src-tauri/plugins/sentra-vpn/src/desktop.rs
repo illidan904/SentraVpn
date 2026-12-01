@@ -30,6 +30,7 @@ impl<R: Runtime> SentraVpn<R> {
         Ok(VpnStatusResponse {
             is_active: false,
             mode: "Sentra Auto".to_string(),
+            active_clash_port: 0,
             download_speed_bps: 0,
             upload_speed_bps: 0,
             total_down_bytes: 0,

@@ -179,6 +179,13 @@ function formatGb(bytes: number): string {
   return (Math.max(0, bytes) / (1024 * 1024 * 1024)).toFixed(2);
 }
 
+function formatUsageMbGb(bytes: number): string {
+  const safe = Math.max(0, Number(bytes) || 0);
+  const mb = (safe / (1024 * 1024)).toFixed(1);
+  const gb = (safe / (1024 * 1024 * 1024)).toFixed(2);
+  return `${mb} MB (${gb} GB)`;
+}
+
 function resolveBotToken(env: Env): string {
   return (env.TELEGRAM_BOT_TOKEN || '').trim();
 }
@@ -191,6 +198,24 @@ const FLOW_PLUS_PLAN_PRICE_TOMAN = 180000;
 const PRO_SPECIAL_QUOTA_BYTES = 30 * GIB_BYTES;
 const FLOW_PLUS_SPECIAL_QUOTA_BYTES = 50 * GIB_BYTES;
 const GITHUB_RELEASES_BASE_URL = 'https://github.com/parsa904/SentraVpn/releases/latest/download';
+const IOS_APP_STORE_URL = 'https://apps.apple.com/app/sing-box-vt/id6673731168';
+const DEFAULT_IOS_PUBLIC_ORIGIN = 'https://sentra-core.kziepr.workers.dev';
+
+function resolveIosPublicOrigin(env: Env): string {
+  const configured = (env.PUBLIC_BASE_URL || '').trim();
+  if (configured) {
+    try {
+      const parsed = new URL(configured);
+      if (parsed.protocol === 'https:') {
+        return parsed.origin;
+      }
+    } catch {
+      // Fallback to canonical worker origin
+    }
+  }
+  return DEFAULT_IOS_PUBLIC_ORIGIN;
+}
+
 function buildProgressBar(used: number, total: number, length = 10): string {
   const safeTotal = Math.max(1, total);
   const ratio = Math.max(0, Math.min(1, used / safeTotal));
@@ -208,10 +233,11 @@ const USER_BTN = {
   ACCOUNT: '👤 حساب کاربری',
   AUTH: '📝 ثبت‌نام / ورود',
   UPGRADE: '💎 ارتقای اشتراک',
-  REDEEM_LICENSE: '🎁 فعال‌سازی کد لایسنس',
-  DONATE_OUTBOUND: '🤝 اهدای نود / سابلینک',
+  REDEEM_LICENSE: '🔑 فعال‌سازی کد لایسنس',
+  DONATE_OUTBOUND: '🤝 اهدای اوتباند / سابلینک',
   GUIDE: '📖 راهنمای اتصال',
   DOWNLOAD_APP: '📥 دانلود اپلیکیشن',
+  IOS_CONNECT: '🍎 اتصال آیفون (iOS)',
   SUPPORT: '🎫 پشتیبانی',
   BACK: '🔙 بازگشت',
   CANCEL: '❌ انصراف',
@@ -294,7 +320,16 @@ function matchMenuAction(rawText: string): MenuAction | null {
   ) {
     return 'get_sub';
   }
-  if (norm === '🍏 دریافت کانفیگ iOS' || norm === 'دریافت کانفیگ iOS') {
+  if (
+    text === USER_BTN.IOS_CONNECT ||
+    norm === '🍎 اتصال آیفون (iOS)' ||
+    norm === 'اتصال آیفون (iOS)' ||
+    norm === 'اتصال آیفون' ||
+    norm === '🍏 دریافت کانفیگ iOS' ||
+    norm === 'دریافت کانفیگ iOS' ||
+    text === '/ios' ||
+    /^\/ios@[A-Za-z0-9_]+(\s|$)/.test(text)
+  ) {
     return 'ios_menu';
   }
   if (
@@ -307,10 +342,11 @@ function matchMenuAction(rawText: string): MenuAction | null {
     return 'upgrade';
   }
   if (
+    text === USER_BTN.REDEEM_LICENSE ||
     text === '/redeem' ||
     text.startsWith('/redeem ') ||
     /^\/redeem@[A-Za-z0-9_]+(\s|$)/.test(text) ||
-    text === USER_BTN.REDEEM_LICENSE ||
+    norm === '🔑 فعال سازی کد لایسنس' ||
     norm === '🎁 فعال سازی کد لایسنس' ||
     norm === 'فعال سازی کد لایسنس' ||
     norm === 'کد لایسنس'
@@ -319,6 +355,9 @@ function matchMenuAction(rawText: string): MenuAction | null {
   }
   if (
     text === USER_BTN.DONATE_OUTBOUND ||
+    norm === '🤝 اهدای اوتباند / سابلینک' ||
+    norm === 'اهدای اوتباند / سابلینک' ||
+    norm === 'اهدای اوتباند/سابلینک' ||
     norm === '🤝 اهدای نود / سابلینک' ||
     norm === 'اهدای نود / سابلینک' ||
     norm === '🤝 اهدای اوتباند (حمایت از Sentra)' ||
@@ -951,10 +990,10 @@ function buildMainKeyboard(
     : { text: USER_BTN.AUTH };
 
   const rows: Array<Array<{ text: string }>> = [
-    [accountOrAuthBtn, { text: USER_BTN.UPGRADE }],
-    [{ text: USER_BTN.REDEEM_LICENSE }, { text: USER_BTN.DONATE_OUTBOUND }],
-    [{ text: USER_BTN.DOWNLOAD_APP }, { text: USER_BTN.GUIDE }],
-    [{ text: USER_BTN.SUPPORT }],
+    [accountOrAuthBtn],
+    [{ text: USER_BTN.UPGRADE }, { text: USER_BTN.DONATE_OUTBOUND }],
+    [{ text: USER_BTN.DOWNLOAD_APP }, { text: USER_BTN.IOS_CONNECT }],
+    [{ text: USER_BTN.GUIDE }, { text: USER_BTN.SUPPORT }],
   ];
   if (isAdmin) {
     rows.push([{ text: ADMIN_PANEL_BUTTON }]);
@@ -1497,7 +1536,7 @@ function buildAdminPanelHomeView(
     ]);
     rows.push([
       { text: '🔗 منابع سابسکریپشن', callback_data: 'adm_sub_sources' },
-      { text: '📥 نودهای اهدایی (در انتظار)', callback_data: 'adm_pending_nodes' },
+      { text: '📥 اوتباندهای اهدایی (در انتظار)', callback_data: 'adm_pending_nodes' },
     ]);
   }
 
@@ -1882,14 +1921,14 @@ async function buildAdminPendingNodesView(
   });
 
   const actionRows: Array<Array<{ text: string; callback_data: string }>> = list.map((n) => [
-    { text: `✅ تأیید نود #${n.id}`, callback_data: `adm_node_approve_${n.id}` },
-    { text: `❌ رد نود #${n.id}`, callback_data: `adm_node_reject_${n.id}` },
+    { text: `✅ تأیید اوتباند #${n.id}`, callback_data: `adm_node_approve_${n.id}` },
+    { text: `❌ رد اوتباند #${n.id}`, callback_data: `adm_node_reject_${n.id}` },
   ]);
 
   return {
     text:
-      `📥 <b>نودهای اهدایی در انتظار تأیید (${list.length})</b>\n\n` +
-      (lines.length > 0 ? lines.join('\n\n') : '<i>✅ هیچ نود اهدایی در انتظار تأیید وجود ندارد.</i>'),
+      `📥 <b>اوتباندهای اهدایی در انتظار تأیید (${list.length})</b>\n\n` +
+      (lines.length > 0 ? lines.join('\n\n') : '<i>✅ هیچ اوتباند/سابلینک اهدایی در انتظار تأیید وجود ندارد.</i>'),
     replyMarkup: {
       inline_keyboard: [
         ...actionRows,
@@ -2049,6 +2088,8 @@ interface AdminSubSummaryRow {
   status: string;
   upload_bytes: number;
   download_bytes: number;
+  used_bytes?: number;
+  quota_bytes?: number;
   traffic_limit_bytes: number;
   expires_at: string;
   telegram_id: number | null;
@@ -2062,7 +2103,7 @@ async function buildAdminSubscriptionsView(
   const rows = await env.DB.prepare(
     `SELECT
        s.id, s.user_id, s.tier, s.connect_code, s.token, s.status,
-       s.upload_bytes, s.download_bytes, s.traffic_limit_bytes, s.expires_at,
+       s.upload_bytes, s.download_bytes, s.used_bytes, s.quota_bytes, s.traffic_limit_bytes, s.expires_at,
        u.telegram_id, u.username, u.first_name
      FROM subscriptions s
      JOIN users u ON u.id = s.user_id
@@ -2073,8 +2114,10 @@ async function buildAdminSubscriptionsView(
   const list = rows.results || [];
   const lines = list.map((r) => {
     const icon = r.status === 'active' ? '🟢' : '🔴';
-    const usedGb = formatGb(r.upload_bytes + r.download_bytes);
-    const limitGb = formatGb(r.traffic_limit_bytes);
+    const rawUsed = Math.max(Number(r.used_bytes || 0), Number(r.upload_bytes || 0) + Number(r.download_bytes || 0));
+    const rawQuota = Number(r.quota_bytes || 0) > 0 ? Number(r.quota_bytes) : Number(r.traffic_limit_bytes || 0);
+    const usedGb = formatGb(rawUsed);
+    const limitGb = formatGb(rawQuota);
     const identity = r.username
       ? `@${escapeHtml(r.username)}`
       : r.telegram_id
@@ -2122,7 +2165,7 @@ async function buildAdminSubscriptionDetailView(
   const row = await env.DB.prepare(
     `SELECT
        s.id, s.user_id, s.tier, s.connect_code, s.token, s.status,
-       s.upload_bytes, s.download_bytes, s.traffic_limit_bytes, s.expires_at,
+       s.upload_bytes, s.download_bytes, s.used_bytes, s.quota_bytes, s.traffic_limit_bytes, s.expires_at,
        u.telegram_id, u.username, u.first_name
      FROM subscriptions s
      JOIN users u ON u.id = s.user_id
@@ -2134,8 +2177,10 @@ async function buildAdminSubscriptionDetailView(
 
   if (!row) return null;
 
-  const usedGb = formatGb(row.upload_bytes + row.download_bytes);
-  const limitGb = formatGb(row.traffic_limit_bytes);
+  const rawUsed = Math.max(Number(row.used_bytes || 0), Number(row.upload_bytes || 0) + Number(row.download_bytes || 0));
+  const rawQuota = Number(row.quota_bytes || 0) > 0 ? Number(row.quota_bytes) : Number(row.traffic_limit_bytes || 0);
+  const usedGb = formatGb(rawUsed);
+  const limitGb = formatGb(rawQuota);
   const statusLabel = row.status === 'active' ? '🟢 فعال' : `🔴 ${escapeHtml(row.status)}`;
 
   return {
@@ -2312,7 +2357,7 @@ async function buildAdminStatsView(
     `🌐 <b>نودها و اوتباندها:</b> ${nodeStats?.total_nodes || 0} (سالم/فعال: ${nodeStats?.active_nodes || 0} | رسمی: ${nodeStats?.official_nodes || 0})\n` +
     `   • گیمینگ فعال: <b>${nodeStats?.gaming_nodes || 0}</b> | آی‌پی ثابت: <b>${nodeStats?.static_nodes || 0}</b>\n` +
     `   • منابع سابسکریپشن ثبت‌شده: <b>${sourceStats?.total_sources || 0}</b>\n\n` +
-    `⏳ <b>صف بررسی مدیریت:</b> نود اهدایی (${pendingStats?.pending_nodes || 0}) | فیش مالی (${pendingStats?.pending_donations || 0}) | تیکت باز (${pendingStats?.open_tickets || 0})\n` +
+    `⏳ <b>صف بررسی مدیریت:</b> اوتباند اهدایی (${pendingStats?.pending_nodes || 0}) | فیش مالی (${pendingStats?.pending_donations || 0}) | تیکت باز (${pendingStats?.open_tickets || 0})\n` +
     `🎮 <b>وضعیت بخش گیمینگ:</b> ${gamingLive ? 'فعال ✅' : 'به‌زودی ⏳'}`;
 
   return {
@@ -2375,19 +2420,19 @@ function buildUserMenuHomeView(
 
   const inlineRows: Array<Array<{ text: string; callback_data: string }>> = user
     ? [
+        [{ text: '👤 حساب کاربری', callback_data: 'user_account' }],
         [
-          { text: '👤 حساب کاربری', callback_data: 'user_account' },
           { text: '💎 ارتقای اشتراک', callback_data: 'user_upgrade' },
-        ],
-        [
-          { text: '🎁 فعال‌سازی کد لایسنس', callback_data: 'user_redeem_license' },
-          { text: '🤝 اهدای نود / سابلینک', callback_data: 'user_donate_outbound' },
+          { text: '🤝 اهدای اوتباند / سابلینک', callback_data: 'user_donate_outbound' },
         ],
         [
           { text: '📥 دانلود اپلیکیشن', callback_data: 'user_download_app' },
-          { text: '📖 راهنمای اتصال', callback_data: 'user_guide' },
+          { text: '🍎 اتصال آیفون (iOS)', callback_data: 'ios_connect_guide' },
         ],
-        [{ text: '🎫 پشتیبانی و تیکت', callback_data: 'user_support' }],
+        [
+          { text: '📖 راهنمای اتصال', callback_data: 'user_guide' },
+          { text: '🎫 پشتیبانی و تیکت', callback_data: 'user_support' },
+        ],
       ]
     : [
         [{ text: '📝 ثبت‌نام جدید', callback_data: 'auth_register_new' }],
@@ -2461,6 +2506,11 @@ async function buildUserAccountView(
     Number(sub.special_used_bytes || 0),
     Math.round(Number(sub.static_ip_used_mb || 0) * MIB_BYTES)
   );
+  const liveUsedBytes = Math.max(
+    Number(sub.used_bytes || 0),
+    Number(sub.upload_bytes || 0) + Number(sub.download_bytes || 0)
+  );
+  const explicitQuotaBytes = Math.max(0, Number(sub.quota_bytes || 0));
 
   if (planTier === 'free') {
     const { webQuotaGb, downloadQuotaGb, webQuotaBytes, downloadQuotaBytes } =
@@ -2473,10 +2523,18 @@ async function buildUserAccountView(
       Number(sub.download_used_bytes || 0),
       Math.round(Number(sub.download_used_mb || 0) * MIB_BYTES)
     );
+    const totalQuotaBytes =
+      explicitQuotaBytes > 0
+        ? explicitQuotaBytes
+        : webQuotaBytes + downloadQuotaBytes + specialQuotaBytes;
+    const totalRemBytes = Math.max(0, totalQuotaBytes - liveUsedBytes);
     const webRemBytes = Math.max(0, webQuotaBytes - webUsedBytes);
     const dlRemBytes = Math.max(0, downloadQuotaBytes - dlUsedBytes);
 
     quotaSection =
+      `📊 <b>مصرف زنده کل اشتراک (سقف ${formatGb(totalQuotaBytes)} GB):</b>\n` +
+      `   • مصرف‌شده: <b>${formatUsageMbGb(liveUsedBytes)}</b> | باقیمانده: <b>${formatUsageMbGb(totalRemBytes)}</b>\n` +
+      `   • <code>${buildProgressBar(liveUsedBytes, totalQuotaBytes)}</code>\n\n` +
       `🌐 <b>وبگردی (سقف ${webQuotaGb} GB):</b>\n` +
       `   • مصرف‌شده: <b>${formatGb(webUsedBytes)} GB</b> | باقیمانده: <b>${formatGb(webRemBytes)} GB</b>\n` +
       `📥 <b>دانلود (سقف ${downloadQuotaGb} GB):</b>\n` +
@@ -2493,7 +2551,12 @@ async function buildUserAccountView(
     planHeader = '🚀 <b>پلن فعلی:</b> Sentra Pro';
     const totalSpecial = specialQuotaBytes > 0 ? specialQuotaBytes : PRO_SPECIAL_QUOTA_BYTES;
     const remSpecial = Math.max(0, totalSpecial - specialUsedBytes);
+    const totalQuotaLine =
+      explicitQuotaBytes > 0
+        ? `📊 <b>مصرف زنده اشتراک:</b> <b>${formatUsageMbGb(liveUsedBytes)}</b> از <b>${formatGb(explicitQuotaBytes)} GB</b> (باقیمانده: <b>${formatUsageMbGb(Math.max(0, explicitQuotaBytes - liveUsedBytes))}</b>)\n   • <code>${buildProgressBar(liveUsedBytes, explicitQuotaBytes)}</code>\n`
+        : `📊 <b>مصرف زنده ثبت‌شده:</b> <b>${formatUsageMbGb(liveUsedBytes)}</b>\n`;
     quotaSection =
+      `${totalQuotaLine}` +
       `🌐 <b>وبگردی:</b> ♾️ نامحدود\n` +
       `📥 <b>دانلود:</b> ♾️ نامحدود\n\n` +
       `🛡 <b>بخش ویژه (آیپی ثابت):</b>\n` +
@@ -2504,7 +2567,12 @@ async function buildUserAccountView(
     planHeader = '🔥 <b>پلن فعلی:</b> Sentra Flow+';
     const totalSpecial = specialQuotaBytes > 0 ? specialQuotaBytes : FLOW_PLUS_SPECIAL_QUOTA_BYTES;
     const remSpecial = Math.max(0, totalSpecial - specialUsedBytes);
+    const totalQuotaLine =
+      explicitQuotaBytes > 0
+        ? `📊 <b>مصرف زنده اشتراک:</b> <b>${formatUsageMbGb(liveUsedBytes)}</b> از <b>${formatGb(explicitQuotaBytes)} GB</b> (باقیمانده: <b>${formatUsageMbGb(Math.max(0, explicitQuotaBytes - liveUsedBytes))}</b>)\n   • <code>${buildProgressBar(liveUsedBytes, explicitQuotaBytes)}</code>\n`
+        : `📊 <b>مصرف زنده ثبت‌شده:</b> <b>${formatUsageMbGb(liveUsedBytes)}</b>\n`;
     quotaSection =
+      `${totalQuotaLine}` +
       `🌐 <b>وبگردی:</b> ♾️ نامحدود\n` +
       `📥 <b>دانلود:</b> ♾️ نامحدود\n\n` +
       `🛡 <b>بخش ویژه (آیپی ثابت + 🎮 گیمینگ):</b>\n` +
@@ -2539,19 +2607,35 @@ async function buildUserAccountView(
     ? `https://t.me/${botUsername}?start=ref_${user.telegram_id}`
     : `https://t.me/${botUsername}`;
 
+  const displayName =
+    [user.first_name, user.last_name].filter(Boolean).join(' ').trim() ||
+    user.username ||
+    'کاربر SentraVPN';
+  const numericUserId = user.telegram_id ? String(user.telegram_id) : String(user.id);
+  const expiresMs = Date.parse(sub.expires_at);
+  const remainingDays = Number.isFinite(expiresMs)
+    ? Math.max(0, Math.ceil((expiresMs - Date.now()) / (24 * 60 * 60 * 1000)))
+    : 0;
+  const validityLine =
+    planTier === 'free' && remainingDays > 300
+      ? `⏳ <b>اعتبار زمانی:</b> ♾️ دائمی (<code>${escapeHtml(sub.expires_at.slice(0, 10))}</code>)`
+      : `⏳ <b>اعتبار زمانی باقیمانده:</b> <b>${remainingDays} روز</b> (تا <code>${escapeHtml(sub.expires_at.slice(0, 10))}</code>)`;
+
   return {
     text:
       `👤 <b>حساب کاربری SentraVPN</b>\n\n` +
-      `🔑 <b>کد اتصال ۸ رقمی اختصاصی شما (برای کپی ضربه بزنید):</b>\n` +
+      `🪪 <b>نام:</b> ${escapeHtml(displayName)}\n` +
+      `🆔 <b>آیدی عددی:</b> <code>${escapeHtml(numericUserId)}</code>\n` +
+      `🔑 <b>کد اتصال ۸ رقمی اختصاصی (برای کپی ضربه بزنید):</b>\n` +
       `<code>${escapeHtml(connectCode)}</code>\n\n` +
       `${planHeader}\n` +
       `📌 <b>وضعیت:</b> ${statusLabel}\n` +
-      `📅 <b>تاریخ انقضا:</b> <code>${escapeHtml(sub.expires_at.slice(0, 10))}</code>\n` +
+      `${validityLine}\n` +
       `📱 <b>حداکثر دستگاه هم‌زمان:</b> <b>${sub.max_concurrent_devices}</b>\n\n` +
       `${quotaSection}\n\n` +
       `🎁 <b>دعوت دوستان (+${REFERRAL_BONUS_DAYS} روز هدیه برای هر دعوت):</b>\n` +
       `   • تعداد دعوت موفق: <b>${referralCount}</b> نفر (پاداش: <b>+${referralBonusDays} روز</b>)\n` +
-      `   • لینک دعوت: <code>${escapeHtml(referralLink)}</code>\n\n` +
+      `   • لینک دعوت اختصاصی:\n<code>${escapeHtml(referralLink)}</code>\n\n` +
       `💡 <i>این کد ۸ رقمی را مستقیماً داخل اپلیکیشن رسمی SentraVPN وارد کنید.</i>`,
     replyMarkup: { inline_keyboard: inlineRows },
   };
@@ -2599,7 +2683,7 @@ function buildUserUpgradeView(
       `🔥 <b>پلن Sentra Flow+ — ${flowDisplayText}</b>\n` +
       `• 🌐 وبگردی و 📥 دانلود: <b>♾️ نامحدود</b>\n` +
       `• 🛡 بخش ویژه: <b>۵۰ گیگابایت آیپی ثابت + 🎮 گیمینگ کم‌تاخیر</b>\n\n` +
-      `💡 پلن مورد نظر را انتخاب کنید تا فیش واریزی خود را ارسال نمایید:`,
+      `💡 پلن مورد نظر را انتخاب کنید، فیش واریزی ارسال نمایید یا اگر کد لایسنس دارید آن را فعال کنید:`,
     replyMarkup: {
       inline_keyboard: [
         [
@@ -2614,8 +2698,11 @@ function buildUserUpgradeView(
             callback_data: `user_submit_receipt_flow${promoSuffix}`,
           },
         ],
-        [{ text: '🏷 اعمال کد تخفیف', callback_data: 'user_apply_promo' }],
-        [{ text: '🤝 اهدای نود / سابلینک (دریافت پلن هدیه)', callback_data: 'user_donate_outbound' }],
+        [
+          { text: '🔑 فعال‌سازی کد لایسنس', callback_data: 'user_redeem_license' },
+          { text: '🏷 اعمال کد تخفیف', callback_data: 'user_apply_promo' },
+        ],
+        [{ text: '🤝 اهدای اوتباند / سابلینک (دریافت پلن هدیه)', callback_data: 'user_donate_outbound' }],
         [{ text: '🔙 منوی اصلی', callback_data: 'user_menu_home' }],
       ],
     },
@@ -2625,13 +2712,13 @@ function buildUserUpgradeView(
 function buildUserDonateMenuView(): { text: string; replyMarkup: Record<string, unknown> } {
   return {
     text:
-      `🤝 <b>اهدای نود یا سابلینک به اکوسیستم SentraVPN</b>\n\n` +
-      `با اشتراک‌گذاری سرور یا سابلینک سالم خود، به پایداری شبکه آزاد کمک کنید و اشتراک ویژه هدیه بگیرید:\n\n` +
-      `🎁 <b>توجه:</b> اگر کاربری سرور یا سابلینکی با حجم <b>۲۰۰ گیگابایت یا بیشتر</b> اهدا کند اشتراک <b>Sentra Pro</b>، و در صورت اهدای سرور با حجم <b>۳۰۰ گیگابایت یا بیشتر</b>، اشتراک <b>Sentra Flow+</b> به‌عنوان هدیه دریافت خواهد کرد.\n\n` +
+      `🤝 <b>اهدای اوتباند/سابلینک به اکوسیستم SentraVPN</b>\n\n` +
+      `با اشتراک‌گذاری اوتباند/سابلینک سالم خود، به پایداری شبکه آزاد کمک کنید و اشتراک ویژه هدیه بگیرید:\n\n` +
+      `🎁 <b>توجه:</b> اگر کاربری اوتباند/سابلینکی با حجم <b>۲۰۰ گیگابایت یا بیشتر</b> اهدا کند اشتراک <b>Sentra Pro</b>، و در صورت اهدای اوتباند/سابلینک با حجم <b>۳۰۰ گیگابایت یا بیشتر</b>، اشتراک <b>Sentra Flow+</b> به‌عنوان هدیه دریافت خواهد کرد.\n\n` +
       `روش اهدا را انتخاب کنید:`,
     replyMarkup: {
       inline_keyboard: [
-        [{ text: '➕ اهدای نود (کانفیگ تکی)', callback_data: 'user_donate_single_node' }],
+        [{ text: '➕ اهدای اوتباند / سابلینک (کانفیگ تکی)', callback_data: 'user_donate_single_node' }],
         [{ text: '🔗 اهدای سابلینک (Subscription)', callback_data: 'user_donate_sublink' }],
         [{ text: '🔙 منوی اصلی', callback_data: 'user_menu_home' }],
       ],
@@ -2721,7 +2808,48 @@ async function buildUserDownloadAppView(
           { text: '🪟 ویندوز (Windows)', callback_data: 'user_dl_windows' },
         ],
         [
+          { text: '🍎 اتصال آیفون (iOS) — نصب پروفایل یک‌لمسی', callback_data: 'ios_connect_guide' },
+        ],
+        [
           { text: '👤 مشاهده کد اتصال ۸ رقمی', callback_data: 'user_account' },
+          { text: '🔙 منوی اصلی', callback_data: 'user_menu_home' },
+        ],
+      ],
+    },
+  };
+}
+
+function buildIosConnectGuideView(
+  env: Env,
+  connectCode: string
+): { text: string; replyMarkup: Record<string, unknown> } {
+  const origin = resolveIosPublicOrigin(env);
+  const iosConnectUrl = `${origin}/ios/connect?code=${encodeURIComponent(connectCode)}`;
+
+  return {
+    text:
+      `🍎 <b>اتصال هوشمند SentraVPN در آیفون (iOS)</b>\n\n` +
+      `برای کاربران آیفون هیچ نیازی به کپی لینک خام V2Ray نیست! پروفایل اختصاصی و خودآپدیت شما با بهترین نودهای سالم آماده است.\n\n` +
+      `<b>مراحل اتصال در ۳۰ ثانیه:</b>\n` +
+      `۱️⃣ ابتدا برنامه رسمی <b>sing-box</b> را از App Store نصب کنید.\n` +
+      `۲️⃣ سپس دکمه <b>«⚡ مرحله ۲: نصب خودکار پروفایل SentraVPN»</b> را لمس کنید تا پروفایل اختصاصی شما با یک لمس وارد برنامه شود و همیشه خودکار آپدیت بماند.\n\n` +
+      `🔑 <b>کد اختصاصی حساب شما:</b> <code>${escapeHtml(connectCode)}</code>`,
+    replyMarkup: {
+      inline_keyboard: [
+        [
+          {
+            text: '📥 مرحله ۱: نصب برنامه sing-box از App Store',
+            url: IOS_APP_STORE_URL,
+          },
+        ],
+        [
+          {
+            text: '⚡ مرحله ۲: نصب خودکار پروفایل SentraVPN',
+            url: iosConnectUrl,
+          },
+        ],
+        [
+          { text: '👤 حساب کاربری', callback_data: 'user_account' },
           { text: '🔙 منوی اصلی', callback_data: 'user_menu_home' },
         ],
       ],
@@ -3320,8 +3448,20 @@ async function handleCallbackQuery(
       return;
     }
 
-    // --- Deprecated V2Ray / iOS sublink callbacks -> gently redirect to 8-digit account view ---
-    if (data === 'user_get_sub' || data === 'user_ios_menu' || data.startsWith('ios_mode_')) {
+    // --- iOS Smart sing-box One-Click Guide ---
+    if (data === 'ios_connect_guide' || data === 'user_ios_menu' || data === 'user_guide_ios') {
+      const { sub } = await ensureTelegramUserAndSubscription(
+        env.DB,
+        q.from,
+        isEnvAdmin(env, telegramId)
+      );
+      const connectCode = await ensureSubscriptionConnectCode(env.DB, sub);
+      await sendOrEditView(env, chatId, messageId, buildIosConnectGuideView(env, connectCode));
+      return;
+    }
+
+    // --- Deprecated V2Ray sublink callbacks -> gently redirect to 8-digit account view ---
+    if (data === 'user_get_sub' || data.startsWith('ios_mode_')) {
       const { user, sub } = await ensureTelegramUserAndSubscription(
         env.DB,
         q.from,
@@ -3426,8 +3566,8 @@ async function handleCallbackQuery(
       await tgSendMessage(
         env,
         chatId,
-        '➕ <b>اهدای نود (کانفیگ تکی)</b>\n\n' +
-          'لینک پروکسی خود (<code>vless://</code>, <code>vmess://</code>, <code>trojan://</code>, <code>hy2://</code>, <code>ss://</code>, <code>tuic://</code>) یا کانفیگ JSON سینگ‌باکس را ارسال کنید تا پس از بررسی امنیتی و تأیید مدیریت در اکوسیستم ثبت شود:',
+        '➕ <b>اهدای اوتباند / سابلینک (کانفیگ تکی)</b>\n\n' +
+          'لینک اوتباند/سابلینک خود (<code>vless://</code>, <code>vmess://</code>, <code>trojan://</code>, <code>hy2://</code>, <code>ss://</code>, <code>tuic://</code>) یا کانفیگ JSON سینگ‌باکس را ارسال کنید تا پس از بررسی امنیتی و تأیید مدیریت در اکوسیستم ثبت شود:',
         buildCancelStateInlineMarkup()
       );
       return;
@@ -3448,7 +3588,7 @@ async function handleCallbackQuery(
     }
 
     // --- User Connection Guide ---
-    if (data === 'user_guide' || data === 'user_guide_ios') {
+    if (data === 'user_guide') {
       await sendOrEditView(env, chatId, messageId, buildUserGuideView('overview'));
       return;
     }
@@ -3951,8 +4091,8 @@ async function handleCallbackQuery(
             await tgSendMessage(
               env,
               nodeRow.donor_telegram_id,
-              `✅ <b>نود اهدایی شما تأیید و فعال شد!</b>\n\n` +
-                `🏷 نام نود: <b>${escapeHtml(nodeRow.tag)}</b> (#${nodeRow.id})\n` +
+              `✅ <b>اوتباند/سابلینک اهدایی شما تأیید و فعال شد!</b>\n\n` +
+                `🏷 نام اوتباند: <b>${escapeHtml(nodeRow.tag)}</b> (#${nodeRow.id})\n` +
                 `🤝 از حمایت ارزشمند شما از اکوسیستم Sentra سپاسگزاریم.`
             );
           }
@@ -3971,9 +4111,9 @@ async function handleCallbackQuery(
             await tgSendMessage(
               env,
               nodeRow.donor_telegram_id,
-              `❌ <b>نود اهدایی شما (#${nodeRow.id}) توسط مدیریت رد شد.</b>\n\n` +
-                `🏷 نام نود: <b>${escapeHtml(nodeRow.tag)}</b>\n` +
-                `در صورت تمایل می‌توانید نود سالم دیگری ارسال کنید.`
+              `❌ <b>اوتباند/سابلینک اهدایی شما (#${nodeRow.id}) توسط مدیریت رد شد.</b>\n\n` +
+                `🏷 نام اوتباند: <b>${escapeHtml(nodeRow.tag)}</b>\n` +
+                `در صورت تمایل می‌توانید اوتباند/سابلینک سالم دیگری ارسال کنید.`
             );
           }
         }
@@ -4046,8 +4186,9 @@ async function handleCallbackQuery(
             approveBatch.push(
               env.DB.prepare(
                 `UPDATE subscriptions
-                 SET tier = ?, plan_tier = ?, traffic_limit_bytes = ?,
+                 SET tier = ?, plan_tier = ?, traffic_limit_bytes = ?, quota_bytes = 0,
                      special_quota_bytes = ?, special_used_bytes = 0,
+                     quota_warned_at = NULL, quota_exceeded_warned_at = NULL,
                      status = 'active', expires_at = ?,
                      account_rev = COALESCE(account_rev, 1) + 1,
                      updated_at = CURRENT_TIMESTAMP
@@ -4138,8 +4279,9 @@ async function handleCallbackQuery(
           const nextExpires = new Date(baseMs + 30 * 24 * 60 * 60 * 1000).toISOString();
           await env.DB.prepare(
             `UPDATE subscriptions
-             SET tier = ?, plan_tier = ?, traffic_limit_bytes = ?,
+             SET tier = ?, plan_tier = ?, traffic_limit_bytes = ?, quota_bytes = 0,
                  special_quota_bytes = ?, special_used_bytes = 0,
+                 quota_warned_at = NULL, quota_exceeded_warned_at = NULL,
                  status = 'active', expires_at = ?,
                  account_rev = COALESCE(account_rev, 1) + 1,
                  updated_at = CURRENT_TIMESTAMP
@@ -4186,8 +4328,9 @@ async function handleCallbackQuery(
         const cfg = ADMIN_TIER_CONFIG.lite;
         await env.DB.prepare(
           `UPDATE subscriptions
-           SET tier = ?, plan_tier = ?, traffic_limit_bytes = ?,
+           SET tier = ?, plan_tier = ?, traffic_limit_bytes = ?, quota_bytes = 0,
                special_quota_bytes = 0, special_used_bytes = 0,
+               quota_warned_at = NULL, quota_exceeded_warned_at = NULL,
                status = 'active',
                account_rev = COALESCE(account_rev, 1) + 1,
                updated_at = CURRENT_TIMESTAMP
@@ -4240,8 +4383,9 @@ async function handleCallbackQuery(
         const cfg = ADMIN_TIER_CONFIG[match[2]];
         await env.DB.prepare(
           `UPDATE subscriptions
-           SET tier = ?, plan_tier = ?, traffic_limit_bytes = ?,
+           SET tier = ?, plan_tier = ?, traffic_limit_bytes = ?, quota_bytes = 0,
                special_quota_bytes = ?, special_used_bytes = 0,
+               quota_warned_at = NULL, quota_exceeded_warned_at = NULL,
                status = 'active',
                account_rev = COALESCE(account_rev, 1) + 1,
                updated_at = CURRENT_TIMESTAMP
@@ -4297,9 +4441,10 @@ async function handleCallbackQuery(
         if (!Number.isInteger(subId) || subId <= 0) return;
         await env.DB.prepare(
           `UPDATE subscriptions
-           SET upload_bytes = 0, download_bytes = 0,
+           SET upload_bytes = 0, download_bytes = 0, used_bytes = 0,
                web_used_bytes = 0, download_used_bytes = 0, special_used_bytes = 0,
                web_browsing_used_mb = 0, download_used_mb = 0, static_ip_used_mb = 0,
+               quota_warned_at = NULL, quota_exceeded_warned_at = NULL,
                status = 'active', last_quota_reset = CURRENT_TIMESTAMP,
                account_rev = COALESCE(account_rev, 1) + 1,
                updated_at = CURRENT_TIMESTAMP
@@ -4793,7 +4938,7 @@ async function handleGroupMessage(env: Env, msg: TelegramMessage): Promise<void>
       `✅ <b>این گروه/تاپیک با موفقیت به عنوان مقصد «اوتباندهای اهدایی» ثبت شد.</b>\n\n` +
         `👥 آیدی گروه: <code>${chatId}</code>\n` +
         `🧵 آیدی تاپیک: <code>${escapeHtml(threadLabel)}</code>\n\n` +
-        `از این پس تمامی نودهای اهدایی کاربران به همراه مشخصات کامل و دکمه‌های دسته‌بندی به اینجا ارسال می‌شوند.`,
+        `از این پس تمامی اوتباندها و سابلینک‌های اهدایی کاربران به همراه مشخصات کامل و دکمه‌های دسته‌بندی به اینجا ارسال می‌شوند.`,
       undefined,
       threadExtra
     );
@@ -5567,7 +5712,7 @@ async function handleTextMessage(
             env,
             chatId,
             `🤝 <b>سپاس از حمایت شما!</b>\n` +
-              `نود <b>${escapeHtml(parsed.tag)}</b> بررسی، با استاندارد <code>sing-box 1.14+</code> کامپایل و به‌صورت خودکار در <b>بخش رایگان (Free)</b> فعال شد و گزارش آن برای مدیریت ارسال گردید.`,
+              `اوتباند/سابلینک <b>${escapeHtml(parsed.tag)}</b> بررسی، با استاندارد <code>sing-box 1.14+</code> کامپایل و به‌صورت خودکار در <b>بخش رایگان (Free)</b> فعال شد و گزارش آن برای مدیریت ارسال گردید.`,
             buildMainKeyboard(true, isAdmin, env)
           );
         } catch (err) {
@@ -6147,7 +6292,7 @@ async function handleTextMessage(
             targetTgId,
             `🎁 <b>کد لایسنس اشتراک SentraVPN برای شما ارسال شد!</b>\n\n` +
               `🔑 کد لایسنس شما:\n<code>${escapeHtml(licenseKey)}</code>\n\n` +
-              `برای فعال‌سازی، روی دکمه «🎁 فعال‌سازی کد لایسنس» بزنید یا دستور زیر را ارسال کنید:\n` +
+              `برای فعال‌سازی، وارد بخش «💎 ارتقای اشتراک» شده و روی «🔑 فعال‌سازی کد لایسنس» بزنید یا دستور زیر را ارسال کنید:\n` +
               `<code>/redeem ${escapeHtml(licenseKey)}</code>`
           );
 
@@ -6207,13 +6352,16 @@ async function handleTextMessage(
             `UPDATE subscriptions
              SET expires_at = ?,
                  traffic_limit_bytes = ?,
+                 quota_bytes = CASE WHEN COALESCE(quota_bytes, 0) > 0 THEN quota_bytes + ? ELSE 0 END,
                  special_quota_bytes = ?,
+                 quota_warned_at = NULL,
+                 quota_exceeded_warned_at = NULL,
                  status = 'active',
                  account_rev = COALESCE(account_rev, 1) + 1,
                  updated_at = CURRENT_TIMESTAMP
              WHERE id = ?`
           )
-            .bind(nextExpires, nextLimit, nextSpecial, subId)
+            .bind(nextExpires, nextLimit, addBytes, nextSpecial, subId)
             .run();
 
           await notifyUserAboutSubChange(
@@ -6418,14 +6566,21 @@ async function handleTextMessage(
       }
 
       case 'account':
-      case 'get_sub':
-      case 'ios_menu': {
+      case 'get_sub': {
         if (!existing || !existing.sub || !isUnifiedRegisteredAccount(existing.user)) {
           const authView = buildUnlinkedAccountAuthView();
           await tgSendMessage(env, chatId, authView.text, authView.replyMarkup);
           return;
         }
         const view = await buildUserAccountView(env, existing.user, existing.sub);
+        await tgSendMessage(env, chatId, view.text, view.replyMarkup);
+        return;
+      }
+
+      case 'ios_menu': {
+        const { sub } = await ensureTelegramUserAndSubscription(env.DB, from, envAdmin);
+        const connectCode = await ensureSubscriptionConnectCode(env.DB, sub);
+        const view = buildIosConnectGuideView(env, connectCode);
         await tgSendMessage(env, chatId, view.text, view.replyMarkup);
         return;
       }

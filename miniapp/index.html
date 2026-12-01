@@ -254,53 +254,128 @@
 
       <!-- Main Authenticated Dashboard -->
       <div id="dashboard" class="hidden space-y-5">
-        <!-- Top Responsive Grid: Connect Code (Focal Anchor) + Live Server Status & Account Summary -->
-        <div class="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
-          <!-- 1. Focal Anchor: 8-Digit Connect Code Card -->
-          <section class="lg:col-span-7 surface rounded-2xl p-5 flex flex-col justify-between gap-5">
-            <div class="flex items-start justify-between gap-3">
-              <div>
-                <p class="text-xs font-medium" style="color: var(--text-secondary);">
-                  کد اتصال اختصاصی اپلیکیشن
-                </p>
-                <h2 class="text-base font-bold mt-0.5">کد اتصال ۸ رقمی شما</h2>
-              </div>
-              <div class="text-left text-xs tabular-nums" style="color: var(--text-secondary);">
-                <span id="sub-devices">۲ دستگاه</span>
-                <span aria-hidden="true"> · </span>
-                <span id="sub-expires">---</span>
+        <!-- 1. Large Full-Width Account Hero Card (حساب کاربری) -->
+        <section
+          aria-labelledby="account-hero-title"
+          class="surface rounded-2xl p-5 sm:p-6 space-y-5"
+        >
+          <!-- Account Identity & Plan Meta -->
+          <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div class="space-y-1 min-w-0">
+              <p class="text-xs font-semibold" style="color: var(--accent);">
+                👤 حساب کاربری
+              </p>
+              <h2 id="account-hero-title" class="text-lg sm:text-xl font-bold truncate">
+                <span id="account-hero-name">کاربر SentraVPN</span>
+              </h2>
+              <div
+                class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs tabular-nums"
+                style="color: var(--text-secondary);"
+              >
+                <span id="summary-plan-tier" class="font-bold" style="color: var(--text-primary);">Free (فعال)</span>
+                <span aria-hidden="true">·</span>
+                <span id="sub-expires">بدون محدودیت</span>
+                <span aria-hidden="true">·</span>
+                <span id="sub-devices">۲ دستگاه هم‌زمان</span>
+                <span aria-hidden="true">·</span>
+                <span>
+                  آیدی:
+                  <strong id="summary-tg-id" dir="ltr" class="font-mono">---</strong>
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>
+                  نام کاربری:
+                  <strong id="summary-web-username" dir="ltr" class="font-mono">تنظیم نشده</strong>
+                </span>
               </div>
             </div>
 
+            <button
+              id="btn-open-upgrade"
+              type="button"
+              class="min-h-[48px] px-5 py-3 rounded-xl text-sm font-bold text-white shrink-0 inline-flex items-center justify-center gap-2 transition-transform active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+              style="background-color: var(--emerald);"
+            >
+              <span>💎 ارتقای اشتراک</span>
+            </button>
+          </div>
+
+          <!-- Connect Code & Unified Quota Split inside Hero Card -->
+          <div class="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
+            <!-- 8-Digit Connect Code Box -->
             <div
-              class="rounded-2xl px-4 py-5 text-center select-all"
+              class="lg:col-span-6 rounded-2xl p-4 sm:p-5 flex flex-col justify-between gap-3.5"
               style="background-color: var(--bg-elevated);"
             >
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-xs font-semibold" style="color: var(--text-secondary);">
+                  کد اتصال ۸ رقمی شما
+                </span>
+                <span class="text-[11px]" style="color: var(--text-muted);">
+                  اپلیکیشن اندروید، ویندوز و آیفون
+                </span>
+              </div>
+
               <div
                 id="connect-code-display"
                 dir="ltr"
-                class="font-mono tabular-nums text-3xl sm:text-4xl font-bold tracking-[0.22em]"
+                class="font-mono tabular-nums text-3xl sm:text-4xl font-bold tracking-[0.22em] text-center py-2 select-all"
                 style="color: var(--text-primary);"
               >
                 ---- ----
               </div>
-              <p class="text-xs mt-2" style="color: var(--text-muted);">
-                این کد را در اپلیکیشن رسمی SentraVPN (اندروید یا ویندوز) وارد کنید
-              </p>
+
+              <button
+                id="btn-copy-code"
+                type="button"
+                class="w-full min-h-[48px] px-4 py-3 rounded-xl text-sm font-bold text-white flex items-center justify-center gap-2 transition-transform active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+                style="background-color: var(--accent);"
+              >
+                <span id="btn-copy-code-label">📋 کپی کد اتصال</span>
+              </button>
             </div>
 
-            <button
-              id="btn-copy-code"
-              type="button"
-              class="w-full min-h-[48px] px-4 py-3 rounded-xl text-sm font-bold text-white flex items-center justify-center gap-2 transition-transform active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
-              style="background-color: var(--accent);"
+            <!-- Total Subscription Quota Progress inside Account Hero -->
+            <div
+              class="lg:col-span-6 rounded-2xl p-4 sm:p-5 flex flex-col justify-between gap-3.5"
+              style="background-color: var(--bg-elevated);"
             >
-              <span id="btn-copy-code-label">📋 کپی کد اتصال</span>
-            </button>
-          </section>
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-xs font-bold">مصرف کل اشتراک (همگام‌سازی زنده)</span>
+                <span id="traffic-reset-hint" class="text-[11px] tabular-nums" style="color: var(--text-muted);">
+                  لحظه‌ای
+                </span>
+              </div>
 
-          <!-- 2. Live Server Status + Plan Details -->
-          <section class="lg:col-span-5 surface rounded-2xl p-5 flex flex-col justify-between gap-5">
+              <div class="space-y-2.5 my-auto">
+                <div class="flex items-center justify-between gap-2 text-xs">
+                  <span id="traffic-total-text" class="tabular-nums font-semibold" style="color: var(--text-primary);">
+                    0 MB / 0 GB
+                  </span>
+                  <span id="traffic-total-percent" class="tabular-nums font-mono font-bold" style="color: var(--accent);">
+                    0٪
+                  </span>
+                </div>
+                <div class="progress-track h-3 rounded-full w-full" style="background-color: var(--bg-surface);">
+                  <div
+                    id="traffic-total-bar"
+                    class="progress-fill h-full rounded-full"
+                    style="width: 100%; transform: scaleX(0); background-color: var(--accent);"
+                  ></div>
+                </div>
+                <div class="flex items-center justify-between gap-2 text-xs tabular-nums" style="color: var(--text-secondary);">
+                  <span id="traffic-total-remaining">باقیمانده: نامحدود</span>
+                  <span id="account-remaining-days">بدون محدودیت زمانی</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 2. Live Server Status + Per-Service Traffic Breakdown -->
+        <div class="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
+          <!-- Live Server Status -->
+          <section class="lg:col-span-5 surface rounded-2xl p-5 flex flex-col justify-between gap-4">
             <div>
               <div class="flex items-center justify-between gap-2">
                 <h2 class="text-sm font-bold">وضعیت زنده سرورها</h2>
@@ -328,95 +403,76 @@
                   پایداری عالی
                 </span>
               </div>
-              <p id="server-countries-note" class="text-xs mt-1.5" style="color: var(--text-muted);">
-                پایش خودکار کیفیت اتصال در چند موقعیت جغرافیایی
+            </div>
+
+            <p id="server-countries-note" class="text-xs pt-3 border-t" style="border-color: var(--border-hairline); color: var(--text-muted);">
+              پایش خودکار کیفیت اتصال در چند موقعیت جغرافیایی
+            </p>
+          </section>
+
+          <!-- Graphical Service Quota Breakdown -->
+          <section class="lg:col-span-7 surface rounded-2xl p-5 space-y-4">
+            <div>
+              <h2 class="text-sm font-bold">سهمیه مصرف به تفکیک سرویس</h2>
+              <p class="text-xs mt-0.5" style="color: var(--text-secondary);">
+                گزارش دقیق حجم مصرف‌شده برای وب‌گردی، دانلود و بخش ویژه
               </p>
             </div>
 
-            <div class="pt-4 border-t space-y-2.5 text-xs" style="border-color: var(--border-hairline);">
-              <div class="flex items-center justify-between gap-2">
-                <span style="color: var(--text-secondary);">پلن فعلی حساب</span>
-                <span id="summary-plan-tier" class="font-bold">Free</span>
+            <div class="space-y-4 pt-1">
+              <!-- Web Browsing -->
+              <div class="space-y-1.5">
+                <div class="flex items-center justify-between gap-2 text-xs">
+                  <span class="font-semibold">وب‌گردی (Web Browsing)</span>
+                  <span id="traffic-web-text" class="tabular-nums font-medium" style="color: var(--text-secondary);">
+                    0 MB / 0 GB
+                  </span>
+                </div>
+                <div class="progress-track h-2.5 rounded-full w-full">
+                  <div
+                    id="traffic-web-bar"
+                    class="progress-fill h-full rounded-full"
+                    style="width: 100%; transform: scaleX(0); background-color: var(--accent);"
+                  ></div>
+                </div>
               </div>
-              <div class="flex items-center justify-between gap-2">
-                <span style="color: var(--text-secondary);">نام کاربری نرم‌افزار</span>
-                <span id="summary-web-username" dir="ltr" class="font-mono font-medium">تنظیم نشده</span>
+
+              <!-- Download -->
+              <div class="space-y-1.5">
+                <div class="flex items-center justify-between gap-2 text-xs">
+                  <span class="font-semibold">دانلود (Download)</span>
+                  <span id="traffic-dl-text" class="tabular-nums font-medium" style="color: var(--text-secondary);">
+                    0 MB / 0 GB
+                  </span>
+                </div>
+                <div class="progress-track h-2.5 rounded-full w-full">
+                  <div
+                    id="traffic-dl-bar"
+                    class="progress-fill h-full rounded-full"
+                    style="width: 100%; transform: scaleX(0); background-color: var(--emerald);"
+                  ></div>
+                </div>
               </div>
-              <div class="flex items-center justify-between gap-2">
-                <span style="color: var(--text-secondary);">شناسه تلگرام</span>
-                <span id="summary-tg-id" dir="ltr" class="font-mono tabular-nums">---</span>
+
+              <!-- Special Quota (Static IP / Gaming) -->
+              <div class="space-y-1.5">
+                <div class="flex items-center justify-between gap-2 text-xs">
+                  <span class="font-semibold">سهمیه بخش ویژه (آی‌پی ثابت و گیمینگ)</span>
+                  <span id="traffic-special-text" class="tabular-nums font-medium" style="color: var(--text-secondary);">
+                    0 MB / 0 GB
+                  </span>
+                </div>
+                <div class="progress-track h-2.5 rounded-full w-full">
+                  <div
+                    id="traffic-special-bar"
+                    class="progress-fill h-full rounded-full"
+                    style="width: 100%; transform: scaleX(0); background-color: var(--amber);"
+                  ></div>
+                </div>
               </div>
             </div>
           </section>
         </div>
-
-        <!-- 3. Graphical Traffic Usage Section -->
-        <section class="surface rounded-2xl p-5 space-y-4">
-          <div class="flex items-center justify-between gap-2">
-            <div>
-              <h2 class="text-sm font-bold">مصرف ترافیک و سهمیه</h2>
-              <p class="text-xs mt-0.5" style="color: var(--text-secondary);">
-                گزارش دقیق حجم مصرف‌شده به تفکیک سرویس
-              </p>
-            </div>
-            <span id="traffic-reset-hint" class="text-xs tabular-nums" style="color: var(--text-muted);">
-              لحظه‌ای
-            </span>
-          </div>
-
-          <div class="space-y-4 pt-1">
-            <!-- Web Browsing -->
-            <div class="space-y-1.5">
-              <div class="flex items-center justify-between gap-2 text-xs">
-                <span class="font-semibold">وبگردی (Web Browsing)</span>
-                <span id="traffic-web-text" class="tabular-nums font-medium" style="color: var(--text-secondary);">
-                  0 MB / 0 GB
-                </span>
-              </div>
-              <div class="progress-track h-2.5 rounded-full w-full">
-                <div
-                  id="traffic-web-bar"
-                  class="progress-fill h-full rounded-full"
-                  style="width: 100%; transform: scaleX(0); background-color: var(--accent);"
-                ></div>
-              </div>
-            </div>
-
-            <!-- Download -->
-            <div class="space-y-1.5">
-              <div class="flex items-center justify-between gap-2 text-xs">
-                <span class="font-semibold">دانلود (Download)</span>
-                <span id="traffic-dl-text" class="tabular-nums font-medium" style="color: var(--text-secondary);">
-                  0 MB / 0 GB
-                </span>
-              </div>
-              <div class="progress-track h-2.5 rounded-full w-full">
-                <div
-                  id="traffic-dl-bar"
-                  class="progress-fill h-full rounded-full"
-                  style="width: 100%; transform: scaleX(0); background-color: var(--emerald);"
-                ></div>
-              </div>
-            </div>
-
-            <!-- Special Quota (Static IP / Gaming) -->
-            <div class="space-y-1.5">
-              <div class="flex items-center justify-between gap-2 text-xs">
-                <span class="font-semibold">سهمیه بخش ویژه (آیپی ثابت و گیمینگ)</span>
-                <span id="traffic-special-text" class="tabular-nums font-medium" style="color: var(--text-secondary);">
-                  0 MB / 0 GB
-                </span>
-              </div>
-              <div class="progress-track h-2.5 rounded-full w-full">
-                <div
-                  id="traffic-special-bar"
-                  class="progress-fill h-full rounded-full"
-                  style="width: 100%; transform: scaleX(0); background-color: var(--amber);"
-                ></div>
-              </div>
-            </div>
-          </div>
-        </section>
 
         <!-- Bottom Responsive Grid: Downloads & Web Credentials + Referral & Support -->
         <div class="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
@@ -456,6 +512,38 @@
                     latest
                   </span>
                 </a>
+              </div>
+
+              <!-- iOS One-Click sing-box Profile Card -->
+              <div class="p-4 rounded-xl surface-elevated space-y-3">
+                <div class="flex items-center justify-between gap-2">
+                  <div>
+                    <h3 class="text-xs font-bold">نسخه آیفون (iOS)</h3>
+                    <p class="text-[11px] mt-0.5" style="color: var(--text-secondary);">
+                      اتصال خودآپدیت از طریق برنامه رسمی sing-box بدون نیاز به لینک خام
+                    </p>
+                  </div>
+                  <span dir="ltr" class="font-mono text-[11px]" style="color: var(--accent);">sing-box</span>
+                </div>
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <a
+                    id="btn-dl-ios-appstore"
+                    href="https://apps.apple.com/app/sing-box-vt/id6673731168"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="min-h-[44px] px-3.5 py-2.5 rounded-xl surface flex items-center justify-center gap-2 text-xs font-bold transition-transform active:scale-[0.98]"
+                  >
+                    <span>📥 نصب sing-box از App Store</span>
+                  </a>
+                  <a
+                    id="btn-ios-import"
+                    href="#ios-profile-pending"
+                    class="min-h-[44px] px-3.5 py-2.5 rounded-xl flex items-center justify-center gap-2 text-xs font-extrabold text-white transition-transform active:scale-[0.98]"
+                    style="background-color: var(--accent);"
+                  >
+                    <span>🚀 افزودن خودکار پروفایل به sing-box</span>
+                  </a>
+                </div>
               </div>
             </div>
 
@@ -622,6 +710,108 @@
       </div>
     </main>
 
+    <!-- Upgrade Subscription + Integrated License Key Modal -->
+    <div
+      id="upgrade-modal"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="upgrade-modal-title"
+      class="hidden fixed inset-0 z-50 flex items-center justify-center p-4"
+      style="background-color: rgba(2, 6, 23, 0.72); backdrop-filter: blur(4px);"
+    >
+      <div class="surface w-full max-w-lg rounded-2xl p-5 sm:p-6 space-y-5 max-h-[90vh] overflow-y-auto shadow-2xl">
+        <div class="flex items-center justify-between gap-3">
+          <div>
+            <h2 id="upgrade-modal-title" class="text-base font-bold">
+              💎 ارتقای اشتراک
+            </h2>
+            <p class="text-xs mt-0.5" style="color: var(--text-secondary);">
+              انتخاب پلن ویژه یا فعال‌سازی آنی کد لایسنس اشتراک
+            </p>
+          </div>
+          <button
+            id="btn-close-upgrade"
+            type="button"
+            aria-label="بستن پنجره ارتقای اشتراک"
+            class="min-w-[44px] min-h-[44px] rounded-xl flex items-center justify-center surface-elevated text-sm font-bold transition-transform active:scale-95"
+          >
+            ✕
+          </button>
+        </div>
+
+        <!-- Plans Overview -->
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div class="rounded-xl p-4 surface-elevated space-y-2">
+            <div class="flex items-center justify-between gap-2">
+              <h3 class="text-sm font-bold">Sentra Pro</h3>
+              <span class="text-xs font-bold tabular-nums" style="color: var(--accent);">۳۰۰,۰۰۰ ت</span>
+            </div>
+            <p class="text-xs leading-relaxed" style="color: var(--text-secondary);">
+              وب‌گردی و دانلود نامحدود · ۴ دستگاه هم‌زمان · آی‌پی ثابت و سرورهای اختصاصی Pro
+            </p>
+          </div>
+          <div class="rounded-xl p-4 surface-elevated space-y-2">
+            <div class="flex items-center justify-between gap-2">
+              <h3 class="text-sm font-bold">Sentra Flow+</h3>
+              <span class="text-xs font-bold tabular-nums" style="color: var(--emerald);">۱۵۰,۰۰۰ ت</span>
+            </div>
+            <p class="text-xs leading-relaxed" style="color: var(--text-secondary);">
+              وب‌گردی نامحدود + ۲۰ گیگابایت دانلود پرسرعت · ۳ دستگاه هم‌زمان
+            </p>
+          </div>
+        </div>
+
+        <a
+          id="btn-upgrade-in-bot"
+          href="https://t.me/SentraVPNBot"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="w-full min-h-[46px] px-4 py-2.5 rounded-xl text-xs font-bold text-white flex items-center justify-center gap-2 transition-transform active:scale-[0.98]"
+          style="background-color: var(--accent);"
+        >
+          <span>💳 خرید و ارتقای پلن در ربات تلگرام</span>
+        </a>
+
+        <!-- Integrated License Key Redemption -->
+        <div class="pt-4 border-t space-y-3" style="border-color: var(--border-hairline);">
+          <div>
+            <h3 class="text-sm font-bold">🔑 فعال‌سازی کد لایسنس</h3>
+            <p class="text-xs mt-0.5" style="color: var(--text-secondary);">
+              اگر کد لایسنس هدیه یا خریداری‌شده دارید، آن را وارد کنید تا اشتراک شما فوراً ارتقا یابد:
+            </p>
+          </div>
+
+          <form id="license-form" class="space-y-3" novalidate>
+            <div>
+              <label for="input-license-key" class="sr-only">کد لایسنس اشتراک</label>
+              <input
+                id="input-license-key"
+                name="license_key"
+                type="text"
+                dir="ltr"
+                autocomplete="off"
+                spellcheck="false"
+                maxlength="32"
+                placeholder="SENTRA-XXXX-XXXX"
+                class="field-input w-full min-h-[46px] px-3.5 rounded-xl text-sm font-mono uppercase tracking-wider text-center"
+              />
+            </div>
+
+            <p id="license-feedback" class="hidden text-xs font-medium leading-relaxed"></p>
+
+            <button
+              id="btn-redeem-license"
+              type="submit"
+              class="w-full min-h-[46px] px-4 py-2.5 rounded-xl text-xs font-bold text-white transition-transform active:scale-[0.98]"
+              style="background-color: var(--emerald);"
+            >
+              تایید و فعال‌سازی کد لایسنس
+            </button>
+          </form>
+        </div>
+      </div>
+    </div>
+
     <script>
       (() => {
         'use strict';
@@ -720,6 +910,16 @@
           stateActions: document.getElementById('state-actions'),
           btnRetry: document.getElementById('btn-retry'),
           dashboard: document.getElementById('dashboard'),
+          accountHeroName: document.getElementById('account-hero-name'),
+          accountRemainingDays: document.getElementById('account-remaining-days'),
+          btnOpenUpgrade: document.getElementById('btn-open-upgrade'),
+          upgradeModal: document.getElementById('upgrade-modal'),
+          btnCloseUpgrade: document.getElementById('btn-close-upgrade'),
+          btnUpgradeInBot: document.getElementById('btn-upgrade-in-bot'),
+          licenseForm: document.getElementById('license-form'),
+          inputLicenseKey: document.getElementById('input-license-key'),
+          licenseFeedback: document.getElementById('license-feedback'),
+          btnRedeemLicense: document.getElementById('btn-redeem-license'),
           connectCode: document.getElementById('connect-code-display'),
           subDevices: document.getElementById('sub-devices'),
           subExpires: document.getElementById('sub-expires'),
@@ -733,6 +933,10 @@
           summaryPlanTier: document.getElementById('summary-plan-tier'),
           summaryWebUsername: document.getElementById('summary-web-username'),
           summaryTgId: document.getElementById('summary-tg-id'),
+          trafficTotalText: document.getElementById('traffic-total-text'),
+          trafficTotalBar: document.getElementById('traffic-total-bar'),
+          trafficTotalRemaining: document.getElementById('traffic-total-remaining'),
+          trafficTotalPercent: document.getElementById('traffic-total-percent'),
           trafficWebText: document.getElementById('traffic-web-text'),
           trafficWebBar: document.getElementById('traffic-web-bar'),
           trafficDlText: document.getElementById('traffic-dl-text'),
@@ -741,6 +945,8 @@
           trafficSpecialBar: document.getElementById('traffic-special-bar'),
           btnDlAndroid: document.getElementById('btn-dl-android'),
           btnDlWindows: document.getElementById('btn-dl-windows'),
+          btnDlIosAppstore: document.getElementById('btn-dl-ios-appstore'),
+          btnIosImport: document.getElementById('btn-ios-import'),
           verAndroid: document.getElementById('ver-android'),
           verWindows: document.getElementById('ver-windows'),
           btnToggleCreds: document.getElementById('btn-toggle-creds'),
@@ -915,14 +1121,34 @@
 
           el.avatar.textContent = initial;
           el.headerName.textContent = fullName;
+          if (el.accountHeroName) {
+            el.accountHeroName.textContent = fullName;
+          }
           el.headerPlan.textContent = 'پلن ' + (subObj.plan_label || subObj.tier || 'Free');
           el.headerStatus.textContent = statusFa;
 
           el.connectCode.textContent = formatConnectCode(subObj.connect_code);
           el.subDevices.textContent = (subObj.max_concurrent_devices || 2) + ' دستگاه هم‌زمان';
-          el.subExpires.textContent = subObj.expires_at
-            ? 'انقضا ' + String(subObj.expires_at).slice(0, 10)
-            : 'بدون محدودیت';
+          const isFreeTier = String(subObj.plan_tier || 'free').toLowerCase() === 'free';
+          el.subExpires.textContent = isFreeTier || !subObj.expires_at
+            ? 'بدون محدودیت زمانی'
+            : 'انقضا ' + String(subObj.expires_at).slice(0, 10);
+          if (el.accountRemainingDays) {
+            if (isFreeTier || !subObj.expires_at) {
+              el.accountRemainingDays.textContent = 'بدون محدودیت زمانی';
+            } else {
+              const expMs = Date.parse(String(subObj.expires_at));
+              const daysLeft = Number.isFinite(expMs)
+                ? Math.max(0, Math.ceil((expMs - Date.now()) / (24 * 60 * 60 * 1000)))
+                : null;
+              el.accountRemainingDays.textContent =
+                daysLeft === null
+                  ? String(subObj.expires_at).slice(0, 10)
+                  : daysLeft <= 0
+                  ? 'منقضی‌شده'
+                  : daysLeft + ' روز باقیمانده';
+            }
+          }
 
           const onlineNodes = Number(
             data.healthy_count !== undefined && data.healthy_count !== null
@@ -956,6 +1182,33 @@
           el.summaryWebUsername.textContent = userObj.username ? userObj.username : 'تنظیم نشده';
           el.summaryTgId.textContent = String(userObj.telegram_id || '-');
 
+          const totalMetric = trafficObj.total || {
+            used_bytes: subObj.used_bytes || 0,
+            limit_bytes: subObj.quota_bytes || 0,
+            remaining_bytes: subObj.remaining_bytes || 0,
+            unlimited: !(Number(subObj.quota_bytes || 0) > 0),
+          };
+          const totalUsed = Math.max(0, Number(totalMetric.used_bytes) || 0);
+          const totalLimit = Math.max(0, Number(totalMetric.limit_bytes) || 0);
+          const totalUsedMb = (totalUsed / (1024 * 1024)).toFixed(1);
+          const totalUsedGb = (totalUsed / (1024 * 1024 * 1024)).toFixed(2);
+          if (totalLimit > 0) {
+            const totalRem = Math.max(0, totalLimit - totalUsed);
+            const ratio = Math.min(1, totalUsed / totalLimit);
+            const pct = Math.round(ratio * 100);
+            el.trafficTotalText.textContent = `${totalUsedMb} MB (${totalUsedGb} GB) از ${formatBytes(totalLimit)}`;
+            el.trafficTotalRemaining.textContent = `باقیمانده: ${formatBytes(totalRem)}`;
+            el.trafficTotalPercent.textContent = `${pct}٪`;
+            el.trafficTotalBar.style.transform = `scaleX(${Math.max(ratio > 0 ? 0.03 : 0, ratio)})`;
+            el.trafficTotalBar.style.backgroundColor = ratio >= 0.9 ? '#ef4444' : 'var(--accent)';
+          } else {
+            el.trafficTotalText.textContent = `${totalUsedMb} MB (${totalUsedGb} GB) مصرف‌شده`;
+            el.trafficTotalRemaining.textContent = 'باقیمانده: نامحدود';
+            el.trafficTotalPercent.textContent = '♾️';
+            el.trafficTotalBar.style.transform = totalUsed > 0 ? 'scaleX(0.18)' : 'scaleX(0)';
+            el.trafficTotalBar.style.backgroundColor = 'var(--accent)';
+          }
+
           updateProgressBar(el.trafficWebText, el.trafficWebBar, trafficObj.web, false);
           updateProgressBar(el.trafficDlText, el.trafficDlBar, trafficObj.download, false);
           updateProgressBar(el.trafficSpecialText, el.trafficSpecialBar, trafficObj.special, true);
@@ -971,6 +1224,21 @@
             el.verWindows.textContent = data.downloads.windows_version || 'latest';
           }
 
+          if (el.btnIosImport) {
+            const rawCode = String(subObj.connect_code || '').trim();
+            if (/^\d{8}$/.test(rawCode)) {
+              const iosProfileUrl =
+                'https://sentra-core.kziepr.workers.dev/api/v1/ios/profile?code=' +
+                encodeURIComponent(rawCode);
+              el.btnIosImport.setAttribute(
+                'href',
+                'sing-box://import-remote-profile?url=' + iosProfileUrl + '#SentraVPN'
+              );
+            } else {
+              el.btnIosImport.setAttribute('href', '#ios-profile-pending');
+            }
+          }
+
           if (userObj.username) {
             el.inputUsername.value = userObj.username;
             el.credsHeading.textContent = 'تغییر نام کاربری و رمز عبور نرم‌افزار';
@@ -981,6 +1249,12 @@
           if (data.referral) {
             if (isSafeHttpsUrl(data.referral.invite_link)) {
               el.referralText.textContent = data.referral.invite_link;
+            }
+            if (el.btnUpgradeInBot && data.referral.bot_username) {
+              const botUrl = 'https://t.me/' + encodeURIComponent(String(data.referral.bot_username));
+              if (isSafeHttpsUrl(botUrl)) {
+                el.btnUpgradeInBot.setAttribute('href', botUrl);
+              }
             }
             const refCount = Math.max(0, Number(data.referral.referral_count) || 0);
             const refBonus = Math.max(0, Number(data.referral.referral_bonus_days) || 0);
@@ -1211,6 +1485,21 @@
 
         el.btnDlAndroid.addEventListener('click', handleDownloadClick);
         el.btnDlWindows.addEventListener('click', handleDownloadClick);
+        if (el.btnDlIosAppstore) {
+          el.btnDlIosAppstore.addEventListener('click', handleDownloadClick);
+        }
+        if (el.btnIosImport) {
+          el.btnIosImport.addEventListener('click', (event) => {
+            const href = el.btnIosImport.getAttribute('href') || '';
+            if (!href.startsWith('sing-box://import-remote-profile?url=')) {
+              event.preventDefault();
+              triggerHaptic('error');
+              showToast('کد اتصال شما هنوز بارگذاری نشده است؛ لطفاً صفحه را رفرش کنید.');
+              return;
+            }
+            triggerHaptic('success');
+          });
+        }
 
         el.btnToggleCreds.addEventListener('click', () => {
           const isOpen = !el.credsWrapper.classList.contains('hidden');
@@ -1304,6 +1593,108 @@
             el.btnSaveCreds.textContent = 'ذخیره نام کاربری و رمز عبور';
           }
         });
+
+        function setUpgradeModalOpen(isOpen) {
+          if (!el.upgradeModal) return;
+          el.upgradeModal.classList.toggle('hidden', !isOpen);
+          if (isOpen && el.licenseFeedback) {
+            el.licenseFeedback.classList.add('hidden');
+            el.licenseFeedback.textContent = '';
+          }
+          if (isOpen && el.inputLicenseKey) {
+            el.inputLicenseKey.focus();
+          }
+        }
+
+        if (el.btnOpenUpgrade) {
+          el.btnOpenUpgrade.addEventListener('click', () => {
+            triggerHaptic('light');
+            setUpgradeModalOpen(true);
+          });
+        }
+        if (el.btnCloseUpgrade) {
+          el.btnCloseUpgrade.addEventListener('click', () => setUpgradeModalOpen(false));
+        }
+        if (el.upgradeModal) {
+          el.upgradeModal.addEventListener('click', (event) => {
+            if (event.target === el.upgradeModal) {
+              setUpgradeModalOpen(false);
+            }
+          });
+        }
+        document.addEventListener('keydown', (event) => {
+          if (event.key === 'Escape' && el.upgradeModal && !el.upgradeModal.classList.contains('hidden')) {
+            setUpgradeModalOpen(false);
+          }
+        });
+        if (el.btnUpgradeInBot) {
+          el.btnUpgradeInBot.addEventListener('click', handleDownloadClick);
+        }
+        if (el.inputLicenseKey) {
+          el.inputLicenseKey.addEventListener('input', () => {
+            el.inputLicenseKey.value = el.inputLicenseKey.value.toUpperCase();
+          });
+        }
+        if (el.licenseForm) {
+          el.licenseForm.addEventListener('submit', async (event) => {
+            event.preventDefault();
+            const initData = tg && typeof tg.initData === 'string' ? tg.initData.trim() : '';
+            if (!initData) {
+              showToast('نشست تلگرام معتبر نیست');
+              return;
+            }
+            const licenseKey = (el.inputLicenseKey ? el.inputLicenseKey.value : '').trim().toUpperCase();
+            const setLicenseFeedback = (msg, isError) => {
+              if (!el.licenseFeedback) return;
+              el.licenseFeedback.textContent = msg;
+              el.licenseFeedback.style.color = isError ? 'var(--rose)' : 'var(--emerald)';
+              el.licenseFeedback.classList.remove('hidden');
+            };
+            if (!/^SENTRA-[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(licenseKey)) {
+              triggerHaptic('error');
+              setLicenseFeedback('فرمت کد لایسنس معتبر نیست. نمونه صحیح: SENTRA-ABCD-1234', true);
+              return;
+            }
+
+            el.btnRedeemLicense.disabled = true;
+            el.btnRedeemLicense.textContent = 'در حال بررسی و فعال‌سازی...';
+            el.licenseFeedback.classList.add('hidden');
+            try {
+              const resp = await fetch(API_BASE + '/api/v1/license/redeem', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  'X-Telegram-Init-Data': initData,
+                },
+                body: JSON.stringify({
+                  initData,
+                  license_key: licenseKey,
+                }),
+              });
+              const payload = await resp.json().catch(() => ({}));
+              if (!resp.ok || !payload.success) {
+                throw new Error(payload.error || 'فعال‌سازی کد لایسنس ناموفق بود.');
+              }
+              triggerHaptic('success');
+              el.inputLicenseKey.value = '';
+              lastBootstrapEtag = null;
+              writeStoredValue(STORAGE_ETAG_KEY, null);
+              if (payload.account_rev) {
+                lastAccountRev = Number(payload.account_rev) || lastAccountRev;
+                writeStoredValue(STORAGE_ACCOUNT_REV_KEY, String(lastAccountRev));
+              }
+              setLicenseFeedback(payload.message || 'کد لایسنس با موفقیت فعال شد و اشتراک شما ارتقا یافت.', false);
+              showToast('اشتراک شما با موفقیت ارتقا یافت');
+              await loadProfile(true);
+            } catch (err) {
+              triggerHaptic('error');
+              setLicenseFeedback(err instanceof Error ? err.message : 'خطای ارتباط با سرور', true);
+            } finally {
+              el.btnRedeemLicense.disabled = false;
+              el.btnRedeemLicense.textContent = 'تایید و فعال‌سازی کد لایسنس';
+            }
+          });
+        }
 
         // Boot Telegram Mini App
         if (tg) {

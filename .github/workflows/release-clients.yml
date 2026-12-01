@@ -389,6 +389,86 @@ jobs:
             fi
           done
 
+      - name: Bundle tun2socks native Android binaries (arm64-v8a, armeabi-v7a, x86_64)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "Bundle tun2socks native Android binaries" > "$STEP_TRACKER_FILE"
+          JNI_BASE="sentra-client/src-tauri/gen/android/app/src/main/jniLibs"
+          mkdir -p "$JNI_BASE/arm64-v8a" "$JNI_BASE/armeabi-v7a" "$JNI_BASE/x86_64"
+
+          T2S_LATEST=$(curl -fsSL --retry 3 --retry-delay 2 \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "User-Agent: SentraVPN-Release" \
+            "https://api.github.com/repos/xjasonlyu/tun2socks/releases/latest" \
+            | node -e 'try { const d = JSON.parse(require("fs").readFileSync(0, "utf8")); console.log((d.tag_name || "").replace(/^v/, "")); } catch {}' || true)
+          T2S_VER="${T2S_LATEST:-2.5.2}"
+          echo "Resolved tun2socks version: ${T2S_VER}" | tee -a "$BUILD_LOG_FILE"
+
+          download_tun2socks() {
+            local t2s_arch="$1"
+            local abi_dir="$2"
+            local tmpdir
+            tmpdir=$(mktemp -d)
+            local urls=(
+              "https://github.com/xjasonlyu/tun2socks/releases/download/v${T2S_VER}/tun2socks-linux-${t2s_arch}.zip"
+              "https://github.com/xjasonlyu/tun2socks/releases/download/v2.5.2/tun2socks-linux-${t2s_arch}.zip"
+            )
+            local downloaded="false"
+            for url in "${urls[@]}"; do
+              if curl -fsSL --retry 3 --retry-delay 2 "$url" -o "$tmpdir/tun2socks.zip"; then
+                echo "Downloaded ${url}"
+                downloaded="true"
+                break
+              fi
+            done
+            if [ "$downloaded" != "true" ]; then
+              echo "::error::Failed to download tun2socks for $abi_dir ($t2s_arch)."
+              rm -rf "$tmpdir"
+              return 1
+            fi
+            unzip -q "$tmpdir/tun2socks.zip" -d "$tmpdir"
+            local bin_path
+            bin_path=$(find "$tmpdir" -type f -name "tun2socks-*" | head -n 1)
+            if [ -z "$bin_path" ] || [ ! -s "$bin_path" ]; then
+              echo "::error::tun2socks executable missing inside archive for $abi_dir"
+              rm -rf "$tmpdir"
+              return 1
+            fi
+            cp "$bin_path" "$JNI_BASE/$abi_dir/libtun2socks.so"
+            chmod +x "$JNI_BASE/$abi_dir/libtun2socks.so"
+            echo "Bundled libtun2socks.so for $abi_dir ($(stat -c%s "$JNI_BASE/$abi_dir/libtun2socks.so") bytes)"
+            rm -rf "$tmpdir"
+          }
+
+          download_tun2socks "arm64" "arm64-v8a" 2>&1 | tee -a "$BUILD_LOG_FILE"
+          download_tun2socks "armv7" "armeabi-v7a" 2>&1 | tee -a "$BUILD_LOG_FILE"
+          download_tun2socks "amd64" "x86_64" 2>&1 | tee -a "$BUILD_LOG_FILE"
+
+      - name: Verify arm64-v8a native ELF binaries before APK packaging
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Verify arm64-v8a native ELF binaries" > "$STEP_TRACKER_FILE"
+          JNI_ARM64="sentra-client/src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a"
+          for bin_name in libsingbox.so libtun2socks.so; do
+            bin_path="$JNI_ARM64/$bin_name"
+            if [ ! -s "$bin_path" ]; then
+              echo "::error::Missing or empty $bin_path" | tee -a "$BUILD_LOG_FILE"
+              exit 1
+            fi
+            file_info=$(file "$bin_path")
+            elf_info=$(readelf -h "$bin_path" | grep -E "Class:|Machine:" || true)
+            echo "[ELF Check] $bin_name -> $file_info" | tee -a "$BUILD_LOG_FILE"
+            echo "$elf_info" | tee -a "$BUILD_LOG_FILE"
+            if ! echo "$file_info $elf_info" | grep -qiE "aarch64|ARM aarch64"; then
+              echo "::error::$bin_name in arm64-v8a is NOT ARM64/aarch64 ELF!" | tee -a "$BUILD_LOG_FILE"
+              exit 1
+            fi
+          done
+
       - name: Prepare Android release signing keystore
         shell: bash
         env:
@@ -490,6 +570,31 @@ jobs:
           copy_apk "SentraVPN-Android-x64.apk" "x86_64"
 
           ls -lh "$OUT_DIR"
+
+      - name: Verify arm64-v8a native .so entries inside final release APKs
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Verify native .so entries inside release APKs" > "$STEP_TRACKER_FILE"
+          OUT_DIR="${GITHUB_WORKSPACE}/release-android"
+          for apk_name in SentraVPN-Android-Universal.apk SentraVPN-Android-ARMv8.apk; do
+            apk_path="$OUT_DIR/$apk_name"
+            echo "Inspecting $apk_name native libraries:" | tee -a "$BUILD_LOG_FILE"
+            listing=$(unzip -l "$apk_path")
+            for so_entry in "lib/arm64-v8a/libsingbox.so" "lib/arm64-v8a/libtun2socks.so"; do
+              matched=$(echo "$listing" | grep -F "$so_entry" || true)
+              if [ -z "$matched" ]; then
+                echo "::error::$apk_name is missing $so_entry!" | tee -a "$BUILD_LOG_FILE"
+                exit 1
+              fi
+              size_bytes=$(echo "$matched" | awk '{print $1}' | head -n 1)
+              if [ -z "$size_bytes" ] || [ "$size_bytes" -le 0 ]; then
+                echo "::error::$so_entry inside $apk_name has zero size!" | tee -a "$BUILD_LOG_FILE"
+                exit 1
+              fi
+              echo "  OK: $matched" | tee -a "$BUILD_LOG_FILE"
+            done
+          done
 
       - name: Upload Android APK artifacts
         uses: actions/upload-artifact@v4

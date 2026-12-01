@@ -59,6 +59,8 @@ export interface SubscriptionRow {
   status: 'active' | 'expired' | 'depleted' | 'disabled';
   upload_bytes: number;
   download_bytes: number;
+  used_bytes?: number;
+  quota_bytes?: number;
   traffic_limit_bytes: number;
   speed_limit_bps: number;
   max_concurrent_devices: number;
@@ -73,6 +75,7 @@ export interface SubscriptionRow {
   account_rev?: number;
   expiry_warned_at?: string | null;
   quota_warned_at?: string | null;
+  quota_exceeded_warned_at?: string | null;
   last_quota_reset: string;
   starts_at: string;
   expires_at: string;

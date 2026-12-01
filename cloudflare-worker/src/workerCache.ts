@@ -602,7 +602,7 @@ export function matchesIfNoneMatch(
 // ============================================================================
 // In-Memory Per-IP Public Endpoint Rate Limiter (Zero D1 Reads / Writes)
 // ============================================================================
-type RateLimitBucket = 'sub' | 'logs' | 'node_report';
+type RateLimitBucket = 'sub' | 'logs' | 'node_report' | 'usage_sync' | 'license_redeem';
 
 interface IpWindowEntry {
   windowStartMs: number;
@@ -613,6 +613,8 @@ const RATE_LIMIT_CONFIG: Record<RateLimitBucket, { maxRequests: number; windowMs
   sub: { maxRequests: 30, windowMs: 60_000 },
   logs: { maxRequests: 15, windowMs: 60_000 },
   node_report: { maxRequests: 3, windowMs: 60_000 },
+  usage_sync: { maxRequests: 6, windowMs: 60_000 },
+  license_redeem: { maxRequests: 6, windowMs: 60_000 },
 };
 
 const ipRateLimitStore = new Map<string, IpWindowEntry>();
@@ -694,3 +696,36 @@ export async function checkNodeReportRateLimit(
   }
   return checkPublicIpRateLimit('node_report', safeIdentity, nowMs);
 }
+
+export const USAGE_SYNC_MAX_PER_MINUTE = 6;
+
+/**
+ * Enforces max 6 usage telemetry sync requests per minute per connect code,
+ * backed by Cloudflare KV (`SENTRA_KV`) with seamless in-memory fallback.
+ */
+export async function checkUsageSyncRateLimit(
+  kv: KVNamespace | undefined,
+  connectCode: string,
+  nowMs: number = Date.now()
+): Promise<{ allowed: boolean; retryAfterSec: number }> {
+  const safeCode = (connectCode || 'unknown').trim().slice(0, 32) || 'unknown';
+  if (kv) {
+    try {
+      const minuteBucket = Math.floor(nowMs / 60_000);
+      const kvKey = `rl:usage_sync:${safeCode}:${minuteBucket}`;
+      const raw = await kv.get(kvKey);
+      const currentCount = raw ? Math.max(0, parseInt(raw, 10) || 0) : 0;
+      const elapsedInMinuteMs = nowMs % 60_000;
+      const retryAfterSec = Math.max(1, Math.ceil((60_000 - elapsedInMinuteMs) / 1000));
+      if (currentCount >= USAGE_SYNC_MAX_PER_MINUTE) {
+        return { allowed: false, retryAfterSec };
+      }
+      await kv.put(kvKey, String(currentCount + 1), { expirationTtl: 65 });
+      return { allowed: true, retryAfterSec: 0 };
+    } catch {
+      // Fall through to in-memory limiter if KV is unavailable
+    }
+  }
+  return checkPublicIpRateLimit('usage_sync', safeCode, nowMs);
+}
+

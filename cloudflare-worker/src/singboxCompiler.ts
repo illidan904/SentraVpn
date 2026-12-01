@@ -1,3 +1,4 @@
+import { computeEffectiveNodeScore } from './circuitBreaker.ts';
 import {
   enforceRealityUtls,
   validateSingboxOutboundStrict,
@@ -10,6 +11,67 @@ import type {
   PlanTier,
   SubscriptionRow,
 } from './types.ts';
+
+export const COUNTRY_DISPLAY_NAMES: Record<string, string> = {
+  DE: 'Germany',
+  NL: 'Netherlands',
+  US: 'United States',
+  GB: 'United Kingdom',
+  UK: 'United Kingdom',
+  FR: 'France',
+  FI: 'Finland',
+  SE: 'Sweden',
+  NO: 'Norway',
+  DK: 'Denmark',
+  CH: 'Switzerland',
+  AT: 'Austria',
+  PL: 'Poland',
+  IT: 'Italy',
+  ES: 'Spain',
+  PT: 'Portugal',
+  IE: 'Ireland',
+  BE: 'Belgium',
+  CZ: 'Czechia',
+  RO: 'Romania',
+  BG: 'Bulgaria',
+  HU: 'Hungary',
+  UA: 'Ukraine',
+  TR: 'Turkey',
+  AE: 'UAE',
+  SG: 'Singapore',
+  JP: 'Japan',
+  KR: 'South Korea',
+  HK: 'Hong Kong',
+  TW: 'Taiwan',
+  IN: 'India',
+  AU: 'Australia',
+  CA: 'Canada',
+  BR: 'Brazil',
+  RU: 'Russia',
+  LV: 'Latvia',
+  LT: 'Lithuania',
+  EE: 'Estonia',
+  MD: 'Moldova',
+  GR: 'Greece',
+  IR: 'Iran',
+  XX: 'Global',
+};
+
+export function resolveCleanCountryName(
+  countryCode?: string | null,
+  countryName?: string | null
+): string {
+  const code = String(countryCode || '').trim().toUpperCase();
+  if (code && COUNTRY_DISPLAY_NAMES[code]) {
+    return COUNTRY_DISPLAY_NAMES[code];
+  }
+  const stripped = String(countryName || '')
+    .replace(/[\u{1F1E6}-\u{1F1FF}\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (stripped) return stripped;
+  return code && code !== 'XX' ? code : 'Global';
+}
 
 export const IR_SPLIT_TUNNEL_DOMAINS = [
   '.ir',
@@ -791,4 +853,272 @@ export function compilePlanTierSingboxConfig(
     json: JSON.stringify(config),
     nodeCount: concreteCount,
   };
+}
+
+export const IOS_IR_DIRECT_DOMAINS = [
+  '.ir',
+  '.shaparak.ir',
+  '.bmi.ir',
+  '.bankmellat.ir',
+  '.digikala.com',
+  '.snapp.ir',
+  '.divar.ir',
+  '.gov.ir',
+  '.co.ir',
+  '.aparat.com',
+  '.torob.com',
+  '.bazar.ir',
+  'shaparak.ir',
+  'bmi.ir',
+  'bankmellat.ir',
+  'digikala.com',
+  'snapp.ir',
+  'divar.ir',
+  'tamin.ir',
+  'bki.ir',
+  'mellatbank.ir',
+  'tejaratbank.ir',
+  'banksepah.ir',
+  'saderatbank.ir',
+  'bankmelli.ir',
+  'parsian-bank.ir',
+  'pasargadbank.ir',
+  'samanbank.ir',
+] as const;
+
+export interface CompileIosProfileOptions {
+  planTier?: PlanTier;
+  maxPerCountry?: number;
+  onError?: (source: string, errorDetails: string) => void;
+}
+
+/**
+ * Compiles a clean, iOS App Store `sing-box` compatible remote profile JSON:
+ * - Selects up to `maxPerCountry` (default 5) top healthy nodes per country
+ * - Strips all raw donated/ad remarks & uses strictly `{CountryName} #{index}` names
+ * - Preserves original protocol, transport, SNI, Host, Path, Fingerprint & Reality/TLS without injecting `mux`
+ * - Exposes `"SentraVPN"` selector (`default: "Sentra-Auto"`) and `"Sentra-Auto"` urltest (2m on gstatic generate_204)
+ * - Uses iOS TUN inbound (`inet4_address: "172.19.0.1/30"`, `auto_route: true`, `strict_route: true`)
+ * - Bypasses Iranian domains (`IOS_IR_DIRECT_DOMAINS`) directly without deprecated `geosite`/`geoip`
+ */
+export function compileIosSingboxProfile(
+  coreOutbounds: OutboundRow[],
+  donatedOutbounds: DonatedOutboundRow[],
+  options: CompileIosProfileOptions = {}
+): { config: Record<string, unknown>; nodeCount: number } {
+  const planTier: PlanTier = options.planTier || 'free';
+  const maxPerCountry = Math.max(1, Math.min(20, Math.floor(options.maxPerCountry ?? 5)));
+
+  const tierDonated = filterDonatedForPlanTier(donatedOutbounds, planTier).sort((a, b) => {
+    const scoreA = computeEffectiveNodeScore(a.health_score, a.client_fail_reports);
+    const scoreB = computeEffectiveNodeScore(b.health_score, b.client_fail_reports);
+    if (scoreB !== scoreA) return scoreB - scoreA;
+    if ((b.is_official || 0) !== (a.is_official || 0)) {
+      return (b.is_official || 0) - (a.is_official || 0);
+    }
+    const pingA = Number(a.latency_ms) > 0 ? Number(a.latency_ms) : 9999;
+    const pingB = Number(b.latency_ms) > 0 ? Number(b.latency_ms) : 9999;
+    return pingA - pingB;
+  });
+
+  const tierCore = coreOutbounds.filter((ob) => {
+    if (ob.is_active === 0) return false;
+    if (planTier === 'flow_plus') return true;
+    if (planTier === 'pro') return ob.mode_category !== 'gaming';
+    return ob.mode_category === 'web_browsing' || ob.mode_category === 'download' || ob.mode_category === 'all';
+  });
+
+  const countByCountry = new Map<string, number>();
+  const usedTags = new Set<string>(['SentraVPN', 'Sentra-Auto', 'direct']);
+  const outboundTags: string[] = [];
+  const concreteOutbounds: Record<string, unknown>[] = [];
+
+  const reserveCleanTag = (countryCode?: string | null, countryName?: string | null): string | null => {
+    const cleanCountry = resolveCleanCountryName(countryCode, countryName);
+    const countryKey = cleanCountry.toLowerCase();
+    const currentCount = countByCountry.get(countryKey) ?? 0;
+    if (currentCount >= maxPerCountry) {
+      return null;
+    }
+    const nextRank = currentCount + 1;
+    countByCountry.set(countryKey, nextRank);
+    let candidate = `${cleanCountry} #${nextRank}`;
+    let dupIdx = 2;
+    while (usedTags.has(candidate)) {
+      candidate = `${cleanCountry} #${nextRank} (${dupIdx})`;
+      dupIdx += 1;
+    }
+    usedTags.add(candidate);
+    return candidate;
+  };
+
+  for (const dob of tierDonated) {
+    const rawJson =
+      dob.compiled_outbound_json && dob.compiled_outbound_json.trim().length > 0
+        ? dob.compiled_outbound_json
+        : dob.config_json;
+    try {
+      const parsed = JSON.parse(rawJson) as Record<string, unknown>;
+      const validated = validateSingboxOutboundStrict(parsed);
+      if (!validated.ok) {
+        options.onError?.(
+          'singboxCompiler.ts (iOS)',
+          `Skipped non-compliant outbound (id=${dob.id}): ${validated.error}`
+        );
+        continue;
+      }
+      const cleanTag = reserveCleanTag(dob.country_code, dob.country_name);
+      if (!cleanTag) continue;
+
+      const normalized = validated.outbound;
+      normalized.tag = cleanTag;
+      outboundTags.push(cleanTag);
+      concreteOutbounds.push(sanitizeOutboundTlsFields(normalized as unknown as Record<string, unknown>));
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      options.onError?.(
+        'singboxCompiler.ts (iOS)',
+        `Malformed outbound JSON (id=${dob.id}): ${detail}`
+      );
+    }
+  }
+
+  const hasRealNodes =
+    outboundTags.length > 0 ||
+    tierCore.some((ob) => ob.server_address !== '127.0.0.1');
+
+  for (const ob of tierCore) {
+    if (hasRealNodes && ob.server_address === '127.0.0.1') continue;
+    const cleanTag = reserveCleanTag(ob.country_code, null);
+    if (!cleanTag) continue;
+    const built = buildCoreOutboundNode(ob, cleanTag);
+    if (!built) continue;
+    outboundTags.push(cleanTag);
+    concreteOutbounds.push(sanitizeOutboundTlsFields(built as unknown as Record<string, unknown>));
+  }
+
+  const concreteCount = concreteOutbounds.length;
+
+  if (outboundTags.length === 0) {
+    const fallbackTag = 'Global #1';
+    outboundTags.push(fallbackTag);
+    concreteOutbounds.push({
+      type: 'direct',
+      tag: fallbackTag,
+    });
+  }
+
+  const config: Record<string, unknown> = {
+    log: {
+      level: 'info',
+      timestamp: true,
+    },
+    dns: {
+      servers: [
+        {
+          type: 'fakeip',
+          tag: 'dns-fakeip',
+          inet4_range: '198.18.0.0/15',
+          inet6_range: 'fc00::/18',
+        },
+        {
+          type: 'https',
+          tag: 'dns-doh',
+          server: '1.1.1.1',
+          server_port: 443,
+          path: '/dns-query',
+          detour: 'SentraVPN',
+        },
+        {
+          type: 'local',
+          tag: 'dns-direct',
+        },
+      ],
+      rules: [
+        {
+          domain_suffix: [...IOS_IR_DIRECT_DOMAINS],
+          server: 'dns-direct',
+        },
+        {
+          clash_mode: 'Direct',
+          server: 'dns-direct',
+        },
+        {
+          clash_mode: 'Global',
+          server: 'dns-fakeip',
+        },
+        {
+          query_type: ['A', 'AAAA'],
+          server: 'dns-fakeip',
+        },
+      ],
+      final: 'dns-doh',
+      strategy: 'prefer_ipv4',
+    },
+    inbounds: [
+      {
+        type: 'tun',
+        tag: 'tun-in',
+        inet4_address: '172.19.0.1/30',
+        mtu: 1400,
+        auto_route: true,
+        strict_route: true,
+        stack: 'system',
+      },
+    ],
+    outbounds: [
+      {
+        type: 'selector',
+        tag: 'SentraVPN',
+        outbounds: ['Sentra-Auto', ...outboundTags, 'direct'],
+        default: 'Sentra-Auto',
+      },
+      {
+        type: 'urltest',
+        tag: 'Sentra-Auto',
+        outbounds: outboundTags,
+        url: 'https://www.gstatic.com/generate_204',
+        interval: '2m',
+        tolerance: 80,
+      },
+      ...concreteOutbounds,
+      {
+        type: 'direct',
+        tag: 'direct',
+      },
+    ],
+    route: {
+      auto_detect_interface: true,
+      default_domain_resolver: 'dns-direct',
+      rules: [
+        {
+          action: 'sniff',
+          timeout: '300ms',
+        },
+        {
+          protocol: 'dns',
+          action: 'hijack-dns',
+        },
+        {
+          ip_is_private: true,
+          outbound: 'direct',
+        },
+        {
+          domain_suffix: [...IOS_IR_DIRECT_DOMAINS],
+          outbound: 'direct',
+        },
+        {
+          clash_mode: 'Direct',
+          outbound: 'direct',
+        },
+        {
+          clash_mode: 'Global',
+          outbound: 'SentraVPN',
+        },
+      ],
+      final: 'SentraVPN',
+    },
+  };
+
+  return { config, nodeCount: concreteCount };
 }

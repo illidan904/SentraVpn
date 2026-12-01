@@ -231,8 +231,22 @@ impl ConfigManager {
             return;
         }
 
-        // Tunnel (TUN) mode: enforce modern sing-box TUN schema with gvisor stack on Windows,
-        // and strictly omit Netlink-dependent fields (`auto_route`, `strict_route`, `interface_name`) on Android.
+        // Android unrooted native sing-box cannot open /dev/net/tun directly; use local `mixed`
+        // inbound bridged to VpnService TUN FD via `libtun2socks.so`, with zero Netlink/TUN fields.
+        if is_android {
+            config["inbounds"] = json!([
+                {
+                    "type": "mixed",
+                    "tag": "mixed-in",
+                    "listen": "127.0.0.1",
+                    "listen_port": port,
+                    "set_system_proxy": false
+                }
+            ]);
+            return;
+        }
+
+        // Tunnel (TUN) mode on desktop/Windows: enforce modern sing-box TUN schema with gvisor stack.
         let mut inbounds = config
             .get("inbounds")
             .and_then(|v| v.as_array())
@@ -245,17 +259,9 @@ impl ConfigManager {
             let ib_type = ib.get("type").and_then(|t| t.as_str()).unwrap_or("");
             if ib_type == "tun" {
                 has_tun = true;
-                if is_android {
-                    if let Some(obj) = ib.as_object_mut() {
-                        obj.remove("auto_route");
-                        obj.remove("strict_route");
-                        obj.remove("interface_name");
-                    }
-                } else {
-                    ib["auto_route"] = json!(true);
-                    ib["strict_route"] = json!(true);
-                }
-                if is_windows && !is_android {
+                ib["auto_route"] = json!(true);
+                ib["strict_route"] = json!(true);
+                if is_windows {
                     ib["stack"] = json!("gvisor");
                 }
                 if ib.get("address").is_none() {
@@ -277,27 +283,17 @@ impl ConfigManager {
         }
 
         if !has_tun {
-            let stack = if is_windows && !is_android { "gvisor" } else { "mixed" };
-            let tun_inbound = if is_android {
-                json!({
-                    "type": "tun",
-                    "tag": "tun-in",
-                    "address": ["172.19.0.1/30"],
-                    "mtu": 1400,
-                    "stack": stack
-                })
-            } else {
-                json!({
-                    "type": "tun",
-                    "tag": "tun-in",
-                    "interface_name": "sentra-tun",
-                    "address": ["172.19.0.1/30"],
-                    "mtu": 1400,
-                    "auto_route": true,
-                    "strict_route": true,
-                    "stack": stack
-                })
-            };
+            let stack = if is_windows { "gvisor" } else { "mixed" };
+            let tun_inbound = json!({
+                "type": "tun",
+                "tag": "tun-in",
+                "interface_name": "sentra-tun",
+                "address": ["172.19.0.1/30"],
+                "mtu": 1400,
+                "auto_route": true,
+                "strict_route": true,
+                "stack": stack
+            });
             inbounds.insert(0, tun_inbound);
         }
 
@@ -1431,7 +1427,7 @@ mod tests {
             }
         });
 
-        // Android target must NEVER emit Netlink-triggering fields
+        // Android target must NEVER emit Netlink-triggering fields or `tun` inbounds
         let mut android_cfg = base_cfg.clone();
         ConfigManager::normalize_routing_and_dns_for_target(
             &mut android_cfg,
@@ -1443,7 +1439,12 @@ mod tests {
         );
         assert!(android_cfg["route"].get("auto_detect_interface").is_none());
         assert!(android_cfg["route"].get("default_interface").is_none());
-        for ib in android_cfg["inbounds"].as_array().unwrap() {
+        let android_inbounds = android_cfg["inbounds"].as_array().unwrap();
+        assert_eq!(android_inbounds.len(), 1);
+        assert_eq!(android_inbounds[0]["type"], json!("mixed"));
+        assert_eq!(android_inbounds[0]["listen_port"], json!(2180));
+        for ib in android_inbounds {
+            assert_ne!(ib.get("type").and_then(|v| v.as_str()), Some("tun"));
             assert!(ib.get("auto_route").is_none());
             assert!(ib.get("strict_route").is_none());
             assert!(ib.get("interface_name").is_none());

@@ -35,6 +35,7 @@ import {
   clearBootstrapSyncCache,
   decideBootstrapSyncActions,
   loadBootstrapSyncCache,
+  resolveSubscriptionQuotaMetrics,
   saveBootstrapSyncCache,
 } from '../utils/clientSync';
 import {
@@ -249,6 +250,8 @@ async function loadAndroidEncryptedSession(): Promise<PersistedSession | null> {
         return {
           auth_token: parsed.auth_token || parsed.subscription_token,
           subscription_token: parsed.subscription_token,
+          connect_code: parsed.connect_code ?? null,
+          plan_tier: parsed.plan_tier,
           username: parsed.username || '',
           tier: parsed.tier || '',
           expires_at: parsed.expires_at ?? null,
@@ -526,6 +529,8 @@ export async function restorePersistedSession(): Promise<PersistedSession | null
         is_authenticated?: boolean;
         auth_token?: string | null;
         subscription_token?: string | null;
+        connect_code?: string | null;
+        plan_tier?: string | null;
         username?: string;
         tier?: string;
         expires_at?: string | null;
@@ -535,6 +540,8 @@ export async function restorePersistedSession(): Promise<PersistedSession | null
         const session: PersistedSession = {
           auth_token: state.auth_token || state.subscription_token,
           subscription_token: state.subscription_token,
+          connect_code: state.connect_code ?? null,
+          plan_tier: state.plan_tier ?? undefined,
           username: state.username || '',
           tier: state.tier || '',
           expires_at: state.expires_at ?? null,
@@ -772,6 +779,12 @@ export interface UnifiedBootstrapResponse {
       web: { used_bytes: number; limit_bytes: number; unlimited: boolean };
       download: { used_bytes: number; limit_bytes: number; unlimited: boolean };
       special: { used_bytes: number; limit_bytes: number; unlimited: boolean };
+      total?: {
+        used_bytes: number;
+        quota_bytes: number;
+        remaining_bytes: number;
+        quota_exceeded?: boolean;
+      };
     };
   } | null;
   sync: {
@@ -808,7 +821,17 @@ export interface UnifiedBootstrapResponse {
     web: { used_bytes: number; limit_bytes: number; unlimited: boolean };
     download: { used_bytes: number; limit_bytes: number; unlimited: boolean };
     special: { used_bytes: number; limit_bytes: number; unlimited: boolean };
+    total?: {
+      used_bytes: number;
+      quota_bytes: number;
+      remaining_bytes: number;
+      quota_exceeded?: boolean;
+    };
   };
+  used_bytes?: number;
+  quota_bytes?: number;
+  remaining_bytes?: number;
+  quota_exceeded?: boolean;
   servers: {
     online_nodes: number;
     healthy_count?: number;
@@ -1117,6 +1140,20 @@ function mergeUnifiedMetadataIntoBootstrap(
               acct?.has_used_special_trial ??
               sub?.has_used_special_trial ??
               base.subscription.has_used_special_trial,
+            ...(traffic
+              ? resolveSubscriptionQuotaMetrics({
+                  used_bytes: unified.used_bytes ?? traffic.total?.used_bytes ?? null,
+                  quota_bytes: unified.quota_bytes ?? traffic.total?.quota_bytes ?? null,
+                  remaining_bytes:
+                    unified.remaining_bytes ?? traffic.total?.remaining_bytes ?? null,
+                  quota_exceeded: unified.quota_exceeded ?? traffic.total?.quota_exceeded ?? null,
+                  fallback_used_bytes: base.subscription.used_bytes,
+                  fallback_quota_bytes:
+                    base.subscription.quota_bytes ?? base.subscription.traffic_limit_bytes,
+                  fallback_remaining_bytes: base.subscription.remaining_bytes,
+                  fallback_quota_exceeded: base.subscription.quota_exceeded,
+                })
+              : {}),
             ...(traffic
               ? {
                   web_used_bytes: traffic.web.used_bytes,
@@ -1933,6 +1970,35 @@ export async function requestTelegramLinkCode(token: string): Promise<string> {
   return code;
 }
 
+export interface RedeemLicenseResponse {
+  success: boolean;
+  plan_tier?: 'pro' | 'flow_plus' | string;
+  plan_label?: string;
+  duration_days?: number;
+  expires_at?: string;
+  account_rev?: number;
+  message?: string;
+}
+
+export async function redeemLicenseKey(
+  token: string,
+  licenseKey: string
+): Promise<RedeemLicenseResponse> {
+  const cleanKey = licenseKey.trim().toUpperCase();
+  const res = await fetchBackendJson<RedeemLicenseResponse>('/api/v1/license/redeem', {
+    method: 'POST',
+    headers: {
+      'X-Subscription-Token': token,
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ license_key: cleanKey }),
+  });
+  clientBootstrapEtagCache.clear();
+  unifiedBootstrapEtagCache.clear();
+  clearBootstrapSyncCache();
+  return res;
+}
+
 export async function loadPersonalConfigs(): Promise<PersonalConfigItem[]> {
   if (isTauriRuntime()) {
     try {
@@ -1969,11 +2035,20 @@ export async function savePersonalConfigs(items: PersonalConfigItem[]): Promise<
   }
 }
 
+export interface UsageSyncEventPayload {
+  source?: string;
+  used_bytes?: number;
+  quota_bytes?: number;
+  remaining_bytes?: number;
+  quota_exceeded?: boolean;
+  message?: string;
+}
+
 export async function subscribeNativeTelemetry(
   onTelemetry: (snap: TelemetrySnapshot) => void,
   onLog: (line: string) => void,
   onStatus?: (status: 'connected' | 'connecting' | 'disconnected' | 'error', error?: string) => void,
-  onSubscriptionSynced?: () => void
+  onSubscriptionSynced?: (payload?: UsageSyncEventPayload) => void
 ): Promise<() => void> {
   if (!isTauriRuntime()) return () => {};
   const listen = getTauriBridge().__TAURI__?.event?.listen;
@@ -1992,6 +2067,7 @@ export async function subscribeNativeTelemetry(
       | { timestamp?: string; level?: string; message?: string };
     type RawStatusPayload = {
       status?: string;
+      message?: string | null;
       error?: string | null;
     };
 
@@ -2019,24 +2095,31 @@ export async function subscribeNativeTelemetry(
     const handleStatus = (ev: { payload: RawStatusPayload }) => {
       if (!onStatus) return;
       const raw = (ev.payload?.status || '').toLowerCase();
+      const errText = ev.payload?.error || ev.payload?.message || undefined;
       if (raw === 'connected') onStatus('connected');
       else if (raw === 'connecting') onStatus('connecting');
       else if (raw === 'error') {
-        if (ev.payload?.error) {
+        if (errText) {
           void reportClientError({
             moduleOrFile: 'sentra-client/src/services/api.ts',
             actionOrRoute: 'tauri:connection-status-changed',
-            error: new Error(ev.payload.error),
+            error: new Error(errText),
             context: { native_status: raw },
           });
         }
-        onStatus('error', ev.payload?.error || undefined);
-      } else if (raw === 'disconnected') onStatus('disconnected', ev.payload?.error || undefined);
+        onStatus('error', errText);
+      } else if (raw === 'disconnected') onStatus('disconnected', errText);
     };
 
-    const handleSubscriptionSynced = () => {
+    const handleSubscriptionSynced = (ev: { payload?: UsageSyncEventPayload }) => {
       if (onSubscriptionSynced) {
-        onSubscriptionSynced();
+        onSubscriptionSynced(ev?.payload);
+      }
+    };
+
+    const handleQuotaExceeded = (ev: { payload?: UsageSyncEventPayload }) => {
+      if (onSubscriptionSynced) {
+        onSubscriptionSynced({ ...(ev?.payload || {}), quota_exceeded: true });
       }
     };
 
@@ -2045,7 +2128,8 @@ export async function subscribeNativeTelemetry(
     const unlisten3 = await listen<RawLogPayload>('vpn-log', handleLog);
     const unlisten4 = await listen<RawLogPayload>('telemetry-log', handleLog);
     const unlisten5 = await listen<RawStatusPayload>('connection-status-changed', handleStatus);
-    const unlisten6 = await listen<unknown>('subscription-synced', handleSubscriptionSynced);
+    const unlisten6 = await listen<UsageSyncEventPayload>('subscription-synced', handleSubscriptionSynced);
+    const unlisten7 = await listen<UsageSyncEventPayload>('quota-exceeded', handleQuotaExceeded);
 
     return () => {
       unlisten1();
@@ -2054,6 +2138,7 @@ export async function subscribeNativeTelemetry(
       unlisten4();
       unlisten5();
       unlisten6();
+      unlisten7();
     };
   } catch {
     return () => {};

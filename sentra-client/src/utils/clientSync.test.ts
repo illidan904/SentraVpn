@@ -15,6 +15,7 @@ import {
   loadBootstrapSyncCache,
   mergePersonalConfigs,
   normalizeRemoteClientState,
+  resolveSubscriptionQuotaMetrics,
   sanitizePersonalConfigs,
   sanitizeSyncedPreferences,
   saveBootstrapSyncCache,
@@ -307,5 +308,43 @@ test('bootstrap sync persists accountRev and detects immediate account_rev upgra
     { useLocalCache: false, shouldRefreshAccount: true, shouldDownloadNodes: true }
   );
 });
+
+test('resolveSubscriptionQuotaMetrics normalizes live telemetry usage and quota exhaustion accurately', () => {
+  const active = resolveSubscriptionQuotaMetrics({
+    used_bytes: 2_500_000_000,
+    quota_bytes: 10_000_000_000,
+    fallback_used_bytes: 1_000_000_000,
+    fallback_quota_bytes: 5_000_000_000,
+  });
+  assert.equal(active.used_bytes, 2_500_000_000);
+  assert.equal(active.quota_bytes, 10_000_000_000);
+  assert.equal(active.traffic_limit_bytes, 10_000_000_000);
+  assert.equal(active.remaining_bytes, 7_500_000_000);
+  assert.equal(active.quota_exceeded, false);
+
+  const exhausted = resolveSubscriptionQuotaMetrics({
+    used_bytes: 10_500_000_000,
+    fallback_quota_bytes: 10_000_000_000,
+  });
+  assert.equal(exhausted.remaining_bytes, 0);
+  assert.equal(exhausted.quota_exceeded, true);
+
+  const unlimited = resolveSubscriptionQuotaMetrics({
+    used_bytes: 50_000_000_000,
+    quota_bytes: 0,
+    remaining_bytes: 0,
+    quota_exceeded: false,
+  });
+  assert.equal(unlimited.quota_bytes, 0);
+  assert.equal(unlimited.quota_exceeded, false);
+
+  const codeHeaders = buildBootstrapSyncHeaders({
+    connectCode: ' 12345678 ',
+    deviceId: 'dev-android',
+  });
+  assert.equal(codeHeaders['X-Connect-Code'], '12345678');
+  assert.equal(codeHeaders['X-Subscription-Token'], undefined);
+});
+
 
 

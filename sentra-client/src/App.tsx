@@ -73,6 +73,7 @@ import {
   mergePersonalConfigs,
   normalizeRemoteClientState,
   parseIsoTimestampMs,
+  resolveSubscriptionQuotaMetrics,
   shouldApplyRemoteState,
 } from './utils/clientSync';
 import {
@@ -99,6 +100,7 @@ import {
   pingServerNode,
   pushClientSyncState,
   reconnectVpnNative,
+  redeemLicenseKey,
   removeUserDevice,
   reportNodeFailure,
   requestTelegramLinkCode,
@@ -126,6 +128,7 @@ import { SettingsView } from './components/SettingsView';
 import { LogsView } from './components/LogsView';
 import { AddConfigModal } from './components/AddConfigModal';
 import { DonateModal } from './components/DonateModal';
+import { UpgradeModal } from './components/UpgradeModal';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import {
   loadCachedActiveServer,
@@ -294,6 +297,7 @@ export const App: React.FC = () => {
   const [logs, setLogs] = useState<LogEntry[]>([]);
 
   const [addConfigOpen, setAddConfigOpen] = useState(false);
+  const [upgradeModalOpen, setUpgradeModalOpen] = useState(false);
   const [donateModalConfig, setDonateModalConfig] = useState<PersonalConfigItem | null>(null);
   const [toast, setToast] = useState<{ kind: 'success' | 'error' | 'info'; text: string } | null>(null);
 
@@ -1257,7 +1261,42 @@ export const App: React.FC = () => {
           setConnectionError(null);
         }
       },
-      () => {
+      (syncPayload) => {
+        if (syncPayload && typeof syncPayload.used_bytes === 'number') {
+          setBootstrap((prev) => {
+            if (!prev?.subscription) return prev;
+            const resolved = resolveSubscriptionQuotaMetrics({
+              used_bytes: syncPayload.used_bytes,
+              quota_bytes: syncPayload.quota_bytes,
+              remaining_bytes: syncPayload.remaining_bytes,
+              quota_exceeded: syncPayload.quota_exceeded,
+              fallback_used_bytes: prev.subscription.used_bytes,
+              fallback_quota_bytes:
+                prev.subscription.quota_bytes ?? prev.subscription.traffic_limit_bytes,
+              fallback_remaining_bytes: prev.subscription.remaining_bytes,
+              fallback_quota_exceeded: prev.subscription.quota_exceeded,
+            });
+            return {
+              ...prev,
+              subscription: {
+                ...prev.subscription,
+                ...resolved,
+              },
+            };
+          });
+        }
+        if (syncPayload?.quota_exceeded) {
+          userWantsConnectedRef.current = false;
+          setConnectionStatus('disconnected');
+          const quotaMsg =
+            syncPayload.message ||
+            (langRef.current === 'fa'
+              ? 'حجم اشتراک شما به پایان رسیده است. برای ادامه استفاده از بخش ربات یا پنل اقدام به تمدید کنید.'
+              : 'Your subscription traffic quota has been exhausted. Please renew to continue.');
+          setConnectionError(quotaMsg);
+          showToast('error', quotaMsg);
+          pushLog('WARN', `[Quota] ${quotaMsg}`);
+        }
         if (sessionRef.current) {
           void syncWithServer(sessionRef.current, { silent: true });
         }
@@ -1268,7 +1307,7 @@ export const App: React.FC = () => {
     return () => {
       if (cleanup) cleanup();
     };
-  }, [pushLog, syncWithServer]);
+  }, [pushLog, showToast, syncWithServer]);
 
   // Persist Session Time state to localStorage on every transition
   useEffect(() => {
@@ -1799,6 +1838,15 @@ export const App: React.FC = () => {
     return code;
   };
 
+  const handleRedeemLicense = async (licenseKey: string): Promise<{ message?: string }> => {
+    if (!session) throw new Error(t(lang, 'signInRequired'));
+    const res = await redeemLicenseKey(session.subscription_token, licenseKey);
+    pushLog('SYNC', `License redeemed (${res.plan_label || res.plan_tier || 'upgraded'}).`);
+    showToast('success', res.message || t(lang, 'licenseSuccessDefault'));
+    await syncWithServer(session);
+    return res;
+  };
+
   if (!splashDone) {
     return <SplashScreen statusText={t(lang, splashStatusKey)} />;
   }
@@ -1904,6 +1952,9 @@ export const App: React.FC = () => {
           {activeTab === 'home' && (
             <HomeView
               lang={lang}
+              username={bootstrap?.user.username || bootstrap?.user.first_name || session.username || ''}
+              subscription={bootstrap?.subscription || null}
+              connectCode={bootstrap?.subscription?.connect_code ?? session.connect_code ?? null}
               connectionStatus={connectionStatus}
               connectionError={connectionError}
               selectedMode={selectedMode}
@@ -1921,6 +1972,7 @@ export const App: React.FC = () => {
               onToggleConnect={() => void handleToggleConnect()}
               onSelectMode={(m) => void handleSelectMode(m)}
               onOpenProfiles={() => setActiveTab('profiles')}
+              onOpenUpgrade={() => setUpgradeModalOpen(true)}
               onPingActiveServer={() => {
                 if (activeServer) {
                   void handlePingNode(
@@ -2052,6 +2104,15 @@ export const App: React.FC = () => {
         config={donateModalConfig}
         onClose={() => setDonateModalConfig(null)}
         onConfirmDonate={handleDonateSubmit}
+      />
+
+      <UpgradeModal
+        lang={lang}
+        open={upgradeModalOpen}
+        botUsername={bootstrap?.bot_username || DEFAULT_TELEGRAM_BOT_USERNAME}
+        currentPlanLabel={bootstrap?.subscription?.tier}
+        onClose={() => setUpgradeModalOpen(false)}
+        onRedeemLicense={handleRedeemLicense}
       />
 
       <OfflineIndicator lang={lang} cachedAt={lastConfigCachedAt} />

@@ -31,6 +31,73 @@ pub struct UnsyncedTraffic {
     pub delta_download_bytes: u64,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct UsageSyncResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub used_bytes: u64,
+    #[serde(default)]
+    pub quota_bytes: u64,
+    #[serde(default)]
+    pub remaining_bytes: i64,
+    #[serde(default)]
+    pub quota_exceeded: bool,
+    #[serde(default)]
+    pub account_rev: Option<u64>,
+}
+
+pub fn generate_session_uuid() -> String {
+    let mut bytes: [u8; 16] = rand::random();
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3],
+        bytes[4], bytes[5],
+        bytes[6], bytes[7],
+        bytes[8], bytes[9],
+        bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+    )
+}
+
+pub fn is_valid_connect_code(code: &str) -> bool {
+    let trimmed = code.trim();
+    trimmed.len() == 8 && trimmed.bytes().all(|b| b.is_ascii_digit())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageSyncTracker {
+    pub session_id: String,
+    pub seq: u64,
+    pub last_synced_bytes: u64,
+}
+
+impl UsageSyncTracker {
+    pub fn new(session_id: String) -> Self {
+        Self {
+            session_id,
+            seq: 0,
+            last_synced_bytes: 0,
+        }
+    }
+
+    pub fn prepare_sync(&mut self, current_session_bytes: u64) -> Option<(String, u64, u64)> {
+        let delta = current_session_bytes.saturating_sub(self.last_synced_bytes);
+        if delta == 0 {
+            return None;
+        }
+        self.seq = self.seq.saturating_add(1);
+        Some((self.session_id.clone(), self.seq, delta))
+    }
+
+    pub fn mark_ack(&mut self, current_session_bytes: u64) {
+        if current_session_bytes > self.last_synced_bytes {
+            self.last_synced_bytes = current_session_bytes;
+        }
+    }
+}
+
 /// Checks if `preferred` TCP port on `127.0.0.1` is free; if occupied by another process,
 /// requests an ephemeral free port from the OS via `("127.0.0.1", 0)`, closes the probe socket,
 /// and returns the available port number.
@@ -78,6 +145,7 @@ pub struct VpnManager {
     is_running: Arc<AtomicBool>,
     is_reconnecting: Arc<AtomicBool>,
     local_proxy: Arc<Mutex<Option<LocalProxyService>>>,
+    usage_tracker: Arc<Mutex<Option<UsageSyncTracker>>>,
 }
 
 impl Drop for VpnManager {
@@ -100,6 +168,7 @@ impl VpnManager {
             is_running: Arc::new(AtomicBool::new(false)),
             is_reconnecting: Arc::new(AtomicBool::new(false)),
             local_proxy: Arc::new(Mutex::new(None)),
+            usage_tracker: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -992,7 +1061,7 @@ impl VpnManager {
         }
 
         // Mark user intent as connected, save dynamic ports, and reset session traffic metrics
-        {
+        let connect_code_opt = {
             let mut s = app_state.lock().await;
             s.user_wants_connected = true;
             s.active_proxy_port = active_proxy_port;
@@ -1003,6 +1072,13 @@ impl VpnManager {
                 "[INFO] [Ports] Allocated dynamic local ports -> Proxy: 127.0.0.1:{}, Clash API: 127.0.0.1:{}",
                 active_proxy_port, active_clash_port
             ));
+            s.connect_code.clone()
+        };
+
+        let session_uuid = generate_session_uuid();
+        {
+            let mut tracker_guard = self.usage_tracker.lock().await;
+            *tracker_guard = Some(UsageSyncTracker::new(session_uuid.clone()));
         }
 
         // Enforce Strict Leak Protection on Static IP (Tunnel mode mandatory)
@@ -1817,18 +1893,24 @@ impl VpnManager {
         }
 
         // =========================================================================
-        // 3. Periodic Heartbeat & Live Sing-box Clash API Traffic Sync (Every 60s)
+        // 3. Periodic Heartbeat & Idempotent Real-Time Usage Sync (Every 60s)
         // =========================================================================
         let heartbeat_running = Arc::clone(&self.is_running);
         let hb_app_handle = app_handle.clone();
         let hb_app_state = app_state.clone();
+        let hb_usage_tracker = Arc::clone(&self.usage_tracker);
+        #[cfg(not(target_os = "android"))]
+        let hb_local_proxy = Arc::clone(&self.local_proxy);
+        #[cfg(not(target_os = "android"))]
+        let hb_child_process = Arc::clone(&self.child_process);
         let hb_token = token.clone();
+        let hb_connect_code = connect_code_opt.clone();
         let hb_mode = mode.clone();
         let hb_device_id = crate::auth::AuthManager::get_or_create_device_id();
 
         tokio::spawn(async move {
             let client = match reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(4))
+                .timeout(std::time::Duration::from_secs(5))
                 .build()
             {
                 Ok(c) => c,
@@ -1842,7 +1924,6 @@ impl VpnManager {
                 Ok(c) => c,
                 Err(_) => return,
             };
-            let clash_url = format!("http://127.0.0.1:{}/connections", active_clash_port);
 
             let mut last_clash_down: u64 = 0;
             let mut last_clash_up: u64 = 0;
@@ -1856,58 +1937,125 @@ impl VpnManager {
                     break;
                 }
 
-                let mut delta_down = 0u64;
-                let mut delta_up = 0u64;
+                // Resolve connect_code dynamically in case bootstrap hydrated it after connect
+                let active_connect_code = {
+                    let s = hb_app_state.lock().await;
+                    s.connect_code.clone().or_else(|| hb_connect_code.clone())
+                };
+                let has_valid_code = active_connect_code
+                    .as_deref()
+                    .map(is_valid_connect_code)
+                    .unwrap_or(false);
 
-                // 1. Query Clash API on dynamic 127.0.0.1:{active_clash_port} (bypassing system proxy)
-                let clash_res = clash_client.get(&clash_url).send().await;
+                let (cur_down, cur_up, total_session_bytes) = Self::read_current_session_bytes(
+                    &clash_client,
+                    &hb_app_handle,
+                    &hb_app_state,
+                )
+                .await;
 
-                if let Ok(resp) = clash_res {
-                    if let Ok(val) = resp.json::<Value>().await {
-                        let cur_down = val.get("downloadTotal").and_then(|v| v.as_u64()).unwrap_or(0);
-                        let cur_up = val.get("uploadTotal").and_then(|v| v.as_u64()).unwrap_or(0);
+                // 1. Idempotent real-time usage sync via POST /api/v1/telemetry/usage (if 8-digit connect_code exists)
+                let mut synced_via_telemetry = false;
+                if let Some(ref code_str) = active_connect_code {
+                    if is_valid_connect_code(code_str) {
+                        synced_via_telemetry = true;
+                        if let Some(usage_resp) = Self::flush_usage_delta(
+                            &client,
+                            &hb_usage_tracker,
+                            code_str,
+                            total_session_bytes,
+                            &hb_app_handle,
+                            &hb_app_state,
+                        )
+                        .await
+                        {
+                            if usage_resp.quota_exceeded {
+                                let msg = "حجم اشتراک شما به پایان رسیده است. اتصال قطع شد.";
+                                tracing::warn!("[TelemetryUsage] Quota exceeded for code {}; disconnecting VPN.", code_str);
+                                TelemetryService::emit_log(&hb_app_handle, "WARN", &format!("[Quota] {}", msg));
 
-                        if cur_down >= last_clash_down {
-                            delta_down = cur_down - last_clash_down;
-                            last_clash_down = cur_down;
+                                heartbeat_running.store(false, Ordering::SeqCst);
+                                #[cfg(target_os = "android")]
+                                {
+                                    use tauri_plugin_sentra_vpn::SentraVpnPluginExt;
+                                    let _ = hb_app_handle.sentra_vpn().disconnect();
+                                }
+                                #[cfg(not(target_os = "android"))]
+                                {
+                                    let mut child_lock = hb_child_process.lock().await;
+                                    if let Some(mut child) = child_lock.take() {
+                                        let _ = child.kill().await;
+                                        let _ = child.wait().await;
+                                    }
+                                    drop(child_lock);
+                                    if let Some(mut srv) = hb_local_proxy.lock().await.take() {
+                                        srv.stop();
+                                    }
+                                    let _ = sysproxy::disable_system_proxy();
+                                }
+                                {
+                                    let mut s = hb_app_state.lock().await;
+                                    s.user_wants_connected = false;
+                                    s.status = ConnectionStatus::Disconnected;
+                                    s.connected_since = None;
+                                    s.metrics = crate::state::TelemetryMetrics::default();
+                                    s.logs.push(format!("[DISCONNECT] {}", msg));
+                                }
+                                let _ = hb_app_handle.emit(
+                                    "quota-exceeded",
+                                    json!({
+                                        "used_bytes": usage_resp.used_bytes,
+                                        "quota_bytes": usage_resp.quota_bytes,
+                                        "remaining_bytes": usage_resp.remaining_bytes,
+                                        "quota_exceeded": true,
+                                        "message": msg
+                                    }),
+                                );
+                                TelemetryService::emit_status_change(
+                                    &hb_app_handle,
+                                    "Disconnected",
+                                    "None",
+                                    Some(msg),
+                                );
+                                break;
+                            }
                         }
-                        if cur_up >= last_clash_up {
-                            delta_up = cur_up - last_clash_up;
-                            last_clash_up = cur_up;
-                        }
-                    }
-                } else {
-                    // Fallback to state metrics (sandbox loopback simulation)
-                    let m = {
-                        let s = hb_app_state.lock().await;
-                        s.metrics.clone()
-                    };
-                    if m.total_download_bytes >= last_clash_down {
-                        delta_down = m.total_download_bytes - last_clash_down;
-                        last_clash_down = m.total_download_bytes;
-                    }
-                    if m.total_upload_bytes >= last_clash_up {
-                        delta_up = m.total_upload_bytes - last_clash_up;
-                        last_clash_up = m.total_upload_bytes;
                     }
                 }
 
-                // 2. Crash-Safe persistence: persist unsynced deltas before network send
-                if delta_up > 0 || delta_down > 0 {
+                // 2. Heartbeat keepalive (only report byte deltas on legacy token-only accounts without connect_code to avoid double-counting)
+                let (hb_delta_down, hb_delta_up) = if synced_via_telemetry && has_valid_code {
+                    (0u64, 0u64)
+                } else {
+                    let dd = if cur_down >= last_clash_down {
+                        cur_down - last_clash_down
+                    } else {
+                        0
+                    };
+                    let du = if cur_up >= last_clash_up {
+                        cur_up - last_clash_up
+                    } else {
+                        0
+                    };
+                    last_clash_down = cur_down;
+                    last_clash_up = cur_up;
+                    (dd, du)
+                };
+
+                if hb_delta_up > 0 || hb_delta_down > 0 {
                     let unsynced_file = Self::unsynced_traffic_file();
                     let unsynced_data = UnsyncedTraffic {
                         token: hb_token.clone(),
                         device_id: hb_device_id.clone(),
                         mode: hb_mode.clone(),
-                        delta_upload_bytes: delta_up,
-                        delta_download_bytes: delta_down,
+                        delta_upload_bytes: hb_delta_up,
+                        delta_download_bytes: hb_delta_down,
                     };
                     if let Ok(json_str) = serde_json::to_string(&unsynced_data) {
                         let _ = fs::write(&unsynced_file, json_str);
                     }
                 }
 
-                // 3. Send Heartbeat to backend with fallback
                 let mut hb_success = false;
                 for base_url in crate::auth::get_backend_urls() {
                     let url = format!("{}/api/v1/client/heartbeat", base_url);
@@ -1917,8 +2065,8 @@ impl VpnManager {
                         .json(&json!({
                             "device_id": hb_device_id,
                             "mode": hb_mode,
-                            "delta_upload_bytes": delta_up,
-                            "delta_download_bytes": delta_down
+                            "delta_upload_bytes": hb_delta_up,
+                            "delta_download_bytes": hb_delta_down
                         }))
                         .send()
                         .await;
@@ -1941,10 +2089,29 @@ impl VpnManager {
                                     TelemetryService::emit_log(&hb_app_handle, "WARN", &format!("[Heartbeat] {}", msg));
 
                                     heartbeat_running.store(false, Ordering::SeqCst);
+                                    #[cfg(target_os = "android")]
+                                    {
+                                        use tauri_plugin_sentra_vpn::SentraVpnPluginExt;
+                                        let _ = hb_app_handle.sentra_vpn().disconnect();
+                                    }
+                                    #[cfg(not(target_os = "android"))]
+                                    {
+                                        let mut child_lock = hb_child_process.lock().await;
+                                        if let Some(mut child) = child_lock.take() {
+                                            let _ = child.kill().await;
+                                            let _ = child.wait().await;
+                                        }
+                                        drop(child_lock);
+                                        if let Some(mut srv) = hb_local_proxy.lock().await.take() {
+                                            srv.stop();
+                                        }
+                                        let _ = sysproxy::disable_system_proxy();
+                                    }
                                     {
                                         let mut s = hb_app_state.lock().await;
                                         s.user_wants_connected = false;
                                         s.status = ConnectionStatus::Disconnected;
+                                        s.connected_since = None;
                                         s.logs.push(format!("[DISCONNECT] {}", msg));
                                     }
                                     TelemetryService::emit_status_change(
@@ -1976,6 +2143,152 @@ impl VpnManager {
         Ok(())
     }
 
+    async fn read_current_session_bytes(
+        clash_client: &reqwest::Client,
+        app_handle: &AppHandle,
+        app_state: &AppState,
+    ) -> (u64, u64, u64) {
+        #[cfg(target_os = "android")]
+        {
+            use tauri_plugin_sentra_vpn::SentraVpnPluginExt;
+            if let Ok(status) = app_handle.sentra_vpn().get_status() {
+                if status.active_clash_port > 0 {
+                    let clash_url =
+                        format!("http://127.0.0.1:{}/connections", status.active_clash_port);
+                    if let Ok(resp) = clash_client.get(&clash_url).send().await {
+                        if let Ok(val) = resp.json::<Value>().await {
+                            let d = val.get("downloadTotal").and_then(|v| v.as_u64()).unwrap_or(0);
+                            let u = val.get("uploadTotal").and_then(|v| v.as_u64()).unwrap_or(0);
+                            if d > 0 || u > 0 {
+                                return (d, u, d.saturating_add(u));
+                            }
+                        }
+                    }
+                }
+                let d = status.total_down_bytes;
+                let u = status.total_up_bytes;
+                return (d, u, d.saturating_add(u));
+            }
+            let s = app_state.lock().await;
+            let d = s.metrics.total_download_bytes;
+            let u = s.metrics.total_upload_bytes;
+            (d, u, d.saturating_add(u))
+        }
+
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = app_handle;
+            let (clash_port, fallback_down, fallback_up) = {
+                let s = app_state.lock().await;
+                (
+                    s.active_clash_port,
+                    s.metrics.total_download_bytes,
+                    s.metrics.total_upload_bytes,
+                )
+            };
+            if clash_port > 0 {
+                let clash_url = format!("http://127.0.0.1:{}/connections", clash_port);
+                if let Ok(resp) = clash_client.get(&clash_url).send().await {
+                    if let Ok(val) = resp.json::<Value>().await {
+                        let d = val
+                            .get("downloadTotal")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(fallback_down);
+                        let u = val
+                            .get("uploadTotal")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(fallback_up);
+                        return (d, u, d.saturating_add(u));
+                    }
+                }
+            }
+            (fallback_down, fallback_up, fallback_down.saturating_add(fallback_up))
+        }
+    }
+
+    async fn flush_usage_delta(
+        http_client: &reqwest::Client,
+        usage_tracker: &Arc<Mutex<Option<UsageSyncTracker>>>,
+        connect_code: &str,
+        current_session_bytes: u64,
+        app_handle: &AppHandle,
+        app_state: &AppState,
+    ) -> Option<UsageSyncResponse> {
+        if !is_valid_connect_code(connect_code) || current_session_bytes == 0 {
+            return None;
+        }
+
+        let mut synced_resp: Option<UsageSyncResponse> = None;
+        {
+            let mut guard = usage_tracker.lock().await;
+            let tracker = guard.as_mut()?;
+            let Some((session_id, seq, delta_bytes)) = tracker.prepare_sync(current_session_bytes) else {
+                return None;
+            };
+
+            let platform = if cfg!(target_os = "android") {
+                "android"
+            } else {
+                "windows"
+            };
+            let payload = json!({
+                "code": connect_code.trim(),
+                "session_id": session_id,
+                "seq": seq,
+                "delta_bytes": delta_bytes,
+                "platform": platform
+            });
+
+            for base_url in crate::auth::get_backend_urls() {
+                let url = format!("{}/api/v1/telemetry/usage", base_url);
+                match http_client.post(&url).json(&payload).send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        tracker.mark_ack(current_session_bytes);
+                        if let Ok(parsed) = resp.json::<UsageSyncResponse>().await {
+                            synced_resp = Some(parsed);
+                        }
+                        break;
+                    }
+                    Ok(resp) => {
+                        warn!(
+                            "[TelemetryUsage] POST {} returned HTTP {}; keeping last_synced_bytes={} for retry.",
+                            url,
+                            resp.status(),
+                            tracker.last_synced_bytes
+                        );
+                    }
+                    Err(e) => {
+                        warn!(
+                            "[TelemetryUsage] Failed reaching {}: {}; keeping last_synced_bytes={} for retry.",
+                            url,
+                            e,
+                            tracker.last_synced_bytes
+                        );
+                    }
+                }
+            }
+        }
+
+        if let Some(ref parsed) = synced_resp {
+            {
+                let mut s = app_state.lock().await;
+                s.remaining_bytes = parsed.remaining_bytes;
+            }
+            let _ = app_handle.emit(
+                "subscription-synced",
+                json!({
+                    "source": "telemetry_usage",
+                    "used_bytes": parsed.used_bytes,
+                    "quota_bytes": parsed.quota_bytes,
+                    "remaining_bytes": parsed.remaining_bytes,
+                    "quota_exceeded": parsed.quota_exceeded
+                }),
+            );
+        }
+
+        synced_resp
+    }
+
     /// Stop VPN and perform clean network reset (Desktop & Android)
     pub async fn stop_vpn(
         &self,
@@ -1996,6 +2309,43 @@ impl VpnManager {
         if !preserve_intent {
             let mut state = app_state.lock().await;
             state.user_wants_connected = false;
+        }
+
+        // Flush final session usage BEFORE tearing down Clash API / Android VpnService so all final bytes are captured!
+        if !preserve_intent && self.is_running.load(Ordering::SeqCst) {
+            let connect_code_opt = {
+                let s = app_state.lock().await;
+                s.connect_code.clone()
+            };
+            if let Some(ref code_str) = connect_code_opt {
+                if is_valid_connect_code(code_str) {
+                    if let (Ok(http_client), Ok(clash_client)) = (
+                        reqwest::Client::builder()
+                            .timeout(std::time::Duration::from_secs(4))
+                            .build(),
+                        reqwest::Client::builder()
+                            .no_proxy()
+                            .timeout(std::time::Duration::from_secs(2))
+                            .build(),
+                    ) {
+                        let (_, _, total_bytes) = Self::read_current_session_bytes(
+                            &clash_client,
+                            &app_handle,
+                            &app_state,
+                        )
+                        .await;
+                        let _ = Self::flush_usage_delta(
+                            &http_client,
+                            &self.usage_tracker,
+                            code_str,
+                            total_bytes,
+                            &app_handle,
+                            &app_state,
+                        )
+                        .await;
+                    }
+                }
+            }
         }
 
         // Always guarantee Windows system proxy is reset even if tunnel flag was already cleared
@@ -2024,6 +2374,11 @@ impl VpnManager {
         {
             self.cleanup_network_and_core().await;
             info!("Sing-box child process, local proxy, and Windows system proxy cleaned up.");
+        }
+
+        {
+            let mut tracker_guard = self.usage_tracker.lock().await;
+            *tracker_guard = None;
         }
 
         // Clean up shared state
@@ -2312,5 +2667,36 @@ mod tests {
         drop(occupied);
         let free_again = find_available_port(busy_port);
         assert_eq!(free_again, busy_port);
+    }
+
+    #[test]
+    fn usage_sync_tracker_preserves_unacked_bytes_until_ack_and_increments_seq() {
+        let sid = generate_session_uuid();
+        assert_eq!(sid.len(), 36);
+        assert!(is_valid_connect_code("12345678"));
+        assert!(!is_valid_connect_code("1234567"));
+
+        let mut tracker = UsageSyncTracker::new(sid.clone());
+        assert_eq!(tracker.prepare_sync(0), None);
+
+        // Tick 1: 1500 bytes, HTTP 200 OK acks
+        let p1 = tracker.prepare_sync(1500).unwrap();
+        assert_eq!(p1, (sid.clone(), 1, 1500));
+        tracker.mark_ack(1500);
+        assert_eq!(tracker.last_synced_bytes, 1500);
+
+        // No new traffic -> None
+        assert_eq!(tracker.prepare_sync(1500), None);
+
+        // Tick 2: 2600 bytes (delta = 1100), network failure -> DO NOT call mark_ack
+        let p2 = tracker.prepare_sync(2600).unwrap();
+        assert_eq!(p2, (sid.clone(), 2, 1100));
+        assert_eq!(tracker.last_synced_bytes, 1500);
+
+        // Disconnect flush: total reached 3200 -> delta since last ack is 1700 with seq 3
+        let p3 = tracker.prepare_sync(3200).unwrap();
+        assert_eq!(p3, (sid, 3, 1700));
+        tracker.mark_ack(3200);
+        assert_eq!(tracker.last_synced_bytes, 3200);
     }
 }

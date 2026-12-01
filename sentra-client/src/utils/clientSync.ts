@@ -376,3 +376,55 @@ export function buildBootstrapSyncHeaders(params: {
   return headers;
 }
 
+export interface NormalizedSubscriptionQuota {
+  used_bytes: number;
+  quota_bytes: number;
+  traffic_limit_bytes: number;
+  remaining_bytes: number;
+  quota_exceeded: boolean;
+}
+
+export function resolveSubscriptionQuotaMetrics(params: {
+  used_bytes?: number | null;
+  quota_bytes?: number | null;
+  remaining_bytes?: number | null;
+  quota_exceeded?: boolean | null;
+  fallback_used_bytes?: number;
+  fallback_quota_bytes?: number;
+  fallback_remaining_bytes?: number;
+  fallback_quota_exceeded?: boolean;
+}): NormalizedSubscriptionQuota {
+  const used =
+    typeof params.used_bytes === 'number' && Number.isFinite(params.used_bytes) && params.used_bytes >= 0
+      ? Math.floor(params.used_bytes)
+      : Math.max(0, Math.floor(params.fallback_used_bytes ?? 0));
+
+  const quotaCandidate =
+    typeof params.quota_bytes === 'number' && Number.isFinite(params.quota_bytes) && params.quota_bytes > 0
+      ? Math.floor(params.quota_bytes)
+      : Math.max(0, Math.floor(params.fallback_quota_bytes ?? 0));
+
+  const remaining =
+    typeof params.remaining_bytes === 'number' && Number.isFinite(params.remaining_bytes)
+      ? Math.max(0, Math.floor(params.remaining_bytes))
+      : quotaCandidate > 0
+      ? Math.max(0, quotaCandidate - used)
+      : Math.max(0, Math.floor(params.fallback_remaining_bytes ?? 0));
+
+  const quotaExceeded =
+    typeof params.quota_exceeded === 'boolean'
+      ? params.quota_exceeded
+      : quotaCandidate > 0
+      ? used >= quotaCandidate || remaining <= 0
+      : Boolean(params.fallback_quota_exceeded);
+
+  return {
+    used_bytes: used,
+    quota_bytes: quotaCandidate,
+    traffic_limit_bytes: quotaCandidate,
+    remaining_bytes: remaining,
+    quota_exceeded: quotaExceeded,
+  };
+}
+
+

@@ -20,6 +20,8 @@ import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.provider.Settings
+import android.system.Os
+import android.system.OsConstants
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import java.io.BufferedReader
@@ -27,6 +29,11 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStreamReader
 import java.lang.reflect.Proxy
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.ArrayDeque
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -50,6 +57,8 @@ class SentraVpnService : VpnService() {
     private var lostNetworkPending = AtomicBoolean(false)
     private var libboxService: Any? = null
     private var singboxProcess: Process? = null
+    private var tun2socksProcess: Process? = null
+    private val coreLogRingBuffer = ArrayDeque<String>(64)
     private var activeConfig: String? = null
     private var activeMode: String = "Sentra Auto"
     private var activeServerName: String = "Sentra Auto"
@@ -91,6 +100,14 @@ class SentraVpnService : VpnService() {
 
         @Volatile
         var currentModeName: String = "Sentra Auto"
+            private set
+
+        @Volatile
+        var activeMixedPort: Int = 0
+            private set
+
+        @Volatile
+        var activeClashPort: Int = 0
             private set
 
         @Volatile
@@ -211,6 +228,12 @@ class SentraVpnService : VpnService() {
                     Log.i(TAG, "TUN interface established with detached fd=$fd")
                     fd
                 } else {
+                    try {
+                        // Clear FD_CLOEXEC so child libtun2socks.so inherits the TUN file descriptor cleanly
+                        Os.fcntlInt(established.fileDescriptor, OsConstants.F_SETFD, 0)
+                    } catch (fdErr: Exception) {
+                        Log.w(TAG, "Could not clear FD_CLOEXEC on TUN fd=${established.fd}: ${fdErr.message}")
+                    }
                     Log.i(TAG, "TUN interface established (fd=${established.fd})")
                     established.fd
                 }
@@ -228,8 +251,32 @@ class SentraVpnService : VpnService() {
         }
     }
 
+    private fun appendCoreLogLine(line: String) {
+        synchronized(coreLogRingBuffer) {
+            if (coreLogRingBuffer.size >= 60) {
+                coreLogRingBuffer.removeFirst()
+            }
+            coreLogRingBuffer.addLast(line)
+        }
+    }
+
+    private fun clearCoreLogBuffer() {
+        synchronized(coreLogRingBuffer) {
+            coreLogRingBuffer.clear()
+        }
+    }
+
+    private fun getRecentCoreLogs(maxLines: Int = 20): String {
+        synchronized(coreLogRingBuffer) {
+            if (coreLogRingBuffer.isEmpty()) return ""
+            val start = (coreLogRingBuffer.size - maxLines).coerceAtLeast(0)
+            return coreLogRingBuffer.toList().drop(start).joinToString(" | ")
+        }
+    }
+
     private fun writeCoreLog(message: String) {
         Log.i("SentraCore", message)
+        appendCoreLogLine(message)
         SentraVpnPlugin.broadcastLog(message)
     }
 
@@ -296,56 +343,149 @@ class SentraVpnService : VpnService() {
         }
     }
 
-    private fun startNativeSingboxBinary(configFile: File): Boolean {
-        val nativeDir = applicationInfo.nativeLibraryDir
-        val candidates = listOf(
-            File(nativeDir, "libsingbox.so"),
-            File(nativeDir, "sing-box")
-        )
-        val binary = candidates.firstOrNull { it.exists() && it.canExecute() }
-            ?: candidates.firstOrNull { it.exists() }
+    private fun allocateLoopbackPort(preferred: Int = 0, excludePort: Int = -1): Int {
+        if (preferred in 1024..65535 && preferred != excludePort) {
+            try {
+                ServerSocket(preferred, 1, InetAddress.getByName("127.0.0.1")).use { sock ->
+                    return sock.localPort
+                }
+            } catch (_: Exception) {
+                // Preferred port busy, fall back to ephemeral port
+            }
+        }
+        repeat(4) {
+            try {
+                ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { sock ->
+                    val port = sock.localPort
+                    if (port > 0 && port != excludePort) {
+                        return port
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return if (preferred > 0 && preferred != excludePort) preferred else 2080
+    }
 
-        if (binary == null) {
+    private fun resolveNativeExecutable(binaryName: String): File {
+        val nativeDirPath = applicationInfo.nativeLibraryDir
+        val nativeDir = File(nativeDirPath)
+        val binFile = File(nativeDir, binaryName)
+        if (!binFile.exists()) {
+            val foundFiles = nativeDir.listFiles()?.map { it.name }?.sorted()?.joinToString(", ") ?: "<empty>"
             throw IllegalStateException(
-                "موتور بومی sing-box در بسته اندروید یافت نشد (libsingbox.so). لطفاً آخرین نسخه رسمی را نصب کنید."
+                "باینری بومی $binaryName در مسیر nativeLibraryDir ($nativeDirPath) یافت نشد. فایل‌های موجود: [$foundFiles]"
             )
         }
-
-        if (!binary.canExecute()) {
-            binary.setExecutable(true, true)
+        if (!binFile.canExecute()) {
+            binFile.setExecutable(true, true)
         }
+        if (!binFile.canExecute()) {
+            throw IllegalStateException(
+                "باینری بومی $binaryName فاقد مجوز اجرا (canExecute=false) است در ${binFile.absolutePath}."
+            )
+        }
+        return binFile
+    }
+
+    private fun attachStreamReader(stream: java.io.InputStream, prefix: String) {
+        Thread {
+            try {
+                BufferedReader(InputStreamReader(stream)).use { reader ->
+                    var line: String?
+                    while (reader.readLine().also { line = it } != null) {
+                        line?.takeIf { it.isNotBlank() }?.let { writeCoreLog("$prefix $it") }
+                    }
+                }
+            } catch (_: Exception) {
+                // Process stream closed
+            }
+        }.apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun waitForMixedInboundReady(port: Int, proc: Process, timeoutMs: Long = 2_000L): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (!proc.isAlive) {
+                return false
+            }
+            try {
+                Socket().use { s ->
+                    s.connect(InetSocketAddress("127.0.0.1", port), 100)
+                    return true
+                }
+            } catch (_: Exception) {
+                try {
+                    Thread.sleep(50)
+                } catch (_: InterruptedException) {
+                    return false
+                }
+            }
+        }
+        return proc.isAlive
+    }
+
+    private fun startNativeSingboxBinary(configFile: File, mixedPort: Int): Boolean {
+        val singboxBin = resolveNativeExecutable("libsingbox.so")
+        val tun2socksBin = resolveNativeExecutable("libtun2socks.so")
 
         val tunFd = establishTunInterface(1400, detachForLibbox = false)
         if (tunFd < 0) {
             throw IllegalStateException("امکان ایجاد رابط شبکه مجازی TUN در اندروید وجود نداشت.")
         }
 
-        val pb = ProcessBuilder(binary.absolutePath, "run", "-c", configFile.absolutePath)
-            .directory(cacheDir)
-            .redirectErrorStream(true)
+        val workDir = applicationContext.filesDir
+        val sbProc = ProcessBuilder(singboxBin.absolutePath, "run", "-c", configFile.absolutePath)
+            .directory(workDir)
+            .redirectErrorStream(false)
+            .start()
+        singboxProcess = sbProc
 
-        val proc = pb.start()
-        singboxProcess = proc
+        attachStreamReader(sbProc.inputStream, "[sing-box:out]")
+        attachStreamReader(sbProc.errorStream, "[sing-box:err]")
 
-        Thread {
+        val ready = waitForMixedInboundReady(mixedPort, sbProc, 2_000L)
+        if (!sbProc.isAlive) {
             try {
-                BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
-                    var line: String?
-                    while (reader.readLine().also { line = it } != null) {
-                        line?.takeIf { it.isNotBlank() }?.let { writeCoreLog("[sing-box] $it") }
-                    }
-                }
-            } catch (_: Exception) {
-                // Process terminated normally
+                Thread.sleep(100)
+            } catch (_: InterruptedException) {
             }
-        }.start()
+            val exitCode = try { sbProc.exitValue() } catch (_: Exception) { -1 }
+            val recentLogs = getRecentCoreLogs()
+            val detail = if (recentLogs.isNotBlank()) " | logs: $recentLogs" else ""
+            throw IllegalStateException("sing-box exited during startup (exit=$exitCode)$detail")
+        }
+        if (!ready) {
+            Log.w(TAG, "Proceeding with tun2socks launch while mixed inbound 127.0.0.1:$mixedPort warms up.")
+        }
 
-        Log.i(TAG, "Native sing-box binary launched from ${binary.absolutePath}")
+        val t2sProc = ProcessBuilder(
+            tun2socksBin.absolutePath,
+            "-device", "fd://$tunFd",
+            "-proxy", "socks5://127.0.0.1:$mixedPort",
+            "-mtu", "1400",
+            "-loglevel", "warning"
+        )
+            .directory(workDir)
+            .redirectErrorStream(false)
+            .start()
+        tun2socksProcess = t2sProc
+
+        attachStreamReader(t2sProc.inputStream, "[tun2socks:out]")
+        attachStreamReader(t2sProc.errorStream, "[tun2socks:err]")
+
+        Log.i(
+            TAG,
+            "Native sing-box (${singboxBin.absolutePath}) & tun2socks (${tun2socksBin.absolutePath}) launched (mixed=127.0.0.1:$mixedPort, fd=$tunFd)."
+        )
         return true
     }
 
-    private fun candidateConfigFile(): File = File(filesDir, "candidate_config.json")
-    private fun lastKnownGoodConfigFile(): File = File(filesDir, "last_known_good_config.json")
+    private fun candidateConfigFile(): File = File(applicationContext.filesDir, "candidate_config.json")
+    private fun lastKnownGoodConfigFile(): File = File(applicationContext.filesDir, "last_known_good_config.json")
 
     private fun validateSingboxConfigJson(configJson: String): String? {
         return try {
@@ -399,32 +539,28 @@ class SentraVpnService : VpnService() {
             // Fall through to native sing-box binary check
         }
 
-        // 2. Try native `sing-box check -c candidate_config.json`
-        val nativeDir = applicationInfo.nativeLibraryDir
-        val binary = listOf(File(nativeDir, "libsingbox.so"), File(nativeDir, "sing-box"))
-            .firstOrNull { it.exists() }
-        if (binary != null) {
-            try {
-                if (!binary.canExecute()) binary.setExecutable(true, true)
-                val proc = ProcessBuilder(binary.absolutePath, "check", "-c", configFile.absolutePath)
-                    .directory(cacheDir)
-                    .redirectErrorStream(true)
-                    .start()
-                val output = BufferedReader(InputStreamReader(proc.inputStream)).use { it.readText() }.trim()
-                val exitCode = proc.waitFor()
-                if (exitCode != 0) {
-                    return "sing-box check failed (exit=$exitCode): ${output.take(400)}"
-                }
-            } catch (e: Exception) {
-                return "sing-box check invocation error: ${e.message}"
+        // 2. Try native `libsingbox.so check -c candidate_config.json` from writable filesDir
+        return try {
+            val binary = resolveNativeExecutable("libsingbox.so")
+            val proc = ProcessBuilder(binary.absolutePath, "check", "-c", configFile.absolutePath)
+                .directory(applicationContext.filesDir)
+                .redirectErrorStream(true)
+                .start()
+            val output = BufferedReader(InputStreamReader(proc.inputStream)).use { it.readText() }.trim()
+            val exitCode = proc.waitFor()
+            if (exitCode != 0) {
+                "sing-box check failed (exit=$exitCode): ${output.take(400)}"
+            } else {
+                null
             }
+        } catch (e: Exception) {
+            "sing-box check invocation error: ${e.message}"
         }
-        return null
     }
 
-    private fun launchCoreWithConfig(configJson: String, configFile: File) {
+    private fun launchCoreWithConfig(configJson: String, configFile: File, mixedPort: Int) {
         if (!tryStartLibboxEngine(configJson)) {
-            startNativeSingboxBinary(configFile)
+            startNativeSingboxBinary(configFile, mixedPort)
         }
     }
 
@@ -440,11 +576,17 @@ class SentraVpnService : VpnService() {
     }
 
     private fun performAutoRollback(reason: String, mode: String, stage: String): Boolean {
+        val recentLogs = getRecentCoreLogs()
+        val enrichedReason = if (recentLogs.isNotBlank() && !reason.contains("logs:")) {
+            "$reason | logs: $recentLogs"
+        } else {
+            reason
+        }
         val lastGoodFile = lastKnownGoodConfigFile()
         if (!lastGoodFile.exists()) {
             SentraErrorReporter.reportRollbackError(
                 context = applicationContext,
-                singboxError = reason,
+                singboxError = enrichedReason,
                 rolledBackToGoodConfig = false,
                 extraContext = mapOf("mode" to mode, "stage" to stage)
             )
@@ -452,8 +594,13 @@ class SentraVpnService : VpnService() {
         }
 
         return try {
+            val mixedPort = allocateLoopbackPort(2080)
+            val clashPort = allocateLoopbackPort(9090, excludePort = mixedPort)
+            activeMixedPort = mixedPort
+            activeClashPort = clashPort
+
             val rawGoodJson = lastGoodFile.readText(Charsets.UTF_8)
-            val goodJson = sanitizeSingboxConfigJson(rawGoodJson)
+            val goodJson = sanitizeSingboxConfigJson(rawGoodJson, mixedPort, clashPort)
             if (goodJson != rawGoodJson) {
                 FileOutputStream(lastGoodFile).use { it.write(goodJson.toByteArray(Charsets.UTF_8)) }
             }
@@ -462,12 +609,14 @@ class SentraVpnService : VpnService() {
                 throw IllegalStateException(structuralErr)
             }
             stopCoreEngine()
-            launchCoreWithConfig(goodJson, lastGoodFile)
+            activeMixedPort = mixedPort
+            activeClashPort = clashPort
+            launchCoreWithConfig(goodJson, lastGoodFile, mixedPort)
             activeConfig = goodJson
-            writeCoreLog("[Auto-Rollback] Restored last_known_good_config.json after candidate failure ($stage): $reason")
+            writeCoreLog("[Auto-Rollback] Restored last_known_good_config.json after candidate failure ($stage): $enrichedReason")
             SentraErrorReporter.reportRollbackError(
                 context = applicationContext,
-                singboxError = reason,
+                singboxError = enrichedReason,
                 rolledBackToGoodConfig = true,
                 extraContext = mapOf("mode" to mode, "stage" to stage)
             )
@@ -476,7 +625,7 @@ class SentraVpnService : VpnService() {
             Log.e(TAG, "Auto-Rollback to last_known_good_config.json failed: ${rbErr.message}", rbErr)
             SentraErrorReporter.reportRollbackError(
                 context = applicationContext,
-                singboxError = "$reason | rollback failed: ${rbErr.message}",
+                singboxError = "$enrichedReason | rollback failed: ${rbErr.message}",
                 rolledBackToGoodConfig = false,
                 extraContext = mapOf("mode" to mode, "stage" to stage)
             )
@@ -484,13 +633,16 @@ class SentraVpnService : VpnService() {
         }
     }
 
-    private fun sanitizeSingboxConfigJson(configJson: String): String {
+    private fun sanitizeSingboxConfigJson(
+        configJson: String,
+        mixedPort: Int = activeMixedPort.takeIf { it > 0 } ?: 2080,
+        clashPort: Int = activeClashPort.takeIf { it > 0 } ?: 9090
+    ): String {
         return try {
             val root = org.json.JSONObject(configJson)
             var modified = false
 
             // 1. Strip Netlink-dependent route keys banned on unrooted Android
-            //    (`NETLINK_ROUTE` triggers fatal `create network monitor: netlink socket in Android is banned`)
             root.optJSONObject("route")?.let { route ->
                 if (route.has("auto_detect_interface")) {
                     route.remove("auto_detect_interface")
@@ -502,10 +654,19 @@ class SentraVpnService : VpnService() {
                 }
             }
 
-            // 2. Strip Netlink/interface auto-route keys from all inbounds (especially `tun`)
-            root.optJSONArray("inbounds")?.let { inbounds ->
-                for (i in 0 until inbounds.length()) {
-                    val ib = inbounds.optJSONObject(i) ?: continue
+            // 2. Remove all `tun` inbounds (unrooted Android sing-box cannot open /dev/net/tun;
+            //    libtun2socks bridges VpnService TUN FD -> local `mixed` inbound on 127.0.0.1:$mixedPort)
+            val originalInbounds = root.optJSONArray("inbounds")
+            val sanitizedInbounds = org.json.JSONArray()
+            var hasMixedInbound = false
+            if (originalInbounds != null) {
+                for (i in 0 until originalInbounds.length()) {
+                    val ib = originalInbounds.optJSONObject(i) ?: continue
+                    val ibType = ib.optString("type", "").lowercase()
+                    if (ibType == "tun") {
+                        modified = true
+                        continue
+                    }
                     if (ib.has("auto_route")) {
                         ib.remove("auto_route")
                         modified = true
@@ -518,10 +679,59 @@ class SentraVpnService : VpnService() {
                         ib.remove("interface_name")
                         modified = true
                     }
+                    if (ibType == "mixed") {
+                        if (!hasMixedInbound) {
+                            hasMixedInbound = true
+                            ib.put("tag", "mixed-in")
+                            ib.put("listen", "127.0.0.1")
+                            ib.put("listen_port", mixedPort)
+                            ib.put("set_system_proxy", false)
+                            sanitizedInbounds.put(ib)
+                            modified = true
+                        } else {
+                            modified = true
+                        }
+                    } else {
+                        sanitizedInbounds.put(ib)
+                    }
                 }
             }
+            if (!hasMixedInbound) {
+                val mixedInbound = org.json.JSONObject().apply {
+                    put("type", "mixed")
+                    put("tag", "mixed-in")
+                    put("listen", "127.0.0.1")
+                    put("listen_port", mixedPort)
+                    put("set_system_proxy", false)
+                }
+                sanitizedInbounds.put(mixedInbound)
+                modified = true
+            }
+            root.put("inbounds", sanitizedInbounds)
 
-            // 3. Normalize outbound TLS fragment options to strict sing-box 1.12+/1.14+ boolean schema
+            // 3. Ensure writable experimental.cache_file path inside filesDir and distinct clash_api port
+            val experimental = root.optJSONObject("experimental") ?: org.json.JSONObject().also {
+                root.put("experimental", it)
+                modified = true
+            }
+            experimental.optJSONObject("cache_file")?.let { cacheFile ->
+                val targetDbPath = File(applicationContext.filesDir, "singbox-cache.db").absolutePath
+                if (cacheFile.optString("path", "") != targetDbPath) {
+                    cacheFile.put("path", targetDbPath)
+                    modified = true
+                }
+            }
+            val clashApi = experimental.optJSONObject("clash_api") ?: org.json.JSONObject().also {
+                experimental.put("clash_api", it)
+                modified = true
+            }
+            val expectedController = "127.0.0.1:$clashPort"
+            if (clashApi.optString("external_controller", "") != expectedController) {
+                clashApi.put("external_controller", expectedController)
+                modified = true
+            }
+
+            // 4. Normalize outbound TLS fragment options to strict sing-box 1.12+/1.14+ boolean schema
             root.optJSONArray("outbounds")?.let { outbounds ->
                 for (i in 0 until outbounds.length()) {
                     val ob = outbounds.optJSONObject(i) ?: continue
@@ -577,11 +787,17 @@ class SentraVpnService : VpnService() {
     }
 
     private fun startCoreEngine(configJson: String, mode: String) {
-        val sanitizedConfigJson = sanitizeSingboxConfigJson(configJson)
+        clearCoreLogBuffer()
+        val mixedPort = allocateLoopbackPort(2080)
+        val clashPort = allocateLoopbackPort(9090, excludePort = mixedPort)
+        activeMixedPort = mixedPort
+        activeClashPort = clashPort
+
+        val sanitizedConfigJson = sanitizeSingboxConfigJson(configJson, mixedPort, clashPort)
         val candidateFile = candidateConfigFile()
         FileOutputStream(candidateFile).use { it.write(sanitizedConfigJson.toByteArray(Charsets.UTF_8)) }
 
-        // 1. Pre-validate JSON structure + `Libbox.checkConfig` / `sing-box check`
+        // 1. Pre-validate JSON structure + `Libbox.checkConfig` / `libsingbox.so check`
         val preCheckError = validateSingboxConfigJson(sanitizedConfigJson)
             ?: runAndroidSingboxPreCheck(sanitizedConfigJson, candidateFile)
 
@@ -593,9 +809,9 @@ class SentraVpnService : VpnService() {
             throw IllegalStateException(preCheckError)
         }
 
-        // 2. Launch candidate config; rollback immediately if startup throws
+        // 2. Launch candidate config + tun2socks; rollback immediately if startup throws
         try {
-            launchCoreWithConfig(sanitizedConfigJson, candidateFile)
+            launchCoreWithConfig(sanitizedConfigJson, candidateFile, mixedPort)
         } catch (startErr: Exception) {
             val reason = startErr.message ?: startErr.toString()
             if (performAutoRollback(reason, mode, "startup")) {
@@ -616,10 +832,24 @@ class SentraVpnService : VpnService() {
                     elapsedMs += stepMs
                     if (!isServiceRunning.get()) return@Thread
 
-                    val proc = singboxProcess
-                    if (proc != null && !proc.isAlive) {
-                        val exitCode = try { proc.exitValue() } catch (_: Exception) { -1 }
-                        val crashReason = "sing-box process crashed within ${elapsedMs}ms (exit=$exitCode)"
+                    val sbProc = singboxProcess
+                    if (sbProc != null && !sbProc.isAlive) {
+                        val exitCode = try { sbProc.exitValue() } catch (_: Exception) { -1 }
+                        val logs = getRecentCoreLogs()
+                        val logSuffix = if (logs.isNotBlank()) " | logs: $logs" else ""
+                        val crashReason = "sing-box process crashed within ${elapsedMs}ms (exit=$exitCode)$logSuffix"
+                        if (!performAutoRollback(crashReason, mode, "stability_5s")) {
+                            stopVpnTunnel()
+                        }
+                        return@Thread
+                    }
+
+                    val t2sProc = tun2socksProcess
+                    if (t2sProc != null && !t2sProc.isAlive) {
+                        val exitCode = try { t2sProc.exitValue() } catch (_: Exception) { -1 }
+                        val logs = getRecentCoreLogs()
+                        val logSuffix = if (logs.isNotBlank()) " | logs: $logs" else ""
+                        val crashReason = "tun2socks process crashed within ${elapsedMs}ms (exit=$exitCode)$logSuffix"
                         if (!performAutoRollback(crashReason, mode, "stability_5s")) {
                             stopVpnTunnel()
                         }
@@ -639,6 +869,16 @@ class SentraVpnService : VpnService() {
     }
 
     private fun stopCoreEngine() {
+        activeMixedPort = 0
+        activeClashPort = 0
+
+        try {
+            tun2socksProcess?.destroy()
+            tun2socksProcess = null
+        } catch (e: Exception) {
+            Log.w(TAG, "Error stopping tun2socks process: ${e.message}")
+        }
+
         try {
             libboxService?.let { svc ->
                 val closeMethod = svc.javaClass.methods.firstOrNull { it.name == "close" && it.parameterCount == 0 }

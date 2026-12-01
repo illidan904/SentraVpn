@@ -1021,6 +1021,8 @@ pub async fn load_persisted_session(
         s.is_authenticated = true;
         s.auth_token = Some(sess.auth_token.clone());
         s.subscription_token = Some(sess.subscription_token.clone());
+        s.connect_code = sess.connect_code.clone();
+        s.plan_tier = sess.plan_tier.clone();
         s.tier = sess.tier.clone();
         s.username = sess.username.clone();
         s.remaining_bytes = sess.remaining_bytes;
@@ -1053,6 +1055,8 @@ pub async fn clear_persisted_session(
     s.is_authenticated = false;
     s.auth_token = None;
     s.subscription_token = None;
+    s.connect_code = None;
+    s.plan_tier = None;
     s.username = String::new();
     s.tier = String::new();
     s.expires_at = None;

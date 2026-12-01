@@ -399,6 +399,8 @@ class SentraVpnPlugin(private val activity: Activity) : Plugin(activity) {
         val res = JSObject().apply {
             put("is_active", SentraVpnService.isVpnActive)
             put("mode", SentraVpnService.currentModeName)
+            put("active_clash_port", SentraVpnService.activeClashPort)
+            put("active_mixed_port", SentraVpnService.activeMixedPort)
             put("download_speed_bps", SentraVpnService.downloadSpeedBps)
             put("upload_speed_bps", SentraVpnService.uploadSpeedBps)
             put("total_down_bytes", SentraVpnService.totalDownBytes)

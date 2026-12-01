@@ -26,11 +26,19 @@ import {
   validateSingboxOutboundStrict,
 } from './outboundAnalyzer.ts';
 import {
+  compileIosSingboxProfile,
   resolvePlanTier,
   subscriptionCanAccessSpecialMode,
 } from './singboxCompiler.ts';
+import { redeemLicenseKeyAtomic } from './adminFeatures.ts';
 import { handleTelegramWebhook } from './telegramWebhook.ts';
-import { dispatchErrorAlert, getFreeQuotaSettings } from './telegramTopics.ts';
+import {
+  dispatchErrorAlert,
+  escapeTelegramHtml,
+  getFreeQuotaSettings,
+  sendQuietTelegramDm,
+  type FreeQuotaSettings,
+} from './telegramTopics.ts';
 import {
   checkIngestionRateAndDedup,
   dispatchUnifiedError,
@@ -80,6 +88,7 @@ import {
 import {
   checkNodeReportRateLimit,
   checkPublicIpRateLimit,
+  checkUsageSyncRateLimit,
   computeWeakEtag,
   executeD1Batch,
   extractClientIp,
@@ -106,6 +115,240 @@ import type {
 const STATIC_IP_MONTHLY_QUOTA_MB = 30720;
 const GIB_BYTES = 1024 * 1024 * 1024;
 const MIB_BYTES = 1024 * 1024;
+const IOS_APP_STORE_URL = 'https://apps.apple.com/app/sing-box-vt/id6673731168';
+const DEFAULT_WORKER_PUBLIC_ORIGIN = 'https://sentra-core.kziepr.workers.dev';
+
+function resolvePublicWorkerOrigin(env: Env): string {
+  const configured = (env.PUBLIC_BASE_URL || '').trim();
+  if (configured) {
+    try {
+      const parsed = new URL(configured);
+      if (parsed.protocol === 'https:') {
+        return parsed.origin;
+      }
+    } catch {
+      // Fallback to canonical worker origin
+    }
+  }
+  return DEFAULT_WORKER_PUBLIC_ORIGIN;
+}
+
+function renderIosConnectPageHtml(params: {
+  code?: string;
+  profileUrl?: string;
+  deepLink?: string;
+  errorMessage?: string;
+}): Response {
+  const hasValidProfile = Boolean(params.code && params.profileUrl && params.deepLink);
+  const safeError = params.errorMessage
+    ? escapeTelegramHtml(params.errorMessage)
+    : 'کد اتصال ۸ رقمی معتبر ارسال نشده است. لطفاً این صفحه را از طریق دکمه «اتصال آیفون (iOS)» در ربات تلگرام باز کنید.';
+
+  const html = hasValidProfile
+    ? `<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>اتصال هوشمند SentraVPN برای آیفون (iOS)</title>
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Tahoma, sans-serif;
+      background: radial-gradient(circle at top, #132145 0%, #090e1c 65%);
+      color: #f8fafc;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    .card {
+      width: 100%;
+      max-width: 440px;
+      background: rgba(17, 25, 45, 0.92);
+      border: 1px solid rgba(148, 163, 184, 0.22);
+      border-radius: 20px;
+      padding: 24px 20px;
+      box-shadow: 0 24px 48px rgba(0, 0, 0, 0.45);
+    }
+    .badge {
+      display: inline-block;
+      font-size: 12px;
+      font-weight: 700;
+      color: #7dd3fc;
+      background: rgba(14, 165, 233, 0.14);
+      border: 1px solid rgba(56, 189, 248, 0.28);
+      border-radius: 999px;
+      padding: 4px 12px;
+      margin-bottom: 12px;
+    }
+    h1 { font-size: 20px; margin: 0 0 8px; line-height: 1.4; }
+    p { font-size: 13.5px; line-height: 1.75; color: #cbd5e1; margin: 0 0 18px; }
+    .btn-primary {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      width: 100%;
+      min-height: 52px;
+      padding: 14px 18px;
+      border-radius: 14px;
+      background: linear-gradient(135deg, #0ea5e9, #2563eb);
+      color: #ffffff;
+      text-decoration: none;
+      font-size: 15px;
+      font-weight: 800;
+      text-align: center;
+      margin-bottom: 12px;
+      box-shadow: 0 10px 24px rgba(37, 99, 235, 0.35);
+    }
+    .btn-secondary {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      width: 100%;
+      min-height: 46px;
+      padding: 12px 16px;
+      border-radius: 12px;
+      background: rgba(30, 41, 59, 0.9);
+      border: 1px solid rgba(148, 163, 184, 0.28);
+      color: #e2e8f0;
+      text-decoration: none;
+      font-size: 13.5px;
+      font-weight: 700;
+      margin-bottom: 16px;
+    }
+    .copy-wrap {
+      background: rgba(15, 23, 42, 0.9);
+      border: 1px solid rgba(148, 163, 184, 0.2);
+      border-radius: 12px;
+      padding: 12px;
+    }
+    .copy-label { font-size: 12px; color: #94a3b8; margin-bottom: 6px; display: block; }
+    .url-box {
+      width: 100%;
+      background: transparent;
+      border: 0;
+      color: #93c5fd;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11.5px;
+      direction: ltr;
+      text-align: left;
+      outline: none;
+      margin-bottom: 10px;
+    }
+    .btn-copy {
+      width: 100%;
+      min-height: 40px;
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      background: rgba(14, 165, 233, 0.14);
+      color: #e0f2fe;
+      border-radius: 10px;
+      font-size: 13px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .note { font-size: 12px; color: #94a3b8; margin-top: 14px; text-align: center; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <span class="badge">SentraVPN · iOS Smart Profile</span>
+    <h1>اتصال تک‌کلیکی آیفون (iOS)</h1>
+    <p>
+      پروفایل هوشمند و خودآپدیت SentraVPN برای کد اتصال
+      <strong dir="ltr">${escapeTelegramHtml(params.code!)}</strong>
+      آماده است. اگر برنامه <strong>sing-box</strong> به‌صورت خودکار باز نشد، دکمه زیر را لمس کنید:
+    </p>
+
+    <a id="btn-ios-auto-import" class="btn-primary" href="${escapeTelegramHtml(params.deepLink!)}">
+      🚀 افزودن خودکار به برنامه sing-box
+    </a>
+
+    <a id="btn-ios-appstore" class="btn-secondary" href="${IOS_APP_STORE_URL}" target="_blank" rel="noopener noreferrer">
+      📥 دانلود sing-box از App Store
+    </a>
+
+    <div class="copy-wrap">
+      <label class="copy-label" for="profile-url-input">آدرس پروفایل (برای افزودن دستی در Profiles &gt; New Profile &gt; Remote):</label>
+      <input id="profile-url-input" class="url-box" type="text" readonly value="${escapeTelegramHtml(params.profileUrl!)}" />
+      <button id="btn-copy-profile" class="btn-copy" type="button">📋 کپی آدرس پروفایل</button>
+    </div>
+
+    <p class="note">نکته: ابتدا از نصب بودن اپلیکیشن sing-box از App Store مطمئن شوید.</p>
+  </main>
+
+  <script>
+    (function () {
+      var deepLink = ${JSON.stringify(params.deepLink!)};
+      var profileUrl = ${JSON.stringify(params.profileUrl!)};
+      var copyBtn = document.getElementById('btn-copy-profile');
+      if (copyBtn) {
+        copyBtn.addEventListener('click', function () {
+          var done = function () {
+            copyBtn.textContent = '✅ آدرس پروفایل کپی شد';
+            setTimeout(function () { copyBtn.textContent = '📋 کپی آدرس پروفایل'; }, 2200);
+          };
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(profileUrl).then(done).catch(function () {
+              var input = document.getElementById('profile-url-input');
+              if (input) { input.select(); document.execCommand('copy'); done(); }
+            });
+          } else {
+            var input = document.getElementById('profile-url-input');
+            if (input) { input.select(); document.execCommand('copy'); done(); }
+          }
+        });
+      }
+      setTimeout(function () {
+        try { window.location.href = deepLink; } catch (_) {}
+      }, 150);
+    })();
+  </script>
+</body>
+</html>`
+    : `<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>اتصال آیفون SentraVPN</title>
+  <style>
+    body {
+      margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+      padding: 20px; background: #090e1c; color: #f8fafc;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Tahoma, sans-serif;
+    }
+    .card {
+      max-width: 420px; width: 100%; background: #11192d;
+      border: 1px solid rgba(148, 163, 184, 0.25); border-radius: 18px; padding: 24px;
+      text-align: center;
+    }
+    a {
+      display: inline-block; margin-top: 14px; padding: 12px 18px; border-radius: 12px;
+      background: #1d4ed8; color: #fff; text-decoration: none; font-weight: 700; font-size: 14px;
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1>⚠️ خطا در لینک اتصال آیفون</h1>
+    <p>${safeError}</p>
+    <a href="${IOS_APP_STORE_URL}" target="_blank" rel="noopener noreferrer">📥 دانلود sing-box از App Store</a>
+  </main>
+</body>
+</html>`;
+
+  return new Response(html, {
+    status: hasValidProfile ? 200 : 400,
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store, no-cache, must-revalidate',
+    },
+  });
+}
 
 function isMissingSchemaElementError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err || '');
@@ -140,7 +383,7 @@ function errorResponse(status: number, message: string, code?: string): Response
 }
 
 const SUB_SELECT_COLS =
-  'id, user_id, tier, plan_tier, connect_code, token, status, upload_bytes, download_bytes, traffic_limit_bytes, speed_limit_bps, max_concurrent_devices, web_browsing_used_mb, download_used_mb, static_ip_used_mb, web_used_bytes, download_used_bytes, special_quota_bytes, special_used_bytes, has_used_special_trial, account_rev, expires_at';
+  'id, user_id, tier, plan_tier, connect_code, token, status, upload_bytes, download_bytes, used_bytes, quota_bytes, traffic_limit_bytes, speed_limit_bps, max_concurrent_devices, web_browsing_used_mb, download_used_mb, static_ip_used_mb, web_used_bytes, download_used_bytes, special_quota_bytes, special_used_bytes, has_used_special_trial, account_rev, quota_exceeded_warned_at, expires_at';
 const SUB_SELECT_COLS_LEGACY =
   'id, user_id, tier, plan_tier, connect_code, token, status, upload_bytes, download_bytes, traffic_limit_bytes, speed_limit_bps, max_concurrent_devices, web_browsing_used_mb, download_used_mb, static_ip_used_mb, web_used_bytes, download_used_bytes, special_quota_bytes, special_used_bytes, has_used_special_trial, expires_at';
 const USER_SELECT_COLS =
@@ -238,6 +481,36 @@ function getEffectiveDownloadUsedBytes(sub: SubscriptionRow): number {
 
 function getEffectiveSpecialUsedBytes(sub: SubscriptionRow): number {
   return Math.max(Number(sub.special_used_bytes || 0), Number(sub.static_ip_used_mb || 0) * MIB_BYTES);
+}
+
+function resolveUnifiedQuotaSnapshot(
+  sub: SubscriptionRow,
+  freeQuotas: FreeQuotaSettings
+): {
+  usedBytes: number;
+  quotaBytes: number;
+  remainingBytes: number;
+  quotaExceeded: boolean;
+} {
+  const planTier = resolvePlanTier(sub);
+  const usedBytes = Math.max(
+    0,
+    Math.max(
+      Number(sub.used_bytes || 0),
+      Number(sub.upload_bytes || 0) + Number(sub.download_bytes || 0)
+    )
+  );
+  const explicitQuota = Math.max(0, Number(sub.quota_bytes || 0));
+  let quotaBytes = explicitQuota;
+  if (quotaBytes <= 0 && planTier === 'free') {
+    quotaBytes =
+      freeQuotas.webQuotaBytes +
+      freeQuotas.downloadQuotaBytes +
+      Math.max(0, Number(sub.special_quota_bytes || 0));
+  }
+  const remainingBytes = quotaBytes > 0 ? Math.max(0, quotaBytes - usedBytes) : 0;
+  const quotaExceeded = quotaBytes > 0 && usedBytes >= quotaBytes;
+  return { usedBytes, quotaBytes, remainingBytes, quotaExceeded };
 }
 
 export async function routeRequest(
@@ -1913,6 +2186,112 @@ export async function routeRequest(
     });
   }
 
+  // 7b. iOS Smart sing-box Remote Profile: GET /api/v1/ios/profile?code=USER_CODE
+  if (method === 'GET' && path === '/api/v1/ios/profile') {
+    const rate = checkPublicIpRateLimit('sub', extractClientIp(request));
+    if (!rate.allowed) {
+      return jsonResponse(
+        {
+          success: false,
+          code: 'RATE_LIMITED',
+          error: 'تعداد درخواست‌های شما بیش از حد مجاز است. لطفاً کمی بعد تلاش کنید.',
+        },
+        429,
+        { 'Retry-After': String(rate.retryAfterSec) }
+      );
+    }
+
+    const rawCode = (
+      url.searchParams.get('code') ||
+      url.searchParams.get('connect_code') ||
+      ''
+    ).trim();
+    if (!isValidEightDigitConnectCode(rawCode)) {
+      return errorResponse(400, 'کد اتصال باید دقیقاً ۸ رقم عددی باشد.', 'INVALID_CONNECT_CODE');
+    }
+
+    const found = await getSubscriptionWithUserByConnectCode(env.DB, rawCode);
+    if (!found) {
+      return errorResponse(403, 'کد اتصال ۸ رقمی نامعتبر است.', 'INVALID_CONNECT_CODE');
+    }
+
+    if (found.user.status !== 'active' || found.sub.status !== 'active') {
+      return errorResponse(
+        403,
+        'حساب کاربری یا اشتراک شما غیرفعال است.',
+        'SUBSCRIPTION_INACTIVE'
+      );
+    }
+
+    const expiresMs = Date.parse(found.sub.expires_at);
+    if (Number.isFinite(expiresMs) && expiresMs <= Date.now()) {
+      return errorResponse(
+        403,
+        'اشتراک شما منقضی شده است. لطفاً از ربات تلگرام اشتراک خود را تمدید کنید.',
+        'SUBSCRIPTION_EXPIRED'
+      );
+    }
+
+    const freeQuotas = await getFreeQuotaSettings(env.DB, env.SENTRA_KV);
+    const quotaSnap = resolveUnifiedQuotaSnapshot(found.sub, freeQuotas);
+    if (quotaSnap.quotaExceeded) {
+      return errorResponse(
+        403,
+        'حجم اشتراک شما به پایان رسیده است. لطفاً از ربات تلگرام اشتراک خود را تمدید یا حجم اضافه کنید.',
+        'QUOTA_EXCEEDED'
+      );
+    }
+
+    const pool = await getCachedActiveNodesPool(env.DB, env.SENTRA_KV);
+    const planTier = resolvePlanTier(found.sub);
+    const { config } = compileIosSingboxProfile(pool.core, pool.donated, {
+      planTier,
+      maxPerCountry: 5,
+      onError: (source, details) => {
+        void dispatchErrorAlert(env, ctx, source, details);
+      },
+    });
+
+    const expireEpoch = Math.floor((Number.isFinite(expiresMs) ? expiresMs : 0) / 1000) || 0;
+    const rawUpload = Math.max(0, Number(found.sub.upload_bytes || 0));
+    const adjustedUpload = Math.min(rawUpload, quotaSnap.usedBytes);
+    const adjustedDownload = Math.max(0, quotaSnap.usedBytes - adjustedUpload);
+
+    return new Response(JSON.stringify(config), {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store, no-cache, must-revalidate',
+        'Profile-Title': 'SentraVPN',
+        'Profile-Update-Interval': '6',
+        'Subscription-Userinfo': `upload=${adjustedUpload}; download=${adjustedDownload}; total=${quotaSnap.quotaBytes}; expire=${expireEpoch}`,
+      },
+    });
+  }
+
+  // 7c. iOS One-Click Deep-Link Redirect & Installer Page: GET /ios/connect?code=USER_CODE
+  if (method === 'GET' && path === '/ios/connect') {
+    const rawCode = (
+      url.searchParams.get('code') ||
+      url.searchParams.get('connect_code') ||
+      ''
+    ).trim();
+    if (!isValidEightDigitConnectCode(rawCode)) {
+      return renderIosConnectPageHtml({
+        errorMessage:
+          'کد اتصال ۸ رقمی معتبر در آدرس وجود ندارد. لطفاً از منوی ربات تلگرام گزینه «🍎 اتصال آیفون (iOS)» را انتخاب کنید.',
+      });
+    }
+    const publicOrigin = resolvePublicWorkerOrigin(env);
+    const profileUrl = `${publicOrigin}/api/v1/ios/profile?code=${rawCode}`;
+    const deepLink = `sing-box://import-remote-profile?url=${profileUrl}#SentraVPN`;
+    return renderIosConnectPageHtml({
+      code: rawCode,
+      profileUrl,
+      deepLink,
+    });
+  }
+
   // 8. Client Modes Catalog: GET /api/v1/client/modes (Served from L1 RAM / L2 KV Cache)
   if (method === 'GET' && path === '/api/v1/client/modes') {
     const token = extractAuthToken(request);
@@ -2547,6 +2926,161 @@ export async function routeRequest(
     });
   }
 
+  // 14b. Idempotent Real-Time Client Traffic Telemetry Sync: POST /api/v1/telemetry/usage
+  if (method === 'POST' && path === '/api/v1/telemetry/usage') {
+    let body: Record<string, unknown> = {};
+    try {
+      body = (await request.json()) as Record<string, unknown>;
+    } catch {
+      return errorResponse(400, 'بدنه JSON درخواست همگام‌سازی ترافیک معتبر نیست.', 'INVALID_JSON');
+    }
+
+    const rawCode = typeof body.code === 'string' ? body.code.trim() : '';
+    if (!isValidEightDigitConnectCode(rawCode)) {
+      return errorResponse(400, 'کد اتصال ۸ رقمی نامعتبر است.', 'INVALID_CONNECT_CODE');
+    }
+
+    const sessionId = typeof body.session_id === 'string' ? body.session_id.trim() : '';
+    if (sessionId.length < 4 || sessionId.length > 128) {
+      return errorResponse(400, 'شناسه نشست (session_id) نامعتبر است.', 'INVALID_SESSION_ID');
+    }
+
+    const seqNum = Number(body.seq);
+    if (!Number.isInteger(seqNum) || seqNum < 0 || seqNum > 1_000_000_000) {
+      return errorResponse(400, 'شماره ترتیب بسته (seq) نامعتبر است.', 'INVALID_SEQ');
+    }
+
+    const rawDelta = Number(body.delta_bytes);
+    const deltaBytes = Number.isFinite(rawDelta) ? Math.round(rawDelta) : -1;
+    if (deltaBytes < 0 || deltaBytes > 50 * GIB_BYTES) {
+      return errorResponse(400, 'مقدار delta_bytes نامعتبر است.', 'INVALID_DELTA_BYTES');
+    }
+
+    const rate = await checkUsageSyncRateLimit(env.SENTRA_KV, rawCode);
+    if (!rate.allowed) {
+      return jsonResponse(
+        {
+          ok: false,
+          success: false,
+          code: 'RATE_LIMITED',
+          error: 'تعداد درخواست‌های همگام‌سازی ترافیک بیش از حد مجاز (۶ درخواست در دقیقه) است.',
+        },
+        429,
+        { 'Retry-After': String(rate.retryAfterSec) }
+      );
+    }
+
+    const found = await getSubscriptionWithUserByConnectCode(env.DB, rawCode);
+    if (!found) {
+      return errorResponse(404, 'اشتراکی با این کد اتصال یافت نشد.', 'INVALID_CONNECT_CODE');
+    }
+    if (found.user.status !== 'active' || found.sub.status === 'disabled') {
+      return errorResponse(403, 'حساب کاربری یا اشتراک شما غیرفعال شده است.', 'ACCOUNT_SUSPENDED');
+    }
+
+    let inserted = false;
+    if (deltaBytes > 0) {
+      const insertReceiptStmt = () =>
+        env.DB.prepare(
+          `INSERT OR IGNORE INTO usage_sync_receipts (session_id, seq, code, delta_bytes, created_at)
+           VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)`
+        )
+          .bind(sessionId, seqNum, rawCode, deltaBytes)
+          .run();
+
+      let receiptRes: D1Result<unknown>;
+      try {
+        receiptRes = await insertReceiptStmt();
+      } catch (err) {
+        if (!isMissingSchemaElementError(err)) throw err;
+        await ensureSchemaColumns(env.DB);
+        receiptRes = await insertReceiptStmt();
+      }
+
+      if (Number(receiptRes.meta?.changes ?? 0) > 0) {
+        inserted = true;
+        const updateUsageStmt = () =>
+          env.DB.prepare(
+            `UPDATE subscriptions
+             SET used_bytes = MAX(COALESCE(used_bytes, 0), COALESCE(upload_bytes, 0) + COALESCE(download_bytes, 0)) + ?,
+                 account_rev = COALESCE(account_rev, 1) + 1,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE id = ?`
+          )
+            .bind(deltaBytes, found.sub.id)
+            .run();
+
+        try {
+          await updateUsageStmt();
+        } catch (err) {
+          if (!isMissingSchemaElementError(err)) throw err;
+          await ensureSchemaColumns(env.DB);
+          await updateUsageStmt();
+        }
+      }
+    }
+
+    const latestSub =
+      (await selectSubscriptionSafe(env.DB, 'connect_code', rawCode)) || found.sub;
+    const freeQuotas = await getFreeQuotaSettings(env.DB, env.SENTRA_KV);
+    const snapshot = resolveUnifiedQuotaSnapshot(latestSub, freeQuotas);
+
+    if (snapshot.quotaExceeded && !latestSub.quota_exceeded_warned_at) {
+      let claimedNotification = false;
+      try {
+        const claimRes = await env.DB.prepare(
+          `UPDATE subscriptions
+           SET quota_exceeded_warned_at = CURRENT_TIMESTAMP,
+               updated_at = CURRENT_TIMESTAMP
+           WHERE id = ? AND quota_exceeded_warned_at IS NULL`
+        )
+          .bind(latestSub.id)
+          .run();
+        claimedNotification = Number(claimRes.meta?.changes ?? 0) > 0;
+      } catch (err) {
+        if (isMissingSchemaElementError(err)) {
+          await ensureSchemaColumns(env.DB);
+          const retryClaim = await env.DB.prepare(
+            `UPDATE subscriptions
+             SET quota_exceeded_warned_at = CURRENT_TIMESTAMP,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE id = ? AND quota_exceeded_warned_at IS NULL`
+          )
+            .bind(latestSub.id)
+            .run();
+          claimedNotification = Number(retryClaim.meta?.changes ?? 0) > 0;
+        }
+      }
+
+      if (claimedNotification && found.user.telegram_id && (env.TELEGRAM_BOT_TOKEN || '').trim()) {
+        const usedMb = (snapshot.usedBytes / MIB_BYTES).toFixed(1);
+        const quotaGb = (snapshot.quotaBytes / GIB_BYTES).toFixed(2);
+        await sendQuietTelegramDm(
+          env,
+          found.user.telegram_id,
+          `⚠️ <b>اتمام حجم اشتراک SentraVPN</b>\n\n` +
+            `سلام <b>${escapeTelegramHtml(found.user.first_name || 'کاربر')}</b>،\n` +
+            `حجم مجاز اشتراک شما (<b>${quotaGb} GB</b> | مصرف‌شده: <b>${usedMb} MB</b>) به پایان رسیده و اتصال VPN قطع شد.\n` +
+            `برای ادامه استفاده، اشتراک خود را تمدید یا حجم اضافه کنید:`,
+          {
+            inline_keyboard: [[{ text: '🔄 تمدید / افزایش حجم', callback_data: 'user_quick_renew' }]],
+          }
+        );
+      }
+    }
+
+    return jsonResponse({
+      ok: true,
+      success: true,
+      duplicate: deltaBytes > 0 ? !inserted : false,
+      used_bytes: snapshot.usedBytes,
+      quota_bytes: snapshot.quotaBytes,
+      remaining_bytes: snapshot.remainingBytes,
+      quota_exceeded: snapshot.quotaExceeded,
+      account_rev: Number(latestSub.account_rev ?? 1),
+    });
+  }
+
   // 15. Client Bootstrap (GET /api/v1/client/bootstrap) — Full account, devices, modes, outbounds & synced state
   if (method === 'GET' && path === '/api/v1/client/bootstrap') {
     const token = extractAuthToken(request);
@@ -2708,8 +3242,15 @@ export async function routeRequest(
       }
     }
 
-    const usedBytes = found.sub.upload_bytes + found.sub.download_bytes;
-    const remainingBytes = Math.max(0, found.sub.traffic_limit_bytes - usedBytes);
+    const freeQuotas = await getFreeQuotaSettings(env.DB, env.SENTRA_KV);
+    const unifiedUsage = resolveUnifiedQuotaSnapshot(found.sub, freeQuotas);
+    const usedBytes = unifiedUsage.usedBytes;
+    const effectiveQuotaBytes =
+      unifiedUsage.quotaBytes > 0 ? unifiedUsage.quotaBytes : Number(found.sub.traffic_limit_bytes || 0);
+    const remainingBytes =
+      unifiedUsage.quotaBytes > 0
+        ? unifiedUsage.remainingBytes
+        : Math.max(0, Number(found.sub.traffic_limit_bytes || 0) - usedBytes);
     const expiresMs = Date.parse(found.sub.expires_at);
     const remainingDays = Number.isFinite(expiresMs)
       ? Math.max(0, Math.ceil((expiresMs - Date.now()) / (24 * 60 * 60 * 1000)))
@@ -2717,7 +3258,6 @@ export async function routeRequest(
     const planTier = resolvePlanTier(found.sub);
     const isFree = planTier === 'free';
     const gamingLive = pool.hasActiveGaming;
-    const freeQuotas = await getFreeQuotaSettings(env.DB, env.SENTRA_KV);
     const webUsedBytes = getEffectiveWebUsedBytes(found.sub);
     const dlUsedBytes = getEffectiveDownloadUsedBytes(found.sub);
     const specialQuotaBytes = Number(found.sub.special_quota_bytes || 0);
@@ -2755,7 +3295,9 @@ export async function routeRequest(
         upload_bytes: found.sub.upload_bytes,
         download_bytes: found.sub.download_bytes,
         used_bytes: usedBytes,
-        traffic_limit_bytes: found.sub.traffic_limit_bytes,
+        quota_bytes: unifiedUsage.quotaBytes,
+        quota_exceeded: unifiedUsage.quotaExceeded,
+        traffic_limit_bytes: effectiveQuotaBytes,
         remaining_bytes: remainingBytes,
         web_used_bytes: webUsedBytes,
         download_used_bytes: dlUsedBytes,
@@ -3443,6 +3985,7 @@ export async function routeRequest(
     const isUnlimitedGeneral = planTier === 'pro' || planTier === 'flow_plus';
     const webLimitBytes = isUnlimitedGeneral ? 0 : freeQuotas.webQuotaBytes;
     const downloadLimitBytes = isUnlimitedGeneral ? 0 : freeQuotas.downloadQuotaBytes;
+    const unifiedUsage = resolveUnifiedQuotaSnapshot(sub, freeQuotas);
     const tierSelection = selectSnapshotTierForPlan(snapshot, planTier);
     const botUsername = (env.BOT_USERNAME || 'SentraVPNBot').replace(/^@/, '').trim();
     const referralLink = user.telegram_id
@@ -3462,6 +4005,13 @@ export async function routeRequest(
       role: user.role,
     };
     const trafficPayload = {
+      total: {
+        used_bytes: unifiedUsage.usedBytes,
+        limit_bytes: unifiedUsage.quotaBytes,
+        remaining_bytes: unifiedUsage.remainingBytes,
+        quota_exceeded: unifiedUsage.quotaExceeded,
+        unlimited: unifiedUsage.quotaBytes <= 0,
+      },
       web: {
         used_bytes: webUsedBytes,
         limit_bytes: webLimitBytes,
@@ -3519,6 +4069,10 @@ export async function routeRequest(
           status: sub.status,
           connect_code: sub.connect_code,
           account_rev: accountRev,
+          used_bytes: unifiedUsage.usedBytes,
+          quota_bytes: unifiedUsage.quotaBytes,
+          remaining_bytes: unifiedUsage.remainingBytes,
+          quota_exceeded: unifiedUsage.quotaExceeded,
           expires_at: sub.expires_at,
           max_concurrent_devices: Number(sub.max_concurrent_devices || 2),
           has_used_special_trial: Number(sub.has_used_special_trial || 0) === 1,
@@ -3622,6 +4176,7 @@ export async function routeRequest(
     const isUnlimitedGeneral = planTier === 'pro' || planTier === 'flow_plus';
     const webLimitBytes = isUnlimitedGeneral ? 0 : freeQuotas.webQuotaBytes;
     const downloadLimitBytes = isUnlimitedGeneral ? 0 : freeQuotas.downloadQuotaBytes;
+    const unifiedUsage = resolveUnifiedQuotaSnapshot(sub, freeQuotas);
 
     // Fetch latest release download URLs (with parsa904/SentraVpn fallback)
     const baseReleaseUrl = 'https://github.com/parsa904/SentraVpn/releases/latest';
@@ -3673,11 +4228,22 @@ export async function routeRequest(
             : 'Free',
         status: sub.status,
         connect_code: sub.connect_code,
+        used_bytes: unifiedUsage.usedBytes,
+        quota_bytes: unifiedUsage.quotaBytes,
+        remaining_bytes: unifiedUsage.remainingBytes,
+        quota_exceeded: unifiedUsage.quotaExceeded,
         expires_at: sub.expires_at,
         max_concurrent_devices: Number(sub.max_concurrent_devices || 2),
         has_used_special_trial: Number(sub.has_used_special_trial || 0) === 1,
       },
       traffic: {
+        total: {
+          used_bytes: unifiedUsage.usedBytes,
+          limit_bytes: unifiedUsage.quotaBytes,
+          remaining_bytes: unifiedUsage.remainingBytes,
+          quota_exceeded: unifiedUsage.quotaExceeded,
+          unlimited: unifiedUsage.quotaBytes <= 0,
+        },
         web: {
           used_bytes: webUsedBytes,
           limit_bytes: webLimitBytes,
@@ -3804,6 +4370,87 @@ export async function routeRequest(
       email: emailCheck.email ?? user.email ?? null,
       has_password: true,
       account_rev: nextAccountRev,
+    });
+  }
+
+  // 23. Unified License Key Redemption (POST /api/v1/license/redeem) for Mini App & Sentra Client
+  if (method === 'POST' && path === '/api/v1/license/redeem') {
+    const rate = checkPublicIpRateLimit('license_redeem', extractClientIp(request));
+    if (!rate.allowed) {
+      return jsonResponse(
+        {
+          success: false,
+          code: 'RATE_LIMITED',
+          error: 'تعداد تلاش‌ها بیش از حد مجاز است. لطفاً کمی بعد دوباره تلاش کنید.',
+        },
+        429,
+        { 'Retry-After': String(rate.retryAfterSec) }
+      );
+    }
+
+    let body: Record<string, unknown> = {};
+    try {
+      const rawText = await request.text();
+      if (rawText.trim()) {
+        body = JSON.parse(rawText) as Record<string, unknown>;
+      }
+    } catch {
+      return errorResponse(400, 'بدنه JSON معتبر نیست.', 'INVALID_JSON');
+    }
+
+    const rawKey = String(body.license_key || body.licenseKey || body.key || '').trim();
+    if (!rawKey) {
+      return errorResponse(400, 'لطفاً کد لایسنس را وارد کنید.', 'MISSING_LICENSE_KEY');
+    }
+
+    let userId: number | null = null;
+    const authHeader = (request.headers.get('Authorization') || '').trim();
+    const tmaToken = authHeader.toLowerCase().startsWith('tma ') ? authHeader.slice(4).trim() : '';
+    const initData =
+      (request.headers.get('X-Telegram-Init-Data') || '').trim() ||
+      tmaToken ||
+      String(body.initData || body.init_data || '').trim();
+
+    if (initData) {
+      const verified = await verifyTelegramInitData(initData, env.TELEGRAM_BOT_TOKEN || '');
+      if (!verified.ok) {
+        return errorResponse(
+          verified.code === 'BOT_TOKEN_NOT_CONFIGURED' ? 503 : 401,
+          verified.error,
+          verified.code
+        );
+      }
+      const ensured = await ensureMiniAppUserAndSubscription(env.DB, verified.data.user, env);
+      userId = ensured.user.id;
+    } else {
+      const token = extractAuthToken(request);
+      if (!token) {
+        return errorResponse(401, 'احراز هویت برای فعال‌سازی لایسنس الزامی است.', 'UNAUTHORIZED');
+      }
+      const found = await getSubscriptionWithUser(env.DB, token);
+      if (!found) {
+        return errorResponse(401, 'نشست کاربری معتبر نیست یا منقضی شده است.', 'INVALID_TOKEN');
+      }
+      if (found.user.status !== 'active') {
+        return errorResponse(403, 'حساب کاربری شما غیرفعال است.', 'USER_DISABLED');
+      }
+      userId = found.user.id;
+    }
+
+    const redeemed = await redeemLicenseKeyAtomic(env.DB, rawKey, userId);
+    if (!redeemed.ok) {
+      return errorResponse(400, redeemed.error, 'LICENSE_REDEEM_FAILED');
+    }
+
+    return jsonResponse({
+      success: true,
+      license_key: redeemed.license.license_key,
+      plan_tier: redeemed.license.plan_tier,
+      plan_label: redeemed.planLabel,
+      duration_days: redeemed.license.duration_days,
+      expires_at: redeemed.expiresAt,
+      account_rev: redeemed.accountRev,
+      message: `کد لایسنس با موفقیت فعال شد و پلن ${redeemed.planLabel} به‌مدت ${redeemed.license.duration_days} روز روی حساب شما ثبت گردید.`,
     });
   }
 
