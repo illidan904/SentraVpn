@@ -3,7 +3,7 @@
  * SentraVPN Live Worker Smoke Test
  *
  * Usage:
- *   node cloudflare-worker/scripts/smoke-test-live.mjs [https://sentra-core.kziepr.workers.dev]
+ *   node cloudflare-worker/scripts/smoke-test-live.mjs [https://pol.cyberservice.sbs]
  *
  * Verifies:
  *   1. Guest GET /api/v1/bootstrap?platform=android -> 200 OK, ETag, JSON schema
@@ -13,7 +13,7 @@
 
 import assert from 'node:assert/strict';
 
-const DEFAULT_BASE_URL = 'https://sentra-core.kziepr.workers.dev';
+const DEFAULT_BASE_URL = 'https://pol.cyberservice.sbs';
 const rawTarget = (process.argv[2] || DEFAULT_BASE_URL).trim().replace(/\/+$/, '');
 
 let baseUrl;

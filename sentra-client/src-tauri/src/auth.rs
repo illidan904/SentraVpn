@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use tracing::{info, warn};
 
 pub const BACKEND_FALLBACK_URLS: &[&str] = &[
-    "https://sentra-core.kziepr.workers.dev",
+    "https://pol.cyberservice.sbs",
 ];
 
 /// Returns ordered list of backend API base URLs (never localhost unless explicitly configured).

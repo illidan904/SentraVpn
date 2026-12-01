@@ -27,7 +27,7 @@ const GITHUB_RUN_ID = (process.env.GITHUB_RUN_ID || '').trim();
 const GITHUB_SERVER_URL = (process.env.GITHUB_SERVER_URL || 'https://github.com').trim();
 
 const SENTRA_WORKER_URL = (
-  process.env.SENTRA_WORKER_URL || 'https://sentra-core.kziepr.workers.dev'
+  process.env.SENTRA_WORKER_URL || 'https://pol.cyberservice.sbs'
 )
   .trim()
   .replace(/\/+$/, '');

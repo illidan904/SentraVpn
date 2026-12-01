@@ -22,8 +22,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  VITE_API_BASE_URL: https://sentra-core.kziepr.workers.dev
-  SENTRA_API_BASE_URL: https://sentra-core.kziepr.workers.dev
+  VITE_API_BASE_URL: https://pol.cyberservice.sbs
+  SENTRA_API_BASE_URL: https://pol.cyberservice.sbs
   SINGBOX_FALLBACK_VERSION: 1.12.12
 
 jobs:
@@ -207,7 +207,7 @@ jobs:
         env:
           BUILD_PLATFORM: health-checks
           RELEASE_TAG: ${{ steps.resolve-version.outputs.release_tag }}
-          SENTRA_WORKER_URL: ${{ secrets.SENTRA_WORKER_URL || vars.SENTRA_API_BASE_URL || 'https://sentra-core.kziepr.workers.dev' }}
+          SENTRA_WORKER_URL: ${{ secrets.SENTRA_WORKER_URL || vars.SENTRA_API_BASE_URL || 'https://pol.cyberservice.sbs' }}
           QUALITY_ENGINE_SECRET: ${{ secrets.QUALITY_ENGINE_SECRET }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID || secrets.ADMIN_TELEGRAM_ID || secrets.TELEGRAM_RELEASE_CHANNEL_ID }}
@@ -609,7 +609,7 @@ jobs:
         env:
           BUILD_PLATFORM: android-build
           RELEASE_TAG: ${{ needs.health-checks.outputs.release_tag }}
-          SENTRA_WORKER_URL: ${{ secrets.SENTRA_WORKER_URL || vars.SENTRA_API_BASE_URL || 'https://sentra-core.kziepr.workers.dev' }}
+          SENTRA_WORKER_URL: ${{ secrets.SENTRA_WORKER_URL || vars.SENTRA_API_BASE_URL || 'https://pol.cyberservice.sbs' }}
           QUALITY_ENGINE_SECRET: ${{ secrets.QUALITY_ENGINE_SECRET }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID || secrets.ADMIN_TELEGRAM_ID || secrets.TELEGRAM_RELEASE_CHANNEL_ID }}
@@ -823,7 +823,7 @@ jobs:
         env:
           BUILD_PLATFORM: windows-build
           RELEASE_TAG: ${{ needs.health-checks.outputs.release_tag }}
-          SENTRA_WORKER_URL: ${{ secrets.SENTRA_WORKER_URL || vars.SENTRA_API_BASE_URL || 'https://sentra-core.kziepr.workers.dev' }}
+          SENTRA_WORKER_URL: ${{ secrets.SENTRA_WORKER_URL || vars.SENTRA_API_BASE_URL || 'https://pol.cyberservice.sbs' }}
           QUALITY_ENGINE_SECRET: ${{ secrets.QUALITY_ENGINE_SECRET }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID || secrets.ADMIN_TELEGRAM_ID || secrets.TELEGRAM_RELEASE_CHANNEL_ID }}
@@ -934,7 +934,7 @@ jobs:
           TELEGRAM_RELEASE_CHANNEL_ID: ${{ secrets.TELEGRAM_RELEASE_CHANNEL_ID || secrets.ADMIN_TELEGRAM_ID || secrets.ADMIN_CHAT_ID }}
           TELEGRAM_RELEASE_TOPIC_ID: ${{ secrets.TELEGRAM_RELEASE_TOPIC_ID }}
           QUALITY_ENGINE_SECRET: ${{ secrets.QUALITY_ENGINE_SECRET }}
-          SENTRA_API_BASE_URL: ${{ secrets.SENTRA_WORKER_URL || vars.SENTRA_API_BASE_URL || 'https://sentra-core.kziepr.workers.dev' }}
+          SENTRA_API_BASE_URL: ${{ secrets.SENTRA_WORKER_URL || vars.SENTRA_API_BASE_URL || 'https://pol.cyberservice.sbs' }}
         run: |
           set -euo pipefail
           echo "Sync release binaries & Telegram file_id to Sentra Worker" > "$STEP_TRACKER_FILE"
@@ -946,7 +946,7 @@ jobs:
         env:
           BUILD_PLATFORM: release-publish
           RELEASE_TAG: ${{ needs.health-checks.outputs.release_tag }}
-          SENTRA_WORKER_URL: ${{ secrets.SENTRA_WORKER_URL || vars.SENTRA_API_BASE_URL || 'https://sentra-core.kziepr.workers.dev' }}
+          SENTRA_WORKER_URL: ${{ secrets.SENTRA_WORKER_URL || vars.SENTRA_API_BASE_URL || 'https://pol.cyberservice.sbs' }}
           QUALITY_ENGINE_SECRET: ${{ secrets.QUALITY_ENGINE_SECRET }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID || secrets.ADMIN_TELEGRAM_ID || secrets.TELEGRAM_RELEASE_CHANNEL_ID }}

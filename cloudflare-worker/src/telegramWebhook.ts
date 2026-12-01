@@ -206,7 +206,7 @@ const FLOW_PLUS_SPECIAL_QUOTA_BYTES = 50 * GIB_BYTES;
 const GITHUB_RELEASES_BASE_URL = 'https://github.com/parsa904/SentraVpn/releases/latest/download';
 const IOS_APP_STORE_URL = 'https://apps.apple.com/app/sing-box-vt/id6673731168';
 const HIDDIFY_IOS_APP_STORE_URL = 'https://apps.apple.com/app/hiddify-proxy-vpn/id6596777532';
-const DEFAULT_IOS_PUBLIC_ORIGIN = 'https://sentra-core.kziepr.workers.dev';
+const DEFAULT_IOS_PUBLIC_ORIGIN = 'https://pol.cyberservice.sbs';
 
 function resolveIosPublicOrigin(env: Env): string {
   const configured = (env.PUBLIC_BASE_URL || '').trim();
@@ -2896,34 +2896,60 @@ function buildIosConnectGuideView(
   const origin = resolveIosPublicOrigin(env);
   const encodedCode = encodeURIComponent(connectCode);
   const iosConnectUrl = `${origin}/ios/connect?code=${encodedCode}`;
+  const defaultExportTier =
+    userPlanTier === 'flow_plus' ? 'flow_plus' : userPlanTier === 'pro' ? 'pro' : 'lite';
+  const primaryExportUrl = `${origin}/api/v1/ios/export?code=${encodedCode}&tier=${defaultExportTier}`;
+  const primaryHiddifyDeepLink = `hiddify://import/${primaryExportUrl}#SentraVPN`;
+  const primarySingboxDeepLink = `sing-box://import-remote-profile?url=${primaryExportUrl}#SentraVPN`;
 
-  const autoUpdateRow: Array<{ text: string; url: string }> = [
-    {
-      text: '⚡ افزودن خودآپدیت Lite',
-      url: `${origin}/ios/connect?code=${encodedCode}&tier=lite`,
-    },
+  const autoUpdateRows: Array<Array<{ text: string; url: string }>> = [
+    [
+      {
+        text: '🚀 افزودن خودآپدیت به Hiddify (Lite)',
+        url: `${origin}/ios/connect?code=${encodedCode}&tier=lite&app=hiddify`,
+      },
+      {
+        text: '⚡ افزودن خودآپدیت به sing-box (Lite)',
+        url: `${origin}/ios/connect?code=${encodedCode}&tier=lite&app=singbox`,
+      },
+    ],
   ];
   if (canPlanAccessIosExportTier(userPlanTier, 'pro')) {
-    autoUpdateRow.push({
-      text: '💎 افزودن خودآپدیت Pro',
-      url: `${origin}/ios/connect?code=${encodedCode}&tier=pro`,
-    });
+    autoUpdateRows.push([
+      {
+        text: '🚀 افزودن خودآپدیت به Hiddify (Pro)',
+        url: `${origin}/ios/connect?code=${encodedCode}&tier=pro&app=hiddify`,
+      },
+      {
+        text: '⚡ افزودن خودآپدیت به sing-box (Pro)',
+        url: `${origin}/ios/connect?code=${encodedCode}&tier=pro&app=singbox`,
+      },
+    ]);
   }
   if (canPlanAccessIosExportTier(userPlanTier, 'flow_plus')) {
-    autoUpdateRow.push({
-      text: '🚀 افزودن خودآپدیت Flow+',
-      url: `${origin}/ios/connect?code=${encodedCode}&tier=flow_plus`,
-    });
+    autoUpdateRows.push([
+      {
+        text: '🚀 افزودن خودآپدیت به Hiddify (Flow+)',
+        url: `${origin}/ios/connect?code=${encodedCode}&tier=flow_plus&app=hiddify`,
+      },
+      {
+        text: '⚡ افزودن خودآپدیت به sing-box (Flow+)',
+        url: `${origin}/ios/connect?code=${encodedCode}&tier=flow_plus&app=singbox`,
+      },
+    ]);
   }
 
   return {
     text:
       `🍎 <b>اتصال هوشمند SentraVPN در آیفون (iOS)</b>\n\n` +
-      `برای کاربران آیفون هیچ نیازی به لینک خام V2Ray نیست! پروفایل اختصاصی شما با برنامه‌های <b>Hiddify</b> و <b>sing-box</b> سازگار است، هر <b>۲ ساعت</b> خودکار نودهای سالم را آپدیت می‌کند و حجم و اعتبار حساب شما را در بالای برنامه نمایش می‌دهد.\n\n` +
-      `<b>مراحل اتصال در ۳۰ ثانیه:</b>\n` +
+      `برای کاربران آیفون هیچ نیازی به لینک خام V2Ray نیست! اولویت اول، پروفایل خودآپدیت <b>Hiddify</b> و <b>sing-box</b> است که هر <b>۲ ساعت</b> خودکار نودهای سالم را آپدیت کرده و حجم و اعتبار حساب شما را نمایش می‌دهد.\n\n` +
+      `<b>اولویت ۱ — پروفایل خودآپدیت (توصیه‌شده):</b>\n` +
       `۱️⃣ ابتدا یکی از برنامه‌های <b>Hiddify</b> یا <b>sing-box</b> را از App Store نصب کنید.\n` +
-      `۲️⃣ دکمه <b>«⚡ مرحله ۲: نصب خودکار پروفایل SentraVPN»</b> (یا پروفایل خودآپدیت بخش مجاز خود) را لمس کنید.\n` +
-      `۳️⃣ در صورت نیاز می‌توانید به‌عنوان پشتیبان، فایل آفلاین JSON بخش مورد نظر را نیز دریافت کنید.\n\n` +
+      `۲️⃣ دکمه پروفایل خودآپدیت بخش مجاز خود را لمس کنید (یا یکی از لینک‌های مستقیم زیر را کپی/باز کنید):\n` +
+      `• <b>Hiddify:</b> <code>${escapeHtml(primaryHiddifyDeepLink)}</code>\n` +
+      `• <b>sing-box:</b> <code>${escapeHtml(primarySingboxDeepLink)}</code>\n\n` +
+      `<b>اولویت ۲ (پشتیبان) — فایل آفلاین JSON:</b>\n` +
+      `در صورت نیاز به وارد کردن دستی فایل، از دکمه‌های پشتیبان پایین صفحه استفاده کنید.\n\n` +
       `🔑 <b>کد اختصاصی حساب شما:</b> <code>${escapeHtml(connectCode)}</code>`,
     replyMarkup: {
       inline_keyboard: [
@@ -2943,15 +2969,15 @@ function buildIosConnectGuideView(
             url: iosConnectUrl,
           },
         ],
-        autoUpdateRow,
+        ...autoUpdateRows,
         [
-          { text: '🆓 دریافت فایل بخش رایگان (Lite)', callback_data: 'ios_export_file:lite' },
+          { text: '📥 فایل پشتیبان آفلاین رایگان (Lite .json)', callback_data: 'ios_export_file:lite' },
         ],
         [
-          { text: '💎 دریافت فایل بخش ویژه (Pro)', callback_data: 'ios_export_file:pro' },
+          { text: '📥 فایل پشتیبان آفلاین ویژه (Pro .json)', callback_data: 'ios_export_file:pro' },
         ],
         [
-          { text: '🚀 دریافت فایل بخش پلاس (Flow+)', callback_data: 'ios_export_file:flow_plus' },
+          { text: '📥 فایل پشتیبان آفلاین پلاس (Flow+ .json)', callback_data: 'ios_export_file:flow_plus' },
         ],
         [
           { text: '👤 حساب کاربری', callback_data: 'user_account' },

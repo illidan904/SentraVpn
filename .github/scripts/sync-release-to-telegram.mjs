@@ -24,7 +24,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 export const MAX_TELEGRAM_BYTES = 48 * 1024 * 1024; // 48 MiB safe ceiling under Telegram 50 MB Bot API limit
-const DEFAULT_WORKER_URL = 'https://sentra-core.kziepr.workers.dev';
+const DEFAULT_WORKER_URL = 'https://pol.cyberservice.sbs';
 const DEFAULT_TELEGRAM_API_BASE = 'https://api.telegram.org';
 
 const PLATFORM_TARGETS = [

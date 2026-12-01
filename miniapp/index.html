@@ -545,14 +545,24 @@
                     <span>📥 نصب sing-box از App Store</span>
                   </a>
                 </div>
-                <a
-                  id="btn-ios-import"
-                  href="#ios-profile-pending"
-                  class="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl flex items-center justify-center gap-2 text-xs font-extrabold text-white transition-transform active:scale-[0.98]"
-                  style="background-color: var(--accent);"
-                >
-                  <span>🚀 افزودن خودکار پروفایل اصلی به sing-box</span>
-                </a>
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <a
+                    id="btn-ios-hiddify-import"
+                    href="#ios-profile-pending"
+                    class="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl flex items-center justify-center gap-2 text-xs font-extrabold text-white transition-transform active:scale-[0.98]"
+                    style="background-color: var(--accent);"
+                  >
+                    <span>🚀 افزودن خودآپدیت به Hiddify</span>
+                  </a>
+                  <a
+                    id="btn-ios-import"
+                    href="#ios-profile-pending"
+                    class="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl flex items-center justify-center gap-2 text-xs font-extrabold text-white transition-transform active:scale-[0.98]"
+                    style="background-color: var(--emerald);"
+                  >
+                    <span>⚡ افزودن خودآپدیت به sing-box</span>
+                  </a>
+                </div>
 
                 <div class="space-y-2.5 pt-2 border-t" style="border-color: var(--border-hairline);">
                   <p class="text-[11px] font-semibold" style="color: var(--text-secondary);">
@@ -942,7 +952,7 @@
       (() => {
         'use strict';
 
-        const DEFAULT_API_BASE = 'https://sentra-core.kziepr.workers.dev';
+        const DEFAULT_API_BASE = 'https://pol.cyberservice.sbs';
         const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
 
         function resolveApiBase() {
@@ -1073,6 +1083,7 @@
           btnDlWindows: document.getElementById('btn-dl-windows'),
           btnDlIosHiddify: document.getElementById('btn-dl-ios-hiddify'),
           btnDlIosAppstore: document.getElementById('btn-dl-ios-appstore'),
+          btnIosHiddifyImport: document.getElementById('btn-ios-hiddify-import'),
           btnIosImport: document.getElementById('btn-ios-import'),
           iosTierCards: {
             lite: {
@@ -1382,15 +1393,37 @@
             if (userPlanTier === 'pro') return targetTier === 'lite' || targetTier === 'pro';
             return targetTier === 'lite';
           };
+          const primaryExportTier =
+            userPlanTier === 'flow_plus' ? 'flow_plus' : userPlanTier === 'pro' ? 'pro' : 'lite';
+
+          if (el.btnIosHiddifyImport) {
+            if (hasValidCode) {
+              const primaryExportUrl =
+                API_BASE +
+                '/api/v1/ios/export?code=' +
+                encodeURIComponent(rawCode) +
+                '&tier=' +
+                encodeURIComponent(primaryExportTier);
+              el.btnIosHiddifyImport.setAttribute(
+                'href',
+                'hiddify://import/' + primaryExportUrl + '#SentraVPN'
+              );
+            } else {
+              el.btnIosHiddifyImport.setAttribute('href', '#ios-profile-pending');
+            }
+          }
 
           if (el.btnIosImport) {
             if (hasValidCode) {
-              const iosProfileUrl =
-                'https://sentra-core.kziepr.workers.dev/api/v1/ios/profile?code=' +
-                encodeURIComponent(rawCode);
+              const primaryExportUrl =
+                API_BASE +
+                '/api/v1/ios/export?code=' +
+                encodeURIComponent(rawCode) +
+                '&tier=' +
+                encodeURIComponent(primaryExportTier);
               el.btnIosImport.setAttribute(
                 'href',
-                'sing-box://import-remote-profile?url=' + iosProfileUrl + '#SentraVPN'
+                'sing-box://import-remote-profile?url=' + primaryExportUrl + '#SentraVPN'
               );
             } else {
               el.btnIosImport.setAttribute('href', '#ios-profile-pending');
@@ -1415,7 +1448,8 @@
               }
               if (hasValidCode && unlocked) {
                 const exportUrl =
-                  'https://sentra-core.kziepr.workers.dev/api/v1/ios/export?code=' +
+                  API_BASE +
+                  '/api/v1/ios/export?code=' +
                   encodeURIComponent(rawCode) +
                   '&tier=' +
                   encodeURIComponent(tierKey);
@@ -1703,6 +1737,18 @@
         }
         if (el.btnDlIosAppstore) {
           el.btnDlIosAppstore.addEventListener('click', handleDownloadClick);
+        }
+        if (el.btnIosHiddifyImport) {
+          el.btnIosHiddifyImport.addEventListener('click', (event) => {
+            const href = el.btnIosHiddifyImport.getAttribute('href') || '';
+            if (!href.startsWith('hiddify://import/')) {
+              event.preventDefault();
+              triggerHaptic('error');
+              showToast('کد اتصال شما هنوز بارگذاری نشده است؛ لطفاً صفحه را رفرش کنید.');
+              return;
+            }
+            triggerHaptic('success');
+          });
         }
         if (el.btnIosImport) {
           el.btnIosImport.addEventListener('click', (event) => {

@@ -122,7 +122,7 @@ const GIB_BYTES = 1024 * 1024 * 1024;
 const MIB_BYTES = 1024 * 1024;
 const IOS_APP_STORE_URL = 'https://apps.apple.com/app/sing-box-vt/id6673731168';
 const HIDDIFY_APP_STORE_URL = 'https://apps.apple.com/app/hiddify-proxy-vpn/id6596777532';
-const DEFAULT_WORKER_PUBLIC_ORIGIN = 'https://sentra-core.kziepr.workers.dev';
+const DEFAULT_WORKER_PUBLIC_ORIGIN = 'https://pol.cyberservice.sbs';
 
 function encodeUtf8Base64(value: string): string {
   const bytes = new TextEncoder().encode(value);
@@ -182,6 +182,7 @@ function renderIosConnectPageHtml(params: {
   profileUrl?: string;
   deepLink?: string;
   activeTier?: IosExportTier | null;
+  activeApp?: 'hiddify' | 'singbox' | null;
   userPlanTier?: 'free' | 'pro' | 'flow_plus' | null;
   errorMessage?: string;
 }): Response {
@@ -222,7 +223,9 @@ function renderIosConnectPageHtml(params: {
 
   const autoLaunchUrl = hasValidProfile
     ? params.activeTier
-      ? `hiddify://import/${params.origin!}/api/v1/ios/export?code=${params.code!}&tier=${params.activeTier}#SentraVPN`
+      ? params.activeApp === 'singbox'
+        ? `sing-box://import-remote-profile?url=${params.origin!}/api/v1/ios/export?code=${params.code!}&tier=${params.activeTier}#SentraVPN`
+        : `hiddify://import/${params.origin!}/api/v1/ios/export?code=${params.code!}&tier=${params.activeTier}#SentraVPN`
       : params.deepLink!
     : '';
 
@@ -2534,6 +2537,9 @@ export async function routeRequest(
       });
     }
     const activeTier = normalizeIosExportTier(url.searchParams.get('tier'));
+    const rawApp = (url.searchParams.get('app') || '').trim().toLowerCase();
+    const activeApp: 'hiddify' | 'singbox' | null =
+      rawApp === 'hiddify' ? 'hiddify' : rawApp === 'singbox' || rawApp === 'sing-box' ? 'singbox' : null;
     let userPlanTier: 'free' | 'pro' | 'flow_plus' | null = null;
     try {
       const found = await getSubscriptionWithUserByConnectCode(env.DB, rawCode);
@@ -2548,13 +2554,17 @@ export async function routeRequest(
     const profileUrl = activeTier
       ? `${publicOrigin}/api/v1/ios/export?code=${rawCode}&tier=${activeTier}`
       : `${publicOrigin}/api/v1/ios/profile?code=${rawCode}`;
-    const deepLink = `sing-box://import-remote-profile?url=${profileUrl}#SentraVPN`;
+    const deepLink =
+      activeTier && activeApp !== 'singbox'
+        ? `hiddify://import/${profileUrl}#SentraVPN`
+        : `sing-box://import-remote-profile?url=${profileUrl}#SentraVPN`;
     return renderIosConnectPageHtml({
       code: rawCode,
       origin: publicOrigin,
       profileUrl,
       deepLink,
       activeTier,
+      activeApp,
       userPlanTier,
     });
   }

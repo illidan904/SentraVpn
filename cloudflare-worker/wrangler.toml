@@ -23,7 +23,7 @@ id = "6d0cba5038bb4057915891b2112ba196"
 [vars]
 BOT_USERNAME = "sentraconnect_bot"
 PRO_SUBSCRIPTION_PRICE = "150000"
-PUBLIC_BASE_URL = "https://sentra-core.kziepr.workers.dev"
+PUBLIC_BASE_URL = "https://pol.cyberservice.sbs"
 ALLOWED_ORIGINS = ""
 WIREGUARD_PORT = "51820"
 

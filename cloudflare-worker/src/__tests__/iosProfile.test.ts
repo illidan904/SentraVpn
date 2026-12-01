@@ -228,12 +228,12 @@ test('GET /api/v1/ios/profile returns valid sing-box iOS JSON with clean Top-5-p
 
   const env = {
     DB: db,
-    PUBLIC_BASE_URL: 'https://sentra-core.kziepr.workers.dev',
+    PUBLIC_BASE_URL: 'https://pol.cyberservice.sbs',
   } as unknown as Env;
 
   try {
     const resp = await routeRequest(
-      new Request('https://sentra-core.kziepr.workers.dev/api/v1/ios/profile?code=24681357', {
+      new Request('https://pol.cyberservice.sbs/api/v1/ios/profile?code=24681357', {
         method: 'GET',
       }),
       env
@@ -340,31 +340,31 @@ test('GET /api/v1/ios/profile enforces 400/403 for invalid, expired, disabled, a
 
   try {
     const badFormat = await routeRequest(
-      new Request('https://sentra-core.kziepr.workers.dev/api/v1/ios/profile?code=abc'),
+      new Request('https://pol.cyberservice.sbs/api/v1/ios/profile?code=abc'),
       env
     );
     assert.equal(badFormat.status, 400);
 
     const unknownCode = await routeRequest(
-      new Request('https://sentra-core.kziepr.workers.dev/api/v1/ios/profile?code=99999999'),
+      new Request('https://pol.cyberservice.sbs/api/v1/ios/profile?code=99999999'),
       env
     );
     assert.equal(unknownCode.status, 403);
 
     const expiredResp = await routeRequest(
-      new Request('https://sentra-core.kziepr.workers.dev/api/v1/ios/profile?code=11112222'),
+      new Request('https://pol.cyberservice.sbs/api/v1/ios/profile?code=11112222'),
       env
     );
     assert.equal(expiredResp.status, 403);
 
     const disabledResp = await routeRequest(
-      new Request('https://sentra-core.kziepr.workers.dev/api/v1/ios/profile?code=33334444'),
+      new Request('https://pol.cyberservice.sbs/api/v1/ios/profile?code=33334444'),
       env
     );
     assert.equal(disabledResp.status, 403);
 
     const quotaResp = await routeRequest(
-      new Request('https://sentra-core.kziepr.workers.dev/api/v1/ios/profile?code=55556666'),
+      new Request('https://pol.cyberservice.sbs/api/v1/ios/profile?code=55556666'),
       env
     );
     assert.equal(quotaResp.status, 403);
@@ -378,12 +378,12 @@ test('GET /ios/connect renders responsive deep-link installer HTML and sanitizes
   const { db, sqlite } = createSqliteD1();
   const env = {
     DB: db,
-    PUBLIC_BASE_URL: 'https://sentra-core.kziepr.workers.dev',
+    PUBLIC_BASE_URL: 'https://pol.cyberservice.sbs',
   } as unknown as Env;
 
   try {
     const okResp = await routeRequest(
-      new Request('https://sentra-core.kziepr.workers.dev/ios/connect?code=12345678'),
+      new Request('https://pol.cyberservice.sbs/ios/connect?code=12345678'),
       env
     );
     assert.equal(okResp.status, 200);
@@ -391,14 +391,14 @@ test('GET /ios/connect renders responsive deep-link installer HTML and sanitizes
     const html = await okResp.text();
     assert.ok(
       html.includes(
-        'sing-box://import-remote-profile?url=https://sentra-core.kziepr.workers.dev/api/v1/ios/profile?code=12345678#SentraVPN'
+        'sing-box://import-remote-profile?url=https://pol.cyberservice.sbs/api/v1/ios/profile?code=12345678#SentraVPN'
       )
     );
     assert.ok(html.includes('https://apps.apple.com/app/sing-box-vt/id6673731168'));
     assert.ok(html.includes('🚀 افزودن خودکار به برنامه sing-box'));
 
     const xssAttempt = await routeRequest(
-      new Request('https://sentra-core.kziepr.workers.dev/ios/connect?code=<script>alert(1)</script>'),
+      new Request('https://pol.cyberservice.sbs/ios/connect?code=<script>alert(1)</script>'),
       env
     );
     assert.equal(xssAttempt.status, 400);
@@ -428,7 +428,7 @@ test('Telegram bot main menu & ios_connect_guide callback create Sentra Lite + 8
   const env = {
     DB: db,
     TELEGRAM_BOT_TOKEN: '123456:TEST_TOKEN',
-    PUBLIC_BASE_URL: 'https://sentra-core.kziepr.workers.dev',
+    PUBLIC_BASE_URL: 'https://pol.cyberservice.sbs',
   } as unknown as Env;
 
   try {
@@ -436,7 +436,7 @@ test('Telegram bot main menu & ios_connect_guide callback create Sentra Lite + 8
 
     // 1. Tap inline callback ios_connect_guide directly as new user -> auto-provisions Sentra Lite + 8-digit code
     const cbResp = await handleTelegramWebhook(
-      new Request('https://sentra-core.kziepr.workers.dev/api/v1/telegram/webhook', {
+      new Request('https://pol.cyberservice.sbs/api/v1/telegram/webhook', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -483,13 +483,13 @@ test('Telegram bot main menu & ios_connect_guide callback create Sentra Lite + 8
     assert.ok(profileBtn);
     assert.equal(
       profileBtn.url,
-      `https://sentra-core.kziepr.workers.dev/ios/connect?code=${subRow.connect_code}`
+      `https://pol.cyberservice.sbs/ios/connect?code=${subRow.connect_code}`
     );
 
     // 2. Verify main menu inline view includes 🍎 اتصال آیفون (iOS) button
     tgCalls.length = 0;
     const menuResp = await handleTelegramWebhook(
-      new Request('https://sentra-core.kziepr.workers.dev/api/v1/telegram/webhook', {
+      new Request('https://pol.cyberservice.sbs/api/v1/telegram/webhook', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -526,11 +526,13 @@ test('miniapp/index.html renders iOS Hiddify + sing-box auto-updating cards, bac
   assert.ok(html.includes('نسخه آیفون (iOS)'));
   assert.ok(html.includes('https://apps.apple.com/app/sing-box-vt/id6673731168'));
   assert.ok(html.includes('https://apps.apple.com/app/hiddify-proxy-vpn/id6596777532'));
+  assert.ok(html.includes('https://pol.cyberservice.sbs'));
   assert.ok(html.includes('sing-box://import-remote-profile?url='));
-  assert.ok(html.includes('https://sentra-core.kziepr.workers.dev/api/v1/ios/profile?code='));
   assert.ok(html.includes('hiddify://import/'));
   assert.ok(html.includes('/api/v1/ios/export?code='));
   assert.ok(html.includes('&download=1'));
+  assert.ok(html.indexOf('btn-ios-hiddify-import') < html.indexOf('btn-ios-download-lite'));
+  assert.ok(html.indexOf('btn-ios-import') < html.indexOf('btn-ios-download-lite'));
 });
 
 test('GET /api/v1/ios/export enforces plan-tier access, emits full Quality-Engine repository with Auto-Best + SentraVPN, and sets 2h subscription headers', async () => {
@@ -674,36 +676,36 @@ test('GET /api/v1/ios/export enforces plan-tier access, emits full Quality-Engin
       })
     );
 
-  const env = { DB: db, PUBLIC_BASE_URL: 'https://sentra-core.kziepr.workers.dev' } as unknown as Env;
+  const env = { DB: db, PUBLIC_BASE_URL: 'https://pol.cyberservice.sbs' } as unknown as Env;
 
   try {
     // 1. Validation: bad code / bad tier -> 400
     assert.equal(
-      (await routeRequest(new Request('https://sentra-core.kziepr.workers.dev/api/v1/ios/export?code=abc&tier=lite'), env)).status,
+      (await routeRequest(new Request('https://pol.cyberservice.sbs/api/v1/ios/export?code=abc&tier=lite'), env)).status,
       400
     );
     assert.equal(
-      (await routeRequest(new Request('https://sentra-core.kziepr.workers.dev/api/v1/ios/export?code=10000001&tier=vip'), env)).status,
+      (await routeRequest(new Request('https://pol.cyberservice.sbs/api/v1/ios/export?code=10000001&tier=vip'), env)).status,
       400
     );
 
     // 2. Plan-tier hierarchy enforcement (403 on higher tiers)
     assert.equal(
-      (await routeRequest(new Request('https://sentra-core.kziepr.workers.dev/api/v1/ios/export?code=10000001&tier=pro'), env)).status,
+      (await routeRequest(new Request('https://pol.cyberservice.sbs/api/v1/ios/export?code=10000001&tier=pro'), env)).status,
       403
     );
     assert.equal(
-      (await routeRequest(new Request('https://sentra-core.kziepr.workers.dev/api/v1/ios/export?code=10000001&tier=flow_plus'), env)).status,
+      (await routeRequest(new Request('https://pol.cyberservice.sbs/api/v1/ios/export?code=10000001&tier=flow_plus'), env)).status,
       403
     );
     assert.equal(
-      (await routeRequest(new Request('https://sentra-core.kziepr.workers.dev/api/v1/ios/export?code=20000002&tier=flow_plus'), env)).status,
+      (await routeRequest(new Request('https://pol.cyberservice.sbs/api/v1/ios/export?code=20000002&tier=flow_plus'), env)).status,
       403
     );
 
     // 3. Auto-update JSON request (no download=1): headers & full healthy repository for Lite (all 7 Germany nodes, NO France/Finland/Dead)
     const liteResp = await routeRequest(
-      new Request('https://sentra-core.kziepr.workers.dev/api/v1/ios/export?code=10000001&tier=lite'),
+      new Request('https://pol.cyberservice.sbs/api/v1/ios/export?code=10000001&tier=lite'),
       env
     );
     assert.equal(liteResp.status, 200);
@@ -746,7 +748,7 @@ test('GET /api/v1/ios/export enforces plan-tier access, emits full Quality-Engin
 
     // 4. Pro export with download=1 -> Content-Disposition attachment + includes France Pro node, excludes Finland gaming node
     const proDlResp = await routeRequest(
-      new Request('https://sentra-core.kziepr.workers.dev/api/v1/ios/export?code=20000002&tier=pro&download=1'),
+      new Request('https://pol.cyberservice.sbs/api/v1/ios/export?code=20000002&tier=pro&download=1'),
       env
     );
     assert.equal(proDlResp.status, 200);
@@ -761,7 +763,7 @@ test('GET /api/v1/ios/export enforces plan-tier access, emits full Quality-Engin
 
     // 5. Flow+ export with download=1 & unlimited quota -> FlowPlus filename, total=0, includes Finland gaming node
     const flowDlResp = await routeRequest(
-      new Request('https://sentra-core.kziepr.workers.dev/api/v1/ios/export?code=30000003&tier=flow_plus&download=1'),
+      new Request('https://pol.cyberservice.sbs/api/v1/ios/export?code=30000003&tier=flow_plus&download=1'),
       env
     );
     assert.equal(flowDlResp.status, 200);
@@ -779,21 +781,25 @@ test('GET /api/v1/ios/export enforces plan-tier access, emits full Quality-Engin
   }
 });
 
-test('/ios/connect renders Hiddify & sing-box self-updating tier links plus backup offline downloads', async () => {
+test('/ios/connect renders Hiddify & sing-box self-updating tier links, defaults PUBLIC_BASE_URL to pol.cyberservice.sbs, and supports app=singbox bridge', async () => {
   const { db, sqlite } = createSqliteD1();
-  const env = { DB: db, PUBLIC_BASE_URL: 'https://sentra-core.kziepr.workers.dev' } as unknown as Env;
+  const env = { DB: db } as unknown as Env;
 
   try {
     const resp = await routeRequest(
-      new Request('https://sentra-core.kziepr.workers.dev/ios/connect?code=12345678'),
+      new Request('https://pol.cyberservice.sbs/ios/connect?code=12345678&tier=lite&app=singbox'),
       env
     );
     assert.equal(resp.status, 200);
     const html = await resp.text();
     assert.ok(html.includes('https://apps.apple.com/app/hiddify-proxy-vpn/id6596777532'));
     assert.ok(
-      html.includes('hiddify://import/https://sentra-core.kziepr.workers.dev/api/v1/ios/export?code=12345678&amp;tier=lite#SentraVPN') ||
-        html.includes('hiddify://import/https://sentra-core.kziepr.workers.dev/api/v1/ios/export?code=12345678&tier=lite#SentraVPN')
+      html.includes('hiddify://import/https://pol.cyberservice.sbs/api/v1/ios/export?code=12345678&amp;tier=lite#SentraVPN') ||
+        html.includes('hiddify://import/https://pol.cyberservice.sbs/api/v1/ios/export?code=12345678&tier=lite#SentraVPN')
+    );
+    assert.ok(
+      html.includes('sing-box://import-remote-profile?url=https://pol.cyberservice.sbs/api/v1/ios/export?code=12345678&amp;tier=lite#SentraVPN') ||
+        html.includes('sing-box://import-remote-profile?url=https://pol.cyberservice.sbs/api/v1/ios/export?code=12345678&tier=lite#SentraVPN')
     );
     assert.ok(html.includes('download=1'));
   } finally {
@@ -855,7 +861,7 @@ test('Telegram bot iOS menu includes auto-update links & per-tier file buttons, 
   const env = {
     DB: db,
     TELEGRAM_BOT_TOKEN: '123456:TEST_TOKEN',
-    PUBLIC_BASE_URL: 'https://sentra-core.kziepr.workers.dev',
+    PUBLIC_BASE_URL: 'https://pol.cyberservice.sbs',
   } as unknown as Env;
 
   try {
@@ -863,7 +869,7 @@ test('Telegram bot iOS menu includes auto-update links & per-tier file buttons, 
 
     // 1. Open ios_connect_guide -> verify Hiddify App Store + auto-update + 3 per-tier file buttons
     await handleTelegramWebhook(
-      new Request('https://sentra-core.kziepr.workers.dev/api/v1/telegram/webhook', {
+      new Request('https://pol.cyberservice.sbs/api/v1/telegram/webhook', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -886,16 +892,21 @@ test('Telegram bot iOS menu includes auto-update links & per-tier file buttons, 
         inline_keyboard: Array<Array<{ text: string; url?: string; callback_data?: string }>>;
       }
     ).inline_keyboard.flat();
+    assert.ok(String(guideCall.body.text).includes('hiddify://import/https://pol.cyberservice.sbs/api/v1/ios/export?code='));
+    assert.ok(String(guideCall.body.text).includes('sing-box://import-remote-profile?url=https://pol.cyberservice.sbs/api/v1/ios/export?code='));
     assert.ok(guideButtons.some((b) => b.url === 'https://apps.apple.com/app/hiddify-proxy-vpn/id6596777532'));
-    assert.ok(guideButtons.some((b) => b.url?.includes('/ios/connect?code=') && b.url?.includes('&tier=lite')));
-    assert.ok(guideButtons.some((b) => b.callback_data === 'ios_export_file:lite'));
+    const hiddifyAutoIdx = guideButtons.findIndex((b) => b.url?.includes('/ios/connect?code=') && b.url?.includes('&tier=lite&app=hiddify'));
+    const singboxAutoIdx = guideButtons.findIndex((b) => b.url?.includes('/ios/connect?code=') && b.url?.includes('&tier=lite&app=singbox'));
+    const liteBackupIdx = guideButtons.findIndex((b) => b.callback_data === 'ios_export_file:lite');
+    assert.ok(hiddifyAutoIdx !== -1 && singboxAutoIdx !== -1 && liteBackupIdx !== -1);
+    assert.ok(hiddifyAutoIdx < liteBackupIdx && singboxAutoIdx < liteBackupIdx);
     assert.ok(guideButtons.some((b) => b.callback_data === 'ios_export_file:pro'));
     assert.ok(guideButtons.some((b) => b.callback_data === 'ios_export_file:flow_plus'));
 
     // 2. Free user clicks ios_export_file:pro -> denied with Upgrade prompt + NO sendDocument
     tgCalls.length = 0;
     await handleTelegramWebhook(
-      new Request('https://sentra-core.kziepr.workers.dev/api/v1/telegram/webhook', {
+      new Request('https://pol.cyberservice.sbs/api/v1/telegram/webhook', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -923,7 +934,7 @@ test('Telegram bot iOS menu includes auto-update links & per-tier file buttons, 
     // 3. Free user clicks ios_export_file:lite -> sends SentraVPN-Lite.json via sendDocument FormData
     tgCalls.length = 0;
     await handleTelegramWebhook(
-      new Request('https://sentra-core.kziepr.workers.dev/api/v1/telegram/webhook', {
+      new Request('https://pol.cyberservice.sbs/api/v1/telegram/webhook', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

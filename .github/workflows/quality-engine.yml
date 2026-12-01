@@ -65,7 +65,7 @@ jobs:
 
       - name: Execute QualityEngine 2-Stage Validation & Health Check
         env:
-          SENTRA_WORKER_URL: ${{ secrets.SENTRA_WORKER_URL || 'https://sentra-core.kziepr.workers.dev' }}
+          SENTRA_WORKER_URL: ${{ secrets.SENTRA_WORKER_URL || 'https://pol.cyberservice.sbs' }}
           QUALITY_ENGINE_SECRET: ${{ secrets.QUALITY_ENGINE_SECRET }}
           QUALITY_CONCURRENCY: '6'
           SINGBOX_BIN: /usr/local/bin/sing-box

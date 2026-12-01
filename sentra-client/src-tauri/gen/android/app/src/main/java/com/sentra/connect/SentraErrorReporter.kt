@@ -24,7 +24,7 @@ import java.util.concurrent.ConcurrentHashMap
 object SentraErrorReporter {
     private const val TAG = "SentraErrorReporter"
     private const val TELEMETRY_ENDPOINT =
-        "https://sentra-core.kziepr.workers.dev/api/v1/telemetry/error"
+        "https://pol.cyberservice.sbs/api/v1/telemetry/error"
     private const val DEDUP_WINDOW_MS = 60_000L
 
     private val recentFingerprints = ConcurrentHashMap<String, Long>()
@@ -240,7 +240,7 @@ object SentraErrorReporter {
                     put("timestamp", isoTimestampNow())
                 }
 
-                val logsUrl = "https://sentra-core.kziepr.workers.dev/api/v1/logs/report"
+                val logsUrl = "https://pol.cyberservice.sbs/api/v1/logs/report"
                 val conn = (URL(logsUrl).openConnection() as HttpURLConnection).apply {
                     requestMethod = "POST"
                     connectTimeout = 5000

@@ -107,7 +107,7 @@ interface SubscriptionSourceHealthReport {
   discovered_nodes: DiscoveredSubNodeReport[];
 }
 
-const DEFAULT_WORKER_URL = 'https://sentra-core.kziepr.workers.dev';
+const DEFAULT_WORKER_URL = 'https://pol.cyberservice.sbs';
 const WORKER_URL = (process.env.SENTRA_WORKER_URL || DEFAULT_WORKER_URL)
   .trim()
   .replace(/\/+$/, '');

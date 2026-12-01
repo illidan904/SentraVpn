@@ -12,7 +12,7 @@
 export const EDGE_TTL_NODES_SECONDS = 180; // 3 minutes for active nodes & locations
 export const EDGE_TTL_METADATA_SECONDS = 600; // 10 minutes for app version & sing-box rule-sets
 
-export const DEFAULT_EDGE_ORIGIN = 'https://sentra-core.kziepr.workers.dev';
+export const DEFAULT_EDGE_ORIGIN = 'https://pol.cyberservice.sbs';
 
 export const EDGE_CACHE_PATHS = {
   NODES_ACTIVE: '/__edge_cache/v1/nodes/active',
