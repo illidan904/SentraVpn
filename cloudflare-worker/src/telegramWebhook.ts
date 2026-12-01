@@ -3647,7 +3647,7 @@ async function handleCallbackQuery(
         Number(sub.quota_bytes || 0) > 0
           ? Number(sub.quota_bytes)
           : resolvePlanTier(sub) === 'free'
-          ? freeQuotas.totalQuotaBytes
+          ? freeQuotas.totalQuotaBytes + Math.max(0, Number(sub.special_quota_bytes || 0))
           : Number(sub.traffic_limit_bytes || 0);
       if (effectiveQuota > 0 && usedBytes >= effectiveQuota) {
         await tgSendMessage(

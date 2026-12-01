@@ -49,6 +49,7 @@ export interface FreeQuotaSettings {
   downloadQuotaGb: number;
   webQuotaBytes: number;
   downloadQuotaBytes: number;
+  totalQuotaBytes: number;
 }
 
 export interface DatabaseBackupResult {
@@ -200,11 +201,14 @@ export async function getFreeQuotaSettings(
       ? cached.freeDownloadQuotaGb
       : DEFAULT_FREE_DOWNLOAD_QUOTA_GB;
   const GIB = 1024 * 1024 * 1024;
+  const webQuotaBytes = Math.round(webQuotaGb * GIB);
+  const downloadQuotaBytes = Math.round(downloadQuotaGb * GIB);
   return {
     webQuotaGb,
     downloadQuotaGb,
-    webQuotaBytes: Math.round(webQuotaGb * GIB),
-    downloadQuotaBytes: Math.round(downloadQuotaGb * GIB),
+    webQuotaBytes,
+    downloadQuotaBytes,
+    totalQuotaBytes: webQuotaBytes + downloadQuotaBytes,
   };
 }
 
