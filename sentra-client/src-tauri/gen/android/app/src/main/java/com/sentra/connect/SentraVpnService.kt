@@ -464,10 +464,10 @@ class SentraVpnService : VpnService() {
 
         val t2sProc = ProcessBuilder(
             tun2socksBin.absolutePath,
-            "-device", "fd://$tunFd",
-            "-proxy", "socks5://127.0.0.1:$mixedPort",
-            "-mtu", "1400",
-            "-loglevel", "warning"
+            "--device", "fd://$tunFd",
+            "--proxy", "socks5://127.0.0.1:$mixedPort",
+            "--mtu", "1400",
+            "--loglevel", "warn"
         )
             .directory(workDir)
             .redirectErrorStream(false)
