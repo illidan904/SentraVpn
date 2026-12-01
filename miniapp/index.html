@@ -514,18 +514,27 @@
                 </a>
               </div>
 
-              <!-- iOS One-Click sing-box Profile Card -->
-              <div class="p-4 rounded-xl surface-elevated space-y-3">
+              <!-- iOS One-Click Hiddify & sing-box Auto-Updating Profiles Card -->
+              <div class="p-4 rounded-xl surface-elevated space-y-3.5">
                 <div class="flex items-center justify-between gap-2">
                   <div>
-                    <h3 class="text-xs font-bold">نسخه آیفون (iOS)</h3>
+                    <h3 class="text-xs font-bold">نسخه آیفون (iOS) — Hiddify و sing-box</h3>
                     <p class="text-[11px] mt-0.5" style="color: var(--text-secondary);">
-                      اتصال خودآپدیت از طریق برنامه رسمی sing-box بدون نیاز به لینک خام
+                      اتصال خودآپدیت (هر ۲ ساعت) با نمایش حجم و اعتبار در برنامه، بدون نیاز به لینک خام
                     </p>
                   </div>
-                  <span dir="ltr" class="font-mono text-[11px]" style="color: var(--accent);">sing-box</span>
+                  <span dir="ltr" class="font-mono text-[11px]" style="color: var(--accent);">Auto 2h</span>
                 </div>
                 <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <a
+                    id="btn-dl-ios-hiddify"
+                    href="https://apps.apple.com/app/hiddify-proxy-vpn/id6596777532"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="min-h-[44px] px-3.5 py-2.5 rounded-xl surface flex items-center justify-center gap-2 text-xs font-bold transition-transform active:scale-[0.98]"
+                  >
+                    <span>📥 نصب Hiddify از App Store</span>
+                  </a>
                   <a
                     id="btn-dl-ios-appstore"
                     href="https://apps.apple.com/app/sing-box-vt/id6673731168"
@@ -535,14 +544,131 @@
                   >
                     <span>📥 نصب sing-box از App Store</span>
                   </a>
-                  <a
-                    id="btn-ios-import"
-                    href="#ios-profile-pending"
-                    class="min-h-[44px] px-3.5 py-2.5 rounded-xl flex items-center justify-center gap-2 text-xs font-extrabold text-white transition-transform active:scale-[0.98]"
-                    style="background-color: var(--accent);"
-                  >
-                    <span>🚀 افزودن خودکار پروفایل به sing-box</span>
-                  </a>
+                </div>
+                <a
+                  id="btn-ios-import"
+                  href="#ios-profile-pending"
+                  class="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl flex items-center justify-center gap-2 text-xs font-extrabold text-white transition-transform active:scale-[0.98]"
+                  style="background-color: var(--accent);"
+                >
+                  <span>🚀 افزودن خودکار پروفایل اصلی به sing-box</span>
+                </a>
+
+                <div class="space-y-2.5 pt-2 border-t" style="border-color: var(--border-hairline);">
+                  <p class="text-[11px] font-semibold" style="color: var(--text-secondary);">
+                    پروفایل‌های خودآپدیت به تفکیک بخش (سازگار با Hiddify و sing-box):
+                  </p>
+
+                  <!-- Tier: Lite -->
+                  <div id="ios-tier-card-lite" class="rounded-xl p-3 space-y-2 surface">
+                    <div class="flex items-center justify-between gap-2 text-xs">
+                      <span class="font-bold">🆓 بخش رایگان (Lite)</span>
+                      <span id="ios-tier-status-lite" class="text-[11px] font-semibold" style="color: var(--emerald);">آزاد · خودآپدیت ۲ ساعته</span>
+                    </div>
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <a
+                        id="btn-ios-hiddify-lite"
+                        href="#ios-profile-pending"
+                        data-ios-tier="lite"
+                        class="min-h-[44px] px-3 py-2 rounded-lg flex items-center justify-center text-[11.5px] font-bold text-white transition-transform active:scale-[0.98]"
+                        style="background-color: var(--accent);"
+                      >
+                        🚀 افزودن به Hiddify (خودآپدیت)
+                      </a>
+                      <a
+                        id="btn-ios-singbox-lite"
+                        href="#ios-profile-pending"
+                        data-ios-tier="lite"
+                        class="min-h-[44px] px-3 py-2 rounded-lg flex items-center justify-center text-[11.5px] font-bold surface-elevated transition-transform active:scale-[0.98]"
+                      >
+                        ⚡ افزودن به sing-box (خودآپدیت)
+                      </a>
+                    </div>
+                    <a
+                      id="btn-ios-download-lite"
+                      href="#ios-profile-pending"
+                      download="SentraVPN-Lite.json"
+                      data-ios-tier="lite"
+                      class="w-full min-h-[44px] px-3 py-2 rounded-lg flex items-center justify-center text-[11px] font-semibold surface-elevated transition-transform active:scale-[0.98]"
+                      style="color: var(--text-secondary);"
+                    >
+                      📥 دانلود فایل آفلاین پشتیبان (SentraVPN-Lite.json)
+                    </a>
+                  </div>
+
+                  <!-- Tier: Pro -->
+                  <div id="ios-tier-card-pro" class="rounded-xl p-3 space-y-2 surface">
+                    <div class="flex items-center justify-between gap-2 text-xs">
+                      <span class="font-bold">💎 بخش ویژه (Pro)</span>
+                      <span id="ios-tier-status-pro" class="text-[11px] font-semibold" style="color: var(--amber);">نیازمند پلن Pro</span>
+                    </div>
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <a
+                        id="btn-ios-hiddify-pro"
+                        href="#ios-profile-pending"
+                        data-ios-tier="pro"
+                        class="min-h-[44px] px-3 py-2 rounded-lg flex items-center justify-center text-[11.5px] font-bold text-white transition-transform active:scale-[0.98]"
+                        style="background-color: var(--accent);"
+                      >
+                        🚀 افزودن به Hiddify (خودآپدیت)
+                      </a>
+                      <a
+                        id="btn-ios-singbox-pro"
+                        href="#ios-profile-pending"
+                        data-ios-tier="pro"
+                        class="min-h-[44px] px-3 py-2 rounded-lg flex items-center justify-center text-[11.5px] font-bold surface-elevated transition-transform active:scale-[0.98]"
+                      >
+                        ⚡ افزودن به sing-box (خودآپدیت)
+                      </a>
+                    </div>
+                    <a
+                      id="btn-ios-download-pro"
+                      href="#ios-profile-pending"
+                      download="SentraVPN-Pro.json"
+                      data-ios-tier="pro"
+                      class="w-full min-h-[44px] px-3 py-2 rounded-lg flex items-center justify-center text-[11px] font-semibold surface-elevated transition-transform active:scale-[0.98]"
+                      style="color: var(--text-secondary);"
+                    >
+                      📥 دانلود فایل آفلاین پشتیبان (SentraVPN-Pro.json)
+                    </a>
+                  </div>
+
+                  <!-- Tier: Flow+ -->
+                  <div id="ios-tier-card-flow" class="rounded-xl p-3 space-y-2 surface">
+                    <div class="flex items-center justify-between gap-2 text-xs">
+                      <span class="font-bold">🚀 بخش پلاس (Flow+)</span>
+                      <span id="ios-tier-status-flow" class="text-[11px] font-semibold" style="color: var(--amber);">نیازمند پلن Flow+</span>
+                    </div>
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <a
+                        id="btn-ios-hiddify-flow"
+                        href="#ios-profile-pending"
+                        data-ios-tier="flow_plus"
+                        class="min-h-[44px] px-3 py-2 rounded-lg flex items-center justify-center text-[11.5px] font-bold text-white transition-transform active:scale-[0.98]"
+                        style="background-color: var(--accent);"
+                      >
+                        🚀 افزودن به Hiddify (خودآپدیت)
+                      </a>
+                      <a
+                        id="btn-ios-singbox-flow"
+                        href="#ios-profile-pending"
+                        data-ios-tier="flow_plus"
+                        class="min-h-[44px] px-3 py-2 rounded-lg flex items-center justify-center text-[11.5px] font-bold surface-elevated transition-transform active:scale-[0.98]"
+                      >
+                        ⚡ افزودن به sing-box (خودآپدیت)
+                      </a>
+                    </div>
+                    <a
+                      id="btn-ios-download-flow"
+                      href="#ios-profile-pending"
+                      download="SentraVPN-FlowPlus.json"
+                      data-ios-tier="flow_plus"
+                      class="w-full min-h-[44px] px-3 py-2 rounded-lg flex items-center justify-center text-[11px] font-semibold surface-elevated transition-transform active:scale-[0.98]"
+                      style="color: var(--text-secondary);"
+                    >
+                      📥 دانلود فایل آفلاین پشتیبان (SentraVPN-FlowPlus.json)
+                    </a>
+                  </div>
                 </div>
               </div>
             </div>
@@ -945,8 +1071,32 @@
           trafficSpecialBar: document.getElementById('traffic-special-bar'),
           btnDlAndroid: document.getElementById('btn-dl-android'),
           btnDlWindows: document.getElementById('btn-dl-windows'),
+          btnDlIosHiddify: document.getElementById('btn-dl-ios-hiddify'),
           btnDlIosAppstore: document.getElementById('btn-dl-ios-appstore'),
           btnIosImport: document.getElementById('btn-ios-import'),
+          iosTierCards: {
+            lite: {
+              card: document.getElementById('ios-tier-card-lite'),
+              status: document.getElementById('ios-tier-status-lite'),
+              hiddify: document.getElementById('btn-ios-hiddify-lite'),
+              singbox: document.getElementById('btn-ios-singbox-lite'),
+              download: document.getElementById('btn-ios-download-lite'),
+            },
+            pro: {
+              card: document.getElementById('ios-tier-card-pro'),
+              status: document.getElementById('ios-tier-status-pro'),
+              hiddify: document.getElementById('btn-ios-hiddify-pro'),
+              singbox: document.getElementById('btn-ios-singbox-pro'),
+              download: document.getElementById('btn-ios-download-pro'),
+            },
+            flow_plus: {
+              card: document.getElementById('ios-tier-card-flow'),
+              status: document.getElementById('ios-tier-status-flow'),
+              hiddify: document.getElementById('btn-ios-hiddify-flow'),
+              singbox: document.getElementById('btn-ios-singbox-flow'),
+              download: document.getElementById('btn-ios-download-flow'),
+            },
+          },
           verAndroid: document.getElementById('ver-android'),
           verWindows: document.getElementById('ver-windows'),
           btnToggleCreds: document.getElementById('btn-toggle-creds'),
@@ -1224,9 +1374,17 @@
             el.verWindows.textContent = data.downloads.windows_version || 'latest';
           }
 
+          const rawCode = String(subObj.connect_code || '').trim();
+          const hasValidCode = /^\d{8}$/.test(rawCode);
+          const userPlanTier = String(subObj.plan_tier || 'free').trim().toLowerCase();
+          const canAccessExportTier = (targetTier) => {
+            if (userPlanTier === 'flow_plus') return true;
+            if (userPlanTier === 'pro') return targetTier === 'lite' || targetTier === 'pro';
+            return targetTier === 'lite';
+          };
+
           if (el.btnIosImport) {
-            const rawCode = String(subObj.connect_code || '').trim();
-            if (/^\d{8}$/.test(rawCode)) {
+            if (hasValidCode) {
               const iosProfileUrl =
                 'https://sentra-core.kziepr.workers.dev/api/v1/ios/profile?code=' +
                 encodeURIComponent(rawCode);
@@ -1236,6 +1394,61 @@
               );
             } else {
               el.btnIosImport.setAttribute('href', '#ios-profile-pending');
+            }
+          }
+
+          if (el.iosTierCards) {
+            for (const tierKey of ['lite', 'pro', 'flow_plus']) {
+              const tierUi = el.iosTierCards[tierKey];
+              if (!tierUi) continue;
+              const unlocked = canAccessExportTier(tierKey);
+              if (tierUi.card) {
+                tierUi.card.classList.toggle('opacity-60', !unlocked);
+              }
+              if (tierUi.status) {
+                tierUi.status.textContent = unlocked
+                  ? 'آزاد · خودآپدیت ۲ ساعته'
+                  : tierKey === 'flow_plus'
+                  ? '🔒 نیاز به پلن Flow+'
+                  : '🔒 نیاز به پلن Pro';
+                tierUi.status.style.color = unlocked ? 'var(--emerald)' : 'var(--amber)';
+              }
+              if (hasValidCode && unlocked) {
+                const exportUrl =
+                  'https://sentra-core.kziepr.workers.dev/api/v1/ios/export?code=' +
+                  encodeURIComponent(rawCode) +
+                  '&tier=' +
+                  encodeURIComponent(tierKey);
+                if (tierUi.hiddify) {
+                  tierUi.hiddify.setAttribute('href', 'hiddify://import/' + exportUrl + '#SentraVPN');
+                  tierUi.hiddify.setAttribute('data-locked', '0');
+                }
+                if (tierUi.singbox) {
+                  tierUi.singbox.setAttribute(
+                    'href',
+                    'sing-box://import-remote-profile?url=' + exportUrl + '#SentraVPN'
+                  );
+                  tierUi.singbox.setAttribute('data-locked', '0');
+                }
+                if (tierUi.download) {
+                  tierUi.download.setAttribute('href', exportUrl + '&download=1');
+                  tierUi.download.setAttribute('data-locked', '0');
+                }
+              } else {
+                const lockedVal = unlocked ? '0' : '1';
+                if (tierUi.hiddify) {
+                  tierUi.hiddify.setAttribute('href', '#ios-tier-locked');
+                  tierUi.hiddify.setAttribute('data-locked', lockedVal);
+                }
+                if (tierUi.singbox) {
+                  tierUi.singbox.setAttribute('href', '#ios-tier-locked');
+                  tierUi.singbox.setAttribute('data-locked', lockedVal);
+                }
+                if (tierUi.download) {
+                  tierUi.download.setAttribute('href', '#ios-tier-locked');
+                  tierUi.download.setAttribute('data-locked', lockedVal);
+                }
+              }
             }
           }
 
@@ -1485,6 +1698,9 @@
 
         el.btnDlAndroid.addEventListener('click', handleDownloadClick);
         el.btnDlWindows.addEventListener('click', handleDownloadClick);
+        if (el.btnDlIosHiddify) {
+          el.btnDlIosHiddify.addEventListener('click', handleDownloadClick);
+        }
         if (el.btnDlIosAppstore) {
           el.btnDlIosAppstore.addEventListener('click', handleDownloadClick);
         }
@@ -1499,6 +1715,73 @@
             }
             triggerHaptic('success');
           });
+        }
+        if (el.iosTierCards) {
+          for (const tierKey of ['lite', 'pro', 'flow_plus']) {
+            const tierUi = el.iosTierCards[tierKey];
+            if (!tierUi) continue;
+            if (tierUi.hiddify) {
+              tierUi.hiddify.addEventListener('click', (event) => {
+                const href = tierUi.hiddify.getAttribute('href') || '';
+                if (tierUi.hiddify.getAttribute('data-locked') === '1') {
+                  event.preventDefault();
+                  triggerHaptic('warning');
+                  showToast('این بخش مخصوص پلن بالاتر است؛ از بخش ارتقای اشتراک پلن خود را ارتقا دهید.');
+                  setUpgradeModalOpen(true);
+                  return;
+                }
+                if (!href.startsWith('hiddify://import/')) {
+                  event.preventDefault();
+                  triggerHaptic('error');
+                  showToast('کد اتصال شما هنوز بارگذاری نشده است.');
+                  return;
+                }
+                triggerHaptic('success');
+              });
+            }
+            if (tierUi.singbox) {
+              tierUi.singbox.addEventListener('click', (event) => {
+                const href = tierUi.singbox.getAttribute('href') || '';
+                if (tierUi.singbox.getAttribute('data-locked') === '1') {
+                  event.preventDefault();
+                  triggerHaptic('warning');
+                  showToast('این بخش مخصوص پلن بالاتر است؛ از بخش ارتقای اشتراک پلن خود را ارتقا دهید.');
+                  setUpgradeModalOpen(true);
+                  return;
+                }
+                if (!href.startsWith('sing-box://import-remote-profile?url=')) {
+                  event.preventDefault();
+                  triggerHaptic('error');
+                  showToast('کد اتصال شما هنوز بارگذاری نشده است.');
+                  return;
+                }
+                triggerHaptic('success');
+              });
+            }
+            if (tierUi.download) {
+              tierUi.download.addEventListener('click', (event) => {
+                const href = tierUi.download.getAttribute('href') || '';
+                if (tierUi.download.getAttribute('data-locked') === '1') {
+                  event.preventDefault();
+                  triggerHaptic('warning');
+                  showToast('این فایل مخصوص پلن بالاتر است؛ ابتدا اشتراک خود را ارتقا دهید.');
+                  setUpgradeModalOpen(true);
+                  return;
+                }
+                if (!isSafeHttpsUrl(href)) {
+                  event.preventDefault();
+                  triggerHaptic('error');
+                  showToast('کد اتصال شما هنوز بارگذاری نشده است.');
+                  return;
+                }
+                triggerHaptic('light');
+                if (tg && typeof tg.openLink === 'function') {
+                  event.preventDefault();
+                  tg.openLink(href);
+                }
+              });
+            }
+          }
         }
 
         el.btnToggleCreds.addEventListener('click', () => {

@@ -19,7 +19,13 @@ import {
   validateExternalHttpsUrl,
   validateUserSubmittedSublink,
 } from './security.ts';
-import { resolvePlanTier } from './singboxCompiler.ts';
+import {
+  canPlanAccessIosExportTier,
+  compileIosTierExportConfig,
+  getIosExportTierMeta,
+  normalizeIosExportTier,
+  resolvePlanTier,
+} from './singboxCompiler.ts';
 import {
   attachTopicToSupportSession,
   buildSupportTopicTitle,
@@ -199,6 +205,7 @@ const PRO_SPECIAL_QUOTA_BYTES = 30 * GIB_BYTES;
 const FLOW_PLUS_SPECIAL_QUOTA_BYTES = 50 * GIB_BYTES;
 const GITHUB_RELEASES_BASE_URL = 'https://github.com/parsa904/SentraVpn/releases/latest/download';
 const IOS_APP_STORE_URL = 'https://apps.apple.com/app/sing-box-vt/id6673731168';
+const HIDDIFY_IOS_APP_STORE_URL = 'https://apps.apple.com/app/hiddify-proxy-vpn/id6596777532';
 const DEFAULT_IOS_PUBLIC_ORIGIN = 'https://sentra-core.kziepr.workers.dev';
 
 function resolveIosPublicOrigin(env: Env): string {
@@ -883,6 +890,68 @@ async function tgSendDocumentByFileId(
     parse_mode: 'HTML',
     ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
   });
+}
+
+async function tgSendJsonDocument(
+  env: Env,
+  chatId: number,
+  filename: string,
+  jsonContent: string,
+  caption: string,
+  replyMarkup?: Record<string, unknown>
+): Promise<boolean> {
+  const botToken = resolveBotToken(env);
+  if (!botToken) {
+    console.error('MISSING TELEGRAM_BOT_TOKEN');
+    return false;
+  }
+
+  try {
+    const form = new FormData();
+    form.append('chat_id', String(chatId));
+    form.append('caption', caption);
+    form.append('parse_mode', 'HTML');
+    if (replyMarkup) {
+      form.append('reply_markup', JSON.stringify(replyMarkup));
+    }
+    form.append(
+      'document',
+      new Blob([jsonContent], { type: 'application/json; charset=utf-8' }),
+      filename
+    );
+
+    const resp = await fetch(`https://api.telegram.org/bot${botToken}/sendDocument`, {
+      method: 'POST',
+      body: form,
+    });
+    const rawText = await resp.text();
+    let parsed: TelegramApiResponse | null = null;
+    try {
+      parsed = JSON.parse(rawText) as TelegramApiResponse;
+    } catch {
+      parsed = null;
+    }
+
+    if (!resp.ok || !parsed || parsed.ok !== true) {
+      const desc = parsed?.description ?? rawText.slice(0, 500);
+      console.error('[Telegram sendDocument Error]', {
+        http_status: resp.status,
+        error_code: parsed?.error_code ?? null,
+        description: desc,
+      });
+      await sendErrorAlert(
+        env,
+        'Telegram API (sendDocument JSON)',
+        `HTTP ${resp.status} | code=${parsed?.error_code ?? 'unknown'} | ${desc}`
+      );
+      return false;
+    }
+    return true;
+  } catch (err) {
+    console.error('[Telegram sendDocument Fetch Error]', err);
+    await sendErrorAlert(env, 'Telegram API Fetch (sendDocument JSON)', err);
+    return false;
+  }
 }
 
 function detectReleaseBinary(
@@ -2821,18 +2890,40 @@ async function buildUserDownloadAppView(
 
 function buildIosConnectGuideView(
   env: Env,
-  connectCode: string
+  connectCode: string,
+  userPlanTier: 'free' | 'pro' | 'flow_plus' = 'free'
 ): { text: string; replyMarkup: Record<string, unknown> } {
   const origin = resolveIosPublicOrigin(env);
-  const iosConnectUrl = `${origin}/ios/connect?code=${encodeURIComponent(connectCode)}`;
+  const encodedCode = encodeURIComponent(connectCode);
+  const iosConnectUrl = `${origin}/ios/connect?code=${encodedCode}`;
+
+  const autoUpdateRow: Array<{ text: string; url: string }> = [
+    {
+      text: '⚡ افزودن خودآپدیت Lite',
+      url: `${origin}/ios/connect?code=${encodedCode}&tier=lite`,
+    },
+  ];
+  if (canPlanAccessIosExportTier(userPlanTier, 'pro')) {
+    autoUpdateRow.push({
+      text: '💎 افزودن خودآپدیت Pro',
+      url: `${origin}/ios/connect?code=${encodedCode}&tier=pro`,
+    });
+  }
+  if (canPlanAccessIosExportTier(userPlanTier, 'flow_plus')) {
+    autoUpdateRow.push({
+      text: '🚀 افزودن خودآپدیت Flow+',
+      url: `${origin}/ios/connect?code=${encodedCode}&tier=flow_plus`,
+    });
+  }
 
   return {
     text:
       `🍎 <b>اتصال هوشمند SentraVPN در آیفون (iOS)</b>\n\n` +
-      `برای کاربران آیفون هیچ نیازی به کپی لینک خام V2Ray نیست! پروفایل اختصاصی و خودآپدیت شما با بهترین نودهای سالم آماده است.\n\n` +
+      `برای کاربران آیفون هیچ نیازی به لینک خام V2Ray نیست! پروفایل اختصاصی شما با برنامه‌های <b>Hiddify</b> و <b>sing-box</b> سازگار است، هر <b>۲ ساعت</b> خودکار نودهای سالم را آپدیت می‌کند و حجم و اعتبار حساب شما را در بالای برنامه نمایش می‌دهد.\n\n` +
       `<b>مراحل اتصال در ۳۰ ثانیه:</b>\n` +
-      `۱️⃣ ابتدا برنامه رسمی <b>sing-box</b> را از App Store نصب کنید.\n` +
-      `۲️⃣ سپس دکمه <b>«⚡ مرحله ۲: نصب خودکار پروفایل SentraVPN»</b> را لمس کنید تا پروفایل اختصاصی شما با یک لمس وارد برنامه شود و همیشه خودکار آپدیت بماند.\n\n` +
+      `۱️⃣ ابتدا یکی از برنامه‌های <b>Hiddify</b> یا <b>sing-box</b> را از App Store نصب کنید.\n` +
+      `۲️⃣ دکمه <b>«⚡ مرحله ۲: نصب خودکار پروفایل SentraVPN»</b> (یا پروفایل خودآپدیت بخش مجاز خود) را لمس کنید.\n` +
+      `۳️⃣ در صورت نیاز می‌توانید به‌عنوان پشتیبان، فایل آفلاین JSON بخش مورد نظر را نیز دریافت کنید.\n\n` +
       `🔑 <b>کد اختصاصی حساب شما:</b> <code>${escapeHtml(connectCode)}</code>`,
     replyMarkup: {
       inline_keyboard: [
@@ -2841,12 +2932,26 @@ function buildIosConnectGuideView(
             text: '📥 مرحله ۱: نصب برنامه sing-box از App Store',
             url: IOS_APP_STORE_URL,
           },
+          {
+            text: '📥 نصب برنامه Hiddify از App Store',
+            url: HIDDIFY_IOS_APP_STORE_URL,
+          },
         ],
         [
           {
             text: '⚡ مرحله ۲: نصب خودکار پروفایل SentraVPN',
             url: iosConnectUrl,
           },
+        ],
+        autoUpdateRow,
+        [
+          { text: '🆓 دریافت فایل بخش رایگان (Lite)', callback_data: 'ios_export_file:lite' },
+        ],
+        [
+          { text: '💎 دریافت فایل بخش ویژه (Pro)', callback_data: 'ios_export_file:pro' },
+        ],
+        [
+          { text: '🚀 دریافت فایل بخش پلاس (Flow+)', callback_data: 'ios_export_file:flow_plus' },
         ],
         [
           { text: '👤 حساب کاربری', callback_data: 'user_account' },
@@ -3448,7 +3553,7 @@ async function handleCallbackQuery(
       return;
     }
 
-    // --- iOS Smart sing-box One-Click Guide ---
+    // --- iOS Smart sing-box & Hiddify One-Click Guide ---
     if (data === 'ios_connect_guide' || data === 'user_ios_menu' || data === 'user_guide_ios') {
       const { sub } = await ensureTelegramUserAndSubscription(
         env.DB,
@@ -3456,7 +3561,125 @@ async function handleCallbackQuery(
         isEnvAdmin(env, telegramId)
       );
       const connectCode = await ensureSubscriptionConnectCode(env.DB, sub);
-      await sendOrEditView(env, chatId, messageId, buildIosConnectGuideView(env, connectCode));
+      await sendOrEditView(
+        env,
+        chatId,
+        messageId,
+        buildIosConnectGuideView(env, connectCode, resolvePlanTier(sub))
+      );
+      return;
+    }
+
+    // --- iOS Direct JSON File Export per Tier (Hiddify + sing-box compatible) ---
+    if (data.startsWith('ios_export_file:')) {
+      const requestedTier = normalizeIosExportTier(data.slice('ios_export_file:'.length));
+      if (!requestedTier) {
+        return;
+      }
+
+      const { user, sub } = await ensureTelegramUserAndSubscription(
+        env.DB,
+        q.from,
+        isEnvAdmin(env, telegramId)
+      );
+      const meta = getIosExportTierMeta(requestedTier);
+
+      if (user.status !== 'active' || sub.status !== 'active') {
+        await tgSendMessage(
+          env,
+          chatId,
+          '⛔ حساب کاربری یا اشتراک شما غیرفعال است. لطفاً برای بررسی وضعیت یا تمدید اشتراک اقدام کنید.',
+          {
+            inline_keyboard: [
+              [{ text: '💎 ارتقای اشتراک', callback_data: 'user_upgrade' }],
+              [{ text: '🔙 بازگشت', callback_data: 'ios_connect_guide' }],
+            ],
+          }
+        );
+        return;
+      }
+
+      const expiresMs = Date.parse(sub.expires_at);
+      if (Number.isFinite(expiresMs) && expiresMs <= Date.now()) {
+        await tgSendMessage(
+          env,
+          chatId,
+          '⚠️ اعتبار زمانی اشتراک شما به پایان رسیده است. لطفاً اشتراک خود را تمدید کنید.',
+          {
+            inline_keyboard: [
+              [{ text: '💎 ارتقای اشتراک', callback_data: 'user_upgrade' }],
+              [{ text: '🔙 بازگشت', callback_data: 'ios_connect_guide' }],
+            ],
+          }
+        );
+        return;
+      }
+
+      const freeQuotas = await getFreeQuotaSettings(env.DB, env.SENTRA_KV);
+      const usedBytes = Number(sub.used_bytes || 0);
+      const effectiveQuota =
+        Number(sub.quota_bytes || 0) > 0
+          ? Number(sub.quota_bytes)
+          : resolvePlanTier(sub) === 'free'
+          ? freeQuotas.totalQuotaBytes
+          : Number(sub.traffic_limit_bytes || 0);
+      if (effectiveQuota > 0 && usedBytes >= effectiveQuota) {
+        await tgSendMessage(
+          env,
+          chatId,
+          '⚠️ حجم اشتراک شما به پایان رسیده است. لطفاً اشتراک خود را ارتقا یا تمدید کنید.',
+          {
+            inline_keyboard: [
+              [{ text: '💎 ارتقای اشتراک', callback_data: 'user_upgrade' }],
+              [{ text: '🔙 بازگشت', callback_data: 'ios_connect_guide' }],
+            ],
+          }
+        );
+        return;
+      }
+
+      const userPlanTier = resolvePlanTier(sub);
+      if (!canPlanAccessIosExportTier(userPlanTier, requestedTier)) {
+        const requiredPlanName = requestedTier === 'flow_plus' ? 'Sentra Flow+' : 'Sentra Pro';
+        await tgSendMessage(
+          env,
+          chatId,
+          `🔒 <b>دسترسی به ${escapeHtml(meta.displayFa)} محدود است</b>\n\n` +
+            `فایل کامل سرورهای <b>${escapeHtml(meta.displayFa)}</b> تنها برای کاربران دارای اشتراک <b>${requiredPlanName}</b> فعال است.\n` +
+            `برای دریافت فایل کامل این بخش و دسترسی به تمام نودهای اختصاصی، اشتراک خود را ارتقا دهید:`,
+          {
+            inline_keyboard: [
+              [{ text: '💎 ارتقای اشتراک', callback_data: 'user_upgrade' }],
+              [{ text: '🔙 بازگشت به اتصال آیفون', callback_data: 'ios_connect_guide' }],
+            ],
+          }
+        );
+        return;
+      }
+
+      const pool = await getCachedActiveNodesPool(env.DB, env.SENTRA_KV);
+      const { config, nodeCount } = compileIosTierExportConfig(pool.core, pool.donated, {
+        tier: requestedTier,
+      });
+      const jsonContent = JSON.stringify(config, null, 2);
+      const caption =
+        `📦 <b>فایل آماده آیفون — ${escapeHtml(meta.displayFa)}</b>\n` +
+        `🌐 تعداد نودهای باکیفیت و سالم: <b>${nodeCount}</b> سرور\n\n` +
+        `📲 <b>راهنمای اجرا در آیفون:</b>\n` +
+        `فایل بالا را لمس کنید، گزینه <b>Share (اشتراک‌گذاری)</b> را بزنید و برنامه <b>Hiddify</b> یا <b>sing-box</b> را انتخاب کنید.\n\n` +
+        `🔗 <b>نصب از App Store:</b>\n` +
+        `• Hiddify: ${HIDDIFY_IOS_APP_STORE_URL}\n` +
+        `• sing-box: ${IOS_APP_STORE_URL}`;
+
+      await tgSendJsonDocument(env, chatId, meta.filename, jsonContent, caption, {
+        inline_keyboard: [
+          [
+            { text: '📥 نصب Hiddify', url: HIDDIFY_IOS_APP_STORE_URL },
+            { text: '📥 نصب sing-box', url: IOS_APP_STORE_URL },
+          ],
+          [{ text: '🔙 بازگشت به منوی آیفون', callback_data: 'ios_connect_guide' }],
+        ],
+      });
       return;
     }
 
