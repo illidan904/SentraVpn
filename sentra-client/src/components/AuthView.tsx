@@ -21,6 +21,7 @@ import { type Language, t } from '../i18n/translations';
 import {
   loginWithCredentials,
   loginWithOtpCode,
+  normalizeSubscriptionCode,
   registerWithCredentials,
 } from '../services/api';
 import { validateCredentialsForm, validateOtpCode } from '../utils/proxyParser';
@@ -81,7 +82,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
       }
       setLoading(true);
       try {
-        const session = await loginWithOtpCode(otpCode.trim());
+        const session = await loginWithOtpCode(normalizeSubscriptionCode(otpCode));
         onAuthenticated(session);
       } catch (err) {
         setError(err instanceof Error ? err.message : t(lang, 'otpFailed'));

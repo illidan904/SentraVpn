@@ -118,6 +118,7 @@ pub async fn connect_vpn(
     app: AppHandle,
     state: State<'_, AppState>,
     vpn: State<'_, Arc<VpnManager>>,
+    connect_code: Option<String>,
 ) -> Result<ClientState, String> {
     info!("Connect VPN requested by UI");
     let proxy_port = crate::vpn_manager::find_available_port(2080);
@@ -130,6 +131,12 @@ pub async fn connect_vpn(
         s.active_proxy_port = proxy_port;
         s.active_clash_port = clash_port;
         s.local_http_port = proxy_port;
+        if let Some(raw_code) = connect_code.as_deref() {
+            let normalized = crate::vpn_manager::normalize_connect_code(raw_code);
+            if normalized.len() == 8 && normalized.bytes().all(|b| b.is_ascii_digit()) {
+                s.connect_code = Some(normalized);
+            }
+        }
     }
     vpn.start_vpn(app, state.inner().clone()).await?;
     let app_state = state.lock().await;

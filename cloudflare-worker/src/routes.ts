@@ -2191,17 +2191,30 @@ export async function routeRequest(
       (request.headers.get('X-Connect-Code') || '').trim() ||
       '';
 
+    // Backward-compatibility OTA guard for shipped v1.0.15 desktop/Android builds
+    // that sent subscription_token (`sentra_...`) inside `body.code`.
+    const isTokenInCodeField = /^(?:jwt_)?sentra_/i.test(rawConnectCode);
+    const normalizedConnectCode = isTokenInCodeField
+      ? ''
+      : rawConnectCode
+          .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+          .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+          .replace(/[\s\-_]+/g, '');
+
     let found: { user: UserRow; sub: SubscriptionRow } | null = null;
-    if (rawConnectCode) {
-      if (!isValidEightDigitConnectCode(rawConnectCode)) {
+    if (normalizedConnectCode) {
+      if (!isValidEightDigitConnectCode(normalizedConnectCode)) {
         return errorResponse(400, 'کد اتصال باید دقیقاً ۸ رقم عددی باشد.', 'INVALID_CONNECT_CODE');
       }
-      found = await getSubscriptionWithUserByConnectCode(env.DB, rawConnectCode);
+      found = await getSubscriptionWithUserByConnectCode(env.DB, normalizedConnectCode);
       if (!found) {
         return errorResponse(401, 'کد اتصال ۸ رقمی نامعتبر است.', 'INVALID_CONNECT_CODE');
       }
     } else {
-      const token = extractAuthToken(request, body.token);
+      const token = extractAuthToken(
+        request,
+        body.token || (isTokenInCodeField ? rawConnectCode : undefined)
+      );
       if (!token) {
         return errorResponse(
           401,

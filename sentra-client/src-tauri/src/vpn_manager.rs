@@ -61,9 +61,20 @@ pub fn generate_session_uuid() -> String {
     )
 }
 
+pub fn normalize_connect_code(raw: &str) -> String {
+    raw.chars()
+        .filter_map(|c| match c {
+            '0'..='9' => Some(c),
+            '\u{06F0}'..='\u{06F9}' => char::from_u32('0' as u32 + (c as u32 - 0x06F0)),
+            '\u{0660}'..='\u{0669}' => char::from_u32('0' as u32 + (c as u32 - 0x0660)),
+            _ => None,
+        })
+        .collect()
+}
+
 pub fn is_valid_connect_code(code: &str) -> bool {
-    let trimmed = code.trim();
-    trimmed.len() == 8 && trimmed.bytes().all(|b| b.is_ascii_digit())
+    let normalized = normalize_connect_code(code);
+    normalized.len() == 8 && normalized.bytes().all(|b| b.is_ascii_digit())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -442,6 +453,7 @@ impl VpnManager {
     #[allow(clippy::too_many_arguments)]
     pub async fn fetch_or_compile_config(
         token: &str,
+        connect_code: Option<&str>,
         selected_mode: &str,
         selected_protocol: &str,
         split_tunneling: bool,
@@ -472,9 +484,12 @@ impl VpnManager {
         };
         let app_version = env!("CARGO_PKG_VERSION");
 
+        let normalized_connect_code = connect_code
+            .map(normalize_connect_code)
+            .filter(|c| c.len() == 8 && c.bytes().all(|b| b.is_ascii_digit()));
+
         let mut request_body = json!({
             "token": token,
-            "code": token,
             "device_id": dev_id,
             "device_name": dev_name,
             "os": platform_name,
@@ -484,6 +499,10 @@ impl VpnManager {
             "protocol": selected_protocol,
             "use_warp": if selected_mode == "static_ip" || selected_mode == "gaming" { false } else { use_warp }
         });
+        if let Some(ref code_8) = normalized_connect_code {
+            request_body["connect_code"] = json!(code_8);
+            request_body["code"] = json!(code_8);
+        }
         if let Some(loc) = selected_location {
             if !loc.is_empty() && loc != "auto" {
                 request_body["location_code"] = json!(loc);
@@ -538,6 +557,9 @@ impl VpnManager {
                 .header("X-Subscription-Token", token)
                 .header("X-Sentra-Client", format!("SentraVPN/{}", env!("CARGO_PKG_VERSION")))
                 .json(&request_body);
+            if let Some(ref code_8) = normalized_connect_code {
+                req_builder = req_builder.header("X-Connect-Code", code_8);
+            }
             if let Some(ref etag) = cached_etag {
                 req_builder = req_builder.header("If-None-Match", etag);
             }
@@ -603,6 +625,9 @@ impl VpnManager {
                     .header("X-Subscription-Token", token)
                     .header("X-Sentra-Client", format!("SentraVPN/{}", env!("CARGO_PKG_VERSION")))
                     .json(&request_body);
+                if let Some(ref code_8) = normalized_connect_code {
+                    req_builder = req_builder.header("X-Connect-Code", code_8);
+                }
                 if let Some(ref etag) = cached_etag {
                     req_builder = req_builder.header("If-None-Match", etag);
                 }
@@ -1216,6 +1241,7 @@ impl VpnManager {
         // Fetch / compile live config from Sentra Core
         let config_json = match Self::fetch_or_compile_config(
             &token,
+            connect_code_opt.as_deref(),
             &mode,
             &protocol,
             split,

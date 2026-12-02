@@ -16,6 +16,8 @@ import {
   isSafeReleaseUrl,
   validateCredentialsForm,
   validateOtpCode,
+  normalizeSubscriptionCode,
+  isValidSubscriptionCode,
   computeUsagePercent,
   countryCodeToFlag,
   isFreeUnlimitedExpiryPlan,
@@ -258,6 +260,14 @@ test('validates credentials (6-char register rule, confirmPassword, optional ema
   assert.ok(validateOtpCode('12345', 'fa'));
   assert.ok(validateOtpCode('1234abcd', 'en'));
   assert.equal(validateOtpCode('12345678', 'en'), null);
+  assert.equal(validateOtpCode(' ۱۲۳۴-۵۶۷۸ ', 'fa'), null);
+  assert.equal(validateOtpCode('١٢٣٤ ٥٦٧٨', 'en'), null);
+  assert.equal(normalizeSubscriptionCode('  ۱۲۳۴ - ۵۶۷۸  '), '12345678');
+  assert.equal(normalizeSubscriptionCode('١٢٣٤-٥٦٧٨'), '12345678');
+  assert.equal(normalizeSubscriptionCode('abc12-34 56_78!'), '12345678');
+  assert.equal(isValidSubscriptionCode('۱۲۳۴-۵۶۷۸'), true);
+  assert.equal(isValidSubscriptionCode('sentra_abc123456'), false);
+  assert.equal(isValidSubscriptionCode(''), false);
 });
 
 test('parses nested Sentra Core auth responses and flat session payloads', () => {

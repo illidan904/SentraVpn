@@ -157,6 +157,75 @@ test('GET /api/v1/client/config returns server-driven schema_version 2 with Andr
   }
 });
 
+test('POST /api/v1/client/config normalizes Persian/Arabic connect codes and tolerates legacy v1.0.15 sentra_* token in body.code', async () => {
+  const { db, sqlite } = createD1WithMigrations();
+  try {
+    sqlite
+      .prepare(
+        `INSERT INTO users (user_uuid, telegram_id, first_name, role, status) VALUES ('uuid-ota-win-1', 700102, 'Sara', 'user', 'active')`
+      )
+      .run();
+    const user = sqlite
+      .prepare('SELECT id FROM users WHERE telegram_id = 700102')
+      .get() as { id: number };
+    const futureIso = new Date(Date.now() + 20 * 24 * 60 * 60 * 1000).toISOString();
+    sqlite
+      .prepare(
+        `INSERT INTO subscriptions (user_id, token, connect_code, tier, plan_tier, status, traffic_limit_bytes, used_bytes, expires_at)
+         VALUES (?, 'sentra_legacy_win_token_001', '12345678', 'Sentra Lite', 'free', 'active', 5368709120, 0, ?)`
+      )
+      .run(user.id, futureIso);
+
+    sqlite
+      .prepare(
+        `INSERT INTO outbounds (tag, protocol, mode_category, server_address, server_port, uuid, network_transport, tls_enabled, tls_sni, min_tier, country_code, is_active, weight)
+         VALUES ('NL-Core-1', 'vless', 'web_browsing', 'nl.example.com', 443, '22222222-2222-2222-2222-222222222222', 'ws', 1, 'nl.example.com', 'Sentra Lite', 'NL', 1, 100)`
+      )
+      .run();
+
+    const env: Env = {
+      DB: db,
+      PUBLIC_BASE_URL: 'https://pol.cyberservice.sbs',
+    };
+
+    // 1. Legacy v1.0.15 Windows client sends subscription token in BOTH `token` and `code`
+    const legacyReq = new Request('https://pol.cyberservice.sbs/api/v1/client/config', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Subscription-Token': 'sentra_legacy_win_token_001',
+        'X-Sentra-Client': 'SentraVPN/1.0.15',
+      },
+      body: JSON.stringify({
+        token: 'sentra_legacy_win_token_001',
+        code: 'sentra_legacy_win_token_001',
+        platform: 'windows',
+        mode: 'web_browsing',
+      }),
+    });
+    const legacyRes = await worker.fetch(legacyReq, env, {} as ExecutionContext);
+    assert.equal(legacyRes.status, 200);
+
+    // 2. Persian digits + dashes in `code` are normalized cleanly to 12345678
+    const persianReq = new Request('https://pol.cyberservice.sbs/api/v1/client/config', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Sentra-Client': 'SentraVPN/1.0.15',
+      },
+      body: JSON.stringify({
+        code: ' ۱۲۳۴-۵۶۷۸ ',
+        platform: 'windows',
+        mode: 'web_browsing',
+      }),
+    });
+    const persianRes = await worker.fetch(persianReq, env, {} as ExecutionContext);
+    assert.equal(persianRes.status, 200);
+  } finally {
+    sqlite.close();
+  }
+});
+
 test('GET /api/v1/app/version returns SemVer, min_required_version, changelog_fa and pol.cyberservice.sbs downloads', async () => {
   const { db, sqlite } = createD1WithMigrations();
   const originalFetch = globalThis.fetch;

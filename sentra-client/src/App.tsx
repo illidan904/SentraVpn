@@ -1716,7 +1716,9 @@ export const App: React.FC = () => {
     setConnectionStatus('connecting');
     pushLog('INFO', `Connecting to ${targetServer.name}...`);
     try {
-      await connectVpnNative();
+      const hydratedConnectCode =
+        bootstrap?.subscription?.connect_code ?? session?.connect_code ?? null;
+      await connectVpnNative(hydratedConnectCode);
       const now = Date.now();
       setSessionNowMs(now);
       setSessionTimer((prev) => startOrResumeSessionTimer(prev, now));

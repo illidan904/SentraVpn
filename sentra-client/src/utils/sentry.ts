@@ -5,6 +5,24 @@ const REDACTED = '[REDACTED]';
 const SENSITIVE_KEY_RE =
   /(token|secret|password|authorization|cookie|private_key|api_key|salt|subscription)/i;
 
+const EXPECTED_VALIDATION_PATTERNS: RegExp[] = [
+  /کد اتصال باید دقیقاً ۸ رقم عددی باشد/i,
+  /connect code must be exactly 8 digits/i,
+  /لطفاً کد اتصال ۸ رقمی خود را وارد کنید/i,
+  /please enter your 8-digit/i,
+  /\bINVALID_CONNECT_CODE\b/i,
+];
+
+export function isIgnoredUserValidationSentryError(
+  errorName?: string,
+  errorMessage?: string
+): boolean {
+  const name = (errorName || '').trim();
+  const msg = (errorMessage || '').trim();
+  if (name === 'UserInputValidationError') return true;
+  return EXPECTED_VALIDATION_PATTERNS.some((re) => re.test(msg));
+}
+
 let sentryInitialized = false;
 
 function sanitizeSentryString(input: string): string {
@@ -110,11 +128,17 @@ export function initClientSentry(overrideDsn?: string): boolean {
           }
 
           if (event.message) {
+            if (isIgnoredUserValidationSentryError('', event.message)) {
+              return null;
+            }
             event.message = sanitizeSentryString(event.message);
           }
 
           if (event.exception?.values) {
             for (const ex of event.exception.values) {
+              if (isIgnoredUserValidationSentryError(ex.type, ex.value)) {
+                return null;
+              }
               if (ex.value) {
                 ex.value = sanitizeSentryString(ex.value);
               }
@@ -164,6 +188,9 @@ export function captureClientSentryException(params: {
   context?: Record<string, unknown>;
 }): void {
   if (!sentryInitialized) return;
+  if (isIgnoredUserValidationSentryError(params.errorName, params.errorMessage)) {
+    return;
+  }
   try {
     const err = new Error(sanitizeSentryString(params.errorMessage));
     err.name = sanitizeSentryString(params.errorName || 'ClientError');

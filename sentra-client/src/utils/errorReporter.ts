@@ -157,6 +157,28 @@ export function buildClientErrorPayload(
   };
 }
 
+const USER_VALIDATION_ERROR_PATTERNS = [
+  /کد اتصال باید دقیقاً ۸ رقم عددی باشد/,
+  /Connect code must be exactly 8 digits/i,
+  /INVALID_CONNECT_CODE/i,
+  /لطفاً کد اتصال ۸ رقمی SentraVPN را وارد کنید/,
+  /Enter your 8-digit SentraVPN Connect Code/i,
+];
+
+/**
+ * Returns true when an error represents expected user input validation feedback
+ * rather than an unexpected client crash/bug, so Sentry & Telegram error alerts stay noise-free.
+ */
+export function isExpectedUserValidationError(
+  errorName: string,
+  errorMessage: string
+): boolean {
+  if (errorName === 'UserInputValidationError') {
+    return true;
+  }
+  return USER_VALIDATION_ERROR_PATTERNS.some((pattern) => pattern.test(errorMessage));
+}
+
 /**
  * Sends a sanitized client error report to `POST /api/v1/telemetry/error`
  * without blocking the UI. Deduplicates repeated errors and never throws.
@@ -166,6 +188,11 @@ export async function reportClientError(
 ): Promise<boolean> {
   try {
     const payload = buildClientErrorPayload(input);
+
+    // Exclude expected user input validation feedback from Sentry & Telegram error alerts
+    if (isExpectedUserValidationError(payload.errorName, payload.errorMessage)) {
+      return false;
+    }
 
     // Prevent feedback loops if the telemetry endpoint itself fails
     if (

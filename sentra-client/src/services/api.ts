@@ -15,9 +15,42 @@ import type {
 import {
   isNewerVersion,
   isSafeReleaseUrl,
+  isValidSubscriptionCode,
+  normalizeSubscriptionCode,
   parseAuthSessionResponse,
   type RawAuthApiResponse,
 } from '../utils/proxyParser';
+
+export { isValidSubscriptionCode, normalizeSubscriptionCode };
+
+export class UserInputValidationError extends Error {
+  readonly code: string;
+  readonly isUserValidation = true;
+
+  constructor(message: string, code = 'INVALID_CONNECT_CODE') {
+    super(message);
+    this.name = 'UserInputValidationError';
+    this.code = code;
+  }
+}
+
+export function isUserInputValidationError(err: unknown): boolean {
+  if (err instanceof UserInputValidationError) return true;
+  if (
+    err &&
+    typeof err === 'object' &&
+    'isUserValidation' in err &&
+    (err as { isUserValidation?: unknown }).isUserValidation === true
+  ) {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return (
+    msg.includes('کد اتصال باید دقیقاً ۸ رقم عددی باشد') ||
+    msg.includes('INVALID_CONNECT_CODE') ||
+    /Connect code must be exactly 8 digits/i.test(msg)
+  );
+}
 import {
   markNodeFailureReported,
   parseServerNodeId,
@@ -543,7 +576,9 @@ export async function fetchSingboxClientConfig(
 ): Promise<Record<string, unknown>> {
   const cached = loadCachedSingboxConfig(token, mode, locationCode);
   const persisted = loadLocalSession();
-  const effectiveConnectCode = connectCode ?? persisted?.connect_code ?? null;
+  const rawEffectiveCode = connectCode ?? persisted?.connect_code ?? null;
+  const normalizedCode = normalizeSubscriptionCode(rawEffectiveCode);
+  const effectiveConnectCode = /^\d{8}$/.test(normalizedCode) ? normalizedCode : null;
 
   try {
     const res = await fetchBackendConfigWithEtag(
@@ -749,6 +784,11 @@ export async function registerWithCredentials(
 }
 
 export async function loginWithOtpCode(code: string): Promise<PersistedSession> {
+  const normalizedCode = normalizeSubscriptionCode(code);
+  if (!/^\d{8}$/.test(normalizedCode)) {
+    throw new UserInputValidationError('کد اتصال باید دقیقاً ۸ رقم عددی باشد.');
+  }
+
   if (isTauriRuntime()) {
     const state = await invokeTauri<{
       auth_token?: string | null;
@@ -758,15 +798,16 @@ export async function loginWithOtpCode(code: string): Promise<PersistedSession> 
       username?: string;
       tier?: string;
       expires_at?: string | null;
-    }>('login_with_code', { code });
+    }>('login_with_code', { code: normalizedCode });
 
     if (!state.subscription_token) {
       throw new Error('ورود با کد ناموفق بود.');
     }
+    const stateCode = normalizeSubscriptionCode(state.connect_code);
     const session: PersistedSession = {
       auth_token: state.auth_token || state.subscription_token,
       subscription_token: state.subscription_token,
-      connect_code: state.connect_code ?? (/^\d{8}$/.test(code.trim()) ? code.trim() : null),
+      connect_code: /^\d{8}$/.test(stateCode) ? stateCode : normalizedCode,
       plan_tier: state.plan_tier ?? undefined,
       username: state.username || '',
       tier: state.tier || '',
@@ -777,12 +818,11 @@ export async function loginWithOtpCode(code: string): Promise<PersistedSession> 
     return session;
   }
 
-  const trimmed = code.trim();
   const data = await fetchBackendJson<RawAuthApiResponse>('/api/v1/auth/code-login', {
     method: 'POST',
     body: JSON.stringify({
-      connect_code: trimmed,
-      code: trimmed,
+      connect_code: normalizedCode,
+      code: normalizedCode,
       device_identifier: getOrCreateWebDeviceId(),
       device_name: navigator.userAgent.slice(0, 48),
       os: 'web',
@@ -793,9 +833,10 @@ export async function loginWithOtpCode(code: string): Promise<PersistedSession> 
   if (!session) {
     throw new Error('کد اتصال ۸ رقمی واردشده معتبر نیست.');
   }
+  const respCode = normalizeSubscriptionCode(session.connect_code);
   const withCode: PersistedSession = {
     ...session,
-    connect_code: session.connect_code || trimmed,
+    connect_code: /^\d{8}$/.test(respCode) ? respCode : normalizedCode,
   };
   saveLocalSession(withCode);
   return withCode;
@@ -977,7 +1018,8 @@ export async function fetchUnifiedBootstrap(
   etag: string | null;
 }> {
   const cleanToken = (token || '').trim();
-  const cleanCode = (connectCode || '').trim();
+  const normalizedCode = normalizeSubscriptionCode(connectCode);
+  const cleanCode = /^\d{8}$/.test(normalizedCode) ? normalizedCode : '';
   const cacheKey = cleanToken
     ? `tok:${cleanToken}:${platform || 'all'}`
     : cleanCode
@@ -1657,20 +1699,63 @@ export async function setUseWarpNative(enabled: boolean): Promise<void> {
   await invokeTauri('set_use_warp', { enabled });
 }
 
-export async function connectVpnNative(): Promise<void> {
+/**
+ * Resolves the effective 8-digit subscription code before `connect_vpn`:
+ * 1. If a non-empty code was explicitly provided, normalizes Persian/Arabic digits &
+ *    strips formatting, throwing a `UserInputValidationError` (handled UI feedback,
+ *    never sent to Sentry) if it is not 8 digits.
+ * 2. If no code was passed, falls back to the authenticated user's persisted
+ *    `connect_code` from local session or native restored session state.
+ */
+export async function resolveAuthenticatedConnectCode(
+  explicitCode?: string | null
+): Promise<string | null> {
+  if (typeof explicitCode === 'string' && explicitCode.trim().length > 0) {
+    const normalized = normalizeSubscriptionCode(explicitCode);
+    if (!/^\d{8}$/.test(normalized)) {
+      throw new UserInputValidationError('کد اتصال باید دقیقاً ۸ رقم عددی باشد.');
+    }
+    return normalized;
+  }
+
+  const localSession = loadLocalSession();
+  const localNormalized = normalizeSubscriptionCode(localSession?.connect_code);
+  if (/^\d{8}$/.test(localNormalized)) {
+    return localNormalized;
+  }
+
+  const restored = await restorePersistedSession();
+  const restoredNormalized = normalizeSubscriptionCode(restored?.connect_code);
+  if (/^\d{8}$/.test(restoredNormalized)) {
+    return restoredNormalized;
+  }
+
+  return null;
+}
+
+export async function connectVpnNative(code?: string | null): Promise<void> {
   if (!isTauriRuntime()) {
     throw new Error(
       'تونل بومی VPN فقط در نسخه نصبی ویندوز یا اندروید اپلیکیشن Sentra Connect در دسترس است.'
     );
   }
+
+  // Validate explicit input or hydrate authenticated user's saved 8-digit code before invoking native core
+  const resolvedCode = await resolveAuthenticatedConnectCode(code);
+
   try {
-    await invokeTauri('connect_vpn');
+    await invokeTauri(
+      'connect_vpn',
+      resolvedCode ? { connectCode: resolvedCode } : undefined
+    );
   } catch (err) {
-    void reportClientError({
-      moduleOrFile: 'sentra-client/src/services/api.ts',
-      actionOrRoute: 'invoke(connect_vpn)',
-      error: err,
-    });
+    if (!isUserInputValidationError(err)) {
+      void reportClientError({
+        moduleOrFile: 'sentra-client/src/services/api.ts',
+        actionOrRoute: 'invoke(connect_vpn)',
+        error: err,
+      });
+    }
     throw err;
   }
 }
@@ -1721,7 +1806,8 @@ export function reportNodeFailure(
   markNodeFailureReported(numericId);
 
   const persisted = loadLocalSession();
-  const effectiveConnectCode = options?.connectCode ?? persisted?.connect_code ?? null;
+  const normalizedCode = normalizeSubscriptionCode(options?.connectCode ?? persisted?.connect_code);
+  const effectiveConnectCode = /^\d{8}$/.test(normalizedCode) ? normalizedCode : null;
   const navConn =
     typeof navigator !== 'undefined'
       ? (navigator as Navigator & { connection?: { type?: string; effectiveType?: string } }).connection

@@ -98,3 +98,44 @@ test('reportClientError posts sanitized payload, deduplicates repeats, blocks re
     globalThis.fetch = originalFetch;
   }
 });
+
+test('reportClientError skips expected user input validation errors (8-digit connect code) without Sentry/telemetry noise', async () => {
+  resetClientErrorReporterForTests();
+  const originalFetch = globalThis.fetch;
+  let fetchCount = 0;
+
+  globalThis.fetch = (async () => {
+    fetchCount += 1;
+    return new Response(JSON.stringify({ success: true }), { status: 202 });
+  }) as typeof fetch;
+
+  try {
+    const persianValidation = await reportClientError({
+      moduleOrFile: 'sentra-client/src/services/api.ts',
+      actionOrRoute: 'invoke(connect_vpn)',
+      error: new Error('کد اتصال باید دقیقاً ۸ رقم عددی باشد.'),
+    });
+    assert.equal(persianValidation, false);
+
+    const typedValidationErr = new Error('Malformed code');
+    typedValidationErr.name = 'UserInputValidationError';
+    const typedValidation = await reportClientError({
+      moduleOrFile: 'sentra-client/src/services/api.ts',
+      actionOrRoute: 'invoke(connect_vpn)',
+      error: typedValidationErr,
+    });
+    assert.equal(typedValidation, false);
+
+    const englishValidation = await reportClientError({
+      moduleOrFile: 'sentra-client/src/services/api.ts',
+      actionOrRoute: 'invoke(connect_vpn)',
+      error: new Error('Connect code must be exactly 8 digits.'),
+    });
+    assert.equal(englishValidation, false);
+
+    assert.equal(fetchCount, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+

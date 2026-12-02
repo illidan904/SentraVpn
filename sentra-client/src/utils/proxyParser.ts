@@ -546,17 +546,52 @@ export function validateCredentialsForm(
   return null;
 }
 
+const PERSIAN_DIGITS = '۰۱۲۳۴۵۶۷۸۹';
+const ARABIC_DIGITS = '٠١٢٣٤٥٦٧٨٩';
+
+/**
+ * Normalizes a SentraVPN 8-digit subscription/connect code:
+ * - Converts Persian (۰-۹) and Arabic-Indic (٠-٩) numerals to ASCII 0-9.
+ * - Strips whitespace, dashes, zero-width characters, and any other non-digit formatting.
+ */
+export function normalizeSubscriptionCode(raw: string | null | undefined): string {
+  if (typeof raw !== 'string') return '';
+  let ascii = '';
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    const pIdx = PERSIAN_DIGITS.indexOf(ch);
+    if (pIdx !== -1) {
+      ascii += String(pIdx);
+      continue;
+    }
+    const aIdx = ARABIC_DIGITS.indexOf(ch);
+    if (aIdx !== -1) {
+      ascii += String(aIdx);
+      continue;
+    }
+    if (ch >= '0' && ch <= '9') {
+      ascii += ch;
+    }
+  }
+  return ascii;
+}
+
+export function isValidSubscriptionCode(raw: string | null | undefined): boolean {
+  return /^\d{8}$/.test(normalizeSubscriptionCode(raw));
+}
+
 export function validateOtpCode(
   code: string,
   lang: 'en' | 'fa' = 'en'
 ): string | null {
-  const cleaned = code.trim();
-  if (!cleaned) {
+  const rawTrimmed = (code || '').trim();
+  if (!rawTrimmed) {
     return lang === 'fa'
       ? 'لطفاً کد اتصال ۸ رقمی SentraVPN را وارد کنید.'
       : 'Enter your 8-digit SentraVPN Connect Code.';
   }
-  if (!/^\d{8}$/.test(cleaned)) {
+  const normalized = normalizeSubscriptionCode(rawTrimmed);
+  if (!/^\d{8}$/.test(normalized)) {
     return lang === 'fa'
       ? 'کد اتصال باید دقیقاً ۸ رقم عددی باشد.'
       : 'Connect code must be exactly 8 digits.';
