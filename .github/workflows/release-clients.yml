@@ -5,7 +5,7 @@ on:
     branches:
       - main
     tags:
-      - 'v*'
+      - 'v*.*.*'
   workflow_dispatch:
     inputs:
       version:
@@ -146,7 +146,7 @@ jobs:
           fi
           APP_VER="${RAW_TAG#v}"
           if ! [[ "$APP_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::Invalid semantic version '${APP_VER}' (expected e.g. 1.0.1)" | tee -a "$LOG_FILE"
+            echo "::error::Invalid semantic version '${APP_VER}' (expected vMAJOR.MINOR.PATCH, e.g. v1.0.15)" | tee -a "$LOG_FILE"
             exit 1
           fi
 
@@ -155,7 +155,7 @@ jobs:
           MAJOR="${MAJOR:-1}"
           MINOR="${MINOR:-0}"
           PATCH="${PATCH:-0}"
-          VERSION_CODE=$(( MAJOR * 10000 + MINOR * 100 + PATCH ))
+          VERSION_CODE=$(( 10#$MAJOR * 10000 + 10#$MINOR * 100 + 10#$PATCH ))
 
           echo "should_release=true" >> "$GITHUB_OUTPUT"
           echo "release_tag=${RAW_TAG}" >> "$GITHUB_OUTPUT"

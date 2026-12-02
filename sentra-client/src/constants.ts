@@ -4,7 +4,7 @@
 
 export const DEFAULT_TELEGRAM_BOT_USERNAME = '@sentraconnect_bot';
 
-export const SENTRA_CLIENT_VERSION = '1.0.7';
+export const SENTRA_CLIENT_VERSION = '1.0.15';
 export const SENTRA_CLIENT_HEADER_VALUE = `SentraVPN/${SENTRA_CLIENT_VERSION}`;
 
 export const DEFAULT_API_BASE_URL = 'https://pol.cyberservice.sbs';

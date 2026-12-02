@@ -1,6 +1,6 @@
 {
   "name": "sentra-connect",
-  "version": "1.0.7",
+  "version": "1.0.15",
   "description": "Sentra Connect - Next-Generation Anti-Censorship Client",
   "private": true,
   "type": "module",

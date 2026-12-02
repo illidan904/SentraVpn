@@ -327,7 +327,7 @@ export function formatDuration(totalSeconds: number): string {
   return [hrs, mins, secs].map((v) => String(v).padStart(2, '0')).join(':');
 }
 
-export const APP_VERSION = '1.0.7';
+export const APP_VERSION = '1.0.15';
 
 export type LatencyTier = 'good' | 'fair' | 'poor' | 'timeout' | 'idle';
 

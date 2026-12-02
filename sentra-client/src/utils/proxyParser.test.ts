@@ -155,12 +155,12 @@ test('selectFastestHealthyServer picks lowest positive latency and skips offline
 });
 
 test('compares semver versions and validates GitHub Release URLs safely', () => {
-  assert.equal(APP_VERSION, '1.0.7');
-  assert.equal(compareSemver('v1.2.0', '1.0.7'), 1);
-  assert.equal(compareSemver('1.0.7', 'v1.0.7'), 0);
-  assert.equal(compareSemver('0.9.9', '1.0.7'), -1);
-  assert.equal(isNewerVersion('1.0.7', 'v1.0.8'), true);
-  assert.equal(isNewerVersion('1.0.7', 'v1.0.7'), false);
+  assert.equal(APP_VERSION, '1.0.15');
+  assert.equal(compareSemver('v1.2.0', '1.0.15'), 1);
+  assert.equal(compareSemver('1.0.15', 'v1.0.15'), 0);
+  assert.equal(compareSemver('0.9.9', '1.0.15'), -1);
+  assert.equal(isNewerVersion('1.0.15', 'v1.0.16'), true);
+  assert.equal(isNewerVersion('1.0.15', 'v1.0.15'), false);
   assert.equal(isNewerVersion('1.2.0', 'v1.1.9'), false);
 
   assert.equal(

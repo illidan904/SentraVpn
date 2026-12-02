@@ -25,8 +25,8 @@ val hasReleaseSigning = !releaseStoreFilePath.isNullOrEmpty()
     && !releaseKeyAlias.isNullOrEmpty()
     && !releaseKeyPassword.isNullOrEmpty()
 
-val resolvedVersionName = (findProperty("versionName") as? String)?.trim()?.removePrefix("v")?.ifEmpty { null } ?: "1.0.7"
-val resolvedVersionCode = (findProperty("versionCode") as? String)?.trim()?.toIntOrNull() ?: 10007
+val resolvedVersionName = (findProperty("versionName") as? String)?.trim()?.removePrefix("v")?.ifEmpty { null } ?: "1.0.15"
+val resolvedVersionCode = (findProperty("versionCode") as? String)?.trim()?.toIntOrNull() ?: 10015
 
 plugins {
     id("com.android.application")
