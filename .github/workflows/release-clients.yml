@@ -168,6 +168,11 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: |
+            package.json
+            sentra-client/package.json
+            **/package-lock.json
 
       - name: Install workspace dependencies
         if: steps.resolve-version.outputs.should_release == 'true'
@@ -175,7 +180,7 @@ jobs:
         run: |
           set -euo pipefail
           echo "Install workspace dependencies" > "$STEP_TRACKER_FILE"
-          npm install --no-audit --no-fund --legacy-peer-deps 2>&1 | tee -a "$BUILD_LOG_FILE"
+          npm install --prefer-offline --no-audit --no-fund --legacy-peer-deps 2>&1 | tee -a "$BUILD_LOG_FILE"
 
       - name: Typecheck & Lint Sentra Client
         if: steps.resolve-version.outputs.should_release == 'true'
@@ -238,12 +243,23 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: |
+            package.json
+            sentra-client/package.json
+            **/package-lock.json
 
       - name: Setup Java 17
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
           java-version: '17'
+
+      - name: Setup Gradle & Enable Build Caching
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: ${{ github.ref_type != 'tag' && github.ref != 'refs/heads/main' }}
+          cache-cleanup: on-success
 
       - name: Setup Android SDK & NDK
         uses: android-actions/setup-android@v3
@@ -262,18 +278,20 @@ jobs:
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
 
-      - name: Cache Rust & Gradle dependencies
+      - name: Cache Rust dependencies (Android targets)
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: sentra-client/src-tauri
+          shared-key: android-rust-release
+          save-if: ${{ github.ref_type == 'tag' || github.ref == 'refs/heads/main' }}
 
       - name: Install dependencies & Tauri CLI v2
         shell: bash
         run: |
           set -euo pipefail
           echo "Install dependencies & Tauri CLI v2" > "$STEP_TRACKER_FILE"
-          npm install --no-audit --no-fund --legacy-peer-deps 2>&1 | tee -a "$BUILD_LOG_FILE"
-          npm install --no-save --no-audit --no-fund --legacy-peer-deps @tauri-apps/cli@2 2>&1 | tee -a "$BUILD_LOG_FILE"
+          npm install --prefer-offline --no-audit --no-fund --legacy-peer-deps 2>&1 | tee -a "$BUILD_LOG_FILE"
+          npm install --prefer-offline --no-save --no-audit --no-fund --legacy-peer-deps @tauri-apps/cli@2 2>&1 | tee -a "$BUILD_LOG_FILE"
 
       - name: Sync version into client configs
         shell: bash
@@ -642,25 +660,32 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: |
+            package.json
+            sentra-client/package.json
+            **/package-lock.json
 
       - name: Setup Rust (x86_64-pc-windows-msvc)
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
 
-      - name: Cache Rust build artifacts
+      - name: Cache Rust dependencies (Windows x64)
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: sentra-client/src-tauri
+          shared-key: windows-rust-release
+          save-if: ${{ github.ref_type == 'tag' || github.ref == 'refs/heads/main' }}
 
       - name: Install dependencies & Tauri CLI v2
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           "Install dependencies & Tauri CLI v2" | Set-Content -Path $env:STEP_TRACKER_FILE -Encoding utf8
-          npm install --no-audit --no-fund --legacy-peer-deps 2>&1 | Tee-Object -FilePath $env:BUILD_LOG_FILE -Append
+          npm install --prefer-offline --no-audit --no-fund --legacy-peer-deps 2>&1 | Tee-Object -FilePath $env:BUILD_LOG_FILE -Append
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          npm install --no-save --no-audit --no-fund --legacy-peer-deps @tauri-apps/cli@2 2>&1 | Tee-Object -FilePath $env:BUILD_LOG_FILE -Append
+          npm install --prefer-offline --no-save --no-audit --no-fund --legacy-peer-deps @tauri-apps/cli@2 2>&1 | Tee-Object -FilePath $env:BUILD_LOG_FILE -Append
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Sync version into client configs

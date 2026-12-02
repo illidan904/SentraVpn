@@ -8,17 +8,19 @@ enabled = true
 
 # Cloudflare D1 Database Binding
 # Create database once with: wrangler d1 create sentra-db
-# Then replace database_id below (or set via CI environment override).
+# Inject the real ID via GitHub Secret `CF_D1_DATABASE_ID` in CI or in a local untracked `wrangler.local.toml`.
 [[d1_databases]]
 binding = "DB"
 database_name = "sentra-db"
-database_id = "f1f48cc6-f965-4bf0-8670-8cb0248f8e99"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
 migrations_dir = "migrations"
 
 # Cloudflare KV Namespace Binding (L2 Global Cache for shared nodes & topic settings)
+# Create namespace once with: wrangler kv namespace create SENTRA_KV
+# Inject the real ID via GitHub Secret `CF_KV_NAMESPACE_ID` in CI or in a local untracked `wrangler.local.toml`.
 [[kv_namespaces]]
 binding = "SENTRA_KV"
-id = "6d0cba5038bb4057915891b2112ba196"
+id = "REPLACE_WITH_KV_NAMESPACE_ID"
 
 [vars]
 BOT_USERNAME = "sentraconnect_bot"
@@ -27,21 +29,17 @@ PUBLIC_BASE_URL = "https://pol.cyberservice.sbs"
 ALLOWED_ORIGINS = ""
 WIREGUARD_PORT = "51820"
 
-# Configure the following secrets via `wrangler secret put <NAME>` (or synced automatically via GitHub Actions):
-# - TELEGRAM_BOT_TOKEN        (Telegram Bot API token)
-# - TELEGRAM_WEBHOOK_SECRET   (Random secret string set in setWebhook secret_token)
-# - QUALITY_ENGINE_SECRET     (Shared secret for GitHub Actions QualityEngine endpoints)
-# - ADMIN_TELEGRAM_ID         (Optional: Primary Telegram numeric admin ID; also supports ADMIN_CHAT_ID / ADMIN_TELEGRAM_IDS)
-# - ADMIN_CHAT_ID             (Optional: Legacy Telegram numeric admin chat ID; or comma-separated ADMIN_TELEGRAM_IDS)
-# - WIREGUARD_SERVER_PUBLIC_KEY
-# - WIREGUARD_KEY_SALT
-# - SENTRY_DSN_WORKER         (Optional: Sentry DSN for lightweight Worker Envelope error reporting)
-# - TURSO_DATABASE_URL        (Optional: libsql:// or https:// Turso database URL for telemetry & D1 cloud mirror)
-# - TURSO_AUTH_TOKEN          (Optional: Turso auth token for HTTP Pipeline API)
-# - GITHUB_TOKEN              (Optional: GitHub PAT to raise Releases API rate limit)
-# - ADMIN_CARD_NUMBER         (Card-to-card 16-digit bank card number shown in Telegram upgrade flow)
-# - ADMIN_CARD_HOLDER         (Optional: Card holder full name shown alongside ADMIN_CARD_NUMBER)
+# Configure sensitive secrets ONLY via `wrangler secret put <NAME>` or GitHub Actions Secrets:
+# - TELEGRAM_BOT_TOKEN
+# - TELEGRAM_WEBHOOK_SECRET
+# - QUALITY_SECRET
+# - QUALITY_ENGINE_SECRET
+# - ADMIN_TELEGRAM_ID / ADMIN_TELEGRAM_IDS / ADMIN_CHAT_ID
+# - ADMIN_CARD_NUMBER / ADMIN_CARD_HOLDER
+# - WIREGUARD_SERVER_PUBLIC_KEY / WIREGUARD_KEY_SALT
+# - SENTRY_DSN_WORKER
+# - TURSO_DATABASE_URL / TURSO_AUTH_TOKEN
+# - GITHUB_TOKEN
 
 [triggers]
 crons = ["0 3 * * *"]
-

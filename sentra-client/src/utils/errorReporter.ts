@@ -1,4 +1,5 @@
-import { API_BASE_URL, SESSION_STORAGE_KEY } from '../constants';
+import { SESSION_STORAGE_KEY } from '../constants';
+import { resolveActiveApiBaseUrl } from './endpointFallback';
 import { APP_VERSION } from './proxyParser';
 import { captureClientSentryException, isClientSentryEnabled } from './sentry';
 
@@ -213,7 +214,7 @@ export async function reportClientError(
         }
       : payload;
 
-    const endpoint = `${API_BASE_URL.replace(/\/+$/, '')}/api/v1/telemetry/error`;
+    const endpoint = `${resolveActiveApiBaseUrl().replace(/\/+$/, '')}/api/v1/telemetry/error`;
     const subToken = input.subscriptionToken ?? readStoredSubscriptionToken();
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
@@ -356,7 +357,7 @@ export async function reportClientRollbackError(
     });
 
     // 2. Report to Worker `POST /api/v1/logs/report` (no user token required, sanitized)
-    const endpoint = `${API_BASE_URL.replace(/\/+$/, '')}/api/v1/logs/report`;
+    const endpoint = `${resolveActiveApiBaseUrl().replace(/\/+$/, '')}/api/v1/logs/report`;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 5000);
     try {

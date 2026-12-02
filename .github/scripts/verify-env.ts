@@ -55,8 +55,13 @@ const MANDATORY_AND_RECOMMENDED_VARS: EnvCheckSpec[] = [
 const FORBIDDEN_PLAIN_VARS = new Set([
   'TELEGRAM_BOT_TOKEN',
   'TELEGRAM_WEBHOOK_SECRET',
+  'QUALITY_SECRET',
   'QUALITY_ENGINE_SECRET',
   'CLOUDFLARE_API_TOKEN',
+  'CF_API_TOKEN',
+  'ADMIN_CARD_NUMBER',
+  'TURSO_AUTH_TOKEN',
+  'GITHUB_TOKEN',
 ]);
 
 const REQUIRED_WRANGLER_VARS = ['BOT_USERNAME', 'PRO_SUBSCRIPTION_PRICE', 'PUBLIC_BASE_URL'];
@@ -97,6 +102,7 @@ function validateWranglerToml(wranglerPath: string): string[] {
   let currentSection = '';
   const varsFound = new Map<string, string>();
   let databaseId = '';
+  let kvNamespaceId = '';
 
   for (const rawLine of lines) {
     const line = rawLine.trim();
@@ -116,11 +122,21 @@ function validateWranglerToml(wranglerPath: string): string[] {
       varsFound.set(key, value);
     } else if (currentSection === 'd1_databases' && key === 'database_id') {
       databaseId = value.trim();
+    } else if (currentSection === 'kv_namespaces' && key === 'id') {
+      kvNamespaceId = value.trim();
     }
   }
 
   if (!databaseId || isPlaceholder(databaseId)) {
-    errors.push('cloudflare-worker/wrangler.toml has a missing or placeholder d1_databases.database_id');
+    errors.push(
+      'cloudflare-worker/wrangler.toml has a missing or placeholder d1_databases.database_id (configure CF_D1_DATABASE_ID secret in GitHub Actions)'
+    );
+  }
+
+  if (kvNamespaceId && isPlaceholder(kvNamespaceId)) {
+    errors.push(
+      'cloudflare-worker/wrangler.toml has a placeholder kv_namespaces.id (configure CF_KV_NAMESPACE_ID secret in GitHub Actions)'
+    );
   }
 
   for (const requiredVar of REQUIRED_WRANGLER_VARS) {

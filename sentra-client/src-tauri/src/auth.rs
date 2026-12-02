@@ -1,3 +1,4 @@
+use crate::api_endpoint_resolver::ApiEndpointResolver;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::fs;
@@ -5,31 +6,32 @@ use std::path::PathBuf;
 use tracing::{info, warn};
 
 pub const BACKEND_FALLBACK_URLS: &[&str] = &[
-    "https://pol.cyberservice.sbs",
+    crate::api_endpoint_resolver::DEFAULT_PRIMARY_API_BASE,
 ];
 
-/// Returns ordered list of backend API base URLs (never localhost unless explicitly configured).
-/// Checks SENTRA_API_BASE_URL / VITE_API_BASE_URL env vars first, then production endpoints.
+pub fn validate_safe_api_origin(raw: &str) -> Option<String> {
+    ApiEndpointResolver::validate_safe_api_origin(raw)
+}
+
+pub fn mark_backend_url_working(base_url: &str) {
+    ApiEndpointResolver::mark_working(base_url);
+}
+
+pub fn is_trusted_dynamic_api_host(raw_host: &str) -> bool {
+    ApiEndpointResolver::is_trusted_host(raw_host)
+}
+
+pub async fn refresh_endpoints_from_github(force: bool) -> Result<Vec<String>, String> {
+    ApiEndpointResolver::refresh_from_github(force).await
+}
+
+pub async fn discover_untried_fallback_urls(attempted: &[String]) -> Vec<String> {
+    ApiEndpointResolver::discover_untried_fallback_urls(attempted).await
+}
+
+/// Returns ordered list of backend API base URLs via centralized ApiEndpointResolver.
 pub fn get_backend_urls() -> Vec<String> {
-    let mut urls: Vec<String> = Vec::new();
-    for env_key in ["SENTRA_API_BASE_URL", "VITE_API_BASE_URL"] {
-        if let Ok(raw) = std::env::var(env_key) {
-            let trimmed = raw.trim().trim_end_matches('/');
-            if !trimmed.is_empty()
-                && !trimmed.contains("localhost")
-                && !trimmed.contains("127.0.0.1")
-                && !urls.iter().any(|u| u == trimmed)
-            {
-                urls.push(trimmed.to_string());
-            }
-        }
-    }
-    for &fallback in BACKEND_FALLBACK_URLS {
-        if !urls.iter().any(|u| u == fallback) {
-            urls.push(fallback.to_string());
-        }
-    }
-    urls
+    ApiEndpointResolver::ordered_base_urls()
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -280,8 +282,9 @@ impl AuthManager {
 
         let mut resp_opt = None;
         let mut last_err = None;
+        let initial_urls = get_backend_urls();
 
-        for base_url in get_backend_urls() {
+        for base_url in &initial_urls {
             let url = format!("{}/api/v1/auth/register", base_url);
             info!("Registering user via endpoint: {}", url);
             match client.post(&url).json(&request_payload).send().await {
@@ -291,12 +294,34 @@ impl AuthManager {
                         resp_opt = Some(resp);
                         continue;
                     }
+                    mark_backend_url_working(base_url);
                     resp_opt = Some(resp);
                     break;
                 }
                 Err(e) => {
                     warn!("Failed to reach {} on register: {}", base_url, e);
                     last_err = Some(e);
+                }
+            }
+        }
+
+        if resp_opt.as_ref().map(|r| r.status().is_server_error()).unwrap_or(true) {
+            for base_url in discover_untried_fallback_urls(&initial_urls).await {
+                let url = format!("{}/api/v1/auth/register", base_url);
+                info!("Retrying register via GitHub fallback endpoint: {}", url);
+                match client.post(&url).json(&request_payload).send().await {
+                    Ok(resp) => {
+                        if resp.status().is_server_error() {
+                            resp_opt = Some(resp);
+                            continue;
+                        }
+                        mark_backend_url_working(&base_url);
+                        resp_opt = Some(resp);
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                    }
                 }
             }
         }
@@ -365,8 +390,9 @@ impl AuthManager {
 
         let mut resp_opt = None;
         let mut last_err = None;
+        let initial_urls = get_backend_urls();
 
-        for base_url in get_backend_urls() {
+        for base_url in &initial_urls {
             let url = format!("{}/api/v1/auth/login", base_url);
             info!("Logging in via endpoint: {}", url);
             match client.post(&url).json(&request_payload).send().await {
@@ -376,12 +402,34 @@ impl AuthManager {
                         resp_opt = Some(resp);
                         continue;
                     }
+                    mark_backend_url_working(base_url);
                     resp_opt = Some(resp);
                     break;
                 }
                 Err(e) => {
                     warn!("Failed to reach {} on login: {}", base_url, e);
                     last_err = Some(e);
+                }
+            }
+        }
+
+        if resp_opt.as_ref().map(|r| r.status().is_server_error()).unwrap_or(true) {
+            for base_url in discover_untried_fallback_urls(&initial_urls).await {
+                let url = format!("{}/api/v1/auth/login", base_url);
+                info!("Retrying login via GitHub fallback endpoint: {}", url);
+                match client.post(&url).json(&request_payload).send().await {
+                    Ok(resp) => {
+                        if resp.status().is_server_error() {
+                            resp_opt = Some(resp);
+                            continue;
+                        }
+                        mark_backend_url_working(&base_url);
+                        resp_opt = Some(resp);
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                    }
                 }
             }
         }
@@ -478,11 +526,12 @@ impl AuthManager {
             "client_version": "1.0.15"
         });
 
-        // Try backend endpoints with automatic fallback
+        // Try backend endpoints with automatic fallback + GitHub Raw recovery
         let mut resp_opt = None;
         let mut last_err = None;
+        let initial_urls = get_backend_urls();
 
-        for base_url in get_backend_urls() {
+        for base_url in &initial_urls {
             let url = format!("{}/api/v1/auth/code-login", base_url);
             info!("Attempting authentication via endpoint: {}", url);
             match client.post(&url).json(&request_payload).send().await {
@@ -492,12 +541,34 @@ impl AuthManager {
                         resp_opt = Some(resp);
                         continue;
                     }
+                    mark_backend_url_working(base_url);
                     resp_opt = Some(resp);
                     break;
                 }
                 Err(e) => {
                     warn!("Failed to reach {} ({}). Switching to next fallback endpoint...", base_url, e);
                     last_err = Some(e);
+                }
+            }
+        }
+
+        if resp_opt.as_ref().map(|r| r.status().is_server_error()).unwrap_or(true) {
+            for base_url in discover_untried_fallback_urls(&initial_urls).await {
+                let url = format!("{}/api/v1/auth/code-login", base_url);
+                info!("Retrying code-login via GitHub fallback endpoint: {}", url);
+                match client.post(&url).json(&request_payload).send().await {
+                    Ok(resp) => {
+                        if resp.status().is_server_error() {
+                            resp_opt = Some(resp);
+                            continue;
+                        }
+                        mark_backend_url_working(&base_url);
+                        resp_opt = Some(resp);
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                    }
                 }
             }
         }
@@ -550,7 +621,8 @@ impl AuthManager {
         let device_id = Self::get_or_create_device_id();
         let mut last_err = String::new();
 
-        for base_url in get_backend_urls() {
+        let initial_urls = get_backend_urls();
+        for base_url in &initial_urls {
             let url = format!("{}/api/v1/client/bootstrap", base_url);
             match client
                 .get(&url)
@@ -560,6 +632,7 @@ impl AuthManager {
                 .await
             {
                 Ok(resp) if resp.status().is_success() => {
+                    mark_backend_url_working(base_url);
                     let data: serde_json::Value = resp
                         .json()
                         .await
@@ -576,6 +649,26 @@ impl AuthManager {
                 }
                 Err(e) => {
                     last_err = format!("{} ({})", base_url, e);
+                }
+            }
+        }
+
+        for base_url in discover_untried_fallback_urls(&initial_urls).await {
+            let url = format!("{}/api/v1/client/bootstrap", base_url);
+            if let Ok(resp) = client
+                .get(&url)
+                .header("X-Subscription-Token", subscription_token)
+                .header("X-Device-Id", &device_id)
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    mark_backend_url_working(&base_url);
+                    let data: serde_json::Value = resp
+                        .json()
+                        .await
+                        .map_err(|e| format!("خطا در پردازش پاسخ سرور: {}", e))?;
+                    return Ok(data);
                 }
             }
         }

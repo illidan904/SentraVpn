@@ -5,7 +5,37 @@ import { SentraStore, StoreError } from './server/store.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
-const UPSTREAM_BASE_URL = (process.env.SENTRA_API_BASE_URL || '').trim().replace(/\/+$/, '');
+
+function resolveSafeUpstreamBaseUrl(raw: string | undefined): string {
+  const trimmed = (raw || '').trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return '';
+    if (parsed.username || parsed.password) return '';
+    const host = parsed.hostname.toLowerCase();
+    if (
+      !host ||
+      !host.includes('.') ||
+      host === 'localhost' ||
+      host === '0.0.0.0' ||
+      host === '127.0.0.1' ||
+      host === '169.254.169.254' ||
+      host.startsWith('10.') ||
+      host.startsWith('192.168.') ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal')
+    ) {
+      return '';
+    }
+    return parsed.origin;
+  } catch {
+    return '';
+  }
+}
+
+const UPSTREAM_BASE_URL = resolveSafeUpstreamBaseUrl(process.env.SENTRA_API_BASE_URL);
 
 interface RateWindow {
   failures: number;
@@ -150,6 +180,11 @@ export function createApiApp(store: SentraStore): express.Express {
 
   app.get('/health', (_req, res) => {
     res.json({ status: 'ok', service: 'sentra-web-backend' });
+  });
+
+  app.get('/api/v1/health', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.json({ status: 'ok' });
   });
 
   app.post('/api/v1/auth/register', async (req, res) => {

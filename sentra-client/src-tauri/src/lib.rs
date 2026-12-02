@@ -1,3 +1,4 @@
+pub mod api_endpoint_resolver;
 pub mod auth;
 pub mod commands;
 pub mod config_manager;
@@ -162,6 +163,11 @@ pub fn run() {
             // Startup check: immediately clear any leftover 127.0.0.1:2080 / 10809 proxy from a prior crash
             sysproxy::cleanup_stale_sentra_proxy_on_startup();
 
+            // Non-blocking anti-censorship endpoints.json refresh from GitHub Raw on startup
+            tauri::async_runtime::spawn(async {
+                let _ = api_endpoint_resolver::ApiEndpointResolver::refresh_from_github(false).await;
+            });
+
             #[cfg(desktop)]
             {
                 if let Err(err) = app.handle().plugin(tauri_plugin_updater::Builder::new().build()) {
@@ -236,7 +242,8 @@ pub fn run() {
             commands::check_singbox_health,
             commands::check_site_ping,
             commands::install_windows_update,
-            commands::download_and_install_android_apk
+            commands::download_and_install_android_apk,
+            commands::refresh_api_endpoints
         ])
         .on_window_event(move |window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {

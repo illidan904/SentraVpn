@@ -116,6 +116,10 @@ import {
   invalidateNodesCache,
   matchesIfNoneMatch,
 } from './workerCache.ts';
+import {
+  handleInternalNodesCandidates,
+  handleInternalNodesSync,
+} from './internalQualitySync.ts';
 import type {
   ConnectionMode,
   DonatedOutboundRow,
@@ -688,7 +692,20 @@ export async function routeRequest(
   const path = url.pathname.replace(/\/+$/, '') || '/';
   const method = request.method.toUpperCase();
 
-  // 1. Health Check
+  // 1a. Lightweight Edge Health Check (Zero D1 queries — used by domain rotation & client ApiEndpointResolver)
+  if (method === 'GET' && path === '/api/v1/health') {
+    return jsonResponse(
+      {
+        status: 'ok',
+      },
+      200,
+      {
+        'Cache-Control': 'no-store, no-cache, must-revalidate',
+      }
+    );
+  }
+
+  // 1. Health Check (with D1 connectivity probe)
   if (method === 'GET' && path === '/health') {
     try {
       await env.DB.prepare('SELECT 1 AS ok').first();
@@ -1118,6 +1135,14 @@ export async function routeRequest(
       },
       200
     );
+  }
+
+  // 2.5. GitHub Actions Quality Engine Internal Endpoints (Bearer QUALITY_SECRET)
+  if (method === 'GET' && path === '/api/v1/internal/nodes/candidates') {
+    return await handleInternalNodesCandidates(request, env, ctx);
+  }
+  if (method === 'POST' && path === '/api/v1/internal/nodes/sync') {
+    return await handleInternalNodesSync(request, env, ctx);
   }
 
   // 3. QualityEngine — Fetch Active/Candidate Nodes (Protected by QUALITY_ENGINE_SECRET)

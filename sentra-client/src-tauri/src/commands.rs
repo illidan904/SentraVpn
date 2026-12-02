@@ -691,15 +691,27 @@ pub async fn install_windows_update(app: AppHandle) -> Result<serde_json::Value,
 }
 
 #[tauri::command]
+pub async fn refresh_api_endpoints(force: Option<bool>) -> Result<Vec<String>, String> {
+    crate::auth::refresh_endpoints_from_github(force.unwrap_or(false)).await
+}
+
+#[tauri::command]
 pub async fn download_and_install_android_apk(
     app: AppHandle,
     url: Option<String>,
 ) -> Result<serde_json::Value, String> {
+    let default_android_url = format!(
+        "{}/api/v1/download/android",
+        crate::auth::get_backend_urls()
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| "https://pol.cyberservice.sbs".to_string())
+    );
     let target_url = url
         .as_deref()
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
-        .unwrap_or("https://pol.cyberservice.sbs/api/v1/download/android");
+        .unwrap_or(default_android_url.as_str());
 
     let clean_url = validate_safe_https_url(target_url)?;
     let parsed = reqwest::Url::parse(&clean_url)
@@ -709,6 +721,7 @@ pub async fn download_and_install_android_apk(
         .unwrap_or("")
         .to_ascii_lowercase();
     let allowed_host = host == "pol.cyberservice.sbs"
+        || crate::auth::is_trusted_dynamic_api_host(&host)
         || host == "github.com"
         || host == "objects.githubusercontent.com"
         || host == "release-assets.githubusercontent.com";

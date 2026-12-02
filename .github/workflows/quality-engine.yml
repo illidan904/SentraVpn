@@ -1,8 +1,8 @@
-name: Sentra QualityEngine (Node Health & sing-box 1.14+ Verification)
+name: Sentra Quality Engine (Offloaded sing-box Verification)
 
 on:
   schedule:
-    # Runs automatically every 30 minutes to optimize free GitHub Actions quota
+    # Run every 30 minutes to refresh top verified nodes per country in Cloudflare D1
     - cron: '*/30 * * * *'
   workflow_dispatch:
 
@@ -18,8 +18,8 @@ env:
   SINGBOX_CACHE_DIR: /tmp/sentra-singbox-cache
 
 jobs:
-  quality-check:
-    name: Probe Active Nodes & Run 2-Stage sing-box 1.14+ Check
+  quality-engine:
+    name: Verify Candidate Nodes via sing-box & Sync Top 5/Country to D1
     runs-on: ubuntu-latest
     timeout-minutes: 5
 
@@ -32,14 +32,14 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Cache official sing-box 1.14+ binary
+      - name: Cache Linux amd64 sing-box binary
         id: cache-singbox
         uses: actions/cache@v4
         with:
           path: ${{ env.SINGBOX_CACHE_DIR }}
           key: sentra-singbox-${{ runner.os }}-amd64-v${{ env.SINGBOX_VERSION }}
 
-      - name: Install sing-box 1.14+ (from cache or official release)
+      - name: Install sing-box binary (from cache or official release)
         run: |
           set -euo pipefail
           mkdir -p "${SINGBOX_CACHE_DIR}"
@@ -63,10 +63,12 @@ jobs:
           sudo install -m 0755 "${CACHED_BIN}" /usr/local/bin/sing-box
           sing-box version
 
-      - name: Execute QualityEngine 2-Stage Validation & Health Check
+      - name: Run Offloaded Quality Engine & Sync Top 5 Nodes per Country
         env:
-          SENTRA_WORKER_URL: ${{ secrets.SENTRA_WORKER_URL || 'https://pol.cyberservice.sbs' }}
-          QUALITY_ENGINE_SECRET: ${{ secrets.QUALITY_ENGINE_SECRET }}
-          QUALITY_CONCURRENCY: '6'
+          WORKER_BASE_URL: ${{ secrets.WORKER_BASE_URL || secrets.SENTRA_WORKER_URL || 'https://pol.cyberservice.sbs' }}
+          QUALITY_SECRET: ${{ secrets.QUALITY_SECRET || secrets.QUALITY_ENGINE_SECRET }}
           SINGBOX_BIN: /usr/local/bin/sing-box
-        run: node --experimental-strip-types .github/scripts/quality-check.ts
+          QUALITY_BATCH_SIZE: '24'
+          QUALITY_TOP_PER_COUNTRY: '5'
+          QUALITY_MAX_LATENCY_MS: '3500'
+        run: node scripts/quality-engine.mjs

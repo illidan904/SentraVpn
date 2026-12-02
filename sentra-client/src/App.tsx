@@ -97,6 +97,7 @@ import {
   isTauriRuntime,
   loadPersonalConfigs,
   logoutSession,
+  refreshDynamicEndpoints,
   openBatteryOptimizationSettingsNative,
   pingServerNode,
   pushClientSyncState,
@@ -433,14 +434,17 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  // Non-blocking background check for newer GitHub Releases
+  // Non-blocking background refresh of anti-censorship endpoints.json + update check
   useEffect(() => {
     let cancelled = false;
-    void checkGithubLatestRelease(APP_VERSION).then((update) => {
-      if (!cancelled && update) {
-        setReleaseUpdate(update);
-        pushLog('INFO', `Update available: ${update.version} (${update.url})`);
-      }
+    void refreshDynamicEndpoints(false).finally(() => {
+      if (cancelled) return;
+      void checkGithubLatestRelease(APP_VERSION).then((update) => {
+        if (!cancelled && update) {
+          setReleaseUpdate(update);
+          pushLog('INFO', `Update available: ${update.version} (${update.url})`);
+        }
+      });
     });
     return () => {
       cancelled = true;

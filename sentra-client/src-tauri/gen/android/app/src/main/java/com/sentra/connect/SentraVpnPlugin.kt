@@ -459,7 +459,7 @@ class SentraVpnPlugin(private val activity: Activity) : Plugin(activity) {
             val parsed = URL(rawUrl.trim())
             if (!parsed.protocol.equals("https", ignoreCase = true)) return false
             val host = parsed.host.lowercase()
-            host == "pol.cyberservice.sbs" ||
+            ApiEndpointResolver.isTrustedApiHost(activity.applicationContext, host) ||
                 host == "github.com" ||
                 host == "objects.githubusercontent.com" ||
                 host == "release-assets.githubusercontent.com"
@@ -485,14 +485,13 @@ class SentraVpnPlugin(private val activity: Activity) : Plugin(activity) {
      */
     @Command
     fun downloadAndInstallApk(invoke: Invoke) {
+        val defaultApkUrl =
+            "${ApiEndpointResolver.getActiveApiBase(activity.applicationContext)}/api/v1/download/android"
         val requestedUrl = try {
             invoke.parseArgs(ApkUpdateArgs::class.java).url
         } catch (_: Exception) {
-            invoke.parseArgs(JSObject::class.java).optString(
-                "url",
-                "https://pol.cyberservice.sbs/api/v1/download/android"
-            )
-        }.trim().ifEmpty { "https://pol.cyberservice.sbs/api/v1/download/android" }
+            invoke.parseArgs(JSObject::class.java).optString("url", defaultApkUrl)
+        }.trim().ifEmpty { defaultApkUrl }
 
         if (!isAllowedApkUpdateUrl(requestedUrl)) {
             invoke.reject("آدرس دانلود آپدیت معتبر نیست.")

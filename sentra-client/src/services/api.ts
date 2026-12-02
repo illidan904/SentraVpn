@@ -58,22 +58,35 @@ import {
   SENTRA_CLIENT_HEADER_VALUE,
   SESSION_STORAGE_KEY,
 } from '../constants';
+import {
+  getOrderedBackendUrls,
+  markBackendUrlWorking,
+  refreshEndpointsFromGitHub,
+  resolveActiveApiBaseUrl,
+} from '../utils/endpointFallback';
 
 export { API_BASE_URL, DEFAULT_API_BASE_URL, SENTRA_CLIENT_HEADER_VALUE };
 
-const REMOTE_BACKEND_URLS = Array.from(
-  new Set([API_BASE_URL, DEFAULT_API_BASE_URL].filter(Boolean))
-);
-
 export function getActiveBackendUrls(): string[] {
+  const remoteUrls = getOrderedBackendUrls();
   if (!isTauriRuntime() && typeof window !== 'undefined' && window.location?.origin) {
     const sameOrigin = window.location.origin.replace(/\/+$/, '');
-    if (API_BASE_URL && API_BASE_URL !== sameOrigin) {
-      return [API_BASE_URL, ''];
+    if (remoteUrls.length > 0 && !remoteUrls.includes(sameOrigin)) {
+      return [...remoteUrls, ''];
     }
-    return [API_BASE_URL || ''];
+    return remoteUrls.length > 0 ? remoteUrls : [''];
   }
-  return REMOTE_BACKEND_URLS;
+  return remoteUrls;
+}
+
+export async function refreshDynamicEndpoints(force = false): Promise<string[]> {
+  const refreshed = await refreshEndpointsFromGitHub({ force });
+  if (isTauriRuntime()) {
+    void invokeTauri('refresh_api_endpoints', { force }).catch(() => {
+      // Non-fatal: webview fallback cache already updated
+    });
+  }
+  return refreshed;
 }
 
 interface TauriGlobalBridge {
@@ -276,80 +289,106 @@ async function fetchBackendJson<T>(
     path.startsWith('/api/v1/auth/code-login') ||
     path.startsWith('/api/v1/auth/exchange-code');
 
-  for (const baseUrl of getActiveBackendUrls()) {
-    const url = baseUrl ? `${baseUrl.replace(/\/$/, '')}${path}` : path;
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    try {
-      const response = await fetch(url, {
-        ...options,
-        signal: controller.signal,
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Sentra-Client': SENTRA_CLIENT_HEADER_VALUE,
-          ...(options?.headers || {}),
-        },
-      });
-      clearTimeout(timer);
-
-      if (response.status === 401 || response.status === 403) {
-        let detail = isCredentialAuthPath
-          ? 'نام کاربری یا رمز عبور اشتباه است.'
-          : 'نشست کاربری منقضی یا لغو شده است. لطفاً دوباره وارد شوید.';
-        try {
-          const errJson = (await response.json()) as { error?: string; message?: string };
-          if (errJson.error || errJson.message) {
-            detail = errJson.error || errJson.message || detail;
-          }
-        } catch {
-          // keep default message
-        }
-        throw new Error(isCredentialAuthPath ? detail : `AUTH_EXPIRED:${detail}`);
-      }
-
-      const text = await response.text();
-      let parsed: Record<string, unknown> = {};
+  const tryUrls = async (
+    urls: string[]
+  ): Promise<{ ok: true; value: T } | { ok: false; shouldRecover: boolean }> => {
+    let networkFailure = false;
+    for (const baseUrl of urls) {
+      const url = baseUrl ? `${baseUrl.replace(/\/$/, '')}${path}` : path;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
-        parsed = text ? (JSON.parse(text) as Record<string, unknown>) : {};
-      } catch {
-        parsed = {};
-      }
+        const response = await fetch(url, {
+          ...options,
+          signal: controller.signal,
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Sentra-Client': SENTRA_CLIENT_HEADER_VALUE,
+            ...(options?.headers || {}),
+          },
+        });
+        clearTimeout(timer);
 
-      if (!response.ok) {
-        const msg =
-          (typeof parsed.error === 'string' && parsed.error) ||
-          (typeof parsed.message === 'string' && parsed.message) ||
-          translateNetworkErrorToPersian(null, response.status);
-        if (response.status >= 500) {
-          void reportClientError({
-            moduleOrFile: 'sentra-client/src/services/api.ts',
-            actionOrRoute: `${options?.method || 'GET'} ${path}`,
-            error: new Error(msg),
-            context: { http_status: response.status },
-          });
+        if (response.status === 401 || response.status === 403) {
+          let detail = isCredentialAuthPath
+            ? 'نام کاربری یا رمز عبور اشتباه است.'
+            : 'نشست کاربری منقضی یا لغو شده است. لطفاً دوباره وارد شوید.';
+          try {
+            const errJson = (await response.json()) as { error?: string; message?: string };
+            if (errJson.error || errJson.message) {
+              detail = errJson.error || errJson.message || detail;
+            }
+          } catch {
+            // keep default message
+          }
+          throw new Error(isCredentialAuthPath ? detail : `AUTH_EXPIRED:${detail}`);
         }
-        throw new Error(msg);
-      }
 
-      return parsed as T;
-    } catch (err) {
-      clearTimeout(timer);
-      const message = err instanceof Error ? err.message : String(err);
-      if (message.startsWith('AUTH_EXPIRED:')) {
-        throw err;
+        const text = await response.text();
+        let parsed: Record<string, unknown> = {};
+        try {
+          parsed = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+        } catch {
+          parsed = {};
+        }
+
+        if (!response.ok) {
+          const msg =
+            (typeof parsed.error === 'string' && parsed.error) ||
+            (typeof parsed.message === 'string' && parsed.message) ||
+            translateNetworkErrorToPersian(null, response.status);
+          if (response.status >= 500) {
+            networkFailure = true;
+            lastError = msg;
+            void reportClientError({
+              moduleOrFile: 'sentra-client/src/services/api.ts',
+              actionOrRoute: `${options?.method || 'GET'} ${path}`,
+              error: new Error(msg),
+              context: { http_status: response.status },
+            });
+            continue;
+          }
+          throw new Error(msg);
+        }
+
+        if (baseUrl) markBackendUrlWorking(baseUrl);
+        return { ok: true, value: parsed as T };
+      } catch (err) {
+        clearTimeout(timer);
+        const message = err instanceof Error ? err.message : String(err);
+        if (message.startsWith('AUTH_EXPIRED:')) {
+          throw err;
+        }
+        // If server responded with a clear application error (not a network/abort error), throw immediately
+        if (
+          !message.includes('Failed to fetch') &&
+          !message.includes('AbortError') &&
+          !message.includes('aborted') &&
+          !message.includes('Timeout') &&
+          !message.includes('NetworkError') &&
+          !message.includes('Load failed')
+        ) {
+          throw new Error(translateNetworkErrorToPersian(err));
+        }
+        networkFailure = true;
+        lastError = translateNetworkErrorToPersian(err);
       }
-      // If server responded with a clear application error (not a network/abort error), throw immediately
-      if (
-        !message.includes('Failed to fetch') &&
-        !message.includes('AbortError') &&
-        !message.includes('aborted') &&
-        !message.includes('Timeout') &&
-        !message.includes('NetworkError') &&
-        !message.includes('Load failed')
-      ) {
-        throw new Error(translateNetworkErrorToPersian(err));
-      }
-      lastError = translateNetworkErrorToPersian(err);
+    }
+    return { ok: false, shouldRecover: networkFailure };
+  };
+
+  const initialUrls = getActiveBackendUrls();
+  const firstAttempt = await tryUrls(initialUrls);
+  if (firstAttempt.ok) return firstAttempt.value;
+
+  // Anti-censorship recovery: if all known endpoints are blocked/unreachable,
+  // refresh endpoints.json from GitHub Raw and retry any newly discovered fallback domains.
+  if (firstAttempt.shouldRecover) {
+    const refreshed = await refreshDynamicEndpoints(true);
+    const newlyDiscovered = refreshed.filter((u) => !initialUrls.includes(u));
+    if (newlyDiscovered.length > 0) {
+      const retryAttempt = await tryUrls(newlyDiscovered);
+      if (retryAttempt.ok) return retryAttempt.value;
     }
   }
 
@@ -364,93 +403,127 @@ async function fetchBackendConfigWithEtag(
   let lastError = 'امکان برقراری ارتباط با سرور مرکزی سنترا وجود ندارد.';
   const timeoutMs = options.timeoutMs ?? 12000;
 
-  for (const baseUrl of getActiveBackendUrls()) {
-    const url = baseUrl ? `${baseUrl.replace(/\/$/, '')}${path}` : path;
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    try {
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
-        'X-Sentra-Client': SENTRA_CLIENT_HEADER_VALUE,
-        ...((options.headers as Record<string, string>) || {}),
-      };
-      if (cachedEtag) {
-        headers['If-None-Match'] = cachedEtag;
-      }
-
-      const response = await fetch(url, {
-        ...options,
-        signal: controller.signal,
-        headers,
-      });
-      clearTimeout(timer);
-
-      if (response.status === 304) {
-        return {
-          notModified: true,
-          etag: response.headers.get('ETag') || cachedEtag,
-        };
-      }
-
-      if (response.status === 401 || response.status === 403) {
-        let detail = 'نشست کاربری منقضی یا لغو شده است. لطفاً دوباره وارد شوید.';
-        try {
-          const errJson = (await response.json()) as { error?: string; message?: string };
-          if (errJson.error || errJson.message) {
-            detail = errJson.error || errJson.message || detail;
-          }
-        } catch {
-          // keep default message
-        }
-        throw new Error(`AUTH_EXPIRED:${detail}`);
-      }
-
-      const text = await response.text();
-      let parsed: Record<string, unknown> = {};
+  const tryConfigUrls = async (
+    urls: string[]
+  ): Promise<
+    | { ok: true; result: { notModified: true; etag: string | null } | { notModified: false; data: Record<string, unknown>; etag: string | null } }
+    | { ok: false; shouldRecover: boolean }
+  > => {
+    let networkFailure = false;
+    for (const baseUrl of urls) {
+      const url = baseUrl ? `${baseUrl.replace(/\/$/, '')}${path}` : path;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
-        parsed = text ? (JSON.parse(text) as Record<string, unknown>) : {};
-      } catch {
-        parsed = {};
-      }
-
-      if (!response.ok) {
-        const msg =
-          (typeof parsed.error === 'string' && parsed.error) ||
-          (typeof parsed.message === 'string' && parsed.message) ||
-          translateNetworkErrorToPersian(null, response.status);
-        if (response.status >= 500) {
-          void reportClientError({
-            moduleOrFile: 'sentra-client/src/services/api.ts',
-            actionOrRoute: `${options.method || 'GET'} ${path}`,
-            error: new Error(msg),
-            context: { http_status: response.status },
-          });
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+          'X-Sentra-Client': SENTRA_CLIENT_HEADER_VALUE,
+          ...((options.headers as Record<string, string>) || {}),
+        };
+        if (cachedEtag) {
+          headers['If-None-Match'] = cachedEtag;
         }
-        throw new Error(msg);
-      }
 
-      return {
-        notModified: false,
-        data: parsed,
-        etag: response.headers.get('ETag'),
-      };
-    } catch (err) {
-      clearTimeout(timer);
-      const message = err instanceof Error ? err.message : String(err);
-      if (message.startsWith('AUTH_EXPIRED:')) {
-        throw err;
+        const response = await fetch(url, {
+          ...options,
+          signal: controller.signal,
+          headers,
+        });
+        clearTimeout(timer);
+
+        if (response.status === 304) {
+          if (baseUrl) markBackendUrlWorking(baseUrl);
+          return {
+            ok: true,
+            result: {
+              notModified: true,
+              etag: response.headers.get('ETag') || cachedEtag,
+            },
+          };
+        }
+
+        if (response.status === 401 || response.status === 403) {
+          let detail = 'نشست کاربری منقضی یا لغو شده است. لطفاً دوباره وارد شوید.';
+          try {
+            const errJson = (await response.json()) as { error?: string; message?: string };
+            if (errJson.error || errJson.message) {
+              detail = errJson.error || errJson.message || detail;
+            }
+          } catch {
+            // keep default message
+          }
+          throw new Error(`AUTH_EXPIRED:${detail}`);
+        }
+
+        const text = await response.text();
+        let parsed: Record<string, unknown> = {};
+        try {
+          parsed = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+        } catch {
+          parsed = {};
+        }
+
+        if (!response.ok) {
+          const msg =
+            (typeof parsed.error === 'string' && parsed.error) ||
+            (typeof parsed.message === 'string' && parsed.message) ||
+            translateNetworkErrorToPersian(null, response.status);
+          if (response.status >= 500) {
+            networkFailure = true;
+            lastError = msg;
+            void reportClientError({
+              moduleOrFile: 'sentra-client/src/services/api.ts',
+              actionOrRoute: `${options.method || 'GET'} ${path}`,
+              error: new Error(msg),
+              context: { http_status: response.status },
+            });
+            continue;
+          }
+          throw new Error(msg);
+        }
+
+        if (baseUrl) markBackendUrlWorking(baseUrl);
+        return {
+          ok: true,
+          result: {
+            notModified: false,
+            data: parsed,
+            etag: response.headers.get('ETag'),
+          },
+        };
+      } catch (err) {
+        clearTimeout(timer);
+        const message = err instanceof Error ? err.message : String(err);
+        if (message.startsWith('AUTH_EXPIRED:')) {
+          throw err;
+        }
+        if (
+          !message.includes('Failed to fetch') &&
+          !message.includes('AbortError') &&
+          !message.includes('aborted') &&
+          !message.includes('Timeout') &&
+          !message.includes('NetworkError') &&
+          !message.includes('Load failed')
+        ) {
+          throw new Error(translateNetworkErrorToPersian(err));
+        }
+        networkFailure = true;
+        lastError = translateNetworkErrorToPersian(err);
       }
-      if (
-        !message.includes('Failed to fetch') &&
-        !message.includes('AbortError') &&
-        !message.includes('aborted') &&
-        !message.includes('Timeout') &&
-        !message.includes('NetworkError') &&
-        !message.includes('Load failed')
-      ) {
-        throw new Error(translateNetworkErrorToPersian(err));
-      }
-      lastError = translateNetworkErrorToPersian(err);
+    }
+    return { ok: false, shouldRecover: networkFailure };
+  };
+
+  const initialUrls = getActiveBackendUrls();
+  const firstAttempt = await tryConfigUrls(initialUrls);
+  if (firstAttempt.ok) return firstAttempt.result;
+
+  if (firstAttempt.shouldRecover) {
+    const refreshed = await refreshDynamicEndpoints(true);
+    const newlyDiscovered = refreshed.filter((u) => !initialUrls.includes(u));
+    if (newlyDiscovered.length > 0) {
+      const retryAttempt = await tryConfigUrls(newlyDiscovered);
+      if (retryAttempt.ok) return retryAttempt.result;
     }
   }
 
@@ -1925,63 +1998,84 @@ const GITHUB_RELEASES_API =
 export async function checkGithubLatestRelease(
   currentVersion: string
 ): Promise<GithubReleaseUpdate | null> {
-  // 1. Primary OTA source: Sentra Core Worker `/api/v1/app/version`
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5000);
-    try {
-      const resp = await fetch(`${API_BASE_URL}/api/v1/app/version`, {
-        headers: {
-          Accept: 'application/json',
-          'X-Sentra-Client': `SentraVPN/${currentVersion}`,
-        },
-        cache: 'no-store',
-        signal: controller.signal,
-      });
-      if (resp.ok) {
-        const data = (await resp.json()) as {
-          version?: string;
-          tag?: string;
-          min_required_version?: string;
-          changelog_fa?: string;
-          release_url?: string;
-          downloads?: {
-            android?: string;
-            windows?: string;
+  // 1. Primary OTA source: Sentra Core Worker `/api/v1/app/version` (with dynamic domain fallback)
+  const tryVersionUrls = async (
+    urls: string[]
+  ): Promise<{ reached: true; update: GithubReleaseUpdate | null } | { reached: false }> => {
+    for (const baseUrl of urls) {
+      if (!baseUrl) continue;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5000);
+      try {
+        const resp = await fetch(`${baseUrl}/api/v1/app/version`, {
+          headers: {
+            Accept: 'application/json',
+            'X-Sentra-Client': `SentraVPN/${currentVersion}`,
+          },
+          cache: 'no-store',
+          signal: controller.signal,
+        });
+        if (resp.ok) {
+          markBackendUrlWorking(baseUrl);
+          const data = (await resp.json()) as {
+            version?: string;
+            tag?: string;
+            min_required_version?: string;
+            changelog_fa?: string;
+            release_url?: string;
+            downloads?: {
+              android?: string;
+              windows?: string;
+            };
           };
-        };
-        const latestVer = (data.version || data.tag || '').trim().replace(/^v/i, '');
-        const minReq = (data.min_required_version || '').trim().replace(/^v/i, '');
-        if (latestVer && isNewerVersion(currentVersion, latestVer)) {
-          const platform = detectClientPlatform();
-          const androidUrl =
-            data.downloads?.android || `${API_BASE_URL}/api/v1/download/android`;
-          const windowsUrl =
-            data.downloads?.windows || `${API_BASE_URL}/api/v1/download/windows`;
-          const preferredUrl =
-            platform === 'android'
-              ? androidUrl
-              : platform === 'windows'
-              ? windowsUrl
-              : data.release_url || windowsUrl;
-          return {
-            version: `v${latestVer}`,
-            url: preferredUrl,
-            name: `SentraVPN v${latestVer}`,
-            changelogFa: data.changelog_fa?.trim() || undefined,
-            minRequiredVersion: minReq || undefined,
-            forceUpdate: Boolean(minReq && isNewerVersion(currentVersion, minReq)),
-            androidUrl,
-            windowsUrl,
-          };
+          const latestVer = (data.version || data.tag || '').trim().replace(/^v/i, '');
+          const minReq = (data.min_required_version || '').trim().replace(/^v/i, '');
+          if (latestVer && isNewerVersion(currentVersion, latestVer)) {
+            const platform = detectClientPlatform();
+            const androidUrl =
+              data.downloads?.android || `${baseUrl}/api/v1/download/android`;
+            const windowsUrl =
+              data.downloads?.windows || `${baseUrl}/api/v1/download/windows`;
+            const preferredUrl =
+              platform === 'android'
+                ? androidUrl
+                : platform === 'windows'
+                ? windowsUrl
+                : data.release_url || windowsUrl;
+            return {
+              reached: true,
+              update: {
+                version: `v${latestVer}`,
+                url: preferredUrl,
+                name: `SentraVPN v${latestVer}`,
+                changelogFa: data.changelog_fa?.trim() || undefined,
+                minRequiredVersion: minReq || undefined,
+                forceUpdate: Boolean(minReq && isNewerVersion(currentVersion, minReq)),
+                androidUrl,
+                windowsUrl,
+              },
+            };
+          }
+          return { reached: true, update: null };
         }
-        return null;
+      } catch {
+        // Try next backup domain
+      } finally {
+        clearTimeout(timer);
       }
-    } finally {
-      clearTimeout(timer);
     }
-  } catch {
-    // Fall through to GitHub Releases API fallback
+    return { reached: false };
+  };
+
+  const initialUrls = getOrderedBackendUrls();
+  const firstCheck = await tryVersionUrls(initialUrls);
+  if (firstCheck.reached) return firstCheck.update;
+
+  const refreshed = await refreshDynamicEndpoints(true);
+  const newlyDiscovered = refreshed.filter((u) => !initialUrls.includes(u));
+  if (newlyDiscovered.length > 0) {
+    const retryCheck = await tryVersionUrls(newlyDiscovered);
+    if (retryCheck.reached) return retryCheck.update;
   }
 
   // 2. Fallback: GitHub Releases latest API
@@ -2054,7 +2148,7 @@ export async function triggerSelfUpdate(
     if (platform === 'android') {
       onProgress?.({ platform: 'android', stage: 'starting', percent: 0 });
       await invokeTauri('download_and_install_android_apk', {
-        url: fallbackUrl || `${API_BASE_URL}/api/v1/download/android`,
+        url: fallbackUrl || `${resolveActiveApiBaseUrl()}/api/v1/download/android`,
       });
       return { mode: 'in_app' };
     }

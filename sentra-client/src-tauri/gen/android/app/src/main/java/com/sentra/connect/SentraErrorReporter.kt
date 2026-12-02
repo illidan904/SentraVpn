@@ -23,8 +23,8 @@ import java.util.concurrent.ConcurrentHashMap
  */
 object SentraErrorReporter {
     private const val TAG = "SentraErrorReporter"
-    private const val TELEMETRY_ENDPOINT =
-        "https://pol.cyberservice.sbs/api/v1/telemetry/error"
+    private const val TELEMETRY_PATH = "/api/v1/telemetry/error"
+    private const val LOGS_REPORT_PATH = "/api/v1/logs/report"
     private const val DEDUP_WINDOW_MS = 60_000L
 
     private val recentFingerprints = ConcurrentHashMap<String, Long>()
@@ -176,29 +176,64 @@ object SentraErrorReporter {
                 put("timestamp", isoTimestampNow())
             }
 
-            val conn = (URL(TELEMETRY_ENDPOINT).openConnection() as HttpURLConnection).apply {
+            val appVer = resolveAppVersion(context)
+            val payloadStr = body.toString()
+            if (!postJsonWithFailover(context, TELEMETRY_PATH, payloadStr, appVer, timeoutMs)) {
+                Log.w(TAG, "Could not transmit native Android error report after failover check.")
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not transmit native Android error report: ${e.message}")
+        }
+    }
+
+    private fun postJsonWithFailover(
+        context: Context?,
+        path: String,
+        payloadStr: String,
+        appVer: String,
+        timeoutMs: Int
+    ): Boolean {
+        val primaryBase = ApiEndpointResolver.getActiveApiBase(context)
+        if (postJsonOnce("$primaryBase$path", payloadStr, appVer, timeoutMs)) {
+            return true
+        }
+        val recoveredBase = ApiEndpointResolver.resolveHealthyOnFailure(context, forceRefresh = true)
+        if (recoveredBase != primaryBase) {
+            return postJsonOnce("$recoveredBase$path", payloadStr, appVer, timeoutMs)
+        }
+        return false
+    }
+
+    private fun postJsonOnce(
+        endpointUrl: String,
+        payloadStr: String,
+        appVer: String,
+        timeoutMs: Int
+    ): Boolean {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(endpointUrl).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = timeoutMs
                 readTimeout = timeoutMs
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                setRequestProperty("X-App-Version", resolveAppVersion(context))
+                setRequestProperty("X-App-Version", appVer)
             }
-
-            try {
-                OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
-                    writer.write(body.toString())
-                    writer.flush()
-                }
-                val code = conn.responseCode
-                if (code !in 200..299) {
-                    Log.w(TAG, "Error report returned HTTP $code")
-                }
-            } finally {
-                conn.disconnect()
+            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
+                writer.write(payloadStr)
+                writer.flush()
             }
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                Log.w(TAG, "Report to $endpointUrl returned HTTP $code")
+            }
+            code in 200..499
         } catch (e: Exception) {
-            Log.w(TAG, "Could not transmit native Android error report: ${e.message}")
+            Log.w(TAG, "Report request failed ($endpointUrl): ${e.message}")
+            false
+        } finally {
+            conn?.disconnect()
         }
     }
 
@@ -240,26 +275,9 @@ object SentraErrorReporter {
                     put("timestamp", isoTimestampNow())
                 }
 
-                val logsUrl = "https://pol.cyberservice.sbs/api/v1/logs/report"
-                val conn = (URL(logsUrl).openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"
-                    connectTimeout = 5000
-                    readTimeout = 5000
-                    doOutput = true
-                    setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                    setRequestProperty("X-App-Version", resolveAppVersion(context))
-                }
-                try {
-                    OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
-                        writer.write(body.toString())
-                        writer.flush()
-                    }
-                    val code = conn.responseCode
-                    if (code !in 200..299) {
-                        Log.w(TAG, "Rollback log report returned HTTP $code")
-                    }
-                } finally {
-                    conn.disconnect()
+                val appVer = resolveAppVersion(context)
+                if (!postJsonWithFailover(context, LOGS_REPORT_PATH, body.toString(), appVer, 5000)) {
+                    Log.w(TAG, "Rollback log report could not be delivered after failover.")
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "Could not transmit Android rollback report: ${e.message}")

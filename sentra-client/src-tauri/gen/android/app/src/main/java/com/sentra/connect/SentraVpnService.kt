@@ -169,6 +169,7 @@ class SentraVpnService : VpnService() {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        ApiEndpointResolver.warmUpAsync(applicationContext)
         Log.i(TAG, "SentraVpnService initialized.")
     }
 

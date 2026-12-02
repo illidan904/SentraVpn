@@ -1,0 +1,30 @@
+# Copy this template to `wrangler.local.toml` (gitignored) for local overrides,
+# or provide `CF_D1_DATABASE_ID` and `CF_KV_NAMESPACE_ID` via GitHub Actions Secrets.
+
+name = "sentra-core"
+main = "src/index.ts"
+compatibility_date = "2025-04-01"
+compatibility_flags = ["nodejs_compat"]
+
+[observability]
+enabled = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "sentra-db"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+migrations_dir = "migrations"
+
+[[kv_namespaces]]
+binding = "SENTRA_KV"
+id = "REPLACE_WITH_KV_NAMESPACE_ID"
+
+[vars]
+BOT_USERNAME = "sentraconnect_bot"
+PRO_SUBSCRIPTION_PRICE = "150000"
+PUBLIC_BASE_URL = "https://pol.cyberservice.sbs"
+ALLOWED_ORIGINS = ""
+WIREGUARD_PORT = "51820"
+
+[triggers]
+crons = ["0 3 * * *"]

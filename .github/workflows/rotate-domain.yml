@@ -1,0 +1,54 @@
+name: Rotate SentraVPN Primary API Domain
+
+on:
+  schedule:
+    # Rotate primary API subdomain every 3 days at 03:00 UTC
+    - cron: '0 3 */3 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sentra-rotate-domain
+  cancel-in-progress: false
+
+jobs:
+  rotate-domain:
+    name: Provision Fresh Cloudflare Subdomain & Update endpoints.json
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Rotate Cloudflare subdomain & verify /api/v1/health
+        env:
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_ZONES: ${{ secrets.CF_ZONES }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID || secrets.CLOUDFLARE_ACCOUNT_ID }}
+          WORKER_SCRIPT_NAME: 'sentra-core'
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_ADMIN_CHAT_ID: ${{ secrets.TELEGRAM_ADMIN_CHAT_ID || secrets.ADMIN_CHAT_ID || secrets.ADMIN_TELEGRAM_ID }}
+        run: node scripts/rotate-domain.mjs
+
+      - name: Commit & push updated endpoints.json
+        run: |
+          set -euo pipefail
+          if git diff --quiet endpoints.json; then
+            echo "endpoints.json unchanged; nothing to commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add endpoints.json
+          git commit -m "chore(endpoints): rotate primary API domain [skip ci]"
+          git push origin HEAD:main

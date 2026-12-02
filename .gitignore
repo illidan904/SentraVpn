@@ -23,24 +23,39 @@ release-windows/
 !**/sing-box*.json
 !**/sing-box*.template.json
 sentra-client/src-tauri/gen/android/app/libs/*.aar
+sentra-client/src-tauri/gen/android/app/src/main/jniLibs/**/*.so
 
-# Android / Gradle / Keystores (never commit signing keys!)
+# Android / Gradle / Signing Keys & Certificates (NEVER commit!)
 .gradle/
-local.properties
+**/local.properties
+sentra-client/src-tauri/gen/android/app/build/
 keystore/
 keystore.properties
+keystore.json
+secrets.json
 *.jks
 *.keystore
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.cer
+*.mobileprovision
+*.sig
 *.apk
 *.aab
 *.ap_
 
-# Environment files & secrets
+# Environment files, local Wrangler overrides & secrets (NEVER commit!)
 .env
 .env.*
 !.env.example
 !.github/docs/.env.example
+!sentra-client/.env.example
 .dev.vars
+.dev.vars.*
+cloudflare-worker/wrangler.local.toml
 
 # Local runtime databases & data
 data/

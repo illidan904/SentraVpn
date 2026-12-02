@@ -9,6 +9,7 @@ export interface Env {
   ADMIN_TELEGRAM_IDS?: string;
   BOT_USERNAME?: string;
   PUBLIC_BASE_URL?: string;
+  QUALITY_SECRET?: string;
   QUALITY_ENGINE_SECRET?: string;
   PRO_SUBSCRIPTION_PRICE?: string;
   ALLOWED_ORIGINS?: string;
@@ -261,3 +262,37 @@ export interface HealthReportPayload {
   subscription_reports?: SubscriptionSourceHealthReport[];
   bundle_checks?: BundleCheckSummary[];
 }
+
+export interface InternalQualitySyncNode {
+  candidate_id?: number | null;
+  source_id?: number | null;
+  country_code: string;
+  clean_name: string;
+  latency_ms: number;
+  jitter_ms?: number;
+  speed_mbps?: number;
+  health_score?: number;
+  gemini_ok?: boolean;
+  trading_safe?: boolean;
+  protocol: string;
+  outbound_json: Record<string, unknown> | string;
+  raw_link?: string | null;
+  fingerprint_sha256?: string | null;
+  checked_at?: string;
+}
+
+export interface InternalQualitySyncSubStat {
+  source_id: number;
+  total_nodes: number;
+  healthy_nodes: number;
+}
+
+export interface InternalQualitySyncPayload {
+  checked_at?: string;
+  runner?: string;
+  max_per_country?: number;
+  allow_empty_sync?: boolean;
+  nodes: InternalQualitySyncNode[];
+  subscription_sources?: InternalQualitySyncSubStat[];
+}
+

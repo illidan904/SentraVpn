@@ -13,7 +13,7 @@
  *     `QUALITY_ENGINE_SECRET` is not configured.
  */
 
-import { execSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 
 const BUILD_PLATFORM = (process.env.BUILD_PLATFORM || 'github-actions').trim();
@@ -69,7 +69,7 @@ function scrubSecrets(text) {
 function getLastCommitSummary() {
   const shortSha = GITHUB_SHA ? GITHUB_SHA.slice(0, 8) : 'unknown';
   try {
-    const subject = execSync('git log -1 --pretty=%s', {
+    const subject = execFileSync('git', ['log', '-1', '--pretty=%s'], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
     })

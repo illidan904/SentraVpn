@@ -46,6 +46,41 @@ jobs:
       - name: Run Compiler & Outbound Analyzer unit tests
         run: npm test
 
+      - name: Inject Cloudflare D1 & KV IDs from GitHub Secrets
+        working-directory: cloudflare-worker
+        shell: bash
+        env:
+          CF_D1_DATABASE_ID: ${{ secrets.CF_D1_DATABASE_ID }}
+          CF_KV_NAMESPACE_ID: ${{ secrets.CF_KV_NAMESPACE_ID }}
+        run: |
+          set -euo pipefail
+          node -e '
+            const fs = require("fs");
+            const path = "wrangler.toml";
+            let content = fs.readFileSync(path, "utf8");
+            const d1Id = (process.env.CF_D1_DATABASE_ID || "").trim();
+            const kvId = (process.env.CF_KV_NAMESPACE_ID || "").trim();
+            if (d1Id) {
+              if (!/^[0-9a-f-]{32,36}$/i.test(d1Id)) {
+                throw new Error("CF_D1_DATABASE_ID has an unexpected format.");
+              }
+              content = content.replace(
+                /^database_id\s*=\s*"[^"]*"/m,
+                `database_id = "${d1Id}"`
+              );
+            }
+            if (kvId) {
+              if (!/^[0-9a-f]{32}$/i.test(kvId)) {
+                throw new Error("CF_KV_NAMESPACE_ID has an unexpected format.");
+              }
+              content = content.replace(
+                /^id\s*=\s*"[^"]*"/m,
+                `id = "${kvId}"`
+              );
+            }
+            fs.writeFileSync(path, content, "utf8");
+          '
+
       - name: Verify mandatory Worker environment variables
         working-directory: .
         env:
@@ -53,7 +88,9 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_WEBHOOK_SECRET: ${{ secrets.TELEGRAM_WEBHOOK_SECRET }}
-          QUALITY_ENGINE_SECRET: ${{ secrets.QUALITY_ENGINE_SECRET }}
+          QUALITY_ENGINE_SECRET: ${{ secrets.QUALITY_ENGINE_SECRET || secrets.QUALITY_SECRET }}
+          CF_D1_DATABASE_ID: ${{ secrets.CF_D1_DATABASE_ID }}
+          CF_KV_NAMESPACE_ID: ${{ secrets.CF_KV_NAMESPACE_ID }}
         run: node --experimental-strip-types .github/scripts/verify-env.ts
 
       - name: Apply Cloudflare D1 remote migrations
@@ -87,28 +124,36 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_WEBHOOK_SECRET: ${{ secrets.TELEGRAM_WEBHOOK_SECRET }}
-          QUALITY_ENGINE_SECRET: ${{ secrets.QUALITY_ENGINE_SECRET }}
+          QUALITY_SECRET: ${{ secrets.QUALITY_SECRET || secrets.QUALITY_ENGINE_SECRET }}
+          QUALITY_ENGINE_SECRET: ${{ secrets.QUALITY_ENGINE_SECRET || secrets.QUALITY_SECRET }}
           ADMIN_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID }}
           ADMIN_CHAT_IDS: ${{ secrets.ADMIN_CHAT_IDS }}
           ADMIN_TELEGRAM_ID: ${{ secrets.ADMIN_TELEGRAM_ID }}
           ADMIN_TELEGRAM_IDS: ${{ secrets.ADMIN_TELEGRAM_IDS }}
+          ADMIN_CARD_NUMBER: ${{ secrets.ADMIN_CARD_NUMBER }}
+          ADMIN_CARD_HOLDER: ${{ secrets.ADMIN_CARD_HOLDER }}
           SENTRY_DSN_WORKER: ${{ secrets.SENTRY_DSN_WORKER }}
           TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
           TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.RELEASE_GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           SECRETS_JSON="$(node -e '
             const keys = [
               "TELEGRAM_BOT_TOKEN",
               "TELEGRAM_WEBHOOK_SECRET",
+              "QUALITY_SECRET",
               "QUALITY_ENGINE_SECRET",
               "ADMIN_CHAT_ID",
               "ADMIN_CHAT_IDS",
               "ADMIN_TELEGRAM_ID",
               "ADMIN_TELEGRAM_IDS",
+              "ADMIN_CARD_NUMBER",
+              "ADMIN_CARD_HOLDER",
               "SENTRY_DSN_WORKER",
               "TURSO_DATABASE_URL",
               "TURSO_AUTH_TOKEN",
+              "GITHUB_TOKEN",
             ];
             const payload = {};
             const synced = [];

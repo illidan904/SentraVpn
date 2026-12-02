@@ -528,7 +528,10 @@ impl VpnManager {
         let mut last_status = None;
         let mut last_err_body = None;
 
-        for base_url in crate::auth::get_backend_urls() {
+        let initial_urls = crate::auth::get_backend_urls();
+        let mut should_try_github_recovery = true;
+
+        for base_url in &initial_urls {
             let url = format!("{}/api/v1/client/config", base_url);
             let mut req_builder = client
                 .post(&url)
@@ -541,12 +544,16 @@ impl VpnManager {
 
             match req_builder.send().await {
                 Ok(resp) if resp.status() == reqwest::StatusCode::NOT_MODIFIED => {
+                    crate::auth::mark_backend_url_working(base_url);
+                    should_try_github_recovery = false;
                     if let Some((_, ref cached_cfg)) = cached_entry {
                         config_val_opt = Some(cached_cfg.clone());
                         break;
                     }
                 }
                 Ok(resp) if resp.status().is_success() => {
+                    crate::auth::mark_backend_url_working(base_url);
+                    should_try_github_recovery = false;
                     let resp_etag = resp
                         .headers()
                         .get(reqwest::header::ETAG)
@@ -577,12 +584,70 @@ impl VpnManager {
                     warn!("Config endpoint {} returned {}; trying next fallback...", base_url, last_status.map(|s| s.as_u16()).unwrap_or(0));
                 }
                 Ok(resp) => {
+                    should_try_github_recovery = false;
                     last_status = Some(resp.status());
                     last_err_body = resp.text().await.ok();
                     break;
                 }
                 Err(e) => {
                     warn!("Failed to reach config endpoint {} ({}). Switching to next fallback...", base_url, e);
+                }
+            }
+        }
+
+        if config_val_opt.is_none() && should_try_github_recovery {
+            for base_url in crate::auth::discover_untried_fallback_urls(&initial_urls).await {
+                let url = format!("{}/api/v1/client/config", base_url);
+                let mut req_builder = client
+                    .post(&url)
+                    .header("X-Subscription-Token", token)
+                    .header("X-Sentra-Client", format!("SentraVPN/{}", env!("CARGO_PKG_VERSION")))
+                    .json(&request_body);
+                if let Some(ref etag) = cached_etag {
+                    req_builder = req_builder.header("If-None-Match", etag);
+                }
+
+                match req_builder.send().await {
+                    Ok(resp) if resp.status() == reqwest::StatusCode::NOT_MODIFIED => {
+                        crate::auth::mark_backend_url_working(&base_url);
+                        if let Some((_, ref cached_cfg)) = cached_entry {
+                            config_val_opt = Some(cached_cfg.clone());
+                            break;
+                        }
+                    }
+                    Ok(resp) if resp.status().is_success() => {
+                        crate::auth::mark_backend_url_working(&base_url);
+                        let resp_etag = resp
+                            .headers()
+                            .get(reqwest::header::ETAG)
+                            .and_then(|v| v.to_str().ok())
+                            .map(|s| s.to_string());
+                        let parsed = resp
+                            .json::<Value>()
+                            .await
+                            .map_err(|e| format!("پاسخ پیکربندی سرور نامعتبر بود: {}", e))?;
+                        let cache_doc = json!({
+                            "cache_key": cache_key,
+                            "etag": resp_etag,
+                            "config": parsed,
+                        });
+                        if let Ok(serialized) = serde_json::to_string(&cache_doc) {
+                            let _ = std::fs::write(&cache_path, serialized);
+                        }
+                        let _ = crate::config_manager::ConfigManager::save_last_valid_config(
+                            &crate::auth::AuthManager::app_data_dir(),
+                            &parsed,
+                        );
+                        config_val_opt = Some(parsed);
+                        break;
+                    }
+                    Ok(resp) => {
+                        last_status = Some(resp.status());
+                        last_err_body = resp.text().await.ok();
+                    }
+                    Err(e) => {
+                        warn!("Fallback config endpoint {} failed: {}", base_url, e);
+                    }
                 }
             }
         }
