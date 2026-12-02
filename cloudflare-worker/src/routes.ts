@@ -26,10 +26,13 @@ import {
   validateSingboxOutboundStrict,
 } from './outboundAnalyzer.ts';
 import {
+  buildClientRuntimeParams,
   canPlanAccessIosExportTier,
   compileIosSingboxProfile,
   compileIosTierExportConfig,
+  computeConfigShortHash,
   getIosExportTierMeta,
+  normalizeClientPlatform,
   normalizeIosExportTier,
   resolvePlanTier,
   subscriptionCanAccessSpecialMode,
@@ -2268,15 +2271,32 @@ export async function routeRequest(
       }
     }
 
+    const rawPlatform =
+      (typeof body.platform === 'string' && body.platform.trim()) ||
+      (typeof body.os === 'string' && body.os.trim()) ||
+      (url.searchParams.get('platform') || url.searchParams.get('os') || '').trim() ||
+      'windows';
+    const clientPlatform = normalizeClientPlatform(rawPlatform);
+    const appVersion =
+      (typeof body.app_version === 'string' && body.app_version.trim()) ||
+      (url.searchParams.get('app_version') || '').trim() ||
+      (request.headers.get('X-App-Version') || '').trim() ||
+      null;
+    const runtimeParams = buildClientRuntimeParams(clientPlatform, mode);
+
     const preferFirst = Boolean(body.selected_outbound_id);
     const normalizedLocation = (locationCode || 'auto').trim().toLowerCase() || 'auto';
     const usePrecompiledPlanCache =
-      mode === 'web_browsing' && normalizedLocation === 'auto' && !preferFirst;
+      clientPlatform === 'windows' &&
+      mode === 'web_browsing' &&
+      normalizedLocation === 'auto' &&
+      !preferFirst;
 
     const etag = computeWeakEtag([
-      'cfg',
+      'cfg-v2',
       pool.version,
       Number(found.sub.account_rev ?? 1),
+      clientPlatform,
       mode,
       normalizedLocation.toUpperCase(),
       preferFirst ? 1 : 0,
@@ -2312,6 +2332,9 @@ export async function routeRequest(
       } else {
         const compiled = await getCachedCompiledSingbox(env.DB, {
           mode,
+          platform: clientPlatform,
+          planTier,
+          runtimeParams,
           locationCode,
           preferFirstAsDefault: preferFirst,
           includeClashApi: true,
@@ -2327,14 +2350,21 @@ export async function routeRequest(
       throw err;
     }
 
+    const configHash = await computeConfigShortHash(precompiledConfigJson);
+
     // Zero-parse / zero-re-stringify response assembly (<1ms CPU)
     const responseBody =
       `{"success":true,` +
+      `"schema_version":2,` +
+      `"config_hash":${JSON.stringify(configHash)},` +
+      `"platform":${JSON.stringify(clientPlatform)},` +
+      `"app_version":${JSON.stringify(appVersion)},` +
       `"mode":${JSON.stringify(mode)},` +
       `"plan_tier":${JSON.stringify(planTier)},` +
       `"connect_code":${JSON.stringify(found.sub.connect_code || null)},` +
       `"location_code":${JSON.stringify(locationCode || 'auto')},` +
       `"singbox_schema":"1.14+",` +
+      `"runtime_params":${JSON.stringify(runtimeParams)},` +
       `"config":${precompiledConfigJson},` +
       `"singbox_config":${precompiledConfigJson}}`;
 
@@ -2345,6 +2375,7 @@ export async function routeRequest(
         ETag: etag,
         'Cache-Control': 'private, max-age=1800',
         'X-Sentra-Cache': cacheSource,
+        'X-Sentra-Config-Hash': configHash,
       },
     });
   }
@@ -4006,6 +4037,109 @@ export async function routeRequest(
     });
   }
 
+  // 19a. Unified Self-Updater Version Metadata (GET /api/v1/app/version)
+  // Returns latest SemVer, min_required_version, Persian changelog, and proxied Worker download URLs.
+  if (method === 'GET' && path === '/api/v1/app/version') {
+    const publicOrigin = resolvePublicWorkerOrigin(env);
+    const gh = await getLatestGithubRelease(env, ctx);
+
+    let dbAndroidVersion = '';
+    let dbWindowsVersion = '';
+    try {
+      await ensureSchemaColumns(env.DB);
+      const relRows = await env.DB.prepare(
+        'SELECT platform, version FROM app_release_files ORDER BY platform ASC'
+      ).all<{ platform: string; version: string }>();
+      for (const row of relRows.results || []) {
+        if (row.platform === 'android' && row.version) dbAndroidVersion = row.version.trim();
+        if (row.platform === 'windows' && row.version) dbWindowsVersion = row.version.trim();
+      }
+    } catch {
+      // Non-fatal; GitHub release cache is primary source of truth
+    }
+
+    const rawTag =
+      !gh.isFallback && gh.version && gh.version !== 'latest'
+        ? gh.version
+        : dbAndroidVersion || dbWindowsVersion || 'v1.0.15';
+    const cleanVersion = rawTag.replace(/^v/i, '').trim() || '1.0.15';
+    const tag = rawTag.startsWith('v') ? rawTag : `v${cleanVersion}`;
+    const changelogFa =
+      gh.releaseNotes && gh.releaseNotes.trim().length > 0
+        ? gh.releaseNotes.trim()
+        : 'بهبود پایداری اتصال، به‌روزرسانی خودکار تنظیمات سرورها و رفع خطاهای جزئی اندروید و ویندوز.';
+
+    return jsonResponse(
+      {
+        success: true,
+        version: cleanVersion,
+        tag,
+        min_required_version: '1.0.0',
+        changelog_fa: changelogFa,
+        published_at: gh.publishedAt,
+        release_url: gh.releasePageUrl,
+        downloads: {
+          android: `${publicOrigin}/api/v1/download/android`,
+          windows: `${publicOrigin}/api/v1/download/windows`,
+          android_filename: gh.androidFilename,
+          windows_filename: gh.windowsFilename,
+          android_size_mb: gh.androidSizeMb,
+          windows_size_mb: gh.windowsSizeMb,
+        },
+        updater: {
+          windows_manifest_url: `${publicOrigin}/api/v1/app/updater/windows.json`,
+        },
+      },
+      200,
+      {
+        'Cache-Control': 'public, max-age=300',
+        ETag: buildRevisionEtag(['app-version', cleanVersion, gh.publishedAt || '0']),
+      }
+    );
+  }
+
+  // 19b. Tauri Windows Auto-Updater Manifest Proxy (GET /api/v1/app/updater/windows.json)
+  if (method === 'GET' && path === '/api/v1/app/updater/windows.json') {
+    const manifestUrl = 'https://github.com/parsa904/SentraVpn/releases/latest/download/latest.json';
+    if (!isAllowedGithubDownloadUrl(manifestUrl)) {
+      return errorResponse(500, 'آدرس مانیفست آپدیت نامعتبر است.', 'INVALID_UPDATER_URL');
+    }
+    try {
+      const upstream = await fetch(manifestUrl, {
+        method: 'GET',
+        redirect: 'follow',
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': 'SentraVPN-Worker',
+        },
+      });
+      if (!upstream.ok) {
+        return new Response(null, {
+          status: 204,
+          headers: {
+            'Cache-Control': 'public, max-age=120',
+          },
+        });
+      }
+      const manifestText = await upstream.text();
+      return new Response(manifestText, {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'public, max-age=300',
+          'X-Content-Type-Options': 'nosniff',
+        },
+      });
+    } catch {
+      return new Response(null, {
+        status: 204,
+        headers: {
+          'Cache-Control': 'no-store',
+        },
+      });
+    }
+  }
+
   // 19. Client Version Metadata (GET /api/v1/client/version — Edge Cached 600s + ETag 304)
   if (method === 'GET' && path === '/api/v1/client/version') {
     return await withEdgeCache({
@@ -4015,6 +4149,7 @@ export async function routeRequest(
       request,
       ctx,
       producer: async () => {
+        const publicOrigin = resolvePublicWorkerOrigin(env);
         const baseReleaseUrl = 'https://github.com/parsa904/SentraVpn/releases/latest';
         const baseDownloadUrl = `${baseReleaseUrl}/download`;
 
@@ -4044,15 +4179,18 @@ export async function routeRequest(
         const androidRel = releaseRows.find((r) => r.platform === 'android');
         const windowsRel = releaseRows.find((r) => r.platform === 'windows');
         const latestVersion =
-          androidRel?.version || windowsRel?.version || '1.0.0';
+          androidRel?.version || windowsRel?.version || '1.0.15';
 
         return jsonResponse(
           {
             success: true,
             latest_version: latestVersion,
             min_supported_version: '1.0.0',
+            min_required_version: '1.0.0',
             release_url: baseReleaseUrl,
             downloads: {
+              android: `${publicOrigin}/api/v1/download/android`,
+              windows: `${publicOrigin}/api/v1/download/windows`,
               android_universal:
                 androidRel?.github_url || `${baseDownloadUrl}/SentraVPN-Android-Universal.apk`,
               android_armv8: `${baseDownloadUrl}/SentraVPN-Android-ARMv8.apk`,

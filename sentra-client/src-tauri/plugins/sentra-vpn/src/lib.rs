@@ -80,6 +80,14 @@ async fn open_external_url<R: Runtime>(
     app.sentra_vpn().open_external_url(url)
 }
 
+#[tauri::command]
+async fn download_and_install_apk<R: Runtime>(
+    app: AppHandle<R>,
+    url: String,
+) -> Result<ApkUpdateResponse, String> {
+    app.sentra_vpn().download_and_install_apk(url)
+}
+
 pub trait SentraVpnPluginExt<R: Runtime> {
     fn sentra_vpn(&self) -> &SentraVpn<R>;
 }
@@ -102,7 +110,8 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             set_auto_reconnect,
             get_battery_optimization_status,
             open_battery_optimization_settings,
-            open_external_url
+            open_external_url,
+            download_and_install_apk
         ])
         .setup(|app, _api| {
             #[cfg(mobile)]

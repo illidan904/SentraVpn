@@ -570,17 +570,168 @@ pub async fn check_client_version() -> Result<serde_json::Value, String> {
         .map_err(|e| e.to_string())?;
 
     for base_url in crate::auth::get_backend_urls() {
-        let url = format!("{}/api/v1/client/version", base_url);
-        if let Ok(resp) = client.get(&url).send().await {
-            if resp.status().is_success() {
-                if let Ok(val) = resp.json::<serde_json::Value>().await {
-                    return Ok(val);
+        for path in ["/api/v1/app/version", "/api/v1/client/version"] {
+            let url = format!("{}{}", base_url, path);
+            if let Ok(resp) = client
+                .get(&url)
+                .header(
+                    "X-Sentra-Client",
+                    format!("SentraVPN/{}", env!("CARGO_PKG_VERSION")),
+                )
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(val) = resp.json::<serde_json::Value>().await {
+                        return Ok(val);
+                    }
                 }
             }
         }
     }
 
     Err("بررسی نسخه جدید از سرور در دسترس نیست.".to_string())
+}
+
+#[tauri::command]
+pub async fn install_windows_update(app: AppHandle) -> Result<serde_json::Value, String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        use tauri::Emitter;
+        use tauri_plugin_updater::UpdaterExt;
+
+        let updater = app
+            .updater()
+            .map_err(|e| format!("آپدیت خودکار ویندوز در دسترس نیست: {}", e))?;
+
+        let Some(update) = updater
+            .check()
+            .await
+            .map_err(|e| format!("خطا در بررسی بسته آپدیت ویندوز: {}", e))?
+        else {
+            let _ = app.emit(
+                "app-update-progress",
+                serde_json::json!({
+                    "platform": "windows",
+                    "stage": "up_to_date",
+                    "percent": 100
+                }),
+            );
+            return Ok(serde_json::json!({
+                "updated": false,
+                "status": "up_to_date",
+                "message": "نسخه نصب‌شده به‌روز است."
+            }));
+        };
+
+        let version = update.version.clone();
+        let app_progress = app.clone();
+        let mut downloaded: u64 = 0;
+
+        let _ = app.emit(
+            "app-update-progress",
+            serde_json::json!({
+                "platform": "windows",
+                "stage": "downloading",
+                "percent": 0,
+                "version": version
+            }),
+        );
+
+        update
+            .download_and_install(
+                move |chunk_length, content_length| {
+                    downloaded = downloaded.saturating_add(chunk_length as u64);
+                    let pct = content_length
+                        .filter(|&total| total > 0)
+                        .map(|total| ((downloaded.saturating_mul(100)) / total).min(99) as u8)
+                        .unwrap_or(0);
+                    let _ = app_progress.emit(
+                        "app-update-progress",
+                        serde_json::json!({
+                            "platform": "windows",
+                            "stage": "downloading",
+                            "percent": pct,
+                            "downloaded_bytes": downloaded,
+                            "total_bytes": content_length.unwrap_or(0)
+                        }),
+                    );
+                },
+                || {},
+            )
+            .await
+            .map_err(|e| format!("دانلود یا نصب آپدیت ویندوز ناموفق بود: {}", e))?;
+
+        let _ = app.emit(
+            "app-update-progress",
+            serde_json::json!({
+                "platform": "windows",
+                "stage": "restarting",
+                "percent": 100,
+                "version": version
+            }),
+        );
+
+        #[allow(unreachable_code)]
+        {
+            app.restart();
+            Ok(serde_json::json!({
+                "updated": true,
+                "status": "restarting",
+                "version": version
+            }))
+        }
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = app;
+        Err("آپدیت خودکار Tauri فقط برای نسخه دسکتاپ ویندوز است.".to_string())
+    }
+}
+
+#[tauri::command]
+pub async fn download_and_install_android_apk(
+    app: AppHandle,
+    url: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let target_url = url
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("https://pol.cyberservice.sbs/api/v1/download/android");
+
+    let clean_url = validate_safe_https_url(target_url)?;
+    let parsed = reqwest::Url::parse(&clean_url)
+        .map_err(|_| "آدرس دانلود فایل آپدیت نامعتبر است.".to_string())?;
+    let host = parsed
+        .host_str()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let allowed_host = host == "pol.cyberservice.sbs"
+        || host == "github.com"
+        || host == "objects.githubusercontent.com"
+        || host == "release-assets.githubusercontent.com";
+    if !allowed_host {
+        return Err("دامنه لینک دانلود فایل آپدیت مورد تایید نیست.".to_string());
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        use tauri_plugin_sentra_vpn::SentraVpnPluginExt;
+        let res = app.sentra_vpn().download_and_install_apk(clean_url)?;
+        Ok(serde_json::json!({
+            "success": res.success,
+            "downloaded_bytes": res.downloaded_bytes,
+            "needs_install_permission": res.needs_install_permission
+        }))
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Err("نصب خودکار فایل APK فقط روی دستگاه‌های اندروید پشتیبانی می‌شود.".to_string())
+    }
 }
 
 #[tauri::command]

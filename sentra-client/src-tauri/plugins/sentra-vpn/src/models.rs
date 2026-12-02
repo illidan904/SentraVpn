@@ -8,6 +8,10 @@ pub struct ConnectRequest {
     pub mode: String,
     pub server_name: String,
     pub auto_reconnect: bool,
+    pub mixed_port: u16,
+    pub mtu: u16,
+    pub tun2socks_loglevel: String,
+    pub clash_api_port: u16,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,4 +79,19 @@ pub struct BatteryOptimizationStatusResponse {
 #[serde(rename_all = "camelCase")]
 pub struct OpenExternalUrlRequest {
     pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApkUpdateRequest {
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApkUpdateResponse {
+    pub success: bool,
+    #[serde(default)]
+    pub downloaded_bytes: u64,
+    #[serde(default)]
+    pub needs_install_permission: bool,
 }

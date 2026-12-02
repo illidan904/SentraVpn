@@ -3,6 +3,7 @@ import {
   compileClientSingboxConfig,
   compilePlanTierSingboxConfig,
   compileV2RaySubscriptionBase64,
+  filterDonatedForPlanTier,
 } from './singboxCompiler.ts';
 import {
   computeActiveNodesVersionHash,
@@ -19,6 +20,8 @@ import {
 } from './kvCache.ts';
 import { invalidateEdgeNodesCache } from './edgeCache.ts';
 import type {
+  ClientPlatform,
+  ClientRuntimeParams,
   ConnectionMode,
   DonatedOutboundRow,
   OutboundRow,
@@ -367,6 +370,9 @@ export async function getCachedCompiledSingbox(
   db: D1Database,
   options: {
     mode: ConnectionMode;
+    platform?: ClientPlatform;
+    planTier?: PlanTier;
+    runtimeParams?: Partial<ClientRuntimeParams>;
     locationCode?: string;
     preferFirstAsDefault?: boolean;
     includeClashApi: boolean;
@@ -378,7 +384,9 @@ export async function getCachedCompiledSingbox(
   const pool = await getCachedActiveNodesPool(db, options.kv, options.nowMs);
   const store = getStore(db);
   const locKey = (options.locationCode || 'AUTO').trim().toUpperCase() || 'AUTO';
-  const cacheKey = `${pool.version}:${options.mode}:${locKey}:${
+  const platformKey = options.platform || 'windows';
+  const planKey = options.planTier || 'all';
+  const cacheKey = `${pool.version}:${platformKey}:${planKey}:${options.mode}:${locKey}:${
     options.preferFirstAsDefault ? 1 : 0
   }:${options.includeClashApi ? 1 : 0}`;
 
@@ -391,9 +399,27 @@ export async function getCachedCompiledSingbox(
     };
   }
 
-  const { donated, core } = filterPoolForMode(pool, options.mode, options.locationCode);
+  const filtered = filterPoolForMode(pool, options.mode, options.locationCode);
+  const donated = options.planTier
+    ? filterDonatedForPlanTier(filtered.donated, options.planTier)
+    : filtered.donated;
+  const core = options.planTier
+    ? filtered.core.filter((ob) => {
+        if (ob.is_active === 0) return false;
+        if (options.planTier === 'flow_plus') return true;
+        if (options.planTier === 'pro') return ob.mode_category !== 'gaming';
+        return (
+          ob.mode_category === 'web_browsing' ||
+          ob.mode_category === 'download' ||
+          ob.mode_category === 'all'
+        );
+      })
+    : filtered.core;
+
   const config = compileClientSingboxConfig(core, donated, {
     mode: options.mode,
+    platform: options.platform,
+    runtimeParams: options.runtimeParams,
     preferFirstAsDefault: options.preferFirstAsDefault,
     includeClashApi: options.includeClashApi,
     onError: options.onError,

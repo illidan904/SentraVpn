@@ -465,11 +465,21 @@ impl VpnManager {
             "Windows PC"
         };
 
+        let platform_name = if cfg!(target_os = "android") {
+            "android"
+        } else {
+            "windows"
+        };
+        let app_version = env!("CARGO_PKG_VERSION");
+
         let mut request_body = json!({
             "token": token,
+            "code": token,
             "device_id": dev_id,
             "device_name": dev_name,
-            "os": if cfg!(target_os = "android") { "android" } else { "windows" },
+            "os": platform_name,
+            "platform": platform_name,
+            "app_version": app_version,
             "mode": selected_mode,
             "protocol": selected_protocol,
             "use_warp": if selected_mode == "static_ip" || selected_mode == "gaming" { false } else { use_warp }
@@ -554,6 +564,10 @@ impl VpnManager {
                     if let Ok(serialized) = serde_json::to_string(&cache_doc) {
                         let _ = std::fs::write(&cache_path, serialized);
                     }
+                    let _ = crate::config_manager::ConfigManager::save_last_valid_config(
+                        &crate::auth::AuthManager::app_data_dir(),
+                        &parsed,
+                    );
                     config_val_opt = Some(parsed);
                     break;
                 }
@@ -572,6 +586,14 @@ impl VpnManager {
                 }
             }
         }
+
+        let app_data_dir = crate::auth::AuthManager::app_data_dir();
+        let last_valid_fallback = || {
+            cached_entry
+                .as_ref()
+                .map(|(_, cfg)| cfg.clone())
+                .or_else(|| crate::config_manager::ConfigManager::load_last_valid_config(&app_data_dir))
+        };
 
         let mut config_val = match config_val_opt {
             Some(val) => val,
@@ -596,10 +618,10 @@ impl VpnManager {
                         }
                     }
 
-                    // Fall back to last healthy cached config on transient 5xx server outage
+                    // Fall back to last_valid_config.json on transient 5xx server outage
                     if status.is_server_error() {
-                        if let Some((_, cached_cfg)) = cached_entry {
-                            warn!("Using locally cached healthy sing-box config during server outage ({}).", status);
+                        if let Some(cached_cfg) = last_valid_fallback() {
+                            warn!("Using locally cached last_valid_config.json during server outage ({}).", status);
                             cached_cfg
                         } else {
                             return Err(format!("خطا در دریافت تنظیمات اتصال از سرور (HTTP {}).", status));
@@ -607,8 +629,8 @@ impl VpnManager {
                     } else {
                         return Err(format!("خطا در دریافت تنظیمات اتصال از سرور (HTTP {}).", status));
                     }
-                } else if let Some((_, cached_cfg)) = cached_entry {
-                    warn!("Backend unreachable; falling back to locally cached healthy sing-box config.");
+                } else if let Some(cached_cfg) = last_valid_fallback() {
+                    warn!("Backend unreachable; falling back to locally cached last_valid_config.json.");
                     cached_cfg
                 } else {
                     return Err("امکان برقراری ارتباط با سرور مرکزی سنترا جهت دریافت پیکربندی اتصال وجود ندارد. اینترنت خود را بررسی کنید.".to_string());
@@ -1153,6 +1175,37 @@ impl VpnManager {
             }
         };
 
+        // Parse server-driven runtime_params (zero-reinstall tuning for ports, MTU, tun2socks loglevel)
+        let runtime_params = crate::config_manager::ConfigManager::parse_runtime_params(&config_json);
+        let active_proxy_port = if cfg!(target_os = "android") {
+            runtime_params.mixed_port
+        } else {
+            find_available_port(runtime_params.mixed_port)
+        };
+        let active_clash_port = if cfg!(target_os = "android") {
+            runtime_params.clash_api_port
+        } else {
+            let candidate = find_available_port(runtime_params.clash_api_port);
+            if candidate == active_proxy_port {
+                find_available_port(0)
+            } else {
+                candidate
+            }
+        };
+        {
+            let mut s = app_state.lock().await;
+            s.active_proxy_port = active_proxy_port;
+            s.active_clash_port = active_clash_port;
+            s.local_http_port = active_proxy_port;
+            s.logs.push(format!(
+                "[INFO] [OTA] Runtime params applied -> mixed_port={}, mtu={}, clash_api_port={}, tun2socks_loglevel={}",
+                active_proxy_port,
+                runtime_params.mtu,
+                active_clash_port,
+                runtime_params.tun2socks_loglevel
+            ));
+        }
+
         // Save active configs to OS-safe writable app data directory
         let app_dir = crate::auth::AuthManager::app_data_dir();
         let _ = fs::create_dir_all(&app_dir);
@@ -1186,6 +1239,15 @@ impl VpnManager {
         #[cfg(target_os = "windows")]
         {
             if crate::config_manager::ConfigManager::has_tun_inbound(&staged_sb_cfg) {
+                if anti_dpi.mtu == 0 {
+                    if let Some(inbounds) = staged_sb_cfg.get_mut("inbounds").and_then(|i| i.as_array_mut()) {
+                        for ib in inbounds.iter_mut() {
+                            if ib.get("type").and_then(|t| t.as_str()) == Some("tun") {
+                                ib["mtu"] = json!(runtime_params.mtu);
+                            }
+                        }
+                    }
+                }
                 let unique_iface =
                     crate::config_manager::ConfigManager::apply_unique_tun_interface_name(
                         &mut staged_sb_cfg,
@@ -1227,7 +1289,7 @@ impl VpnManager {
         }
 
         // =========================================================================
-        // 1. Android Platform Execution (VpnService & libbox Plugin)
+        // 1. Android Platform Execution (VpnService & Native sing-box + tun2socks)
         // =========================================================================
         #[cfg(target_os = "android")]
         {
@@ -1239,14 +1301,14 @@ impl VpnManager {
                 &ovpn_path,
                 &auth_path,
             );
-            info!("Android platform: Invoking native SentraVpnPlugin...");
+            info!("Android platform: Invoking native SentraVpnPlugin with server runtime_params...");
             TelemetryService::emit_log(
                 &app_handle,
                 "INFO",
                 "[Android] Preparing Android VpnService via SentraVpnPlugin...",
             );
 
-            // Use normalized sing-box 1.14+ config JSON (valid route.final, DNS detour, dynamic Clash API port)
+            // Use normalized sing-box 1.14+ config JSON (mixed inbound, valid route.final, DNS detour, dynamic Clash API port)
             // and strip Netlink-dependent route/TUN fields banned on unrooted Android.
             let mut singbox_payload = staged_sb_cfg.clone();
             crate::config_manager::ConfigManager::strip_android_netlink_fields(&mut singbox_payload);
@@ -1260,16 +1322,26 @@ impl VpnManager {
                 })
                 .unwrap_or_else(|| "Sentra Auto".to_string());
             let config_str = serde_json::to_string(&singbox_payload).unwrap_or_default();
-            match app_handle
-                .sentra_vpn()
-                .connect_with_server(config_str, split, mode.clone(), active_server_label, auto_reconnect)
-            {
+            match app_handle.sentra_vpn().connect_with_runtime_params(
+                config_str,
+                split,
+                mode.clone(),
+                active_server_label,
+                auto_reconnect,
+                active_proxy_port,
+                runtime_params.mtu,
+                runtime_params.tun2socks_loglevel.clone(),
+                active_clash_port,
+            ) {
                 Ok(resp) => {
                     info!("SentraVpnPlugin connect responded: {:?}", resp);
                     let mut state = app_state.lock().await;
                     state.status = ConnectionStatus::Connected;
                     state.connected_since = Some(Utc::now());
-                    state.logs.push("[INFO] [Android] Native VpnService active with libbox PlatformInterface.".to_string());
+                    state.logs.push(format!(
+                        "[INFO] [Android] Native VpnService active (mixed={}, mtu={}, tun2socks={}).",
+                        active_proxy_port, runtime_params.mtu, runtime_params.tun2socks_loglevel
+                    ));
                     TelemetryService::emit_status_change(&app_handle, "Connected", &mode, None);
                 }
                 Err(e) => {

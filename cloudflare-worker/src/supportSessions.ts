@@ -526,6 +526,66 @@ export async function ensureSchemaColumns(db: D1Database): Promise<void> {
       }
     }
 
+    // 9. Ensure `payments` table & indexes exist for Telegram card-to-card receipt verification
+    try {
+      const payInfo = await db
+        .prepare(`SELECT name FROM pragma_table_info('payments')`)
+        .all<{ name: string }>();
+      const payCols = new Set((payInfo.results || []).map((r) => String(r.name)));
+      if (payCols.size === 0) {
+        await runIdempotentSchemaStatement(
+          db,
+          `CREATE TABLE IF NOT EXISTS payments (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id         INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            plan            TEXT NOT NULL CHECK(plan IN ('pro', 'flow_plus')),
+            amount          INTEGER NOT NULL,
+            receipt_file_id TEXT NOT NULL,
+            file_unique_id  TEXT,
+            status          TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'approved', 'rejected')),
+            reviewed_by     INTEGER,
+            reviewed_at     TEXT,
+            created_at      TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+          )`
+        );
+        await runIdempotentSchemaStatement(
+          db,
+          `CREATE INDEX IF NOT EXISTS idx_payments_status_created ON payments(status, created_at DESC)`
+        );
+        await runIdempotentSchemaStatement(
+          db,
+          `CREATE INDEX IF NOT EXISTS idx_payments_user_created ON payments(user_id, created_at DESC)`
+        );
+        await runIdempotentSchemaStatement(
+          db,
+          `CREATE INDEX IF NOT EXISTS idx_payments_file_unique_id ON payments(file_unique_id)`
+        );
+      } else {
+        if (!payCols.has('file_unique_id')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE payments ADD COLUMN file_unique_id TEXT`
+          );
+        }
+        if (!payCols.has('reviewed_by')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE payments ADD COLUMN reviewed_by INTEGER`
+          );
+        }
+        if (!payCols.has('reviewed_at')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE payments ADD COLUMN reviewed_at TEXT`
+          );
+        }
+      }
+    } catch (err) {
+      if (isIgnorableSchemaSyncError(err)) {
+        return;
+      }
+    }
+
     ensuredDbs.add(db);
   } catch (err) {
     if (!isIgnorableSchemaSyncError(err)) {

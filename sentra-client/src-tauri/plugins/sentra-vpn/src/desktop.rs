@@ -75,6 +75,30 @@ impl<R: Runtime> SentraVpn<R> {
     pub fn open_external_url(&self, _url: String) -> Result<SimpleSuccessResponse, String> {
         Ok(SimpleSuccessResponse { success: false })
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_with_runtime_params(
+        &self,
+        _config_json: String,
+        _split_tunnel_ir: bool,
+        _mode: String,
+        _server_name: String,
+        _auto_reconnect: bool,
+        _mixed_port: u16,
+        _mtu: u16,
+        _tun2socks_loglevel: String,
+        _clash_api_port: u16,
+    ) -> Result<ConnectResponse, String> {
+        Ok(ConnectResponse {
+            success: true,
+            status: "Connected".to_string(),
+            message: Some("Desktop mode: Handled via native Sidecar runner".to_string()),
+        })
+    }
+
+    pub fn download_and_install_apk(&self, _url: String) -> Result<ApkUpdateResponse, String> {
+        Err("In-app APK updater is only available on Android".to_string())
+    }
 }
 
 impl<R: Runtime> Default for SentraVpn<R> {

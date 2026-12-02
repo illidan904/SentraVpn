@@ -164,6 +164,9 @@ pub fn run() {
 
             #[cfg(desktop)]
             {
+                if let Err(err) = app.handle().plugin(tauri_plugin_updater::Builder::new().build()) {
+                    tracing::warn!("Desktop auto-updater plugin not active: {}", err);
+                }
                 if let Err(err) = setup_desktop_tray(app, vpn_for_tray, state_for_tray) {
                     tracing::warn!("Failed to initialize System Tray icon: {}", err);
                 }
@@ -231,7 +234,9 @@ pub fn run() {
             commands::report_usage_heartbeat,
             commands::open_external_url,
             commands::check_singbox_health,
-            commands::check_site_ping
+            commands::check_site_ping,
+            commands::install_windows_update,
+            commands::download_and_install_android_apk
         ])
         .on_window_event(move |window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {

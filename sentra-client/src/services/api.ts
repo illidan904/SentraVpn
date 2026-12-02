@@ -1904,6 +1904,19 @@ export interface GithubReleaseUpdate {
   version: string;
   url: string;
   name?: string;
+  changelogFa?: string;
+  minRequiredVersion?: string;
+  forceUpdate?: boolean;
+  androidUrl?: string;
+  windowsUrl?: string;
+}
+
+export interface AppUpdateProgress {
+  platform: 'windows' | 'android' | string;
+  stage: 'starting' | 'downloading' | 'installing' | 'restarting' | 'up_to_date' | 'error';
+  percent: number;
+  downloadedBytes?: number;
+  totalBytes?: number;
 }
 
 const GITHUB_RELEASES_API =
@@ -1912,6 +1925,66 @@ const GITHUB_RELEASES_API =
 export async function checkGithubLatestRelease(
   currentVersion: string
 ): Promise<GithubReleaseUpdate | null> {
+  // 1. Primary OTA source: Sentra Core Worker `/api/v1/app/version`
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+      const resp = await fetch(`${API_BASE_URL}/api/v1/app/version`, {
+        headers: {
+          Accept: 'application/json',
+          'X-Sentra-Client': `SentraVPN/${currentVersion}`,
+        },
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      if (resp.ok) {
+        const data = (await resp.json()) as {
+          version?: string;
+          tag?: string;
+          min_required_version?: string;
+          changelog_fa?: string;
+          release_url?: string;
+          downloads?: {
+            android?: string;
+            windows?: string;
+          };
+        };
+        const latestVer = (data.version || data.tag || '').trim().replace(/^v/i, '');
+        const minReq = (data.min_required_version || '').trim().replace(/^v/i, '');
+        if (latestVer && isNewerVersion(currentVersion, latestVer)) {
+          const platform = detectClientPlatform();
+          const androidUrl =
+            data.downloads?.android || `${API_BASE_URL}/api/v1/download/android`;
+          const windowsUrl =
+            data.downloads?.windows || `${API_BASE_URL}/api/v1/download/windows`;
+          const preferredUrl =
+            platform === 'android'
+              ? androidUrl
+              : platform === 'windows'
+              ? windowsUrl
+              : data.release_url || windowsUrl;
+          return {
+            version: `v${latestVer}`,
+            url: preferredUrl,
+            name: `SentraVPN v${latestVer}`,
+            changelogFa: data.changelog_fa?.trim() || undefined,
+            minRequiredVersion: minReq || undefined,
+            forceUpdate: Boolean(minReq && isNewerVersion(currentVersion, minReq)),
+            androidUrl,
+            windowsUrl,
+          };
+        }
+        return null;
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    // Fall through to GitHub Releases API fallback
+  }
+
+  // 2. Fallback: GitHub Releases latest API
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 5000);
   try {
@@ -1940,6 +2013,68 @@ export async function checkGithubLatestRelease(
   } finally {
     clearTimeout(timer);
   }
+}
+
+export async function triggerSelfUpdate(
+  fallbackUrl: string,
+  onProgress?: (progress: AppUpdateProgress) => void
+): Promise<{ mode: 'in_app' | 'browser'; message?: string }> {
+  const platform = detectClientPlatform();
+  if (!isTauriRuntime()) {
+    await openExternalUrl(fallbackUrl);
+    return { mode: 'browser' };
+  }
+
+  let unlistenMain: (() => void) | null = null;
+  let unlistenApk: (() => void) | null = null;
+  try {
+    const listen = getTauriBridge().__TAURI__?.event?.listen;
+    if (onProgress && listen) {
+      const handlePayload = (payload: Record<string, unknown>) => {
+        onProgress({
+          platform: String(payload.platform || platform),
+          stage: (payload.stage as AppUpdateProgress['stage']) || 'downloading',
+          percent: Number(payload.percent ?? 0),
+          downloadedBytes:
+            typeof payload.downloaded_bytes === 'number'
+              ? payload.downloaded_bytes
+              : undefined,
+          totalBytes:
+            typeof payload.total_bytes === 'number' ? payload.total_bytes : undefined,
+        });
+      };
+      unlistenMain = await listen<Record<string, unknown>>('app-update-progress', (ev) => {
+        handlePayload(ev.payload || {});
+      });
+      unlistenApk = await listen<Record<string, unknown>>('apk-update-progress', (ev) => {
+        handlePayload(ev.payload || {});
+      });
+    }
+
+    if (platform === 'android') {
+      onProgress?.({ platform: 'android', stage: 'starting', percent: 0 });
+      await invokeTauri('download_and_install_android_apk', {
+        url: fallbackUrl || `${API_BASE_URL}/api/v1/download/android`,
+      });
+      return { mode: 'in_app' };
+    }
+
+    if (platform === 'windows') {
+      onProgress?.({ platform: 'windows', stage: 'starting', percent: 0 });
+      await invokeTauri('install_windows_update');
+      return { mode: 'in_app' };
+    }
+  } catch {
+    // Graceful fallback: if signed updater manifest isn't published yet or OS blocked install, open direct download URL
+    await openExternalUrl(fallbackUrl);
+    return { mode: 'browser' };
+  } finally {
+    unlistenMain?.();
+    unlistenApk?.();
+  }
+
+  await openExternalUrl(fallbackUrl);
+  return { mode: 'browser' };
 }
 
 export async function removeUserDevice(token: string, deviceId: string): Promise<void> {

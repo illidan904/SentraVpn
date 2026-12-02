@@ -515,6 +515,30 @@ async function tgEditMessageText(
   });
 }
 
+async function tgEditMessageCaption(
+  env: Env,
+  chatId: number,
+  messageId: number,
+  caption: string,
+  replyMarkup?: Record<string, unknown>
+): Promise<boolean> {
+  return await tgApi(env, 'editMessageCaption', {
+    chat_id: chatId,
+    message_id: messageId,
+    caption,
+    parse_mode: 'HTML',
+    ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+  });
+}
+
+function formatAdminCardNumber(raw?: string): string {
+  const digits = String(raw || '').replace(/[^\d]/g, '');
+  if (digits.length === 16) {
+    return `${digits.slice(0, 4)}-${digits.slice(4, 8)}-${digits.slice(8, 12)}-${digits.slice(12, 16)}`;
+  }
+  return String(raw || '').trim();
+}
+
 async function tgAnswerCallbackQuery(
   env: Env,
   callbackQueryId: string,
@@ -3216,6 +3240,8 @@ function resolveAdminCallbackScope(
   if (
     data === 'adm_pending_donations' ||
     data.startsWith('adm_don_') ||
+    data.startsWith('approve_pay:') ||
+    data.startsWith('reject_pay:') ||
     data === 'adm_manage_subs' ||
     data.startsWith('adm_sub_')
   ) {
@@ -3814,18 +3840,30 @@ async function handleCallbackQuery(
         }
       }
 
+      const planCode: 'pro' | 'flow_plus' = isFlow ? 'flow_plus' : 'pro';
       await setBotState(env.DB, telegramId, 'awaiting_donation_receipt', {
         plan,
+        planCode,
         amount,
         promoCode: appliedPromoCode,
       });
+
+      const formattedCard = formatAdminCardNumber(env.ADMIN_CARD_NUMBER);
+      const cardHolder = String(env.ADMIN_CARD_HOLDER || '').trim();
+      const cardSection = formattedCard
+        ? `🏦 شماره کارت جهت واریز کارت‌به‌کارت:\n<code>${escapeHtml(formattedCard)}</code>\n` +
+          (cardHolder ? `👤 به‌نام: <b>${escapeHtml(cardHolder)}</b>\n` : '') +
+          `\n`
+        : `🏦 <i>شماره کارت از طریق پشتیبانی در اختیار شما قرار می‌گیرد (تنظیم ADMIN_CARD_NUMBER).</i>\n\n`;
+
       await tgSendMessage(
         env,
         chatId,
-        `💳 <b>ارسال فیش واریزی برای پلن ${escapeHtml(plan)}</b>\n\n` +
+        `💳 <b>پرداخت کارت‌به‌کارت برای پلن ${escapeHtml(plan)}</b>\n\n` +
           `${promoNote}` +
-          `💰 مبلغ قابل پرداخت: <b>${amount.toLocaleString('en-US')} تومان</b>\n\n` +
-          `لطفاً <b>تصویر فیش واریزی</b> یا <b>شماره پیگیری تراکنش</b> خود را همینجا ارسال کنید تا پس از تأیید مدیریت، اشتراک شما ارتقا یابد:`,
+          `💰 مبلغ قابل پرداخت: <b>${amount.toLocaleString('en-US')} تومان</b>\n` +
+          `${cardSection}` +
+          `📸 پس از واریز، لطفاً <b>تصویر (اسکرین‌شات) رسید واریزی</b> یا <b>شماره پیگیری تراکنش</b> را همینجا ارسال کنید تا برای بررسی آنی به مدیریت ارسال و اشتراک شما فعال شود:`,
         buildCancelStateInlineMarkup()
       );
       return;
@@ -3932,12 +3970,201 @@ async function handleCallbackQuery(
     if (
       data.startsWith('adm_') ||
       data.startsWith('admin_') ||
+      data.startsWith('approve_pay:') ||
+      data.startsWith('reject_pay:') ||
       data === 'create_promo' ||
       data === 'create_license'
     ) {
       const requiredScope = resolveAdminCallbackScope(data);
       if (!isAdminAllowedScope(adminAccess, requiredScope)) {
         await tgSendMessage(env, chatId, '⛔ دسترسی غیرمجاز');
+        return;
+      }
+
+      // --- Card-to-Card Payment Receipt Approval / Rejection (`approve_pay:<id>` / `reject_pay:<id>`) ---
+      if (data.startsWith('approve_pay:') || data.startsWith('reject_pay:')) {
+        await ensureSchemaColumns(env.DB);
+        const isApprove = data.startsWith('approve_pay:');
+        const paymentId = Number(
+          data.slice(isApprove ? 'approve_pay:'.length : 'reject_pay:'.length)
+        );
+        if (!Number.isSafeInteger(paymentId) || paymentId <= 0) return;
+
+        const payRow = await env.DB.prepare(
+          `SELECT p.id, p.user_id, p.plan, p.amount, p.receipt_file_id, p.file_unique_id, p.status,
+                  u.telegram_id, u.first_name, u.username
+           FROM payments p
+           JOIN users u ON u.id = p.user_id
+           WHERE p.id = ?
+           LIMIT 1`
+        )
+          .bind(paymentId)
+          .first<{
+            id: number;
+            user_id: number;
+            plan: 'pro' | 'flow_plus';
+            amount: number;
+            receipt_file_id: string;
+            file_unique_id: string | null;
+            status: 'pending' | 'approved' | 'rejected';
+            telegram_id: number | null;
+            first_name: string;
+            username: string | null;
+          }>();
+
+        if (!payRow) {
+          await tgSendMessage(env, chatId, `❌ رسید پرداخت #PAY-${paymentId} یافت نشد.`);
+          return;
+        }
+
+        if (payRow.status !== 'pending') {
+          await tgSendMessage(
+            env,
+            chatId,
+            `ℹ️ رسید <code>#PAY-${paymentId}</code> قبلاً با وضعیت <b>${escapeHtml(payRow.status)}</b> بررسی شده است.`
+          );
+          return;
+        }
+
+        const nextStatus = isApprove ? 'approved' : 'rejected';
+        const transitionRes = await env.DB.prepare(
+          `UPDATE payments
+           SET status = ?, reviewed_by = ?, reviewed_at = CURRENT_TIMESTAMP
+           WHERE id = ? AND status = 'pending'`
+        )
+          .bind(nextStatus, telegramId, paymentId)
+          .run();
+
+        if (
+          typeof transitionRes.meta?.changes === 'number' &&
+          transitionRes.meta.changes === 0
+        ) {
+          await tgSendMessage(
+            env,
+            chatId,
+            `ℹ️ رسید <code>#PAY-${paymentId}</code> قبلاً بررسی شده است.`
+          );
+          return;
+        }
+
+        const isFlow = payRow.plan === 'flow_plus';
+        const targetTier = isFlow ? 'Sentra Flow+' : 'Sentra Pro';
+        const targetPlanTier: 'pro' | 'flow_plus' = isFlow ? 'flow_plus' : 'pro';
+        const targetSpecialQuota = isFlow
+          ? FLOW_PLUS_SPECIAL_QUOTA_BYTES
+          : PRO_SPECIAL_QUOTA_BYTES;
+        const targetLimit = isFlow ? 500 * GIB_BYTES : 200 * GIB_BYTES;
+
+        if (isApprove) {
+          const userSub = await env.DB.prepare(
+            'SELECT id, expires_at FROM subscriptions WHERE user_id = ? ORDER BY id DESC LIMIT 1'
+          )
+            .bind(payRow.user_id)
+            .first<{ id: number; expires_at: string }>();
+
+          const approveBatch: D1PreparedStatement[] = [];
+          let nextExpiresIso = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+
+          if (userSub) {
+            const baseMs = Math.max(Date.now(), Date.parse(userSub.expires_at) || Date.now());
+            nextExpiresIso = new Date(baseMs + 30 * 24 * 60 * 60 * 1000).toISOString();
+            approveBatch.push(
+              env.DB.prepare(
+                `UPDATE subscriptions
+                 SET tier = ?, plan_tier = ?, traffic_limit_bytes = ?, quota_bytes = 0,
+                     special_quota_bytes = ?, special_used_bytes = 0,
+                     quota_warned_at = NULL, quota_exceeded_warned_at = NULL,
+                     status = 'active', expires_at = ?,
+                     account_rev = COALESCE(account_rev, 1) + 1,
+                     updated_at = CURRENT_TIMESTAMP
+                 WHERE id = ?`
+              ).bind(
+                targetTier,
+                targetPlanTier,
+                targetLimit,
+                targetSpecialQuota,
+                nextExpiresIso,
+                userSub.id
+              )
+            );
+          }
+
+          if (payRow.file_unique_id) {
+            approveBatch.push(
+              env.DB.prepare(
+                `UPDATE donations
+                 SET status = 'approved', subscription_granted = 1
+                 WHERE file_unique_id = ? AND status = 'pending'`
+              ).bind(payRow.file_unique_id)
+            );
+          }
+
+          if (approveBatch.length > 0) {
+            await executeD1Batch(env.DB, approveBatch);
+          }
+
+          if (payRow.telegram_id) {
+            const quotaLine = isFlow
+              ? '♾️ حجم پایه نامحدود + ۵۰ گیگابایت سرور ویژه'
+              : '♾️ حجم پایه نامحدود + ۲۰ گیگابایت سرور ویژه';
+            const expiresDateShort = nextExpiresIso.slice(0, 10);
+            await tgSendMessage(
+              env,
+              payRow.telegram_id,
+              `✅ <b>پرداخت شما (#PAY-${payRow.id}) تایید و اشتراک فعال شد!</b>\n\n` +
+                `💎 پلن فعال‌شده: <b>${escapeHtml(targetTier)}</b>\n` +
+                `📊 سهمیه: <b>${quotaLine}</b>\n` +
+                `📅 اعتبار تا: <code>${escapeHtml(expiresDateShort)}</code> (۳۰ روز)\n\n` +
+                `از بخش «👤 حساب کاربری» یا اپلیکیشن SentraVPN می‌توانید متصل شوید.`
+            );
+          }
+        } else {
+          if (payRow.file_unique_id) {
+            await env.DB.prepare(
+              `UPDATE donations SET status = 'rejected' WHERE file_unique_id = ? AND status = 'pending'`
+            )
+              .bind(payRow.file_unique_id)
+              .run();
+          }
+
+          if (payRow.telegram_id) {
+            const retryCallback = isFlow ? 'user_submit_receipt_flow' : 'user_submit_receipt_pro';
+            await tgSendMessage(
+              env,
+              payRow.telegram_id,
+              `❌ <b>رسید پرداخت شما (#PAY-${payRow.id}) توسط مدیریت رد شد.</b>\n\n` +
+                `لطفاً از صحت مبلغ و تصویر واضح رسید اطمینان حاصل کنید و مجدداً ارسال نمایید یا با پشتیبانی در تماس باشید.`,
+              {
+                inline_keyboard: [
+                  [{ text: '🔄 ارسال مجدد رسید واریزی', callback_data: retryCallback }],
+                  [{ text: '🎫 تماس با پشتیبانی', callback_data: 'user_support' }],
+                ],
+              }
+            );
+          }
+        }
+
+        const originalBody = q.message?.caption || q.message?.text || '';
+        const statusStamp = isApprove
+          ? `\n\n✅ <b>تایید و فعال‌سازی شد</b> (توسط ادمین <code>${telegramId}</code>)`
+          : `\n\n❌ <b>رسید رد شد</b> (توسط ادمین <code>${telegramId}</code>)`;
+        const updatedBody = originalBody
+          ? `${escapeHtml(originalBody)}${statusStamp}`
+          : `💳 رسید <code>#PAY-${payRow.id}</code> — ${escapeHtml(targetTier)}${statusStamp}`;
+
+        const hasMediaMessage = Boolean(q.message?.photo?.length || q.message?.document);
+        if (messageId) {
+          const edited = hasMediaMessage
+            ? await tgEditMessageCaption(env, chatId, messageId, updatedBody, {
+                inline_keyboard: [],
+              })
+            : await tgEditMessageText(env, chatId, messageId, updatedBody, {
+                inline_keyboard: [],
+              });
+          if (!edited) {
+            await tgSendMessage(env, chatId, updatedBody);
+          }
+        }
         return;
       }
 
@@ -6172,7 +6399,12 @@ async function handleTextMessage(
       }
 
       if (state.state_type === 'awaiting_donation_receipt') {
-        const payload = JSON.parse(state.payload_json || '{}') as { plan?: string; amount?: number };
+        await ensureSchemaColumns(env.DB);
+        const payload = JSON.parse(state.payload_json || '{}') as {
+          plan?: string;
+          planCode?: 'pro' | 'flow_plus';
+          amount?: number;
+        };
         const ensured = existing?.user
           ? existing
           : await ensureTelegramUserAndSubscription(env.DB, from, envAdmin);
@@ -6192,22 +6424,27 @@ async function handleTextMessage(
           await tgSendMessage(
             env,
             chatId,
-            '❌ لطفاً تصویر فیش واریزی یا کد پیگیری متنی را ارسال کنید.',
+            '❌ لطفاً تصویر (اسکرین‌شات) رسید واریزی یا کد پیگیری متنی را ارسال کنید.',
             buildCancelStateInlineMarkup()
           );
           return;
         }
 
         const receiptHash = await sha256Hex(fileUniqueId || receiptFileId);
-        const dup = await env.DB.prepare(
+        const dupDonation = await env.DB.prepare(
           'SELECT id FROM donations WHERE file_unique_id = ? OR image_sha256 = ? LIMIT 1'
         )
           .bind(fileUniqueId, receiptHash)
           .first<{ id: number }>();
+        const dupPayment = fileUniqueId
+          ? await env.DB.prepare('SELECT id FROM payments WHERE file_unique_id = ? LIMIT 1')
+              .bind(fileUniqueId)
+              .first<{ id: number }>()
+          : null;
 
         await clearBotState(env.DB, telegramId);
 
-        if (dup) {
+        if (dupDonation || dupPayment) {
           await tgSendMessage(
             env,
             chatId,
@@ -6218,23 +6455,88 @@ async function handleTextMessage(
         }
 
         const amount = Math.max(0, Math.round(Number(payload.amount) || PRO_PLAN_PRICE_TOMAN));
-        const insertRes = await env.DB.prepare(
+        const normalizedPlan: 'pro' | 'flow_plus' =
+          payload.planCode === 'flow_plus' ||
+          String(payload.plan || '').toLowerCase().includes('flow')
+            ? 'flow_plus'
+            : 'pro';
+        const planDisplay = normalizedPlan === 'flow_plus' ? 'Sentra Flow+' : 'Sentra Pro';
+
+        const insertDonation = await env.DB.prepare(
           `INSERT INTO donations (user_id, amount, receipt_file_id, file_unique_id, image_sha256, status, subscription_granted)
            VALUES (?, ?, ?, ?, ?, 'pending', 0)`
         )
           .bind(ensured.user.id, amount, receiptFileId, fileUniqueId, receiptHash)
           .run();
 
+        const insertPayment = await env.DB.prepare(
+          `INSERT INTO payments (user_id, plan, amount, receipt_file_id, file_unique_id, status)
+           VALUES (?, ?, ?, ?, ?, 'pending')`
+        )
+          .bind(ensured.user.id, normalizedPlan, amount, receiptFileId, fileUniqueId)
+          .run();
+
+        const paymentId = Number(insertPayment.meta.last_row_id || insertDonation.meta.last_row_id || 0);
+
+        // 1. Confirm immediately to the user
         await tgSendMessage(
           env,
           chatId,
-          `✅ <b>فیش واریزی شما با موفقیت ثبت شد!</b>\n\n` +
-            `🆔 کد پیگیری داخلی: <code>#DON-${insertRes.meta.last_row_id}</code>\n` +
-            `💎 پلن درخواستی: <b>${escapeHtml(payload.plan || 'Sentra Pro')}</b>\n` +
+          `✅ <b>فیش واریزی شما با موفقیت ثبت و برای مدیریت ارسال شد!</b>\n\n` +
+            `🆔 کد پیگیری: <code>#PAY-${paymentId}</code> (<code>#DON-${insertDonation.meta.last_row_id}</code>)\n` +
+            `💎 پلن درخواستی: <b>${escapeHtml(planDisplay)}</b>\n` +
             `💰 مبلغ: <b>${amount.toLocaleString('en-US')} تومان</b>\n\n` +
-            `پس از بررسی توسط مدیریت، اشتراک شما به صورت خودکار ارتقا خواهد یافت.`,
+            `پس از تأیید مدیریت، اشتراک شما به‌صورت خودکار فعال و اطلاع‌رسانی خواهد شد.`,
           buildMainKeyboard(true, isAdmin, env)
         );
+
+        // 2. Forward receipt photo/reference directly to Super Admin chat IDs with Approve/Reject inline keyboard
+        const adminIds = getAdminTelegramIds(env);
+        if (adminIds.length > 0 && paymentId > 0) {
+          const userLabel = ensured.user.username
+            ? `${escapeHtml(ensured.user.first_name)} (@${escapeHtml(ensured.user.username)})`
+            : escapeHtml(ensured.user.first_name || `User #${ensured.user.id}`);
+          const adminCaption =
+            `💳 <b>رسید پرداخت کارت‌به‌کارت جدید (#PAY-${paymentId})</b>\n\n` +
+            `👤 کاربر: ${userLabel}\n` +
+            `🆔 Telegram ID: <code>${telegramId}</code>\n` +
+            `💎 پلن درخواستی: <b>${escapeHtml(planDisplay)}</b>\n` +
+            `💰 مبلغ: <b>${amount.toLocaleString('en-US')} تومان</b>` +
+            (receiptFileId.startsWith('text_ref:')
+              ? `\n🔖 شماره پیگیری: <code>${escapeHtml(receiptFileId.slice('text_ref:'.length))}</code>`
+              : '');
+
+          const reviewMarkup = {
+            inline_keyboard: [
+              [
+                { text: '✅ تایید و فعال‌سازی', callback_data: `approve_pay:${paymentId}` },
+                { text: '❌ رد رسید', callback_data: `reject_pay:${paymentId}` },
+              ],
+            ],
+          };
+
+          for (const adminChatId of adminIds) {
+            if (largestPhoto?.file_id) {
+              await tgApi(env, 'sendPhoto', {
+                chat_id: adminChatId,
+                photo: largestPhoto.file_id,
+                caption: adminCaption,
+                parse_mode: 'HTML',
+                reply_markup: reviewMarkup,
+              });
+            } else if (msg.document?.file_id) {
+              await tgApi(env, 'sendDocument', {
+                chat_id: adminChatId,
+                document: msg.document.file_id,
+                caption: adminCaption,
+                parse_mode: 'HTML',
+                reply_markup: reviewMarkup,
+              });
+            } else {
+              await tgSendMessage(env, adminChatId, adminCaption, reviewMarkup);
+            }
+          }
+        }
         return;
       }
 

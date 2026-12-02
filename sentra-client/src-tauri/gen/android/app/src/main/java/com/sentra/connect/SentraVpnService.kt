@@ -51,6 +51,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 class SentraVpnService : VpnService() {
 
     private var vpnInterface: ParcelFileDescriptor? = null
+    @Volatile
+    private var detachedTunFd: Int = -1
     private var isServiceRunning = AtomicBoolean(false)
     private var isReconnecting = AtomicBoolean(false)
     private var userDisconnected = AtomicBoolean(false)
@@ -63,6 +65,10 @@ class SentraVpnService : VpnService() {
     private var activeMode: String = "Sentra Auto"
     private var activeServerName: String = "Sentra Auto"
     private var splitTunnelIr: Boolean = true
+    private var configuredMixedPort: Int = DEFAULT_MIXED_PORT
+    private var configuredMtu: Int = DEFAULT_MTU
+    private var configuredTun2socksLogLevel: String = DEFAULT_TUN2SOCKS_LOGLEVEL
+    private var configuredClashApiPort: Int = DEFAULT_CLASH_API_PORT
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var wakeReceiver: BroadcastReceiver? = null
@@ -87,6 +93,16 @@ class SentraVpnService : VpnService() {
         const val EXTRA_SERVER_NAME = "EXTRA_SERVER_NAME"
         const val EXTRA_SPLIT_TUNNEL_IR = "EXTRA_SPLIT_TUNNEL_IR"
         const val EXTRA_AUTO_RECONNECT = "EXTRA_AUTO_RECONNECT"
+        const val EXTRA_MIXED_PORT = "EXTRA_MIXED_PORT"
+        const val EXTRA_MTU = "EXTRA_MTU"
+        const val EXTRA_TUN2SOCKS_LOGLEVEL = "EXTRA_TUN2SOCKS_LOGLEVEL"
+        const val EXTRA_CLASH_API_PORT = "EXTRA_CLASH_API_PORT"
+
+        private const val DEFAULT_MIXED_PORT = 20808
+        private const val DEFAULT_MTU = 1500
+        private const val DEFAULT_TUN2SOCKS_LOGLEVEL = "warn"
+        private const val DEFAULT_CLASH_API_PORT = 9090
+        private val VALID_TUN2SOCKS_LOGLEVELS = setOf("debug", "info", "warn", "error", "silent")
 
         private const val SLEEP_WAKE_GAP_MS = 15_000L
         private const val RECONNECT_DEBOUNCE_MS = 1_500L
@@ -166,6 +182,17 @@ class SentraVpnService : VpnService() {
                 val serverName = intent.getStringExtra(EXTRA_SERVER_NAME)?.takeIf { it.isNotBlank() } ?: mode
                 val split = intent.getBooleanExtra(EXTRA_SPLIT_TUNNEL_IR, true)
                 autoReconnectEnabled = intent.getBooleanExtra(EXTRA_AUTO_RECONNECT, autoReconnectEnabled)
+                val rawMixedPort = intent.getIntExtra(EXTRA_MIXED_PORT, DEFAULT_MIXED_PORT)
+                val rawMtu = intent.getIntExtra(EXTRA_MTU, DEFAULT_MTU)
+                val rawLogLevel = (intent.getStringExtra(EXTRA_TUN2SOCKS_LOGLEVEL) ?: DEFAULT_TUN2SOCKS_LOGLEVEL)
+                    .trim()
+                    .lowercase()
+                val rawClashPort = intent.getIntExtra(EXTRA_CLASH_API_PORT, DEFAULT_CLASH_API_PORT)
+                configuredMixedPort = if (rawMixedPort in 1024..65535) rawMixedPort else DEFAULT_MIXED_PORT
+                configuredMtu = if (rawMtu in 1280..9000) rawMtu else DEFAULT_MTU
+                configuredTun2socksLogLevel =
+                    if (rawLogLevel in VALID_TUN2SOCKS_LOGLEVELS) rawLogLevel else DEFAULT_TUN2SOCKS_LOGLEVEL
+                configuredClashApiPort = if (rawClashPort in 1024..65535) rawClashPort else DEFAULT_CLASH_API_PORT
                 userDisconnected.set(false)
                 startVpnTunnel(configJson, mode, serverName, split)
             }
@@ -190,8 +217,8 @@ class SentraVpnService : VpnService() {
     // Android TUN & Sing-box Core Engine Bridge (libbox reflection + native binary)
     // =========================================================================
 
-    private fun establishTunInterface(mtu: Int = 1400, detachForLibbox: Boolean): Int {
-        val safeMtu = if (mtu in 1280..9000) mtu else 1400
+    private fun establishTunInterface(mtu: Int = DEFAULT_MTU, detachFd: Boolean = true): Int {
+        val safeMtu = if (mtu in 1280..9000) mtu else DEFAULT_MTU
         return try {
             val builder = Builder()
                 .setSession("Sentra Connect")
@@ -222,19 +249,22 @@ class SentraVpnService : VpnService() {
                 Log.e(TAG, "VpnService.Builder.establish() returned null.")
                 -1
             } else {
-                vpnInterface = established
-                if (detachForLibbox) {
+                try {
+                    // Clear FD_CLOEXEC before detaching so child libtun2socks.so inherits the TUN FD cleanly
+                    Os.fcntlInt(established.fileDescriptor, OsConstants.F_SETFD, 0)
+                } catch (fdErr: Exception) {
+                    Log.w(TAG, "Could not clear FD_CLOEXEC on TUN fd=${established.fd}: ${fdErr.message}")
+                }
+                if (detachFd) {
                     val fd = established.detachFd()
-                    Log.i(TAG, "TUN interface established with detached fd=$fd")
+                    vpnInterface = null
+                    detachedTunFd = fd
+                    Log.i(TAG, "TUN interface established with detached fd=$fd (mtu=$safeMtu)")
                     fd
                 } else {
-                    try {
-                        // Clear FD_CLOEXEC so child libtun2socks.so inherits the TUN file descriptor cleanly
-                        Os.fcntlInt(established.fileDescriptor, OsConstants.F_SETFD, 0)
-                    } catch (fdErr: Exception) {
-                        Log.w(TAG, "Could not clear FD_CLOEXEC on TUN fd=${established.fd}: ${fdErr.message}")
-                    }
-                    Log.i(TAG, "TUN interface established (fd=${established.fd})")
+                    vpnInterface = established
+                    detachedTunFd = -1
+                    Log.i(TAG, "TUN interface established (fd=${established.fd}, mtu=$safeMtu)")
                     established.fd
                 }
             }
@@ -245,7 +275,7 @@ class SentraVpnService : VpnService() {
                 moduleOrFile = "android/SentraVpnService.kt",
                 actionOrRoute = "establishTunInterface",
                 throwable = e,
-                extraContext = mapOf("mtu" to safeMtu, "detach_for_libbox" to detachForLibbox)
+                extraContext = mapOf("mtu" to safeMtu, "detach_fd" to detachFd)
             )
             -1
         }
@@ -301,11 +331,11 @@ class SentraVpnService : VpnService() {
                         val mtu = try {
                             val opts = args?.firstOrNull()
                             val getMtu = opts?.javaClass?.methods?.firstOrNull { it.name == "getMTU" || it.name == "getMtu" }
-                            (getMtu?.invoke(opts) as? Number)?.toInt() ?: 1400
+                            (getMtu?.invoke(opts) as? Number)?.toInt() ?: configuredMtu
                         } catch (_: Exception) {
-                            1400
+                            configuredMtu
                         }
-                        establishTunInterface(mtu, detachForLibbox = true)
+                        establishTunInterface(mtu, detachFd = true)
                     }
                     "writeLog" -> {
                         val msg = args?.firstOrNull()?.toString() ?: ""
@@ -428,12 +458,25 @@ class SentraVpnService : VpnService() {
         return proc.isAlive
     }
 
-    private fun startNativeSingboxBinary(configFile: File, mixedPort: Int): Boolean {
+    private fun startNativeSingboxBinary(
+        configFile: File,
+        mixedPort: Int,
+        mtu: Int = configuredMtu,
+        tun2socksLogLevel: String = configuredTun2socksLogLevel
+    ): Boolean {
         val singboxBin = resolveNativeExecutable("libsingbox.so")
         val tun2socksBin = resolveNativeExecutable("libtun2socks.so")
 
-        val tunFd = establishTunInterface(1400, detachForLibbox = false)
-        if (tunFd < 0) {
+        val safeMtu = if (mtu in 1280..9000) mtu else DEFAULT_MTU
+        val safeLogLevel = if (tun2socksLogLevel in VALID_TUN2SOCKS_LOGLEVELS) {
+            tun2socksLogLevel
+        } else {
+            DEFAULT_TUN2SOCKS_LOGLEVEL
+        }
+
+        // Detach TUN FD via vpnInterface.detachFd() so Android GC never closes it under libtun2socks.so
+        val detachedFd = establishTunInterface(safeMtu, detachFd = true)
+        if (detachedFd < 0) {
             throw IllegalStateException("امکان ایجاد رابط شبکه مجازی TUN در اندروید وجود نداشت.")
         }
 
@@ -464,10 +507,10 @@ class SentraVpnService : VpnService() {
 
         val t2sProc = ProcessBuilder(
             tun2socksBin.absolutePath,
-            "--device", "fd://$tunFd",
-            "--proxy", "socks5://127.0.0.1:$mixedPort",
-            "--mtu", "1400",
-            "--loglevel", "warn"
+            "-d", "fd://$detachedFd",
+            "-p", "socks5://127.0.0.1:$mixedPort",
+            "--mtu", safeMtu.toString(),
+            "--loglevel", safeLogLevel
         )
             .directory(workDir)
             .redirectErrorStream(false)
@@ -479,13 +522,14 @@ class SentraVpnService : VpnService() {
 
         Log.i(
             TAG,
-            "Native sing-box (${singboxBin.absolutePath}) & tun2socks (${tun2socksBin.absolutePath}) launched (mixed=127.0.0.1:$mixedPort, fd=$tunFd)."
+            "Native sing-box (${singboxBin.absolutePath}) & tun2socks (${tun2socksBin.absolutePath}) launched (mixed=127.0.0.1:$mixedPort, fd=$detachedFd, mtu=$safeMtu, loglevel=$safeLogLevel)."
         )
         return true
     }
 
     private fun candidateConfigFile(): File = File(applicationContext.filesDir, "candidate_config.json")
     private fun lastKnownGoodConfigFile(): File = File(applicationContext.filesDir, "last_known_good_config.json")
+    private fun lastValidConfigFile(): File = File(applicationContext.filesDir, "last_valid_config.json")
 
     private fun validateSingboxConfigJson(configJson: String): String? {
         return try {
@@ -560,16 +604,21 @@ class SentraVpnService : VpnService() {
 
     private fun launchCoreWithConfig(configJson: String, configFile: File, mixedPort: Int) {
         if (!tryStartLibboxEngine(configJson)) {
-            startNativeSingboxBinary(configFile, mixedPort)
+            startNativeSingboxBinary(
+                configFile = configFile,
+                mixedPort = mixedPort,
+                mtu = configuredMtu,
+                tun2socksLogLevel = configuredTun2socksLogLevel
+            )
         }
     }
 
     private fun promoteCandidateToLastKnownGood(candidateJson: String) {
         try {
-            FileOutputStream(lastKnownGoodConfigFile()).use {
-                it.write(candidateJson.toByteArray(Charsets.UTF_8))
-            }
-            writeCoreLog("[Core] Candidate config passed 5s stability check -> promoted to last_known_good_config.json")
+            val bytes = candidateJson.toByteArray(Charsets.UTF_8)
+            FileOutputStream(lastKnownGoodConfigFile()).use { it.write(bytes) }
+            FileOutputStream(lastValidConfigFile()).use { it.write(bytes) }
+            writeCoreLog("[Core] Candidate config passed 5s stability check -> promoted to last_known_good_config.json & last_valid_config.json")
         } catch (e: Exception) {
             Log.w(TAG, "Failed to promote last_known_good_config.json: ${e.message}")
         }
@@ -582,8 +631,12 @@ class SentraVpnService : VpnService() {
         } else {
             reason
         }
-        val lastGoodFile = lastKnownGoodConfigFile()
-        if (!lastGoodFile.exists()) {
+        val lastGoodFile = when {
+            lastKnownGoodConfigFile().exists() -> lastKnownGoodConfigFile()
+            lastValidConfigFile().exists() -> lastValidConfigFile()
+            else -> null
+        }
+        if (lastGoodFile == null) {
             SentraErrorReporter.reportRollbackError(
                 context = applicationContext,
                 singboxError = enrichedReason,
@@ -594,8 +647,8 @@ class SentraVpnService : VpnService() {
         }
 
         return try {
-            val mixedPort = allocateLoopbackPort(2080)
-            val clashPort = allocateLoopbackPort(9090, excludePort = mixedPort)
+            val mixedPort = allocateLoopbackPort(configuredMixedPort)
+            val clashPort = allocateLoopbackPort(configuredClashApiPort, excludePort = mixedPort)
             activeMixedPort = mixedPort
             activeClashPort = clashPort
 
@@ -788,8 +841,8 @@ class SentraVpnService : VpnService() {
 
     private fun startCoreEngine(configJson: String, mode: String) {
         clearCoreLogBuffer()
-        val mixedPort = allocateLoopbackPort(2080)
-        val clashPort = allocateLoopbackPort(9090, excludePort = mixedPort)
+        val mixedPort = allocateLoopbackPort(configuredMixedPort)
+        val clashPort = allocateLoopbackPort(configuredClashApiPort, excludePort = mixedPort)
         activeMixedPort = mixedPort
         activeClashPort = clashPort
 
@@ -901,6 +954,16 @@ class SentraVpnService : VpnService() {
             vpnInterface = null
         } catch (e: Exception) {
             Log.w(TAG, "Error closing TUN interface: ${e.message}")
+        }
+
+        val fdToClose = detachedTunFd
+        if (fdToClose >= 0) {
+            detachedTunFd = -1
+            try {
+                ParcelFileDescriptor.adoptFd(fdToClose).close()
+            } catch (e: Exception) {
+                Log.w(TAG, "Error closing detached TUN fd=$fdToClose: ${e.message}")
+            }
         }
     }
 

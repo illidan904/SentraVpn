@@ -33,7 +33,7 @@ object SentraErrorReporter {
     private var uncaughtHandlerInstalled = false
 
     @Volatile
-    private var cachedAppVersion: String = "1.0.0"
+    private var cachedAppVersion: String = "1.0.15"
 
     private val bearerRegex = Regex("""(Bearer\s+)[^\s"',;\r\n]+""", RegexOption.IGNORE_CASE)
     private val subPathRegex = Regex("""(/(?:api/v1/)?sub/)([^/?#\s"'<>]+)""", RegexOption.IGNORE_CASE)

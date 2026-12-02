@@ -11,6 +11,7 @@ import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
 import androidx.activity.result.ActivityResult
+import androidx.core.content.FileProvider
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import app.tauri.annotation.ActivityCallback
@@ -20,6 +21,10 @@ import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
+import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 
 @InvokeArg
 class ConnectArgs {
@@ -28,6 +33,10 @@ class ConnectArgs {
     var mode: String = "Auto"
     var serverName: String = "Sentra Auto"
     var autoReconnect: Boolean = true
+    var mixedPort: Int = 20808
+    var mtu: Int = 1500
+    var tun2socksLoglevel: String = "warn"
+    var clashApiPort: Int = 9090
 }
 
 @InvokeArg
@@ -45,10 +54,15 @@ class OpenExternalUrlArgs {
     var url: String = ""
 }
 
+@InvokeArg
+class ApkUpdateArgs {
+    var url: String = "https://pol.cyberservice.sbs/api/v1/download/android"
+}
+
 /**
  * SentraVpnPlugin: Native Android Tauri v2 Plugin
  * Bridges the TypeScript/Rust frontend with Android VpnService, libbox,
- * and AES-256 EncryptedSharedPreferences for one-time persistent authentication.
+ * in-app APK self-updater (FileProvider), and AES-256 EncryptedSharedPreferences.
  */
 @TauriPlugin
 class SentraVpnPlugin(private val activity: Activity) : Plugin(activity) {
@@ -58,6 +72,10 @@ class SentraVpnPlugin(private val activity: Activity) : Plugin(activity) {
     private var pendingMode: String = "Auto"
     private var pendingServerName: String = "Sentra Auto"
     private var pendingAutoReconnect: Boolean = true
+    private var pendingMixedPort: Int = 20808
+    private var pendingMtu: Int = 1500
+    private var pendingTun2socksLoglevel: String = "warn"
+    private var pendingClashApiPort: Int = 9090
 
     init {
         instance = this
@@ -193,12 +211,20 @@ class SentraVpnPlugin(private val activity: Activity) : Plugin(activity) {
             val modeRaw = rawObj.optString("mode", "Auto")
             val serverRaw = rawObj.optString("serverName", rawObj.optString("server_name", modeRaw))
             val autoReconnectRaw = if (rawObj.has("autoReconnect")) rawObj.getBoolean("autoReconnect") else rawObj.optBoolean("auto_reconnect", true)
+            val mixedPortRaw = rawObj.optInt("mixedPort", rawObj.optInt("mixed_port", 20808))
+            val mtuRaw = rawObj.optInt("mtu", 1500)
+            val logLevelRaw = rawObj.optString("tun2socksLoglevel", rawObj.optString("tun2socks_loglevel", "warn"))
+            val clashApiPortRaw = rawObj.optInt("clashApiPort", rawObj.optInt("clash_api_port", 9090))
             ConnectArgs().apply {
                 configJson = configRaw
                 splitTunnelIr = splitRaw
                 mode = modeRaw
                 serverName = serverRaw
                 autoReconnect = autoReconnectRaw
+                mixedPort = mixedPortRaw
+                mtu = mtuRaw
+                tun2socksLoglevel = logLevelRaw
+                clashApiPort = clashApiPortRaw
             }
         }
 
@@ -213,6 +239,10 @@ class SentraVpnPlugin(private val activity: Activity) : Plugin(activity) {
         pendingMode = args.mode
         pendingServerName = resolvedServer
         pendingAutoReconnect = args.autoReconnect
+        pendingMixedPort = args.mixedPort
+        pendingMtu = args.mtu
+        pendingTun2socksLoglevel = args.tun2socksLoglevel
+        pendingClashApiPort = args.clashApiPort
 
         // Check Android system VPN permission via Tauri v2 Activity Result API
         val prepareIntent = VpnService.prepare(activity)
@@ -226,7 +256,11 @@ class SentraVpnPlugin(private val activity: Activity) : Plugin(activity) {
                 args.mode,
                 resolvedServer,
                 args.splitTunnelIr,
-                args.autoReconnect
+                args.autoReconnect,
+                args.mixedPort,
+                args.mtu,
+                args.tun2socksLoglevel,
+                args.clashApiPort
             )
             val res = JSObject().apply {
                 put("success", true)
@@ -246,7 +280,17 @@ class SentraVpnPlugin(private val activity: Activity) : Plugin(activity) {
             val mode = pendingMode
             val server = pendingServerName
             val autoReconnect = pendingAutoReconnect
-            launchVpnService(config, mode, server, split, autoReconnect)
+            launchVpnService(
+                config,
+                mode,
+                server,
+                split,
+                autoReconnect,
+                pendingMixedPort,
+                pendingMtu,
+                pendingTun2socksLoglevel,
+                pendingClashApiPort
+            )
 
             val res = JSObject().apply {
                 put("success", true)
@@ -410,12 +454,210 @@ class SentraVpnPlugin(private val activity: Activity) : Plugin(activity) {
         invoke.resolve(res)
     }
 
+    private fun isAllowedApkUpdateUrl(rawUrl: String): Boolean {
+        return try {
+            val parsed = URL(rawUrl.trim())
+            if (!parsed.protocol.equals("https", ignoreCase = true)) return false
+            val host = parsed.host.lowercase()
+            host == "pol.cyberservice.sbs" ||
+                host == "github.com" ||
+                host == "objects.githubusercontent.com" ||
+                host == "release-assets.githubusercontent.com"
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun emitApkUpdateProgress(stage: String, percent: Int, downloadedBytes: Long, totalBytes: Long) {
+        val payload = JSObject().apply {
+            put("stage", stage)
+            put("percent", percent.coerceIn(0, 100))
+            put("downloaded_bytes", downloadedBytes)
+            put("total_bytes", totalBytes)
+        }
+        trigger("apk-update-progress", payload)
+        trigger("app-update-progress", payload)
+    }
+
+    /**
+     * downloadAndInstallApk: Downloads the latest SentraVPN APK to cacheDir/updates/
+     * with live progress events and launches Android's package installer via FileProvider.
+     */
+    @Command
+    fun downloadAndInstallApk(invoke: Invoke) {
+        val requestedUrl = try {
+            invoke.parseArgs(ApkUpdateArgs::class.java).url
+        } catch (_: Exception) {
+            invoke.parseArgs(JSObject::class.java).optString(
+                "url",
+                "https://pol.cyberservice.sbs/api/v1/download/android"
+            )
+        }.trim().ifEmpty { "https://pol.cyberservice.sbs/api/v1/download/android" }
+
+        if (!isAllowedApkUpdateUrl(requestedUrl)) {
+            invoke.reject("آدرس دانلود آپدیت معتبر نیست.")
+            return
+        }
+
+        Thread {
+            try {
+                emitApkUpdateProgress("downloading", 0, 0L, -1L)
+
+                var currentUrl = requestedUrl
+                var conn: HttpURLConnection? = null
+                var redirects = 0
+                while (redirects < 6) {
+                    if (!isAllowedApkUpdateUrl(currentUrl)) {
+                        throw SecurityException("مسیر ریدایرکت دانلود آپدیت خارج از دامنه‌های مجاز است.")
+                    }
+                    val c = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        connectTimeout = 15_000
+                        readTimeout = 60_000
+                        instanceFollowRedirects = false
+                        setRequestProperty("User-Agent", "SentraVPN-Android-Updater/1.0.15")
+                    }
+                    val code = c.responseCode
+                    if (code in listOf(301, 302, 303, 307, 308)) {
+                        val nextLoc = c.getHeaderField("Location")?.trim() ?: ""
+                        c.disconnect()
+                        if (nextLoc.isEmpty()) {
+                            throw IllegalStateException("پاسخ ریدایرکت دانلود آپدیت بدون آدرس مقصد بود.")
+                        }
+                        currentUrl = URL(URL(currentUrl), nextLoc).toString()
+                        redirects++
+                        continue
+                    }
+                    conn = c
+                    break
+                }
+
+                val activeConn = conn ?: throw IllegalStateException("تعداد ریدایرکت‌های دانلود آپدیت بیش از حد مجاز بود.")
+                try {
+                    val statusCode = activeConn.responseCode
+                    if (statusCode !in 200..299) {
+                        throw IllegalStateException("دریافت فایل آپدیت با خطای HTTP $statusCode مواجه شد.")
+                    }
+
+                    val totalBytes = activeConn.contentLengthLong
+                    val updatesDir = File(activity.applicationContext.cacheDir, "updates").apply {
+                        if (!exists()) mkdirs()
+                    }
+                    val apkFile = File(updatesDir, "SentraVPN-update.apk")
+                    val tmpFile = File(updatesDir, "SentraVPN-update.apk.part")
+
+                    var downloadedBytes = 0L
+                    var lastEmittedPercent = -1
+                    var lastEmitMs = 0L
+
+                    activeConn.inputStream.use { input ->
+                        FileOutputStream(tmpFile).use { output ->
+                            val buffer = ByteArray(16 * 1024)
+                            while (true) {
+                                val read = input.read(buffer)
+                                if (read <= 0) break
+                                output.write(buffer, 0, read)
+                                downloadedBytes += read
+
+                                val now = System.currentTimeMillis()
+                                val pct = if (totalBytes > 0) {
+                                    ((downloadedBytes * 100L) / totalBytes).toInt().coerceIn(0, 99)
+                                } else {
+                                    0
+                                }
+                                if (pct != lastEmittedPercent || now - lastEmitMs >= 350L) {
+                                    lastEmittedPercent = pct
+                                    lastEmitMs = now
+                                    emitApkUpdateProgress("downloading", pct, downloadedBytes, totalBytes)
+                                }
+                            }
+                            output.flush()
+                        }
+                    }
+
+                    // Validate APK ZIP magic header (PK\x03\x04)
+                    val header = ByteArray(4)
+                    val headerRead = tmpFile.inputStream().use { it.read(header) }
+                    val isZipApk = headerRead == 4 &&
+                        header[0] == 0x50.toByte() &&
+                        header[1] == 0x4B.toByte() &&
+                        header[2] == 0x03.toByte() &&
+                        header[3] == 0x04.toByte()
+                    if (!isZipApk || downloadedBytes < 1024L) {
+                        tmpFile.delete()
+                        throw IllegalStateException("فایل دریافت‌شده یک بسته معتبر اندروید (APK) نیست.")
+                    }
+
+                    if (apkFile.exists()) apkFile.delete()
+                    if (!tmpFile.renameTo(apkFile)) {
+                        tmpFile.copyTo(apkFile, overwrite = true)
+                        tmpFile.delete()
+                    }
+
+                    emitApkUpdateProgress("installing", 100, downloadedBytes, downloadedBytes)
+
+                    val needsUnknownSourcesPerm =
+                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                            !activity.packageManager.canRequestPackageInstalls()
+
+                    val apkUri = FileProvider.getUriForFile(
+                        activity.applicationContext,
+                        "${activity.packageName}.fileprovider",
+                        apkFile
+                    )
+
+                    activity.runOnUiThread {
+                        try {
+                            if (needsUnknownSourcesPerm && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                val permIntent = Intent(
+                                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                    Uri.parse("package:${activity.packageName}")
+                                ).apply {
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                                activity.startActivity(permIntent)
+                            }
+                            val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                                setDataAndType(apkUri, "application/vnd.android.package-archive")
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            activity.startActivity(installIntent)
+                            val res = JSObject().apply {
+                                put("success", true)
+                                put("downloaded_bytes", downloadedBytes)
+                                put("needs_install_permission", needsUnknownSourcesPerm)
+                            }
+                            invoke.resolve(res)
+                        } catch (intentErr: Exception) {
+                            Log.e(TAG, "Failed to launch Android APK installer: ${intentErr.message}", intentErr)
+                            invoke.reject("خطا در باز کردن نصب‌کننده اندروید: ${intentErr.message}")
+                        }
+                    }
+                } finally {
+                    activeConn.disconnect()
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Android in-app APK update failed: ${e.message}", e)
+                emitApkUpdateProgress("error", 0, 0L, -1L)
+                invoke.reject(e.message ?: "خطا در دانلود نسخه جدید اندروید.")
+            }
+        }.apply {
+            isDaemon = true
+            start()
+        }
+    }
+
     private fun launchVpnService(
         configJson: String,
         mode: String,
         serverName: String,
         split: Boolean,
-        autoReconnect: Boolean
+        autoReconnect: Boolean,
+        mixedPort: Int = 20808,
+        mtu: Int = 1500,
+        tun2socksLoglevel: String = "warn",
+        clashApiPort: Int = 9090
     ) {
         val intent = Intent(activity, SentraVpnService::class.java).apply {
             action = SentraVpnService.ACTION_START_VPN
@@ -424,6 +666,10 @@ class SentraVpnPlugin(private val activity: Activity) : Plugin(activity) {
             putExtra(SentraVpnService.EXTRA_SERVER_NAME, serverName)
             putExtra(SentraVpnService.EXTRA_SPLIT_TUNNEL_IR, split)
             putExtra(SentraVpnService.EXTRA_AUTO_RECONNECT, autoReconnect)
+            putExtra(SentraVpnService.EXTRA_MIXED_PORT, mixedPort)
+            putExtra(SentraVpnService.EXTRA_MTU, mtu)
+            putExtra(SentraVpnService.EXTRA_TUN2SOCKS_LOGLEVEL, tun2socksLoglevel)
+            putExtra(SentraVpnService.EXTRA_CLASH_API_PORT, clashApiPort)
         }
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
             activity.startForegroundService(intent)

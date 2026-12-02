@@ -28,6 +28,7 @@ tauri-plugin-sentra-vpn = { path = "plugins/sentra-vpn" }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri = { version = "2.0.0", features = ["tray-icon"] }
+tauri-plugin-updater = "2"
 
 [profile.release]
 opt-level = "z"

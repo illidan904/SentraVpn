@@ -1,14 +1,23 @@
 import React from 'react';
-import { ArrowUpRight, Sparkles, X } from 'lucide-react';
+import { ArrowUpRight, Download, Loader2, Sparkles, X } from 'lucide-react';
 import type { LatestAppInfo } from '../types/sentra';
 import { type Language, t } from '../i18n/translations';
 import { APP_VERSION, isNewerVersion, isSafeReleaseUrl } from '../utils/proxyParser';
-import { detectClientPlatform, openExternalUrl } from '../services/api';
+import {
+  type AppUpdateProgress,
+  detectClientPlatform,
+  openExternalUrl,
+} from '../services/api';
 
 export interface ReleaseUpdateInfo {
   version: string;
   url: string;
   name?: string;
+  changelogFa?: string;
+  minRequiredVersion?: string;
+  forceUpdate?: boolean;
+  androidUrl?: string;
+  windowsUrl?: string;
 }
 
 const DEFAULT_RELEASES_URL = 'https://github.com/parsa904/SentraVpn/releases/latest';
@@ -26,7 +35,7 @@ function isSafeHttpsUrl(raw: string | undefined | null): raw is string {
 export function resolveBannerUpdate(
   update: ReleaseUpdateInfo | null,
   latestApp?: LatestAppInfo | null
-): { version: string; url: string } | null {
+): { version: string; url: string; changelogFa?: string; forceUpdate: boolean } | null {
   const platform = detectClientPlatform();
   const latestVersion = (latestApp?.version || '').trim();
   const hasNewerLatestApp = Boolean(
@@ -44,9 +53,9 @@ export function resolveBannerUpdate(
 
   const platformDownloadUrl =
     platform === 'android'
-      ? latestApp?.android?.download_url || latestApp?.download_url
+      ? update?.androidUrl || latestApp?.android?.download_url || latestApp?.download_url
       : platform === 'windows'
-      ? latestApp?.windows?.download_url || latestApp?.download_url
+      ? update?.windowsUrl || latestApp?.windows?.download_url || latestApp?.download_url
       : latestApp?.download_url;
 
   const candidates = [
@@ -60,13 +69,20 @@ export function resolveBannerUpdate(
     candidates.find((c) => isSafeReleaseUrl(c || '') || isSafeHttpsUrl(c))?.trim() ||
     DEFAULT_RELEASES_URL;
 
-  return { version, url: resolvedUrl };
+  return {
+    version,
+    url: resolvedUrl,
+    changelogFa: update?.changelogFa,
+    forceUpdate: Boolean(update?.forceUpdate),
+  };
 }
 
 interface UpdateBannerProps {
   lang: Language;
   update: ReleaseUpdateInfo | null;
   latestApp?: LatestAppInfo | null;
+  progress?: AppUpdateProgress | null;
+  isUpdating?: boolean;
   onDismiss: (version: string) => void;
   onDownload?: (url: string) => void;
 }
@@ -75,6 +91,8 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({
   lang,
   update,
   latestApp,
+  progress,
+  isUpdating = false,
   onDismiss,
   onDownload,
 }) => {
@@ -82,12 +100,21 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({
   if (!resolved) return null;
 
   const triggerDownload = () => {
+    if (isUpdating) return;
     if (onDownload) {
       onDownload(resolved.url);
     } else {
       void openExternalUrl(resolved.url);
     }
   };
+
+  const pct = Math.max(0, Math.min(100, Math.round(progress?.percent ?? 0)));
+  const isDownloading =
+    isUpdating &&
+    (progress?.stage === 'starting' ||
+      progress?.stage === 'downloading' ||
+      progress?.stage === 'installing' ||
+      progress?.stage === 'restarting');
 
   return (
     <div
@@ -101,45 +128,83 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({
         }
       }}
       tabIndex={0}
-      className="flex cursor-pointer items-center justify-between gap-3 border-b border-emerald-500/25 bg-emerald-500/[0.08] hover:bg-emerald-500/[0.13] dark:bg-emerald-500/[0.11] dark:hover:bg-emerald-500/[0.16] px-3.5 md:px-6 py-2 text-xs text-emerald-900 dark:text-emerald-200 transition-colors duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-emerald-500/50"
+      className="flex flex-col gap-1.5 cursor-pointer border-b border-emerald-500/25 bg-emerald-500/[0.08] hover:bg-emerald-500/[0.13] dark:bg-emerald-500/[0.11] dark:hover:bg-emerald-500/[0.16] px-3.5 md:px-6 py-2 text-xs text-emerald-900 dark:text-emerald-200 transition-colors duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-emerald-500/50"
     >
-      <div className="flex items-center gap-2 min-w-0">
-        <Sparkles size={14} className="shrink-0 text-emerald-600 dark:text-emerald-400" />
-        <span className="font-semibold whitespace-nowrap">{t(lang, 'updateAvailable')}</span>
-        <span className="text-emerald-700/70 dark:text-emerald-300/70" aria-hidden="true">
-          ·
-        </span>
-        <span className="truncate tabular-nums text-[11px]">
-          {t(lang, 'updateVersion', { version: resolved.version })}
-        </span>
+      <div className="flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2 min-w-0">
+          <Sparkles size={14} className="shrink-0 text-emerald-600 dark:text-emerald-400" />
+          <span className="font-semibold whitespace-nowrap">{t(lang, 'updateAvailable')}</span>
+          <span className="text-emerald-700/70 dark:text-emerald-300/70" aria-hidden="true">
+            ·
+          </span>
+          <span className="truncate tabular-nums text-[11px]">
+            {t(lang, 'updateVersion', { version: resolved.version })}
+          </span>
+          {resolved.changelogFa && !isDownloading && (
+            <span
+              className="hidden sm:inline truncate text-[11px] text-emerald-800/80 dark:text-emerald-200/80"
+              title={resolved.changelogFa}
+            >
+              — {resolved.changelogFa}
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            disabled={isUpdating}
+            data-testid="update-banner-download-btn"
+            onClick={(e) => {
+              e.stopPropagation();
+              triggerDownload();
+            }}
+            className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-75 active:scale-[0.97] px-2.5 py-1 text-[11px] font-semibold text-white whitespace-nowrap transition-transform duration-150"
+          >
+            {isDownloading ? (
+              <>
+                <Loader2 size={13} className="animate-spin" />
+                <span className="tabular-nums">
+                  {progress?.stage === 'installing' || progress?.stage === 'restarting'
+                    ? lang === 'fa'
+                      ? 'در حال نصب...'
+                      : 'Installing...'
+                    : `${pct}%`}
+                </span>
+              </>
+            ) : (
+              <>
+                <Download size={13} />
+                <span>{t(lang, 'downloadUpdate')}</span>
+                <ArrowUpRight size={13} />
+              </>
+            )}
+          </button>
+          {!resolved.forceUpdate && !isDownloading && (
+            <button
+              type="button"
+              data-testid="update-banner-dismiss-btn"
+              onClick={(e) => {
+                e.stopPropagation();
+                onDismiss(resolved.version);
+              }}
+              aria-label={t(lang, 'dismissUpdate')}
+              className="inline-flex h-6 w-6 items-center justify-center rounded-md text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/15 active:scale-95 transition"
+            >
+              <X size={14} />
+            </button>
+          )}
+        </div>
       </div>
 
-      <div className="flex items-center gap-2 shrink-0">
-        <button
-          type="button"
-          data-testid="update-banner-download-btn"
-          onClick={(e) => {
-            e.stopPropagation();
-            triggerDownload();
-          }}
-          className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 active:scale-[0.97] px-2.5 py-1 text-[11px] font-semibold text-white whitespace-nowrap transition-transform duration-150"
-        >
-          <span>{t(lang, 'downloadUpdate')}</span>
-          <ArrowUpRight size={13} />
-        </button>
-        <button
-          type="button"
-          data-testid="update-banner-dismiss-btn"
-          onClick={(e) => {
-            e.stopPropagation();
-            onDismiss(resolved.version);
-          }}
-          aria-label={t(lang, 'dismissUpdate')}
-          className="inline-flex h-6 w-6 items-center justify-center rounded-md text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/15 active:scale-95 transition"
-        >
-          <X size={14} />
-        </button>
-      </div>
+      {isDownloading && (
+        <div className="h-1.5 w-full overflow-hidden rounded-full bg-emerald-500/20">
+          <div
+            className="h-full rounded-full bg-emerald-500 transition-all duration-200"
+            style={{ width: `${Math.max(4, pct)}%` }}
+          />
+        </div>
+      )}
     </div>
   );
 };

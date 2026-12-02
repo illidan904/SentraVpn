@@ -22,6 +22,33 @@ export interface Env {
   TURSO_DATABASE_URL?: string;
   TURSO_AUTH_TOKEN?: string;
   GITHUB_TOKEN?: string;
+  ADMIN_CARD_NUMBER?: string;
+  ADMIN_CARD_HOLDER?: string;
+}
+
+export type ClientPlatform = 'windows' | 'android' | 'ios';
+
+export interface ClientRuntimeParams {
+  mixed_port: number;
+  mtu: number;
+  tun2socks_loglevel: 'debug' | 'info' | 'warn' | 'error' | 'silent';
+  clash_api_port: number;
+  telemetry_interval_sec: number;
+}
+
+export interface PaymentRow {
+  id: number;
+  user_id: number;
+  plan: 'pro' | 'flow_plus';
+  amount: number;
+  receipt_file_id: string;
+  file_unique_id?: string | null;
+  status: 'pending' | 'approved' | 'rejected';
+  admin_chat_id?: number | null;
+  admin_msg_id?: number | null;
+  reviewed_by?: number | null;
+  reviewed_at?: string | null;
+  created_at: string;
 }
 
 export type ConnectionMode = 'web_browsing' | 'download' | 'gaming' | 'static_ip';

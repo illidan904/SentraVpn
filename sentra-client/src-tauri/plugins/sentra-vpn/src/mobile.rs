@@ -49,6 +49,32 @@ impl<R: Runtime> SentraVpn<R> {
         server_name: String,
         auto_reconnect: bool,
     ) -> Result<ConnectResponse, String> {
+        self.connect_with_runtime_params(
+            config_json,
+            split_tunnel_ir,
+            mode,
+            server_name,
+            auto_reconnect,
+            20808,
+            1500,
+            "warn".to_string(),
+            9090,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_with_runtime_params(
+        &self,
+        config_json: String,
+        split_tunnel_ir: bool,
+        mode: String,
+        server_name: String,
+        auto_reconnect: bool,
+        mixed_port: u16,
+        mtu: u16,
+        tun2socks_loglevel: String,
+        clash_api_port: u16,
+    ) -> Result<ConnectResponse, String> {
         #[cfg(target_os = "android")]
         {
             self.0
@@ -60,13 +86,27 @@ impl<R: Runtime> SentraVpn<R> {
                         mode,
                         server_name,
                         auto_reconnect,
+                        mixed_port,
+                        mtu,
+                        tun2socks_loglevel,
+                        clash_api_port,
                     },
                 )
                 .map_err(|e| e.to_string())
         }
         #[cfg(not(target_os = "android"))]
         {
-            let _ = (config_json, split_tunnel_ir, mode, server_name, auto_reconnect);
+            let _ = (
+                config_json,
+                split_tunnel_ir,
+                mode,
+                server_name,
+                auto_reconnect,
+                mixed_port,
+                mtu,
+                tun2socks_loglevel,
+                clash_api_port,
+            );
             Err("Mobile VPN plugin is only supported on Android".to_string())
         }
     }
@@ -194,6 +234,20 @@ impl<R: Runtime> SentraVpn<R> {
         {
             let _ = url;
             Ok(SimpleSuccessResponse { success: false })
+        }
+    }
+
+    pub fn download_and_install_apk(&self, url: String) -> Result<ApkUpdateResponse, String> {
+        #[cfg(target_os = "android")]
+        {
+            self.0
+                .run_mobile_plugin("downloadAndInstallApk", ApkUpdateRequest { url })
+                .map_err(|e| e.to_string())
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = url;
+            Err("In-app APK updater is only supported on Android".to_string())
         }
     }
 }

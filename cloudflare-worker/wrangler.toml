@@ -39,6 +39,8 @@ WIREGUARD_PORT = "51820"
 # - TURSO_DATABASE_URL        (Optional: libsql:// or https:// Turso database URL for telemetry & D1 cloud mirror)
 # - TURSO_AUTH_TOKEN          (Optional: Turso auth token for HTTP Pipeline API)
 # - GITHUB_TOKEN              (Optional: GitHub PAT to raise Releases API rate limit)
+# - ADMIN_CARD_NUMBER         (Card-to-card 16-digit bank card number shown in Telegram upgrade flow)
+# - ADMIN_CARD_HOLDER         (Optional: Card holder full name shown alongside ADMIN_CARD_NUMBER)
 
 [triggers]
 crons = ["0 3 * * *"]

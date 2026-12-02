@@ -752,9 +752,29 @@ jobs:
       - name: Build Windows Setup x64 (NSIS) via Tauri v2
         working-directory: sentra-client
         shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TAURI_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
         run: |
           $ErrorActionPreference = "Stop"
           "Build Windows Setup x64 (NSIS) via Tauri v2" | Set-Content -Path $env:STEP_TRACKER_FILE -Encoding utf8
+          if ($env:TAURI_SIGNING_PRIVATE_KEY -and $env:TAURI_UPDATER_PUBKEY) {
+            Write-Host "Tauri updater signing secrets detected — enabling createUpdaterArtifacts and pubkey."
+            node -e '
+              const fs = require("fs");
+              const confPath = "src-tauri/tauri.conf.json";
+              const conf = JSON.parse(fs.readFileSync(confPath, "utf8"));
+              conf.bundle = conf.bundle || {};
+              conf.bundle.createUpdaterArtifacts = true;
+              conf.plugins = conf.plugins || {};
+              conf.plugins.updater = conf.plugins.updater || {};
+              conf.plugins.updater.pubkey = process.env.TAURI_UPDATER_PUBKEY.trim();
+              fs.writeFileSync(confPath, JSON.stringify(conf, null, 2) + "\n");
+            '
+          } else {
+            Write-Host "TAURI_SIGNING_PRIVATE_KEY / TAURI_UPDATER_PUBKEY not set — building unsigned NSIS installer without updater .sig."
+          }
           npx tauri build --bundles nsis --target x86_64-pc-windows-msvc 2>&1 | Tee-Object -FilePath $env:BUILD_LOG_FILE -Append
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -806,6 +826,31 @@ jobs:
           Compress-Archive -Path "$portableStage\*" -DestinationPath $portableZip -Force
           Write-Host "Prepared SentraVPN-Windows-Portable-x64.zip ($((Get-Item $portableZip).Length) bytes)"
 
+          # 3. Optional Tauri Auto-Updater signature & latest.json manifest (when signing key is configured)
+          $sigFile = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe.sig" | Select-Object -First 1
+          if ($sigFile) {
+            $sigOut = Join-Path $outDir "SentraVPN-Windows-Setup-x64.exe.sig"
+            Copy-Item -Path $sigFile.FullName -Destination $sigOut -Force
+            $sigText = (Get-Content -Path $sigFile.FullName -Raw).Trim()
+            $releaseTag = "${{ needs.health-checks.outputs.release_tag }}"
+            $appVer = "${{ needs.health-checks.outputs.app_version }}"
+            $pubDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            $latestManifest = @{
+              version = $appVer
+              notes = "SentraVPN $releaseTag — Over-the-Air update"
+              pub_date = $pubDate
+              platforms = @{
+                "windows-x86_64" = @{
+                  signature = $sigText
+                  url = "https://pol.cyberservice.sbs/api/v1/download/windows"
+                }
+              }
+            } | ConvertTo-Json -Depth 5
+            $latestOut = Join-Path $outDir "latest.json"
+            $latestManifest | Set-Content -Path $latestOut -Encoding UTF8
+            Write-Host "Prepared Tauri updater manifest latest.json and signature SentraVPN-Windows-Setup-x64.exe.sig"
+          }
+
           Get-ChildItem -Path $outDir
 
       - name: Upload Windows artifacts
@@ -815,6 +860,8 @@ jobs:
           path: |
             release-windows/SentraVPN-Windows-Setup-x64.exe
             release-windows/SentraVPN-Windows-Portable-x64.zip
+            release-windows/SentraVPN-Windows-Setup-x64.exe.sig
+            release-windows/latest.json
           if-no-files-found: error
 
       - name: Report windows-build failure to Telegram (AI-Ready)
@@ -922,6 +969,8 @@ jobs:
             release-dist/SentraVPN-Android-x64.apk
             release-dist/SentraVPN-Windows-Setup-x64.exe
             release-dist/SentraVPN-Windows-Portable-x64.zip
+            release-dist/SentraVPN-Windows-Setup-x64.exe.sig
+            release-dist/latest.json
             release-dist/SHA256SUMS.txt
 
       - name: Sync release binaries & Telegram file_id to Sentra Worker

@@ -81,11 +81,13 @@ import {
   normalizeOutboundsDisplayNames,
 } from './utils/serverGrouping';
 import {
+  type AppUpdateProgress,
   type GithubReleaseUpdate,
   addEcosystemOutboundToServer,
   checkGithubLatestRelease,
   connectVpnNative,
   detectClientPlatform,
+  triggerSelfUpdate,
   disconnectVpnNative,
   donateOutboundToServer,
   fetchBootstrap,
@@ -96,7 +98,6 @@ import {
   loadPersonalConfigs,
   logoutSession,
   openBatteryOptimizationSettingsNative,
-  openExternalUrl,
   pingServerNode,
   pushClientSyncState,
   reconnectVpnNative,
@@ -251,6 +252,8 @@ export const App: React.FC = () => {
 
   const [releaseUpdate, setReleaseUpdate] = useState<GithubReleaseUpdate | null>(null);
   const [guestLatestApp, setGuestLatestApp] = useState<LatestAppInfo | null>(null);
+  const [updateProgress, setUpdateProgress] = useState<AppUpdateProgress | null>(null);
+  const [isUpdatingApp, setIsUpdatingApp] = useState(false);
   const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(
     getInitialDismissedUpdateVersion
   );
@@ -1905,9 +1908,25 @@ export const App: React.FC = () => {
               lang={lang}
               update={releaseUpdate}
               latestApp={activeLatestApp}
+              progress={updateProgress}
+              isUpdating={isUpdatingApp}
               onDownload={(url) => {
-                pushLog('INFO', `Opening update download URL: ${url}`);
-                void openExternalUrl(url);
+                if (isUpdatingApp) return;
+                setIsUpdatingApp(true);
+                setUpdateProgress({ platform: 'auto', stage: 'starting', percent: 0 });
+                pushLog('INFO', `Initiating self-update from: ${url}`);
+                void triggerSelfUpdate(url, (prog) => {
+                  setUpdateProgress(prog);
+                })
+                  .then((res) => {
+                    pushLog('INFO', `Update flow completed (${res.mode}).`);
+                  })
+                  .catch((err) => {
+                    pushLog('ERROR', `Update error: ${String(err)}`);
+                  })
+                  .finally(() => {
+                    setIsUpdatingApp(false);
+                  });
               }}
               onDismiss={(ver) => {
                 setDismissedUpdateVersion(ver);

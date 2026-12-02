@@ -5,6 +5,8 @@ import {
   type SingboxOutboundConfig,
 } from './outboundAnalyzer.ts';
 import type {
+  ClientPlatform,
+  ClientRuntimeParams,
   ConnectionMode,
   DonatedOutboundRow,
   OutboundRow,
@@ -334,8 +336,40 @@ function buildCoreOutboundNode(ob: OutboundRow, tag: string): SingboxOutboundCon
   }
 }
 
+export function normalizeClientPlatform(raw?: string | null): ClientPlatform {
+  const clean = String(raw || '').trim().toLowerCase();
+  if (clean === 'android') return 'android';
+  if (clean === 'ios' || clean === 'iphone' || clean === 'ipad') return 'ios';
+  return 'windows';
+}
+
+export function buildClientRuntimeParams(
+  platform: ClientPlatform,
+  mode: ConnectionMode = 'web_browsing'
+): ClientRuntimeParams {
+  return {
+    mixed_port: 20808,
+    mtu: mode === 'gaming' ? 1280 : platform === 'android' ? 1400 : 1400,
+    tun2socks_loglevel: 'warn',
+    clash_api_port: 9090,
+    telemetry_interval_sec: 60,
+  };
+}
+
+export async function computeConfigShortHash(configJson: string): Promise<string> {
+  const encoded = new TextEncoder().encode(configJson);
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', encoded));
+  let hex = '';
+  for (let i = 0; i < 8; i += 1) {
+    hex += digest[i].toString(16).padStart(2, '0');
+  }
+  return hex;
+}
+
 export interface CompileClientOptions {
   mode?: ConnectionMode;
+  platform?: ClientPlatform;
+  runtimeParams?: Partial<ClientRuntimeParams>;
   preferFirstAsDefault?: boolean;
   includeClashApi?: boolean;
   onError?: (source: string, errorDetails: string) => void;
@@ -349,6 +383,7 @@ export interface CompileClientOptions {
  * - Uses typed `dns.servers` with `{ type: "fakeip", tag: "dns-fakeip", ... }`
  * - Uses modern `route.rules` actions (`{ action: "sniff" }`, `{ protocol: "dns", action: "hijack-dns" }`)
  *   instead of deprecated `dns-out` outbound and inbound `sniff` fields
+ * - Tailors inbounds & memory/routing knobs by platform (`windows`, `android`, `ios`)
  * - Preserves Iranian `.ir` & bank domain Split Tunneling (`direct`)
  * - Strictly omits deprecated `independent_cache` and non-schema `_sentra_meta`
  * - Enforces mandatory uTLS (`fingerprint: "chrome"` default) on all Reality outbounds
@@ -359,8 +394,33 @@ export function compileClientSingboxConfig(
   options: CompileClientOptions = {}
 ): Record<string, unknown> {
   const mode: ConnectionMode = options.mode || 'web_browsing';
+  const platform: ClientPlatform = normalizeClientPlatform(options.platform);
+  const isAndroid = platform === 'android';
+  const isIos = platform === 'ios';
   const isGaming = mode === 'gaming';
   const preferFirstAsDefault = Boolean(options.preferFirstAsDefault);
+  const resolvedRuntime = {
+    ...buildClientRuntimeParams(platform, mode),
+    ...(options.runtimeParams || {}),
+  };
+  const mixedPort =
+    Number.isInteger(resolvedRuntime.mixed_port) &&
+    resolvedRuntime.mixed_port >= 1024 &&
+    resolvedRuntime.mixed_port <= 65535
+      ? resolvedRuntime.mixed_port
+      : 20808;
+  const clashApiPort =
+    Number.isInteger(resolvedRuntime.clash_api_port) &&
+    resolvedRuntime.clash_api_port >= 1024 &&
+    resolvedRuntime.clash_api_port <= 65535
+      ? resolvedRuntime.clash_api_port
+      : 9090;
+  const resolvedMtu =
+    Number.isInteger(resolvedRuntime.mtu) &&
+    resolvedRuntime.mtu >= 1280 &&
+    resolvedRuntime.mtu <= 9000
+      ? resolvedRuntime.mtu
+      : 1400;
 
   const outboundTags: string[] = [];
   const concreteOutbounds: Record<string, unknown>[] = [];
@@ -456,7 +516,7 @@ export function compileClientSingboxConfig(
       tag: 'Sentra Auto',
       outbounds: outboundTags,
       url: 'https://www.gstatic.com/generate_204',
-      interval: isGaming ? '1m' : '2m',
+      interval: isAndroid ? (isGaming ? '2m' : '5m') : isGaming ? '1m' : '2m',
       tolerance: isGaming ? 15 : 80,
     },
     ...concreteOutbounds,
@@ -561,30 +621,57 @@ export function compileClientSingboxConfig(
         strategy: 'prefer_ipv4',
       };
 
-  // sing-box 1.12+/1.14+ TUN inbound (uses `address` array; sniffing moved to route rule_actions)
-  const tunInbound: Record<string, unknown> = isGaming
-    ? {
-        type: 'tun',
-        tag: 'tun-in',
-        interface_name: 'sentra-tun',
-        address: ['172.19.0.1/30'],
-        mtu: 1280,
-        auto_route: true,
-        strict_route: true,
-        stack: 'system',
-        endpoint_independent_nat: true,
-        udp_timeout: '5m',
-      }
-    : {
-        type: 'tun',
-        tag: 'tun-in',
-        interface_name: 'sentra-tun',
-        address: ['172.19.0.1/30', 'fdfe:dcba:9876::1/126'],
-        mtu: 9000,
-        auto_route: true,
-        strict_route: true,
-        stack: 'mixed',
-      };
+  // Platform-tailored inbounds:
+  // - Android (unrooted): local `mixed` inbound bridged by `libtun2socks.so` (zero TUN / Netlink syscalls)
+  // - iOS: clean TUN inbound without Linux Netlink fields
+  // - Windows: modern sing-box 1.12+/1.14+ TUN inbound (`address` array; sniffing moved to route rule_actions)
+  const inbounds: Record<string, unknown>[] = isAndroid
+    ? [
+        {
+          type: 'mixed',
+          tag: 'mixed-in',
+          listen: '127.0.0.1',
+          listen_port: mixedPort,
+          set_system_proxy: false,
+        },
+      ]
+    : isIos
+    ? [
+        {
+          type: 'tun',
+          tag: 'tun-in',
+          inet4_address: '172.19.0.1/30',
+          mtu: resolvedMtu,
+          auto_route: true,
+          strict_route: true,
+          stack: 'system',
+        },
+      ]
+    : [
+        isGaming
+          ? {
+              type: 'tun',
+              tag: 'tun-in',
+              interface_name: 'sentra-tun',
+              address: ['172.19.0.1/30'],
+              mtu: 1280,
+              auto_route: true,
+              strict_route: true,
+              stack: 'system',
+              endpoint_independent_nat: true,
+              udp_timeout: '5m',
+            }
+          : {
+              type: 'tun',
+              tag: 'tun-in',
+              interface_name: 'sentra-tun',
+              address: ['172.19.0.1/30', 'fdfe:dcba:9876::1/126'],
+              mtu: 9000,
+              auto_route: true,
+              strict_route: true,
+              stack: 'mixed',
+            },
+      ];
 
   // Modern sing-box 1.11+/1.14+ rule_actions: sniff + hijack-dns (replaces deprecated dns-out)
   const routeRules: Record<string, unknown>[] = [];
@@ -621,30 +708,34 @@ export function compileClientSingboxConfig(
     }
   );
 
+  const routeConfig: Record<string, unknown> = {
+    default_domain_resolver: 'dns-direct',
+    rules: routeRules,
+    final: 'Sentra Select',
+  };
+  if (!isAndroid) {
+    routeConfig.auto_detect_interface = true;
+  }
+
   const config: Record<string, unknown> = {
     log: {
-      level: isGaming ? 'warn' : 'info',
+      level: isGaming || isAndroid || isIos ? 'warn' : 'info',
       timestamp: true,
     },
     dns: dnsConfig,
-    inbounds: [tunInbound],
+    inbounds,
     outbounds: allOutbounds,
-    route: {
-      auto_detect_interface: true,
-      default_domain_resolver: 'dns-direct',
-      rules: routeRules,
-      final: 'Sentra Select',
-    },
+    route: routeConfig,
   };
 
   if (options.includeClashApi !== false) {
     config.experimental = {
       clash_api: {
-        external_controller: '127.0.0.1:9090',
+        external_controller: `127.0.0.1:${clashApiPort}`,
       },
       cache_file: {
         enabled: true,
-        store_fakeip: !isGaming,
+        store_fakeip: !isGaming && !isAndroid,
       },
     };
   }

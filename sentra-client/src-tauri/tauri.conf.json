@@ -32,6 +32,7 @@
   },
   "bundle": {
     "active": true,
+    "createUpdaterArtifacts": false,
     "targets": [
       "nsis"
     ],
@@ -56,6 +57,18 @@
         "installMode": "perMachine",
         "displayLanguageSelector": false,
         "installerIcon": "icons/icon.ico"
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "",
+      "endpoints": [
+        "https://pol.cyberservice.sbs/api/v1/app/updater/windows.json",
+        "https://github.com/parsa904/SentraVpn/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
       }
     }
   }

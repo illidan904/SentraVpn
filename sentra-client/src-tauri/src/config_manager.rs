@@ -1,4 +1,5 @@
 use crate::process_util::NoWindowCommandExt;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -7,11 +8,33 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use tracing::{info, warn};
 
 pub const LAST_KNOWN_GOOD_CONFIG_FILE: &str = "last_known_good_config.json";
+pub const LAST_VALID_CONFIG_FILE: &str = "last_valid_config.json";
 pub const CANDIDATE_CONFIG_FILE: &str = "candidate_config.json";
 pub const FALLBACK_SYSPROXY_CONFIG_FILE: &str = "fallback_sysproxy_config.json";
 pub const FALLBACK_SYSTEM_PROXY_PORT: u16 = 2080;
 pub const FALLBACK_SYSTEM_PROXY_ADDR: &str = "127.0.0.1:2080";
 pub const STABILITY_WINDOW_SECS: u64 = 5;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeParams {
+    pub mixed_port: u16,
+    pub mtu: u16,
+    pub tun2socks_loglevel: String,
+    pub clash_api_port: u16,
+    pub telemetry_interval_sec: u64,
+}
+
+impl Default for RuntimeParams {
+    fn default() -> Self {
+        Self {
+            mixed_port: if cfg!(target_os = "android") { 20808 } else { FALLBACK_SYSTEM_PROXY_PORT },
+            mtu: if cfg!(target_os = "android") { 1500 } else { 1400 },
+            tun2socks_loglevel: "warn".to_string(),
+            clash_api_port: 9090,
+            telemetry_interval_sec: 60,
+        }
+    }
+}
 
 static TUN_SESSION_COUNTER: AtomicU32 = AtomicU32::new(0);
 
@@ -1076,8 +1099,65 @@ impl ConfigManager {
         dir.join(LAST_KNOWN_GOOD_CONFIG_FILE)
     }
 
+    pub fn last_valid_config_path(dir: &Path) -> PathBuf {
+        dir.join(LAST_VALID_CONFIG_FILE)
+    }
+
     pub fn fallback_sysproxy_path(dir: &Path) -> PathBuf {
         dir.join(FALLBACK_SYSPROXY_CONFIG_FILE)
+    }
+
+    /// Parses server-driven `runtime_params` from `/api/v1/client/config` with safe clamping.
+    pub fn parse_runtime_params(envelope: &Value) -> RuntimeParams {
+        let mut params = RuntimeParams::default();
+        let Some(rp) = envelope.get("runtime_params").and_then(|v| v.as_object()) else {
+            return params;
+        };
+
+        if let Some(p) = rp.get("mixed_port").and_then(|v| v.as_u64()) {
+            if (1024..=65535).contains(&p) {
+                params.mixed_port = p as u16;
+            }
+        }
+        if let Some(mtu) = rp.get("mtu").and_then(|v| v.as_u64()) {
+            if (1200..=1500).contains(&mtu) {
+                params.mtu = mtu as u16;
+            }
+        }
+        if let Some(level) = rp.get("tun2socks_loglevel").and_then(|v| v.as_str()) {
+            let norm = level.trim().to_ascii_lowercase();
+            if matches!(norm.as_str(), "debug" | "info" | "warn" | "error" | "silent") {
+                params.tun2socks_loglevel = norm;
+            }
+        }
+        if let Some(cport) = rp.get("clash_api_port").and_then(|v| v.as_u64()) {
+            if (1024..=65535).contains(&cport) {
+                params.clash_api_port = cport as u16;
+            }
+        }
+        if let Some(interval) = rp.get("telemetry_interval_sec").and_then(|v| v.as_u64()) {
+            params.telemetry_interval_sec = interval.clamp(15, 600);
+        }
+
+        params
+    }
+
+    /// Persists the full server-driven config envelope (`singbox_config` + `runtime_params` + `config_hash`)
+    /// to `last_valid_config.json` for offline / restricted-network fallback.
+    pub fn save_last_valid_config(dir: &Path, envelope: &Value) -> anyhow::Result<PathBuf> {
+        let _ = fs::create_dir_all(dir);
+        let path = Self::last_valid_config_path(dir);
+        let content = serde_json::to_string_pretty(envelope)?;
+        fs::write(&path, content)?;
+        info!("Persisted server-driven config envelope to {:?}", path);
+        Ok(path)
+    }
+
+    /// Loads `last_valid_config.json` when the backend is temporarily unreachable.
+    pub fn load_last_valid_config(dir: &Path) -> Option<Value> {
+        let path = Self::last_valid_config_path(dir);
+        let raw = fs::read_to_string(path).ok()?;
+        serde_json::from_str::<Value>(&raw).ok()
     }
 
     /// Stages a newly fetched config into `candidate_config.json` without overwriting
@@ -1095,7 +1175,7 @@ impl ConfigManager {
         let candidate = Self::candidate_path(dir);
         let last_good = Self::last_known_good_path(dir);
         let content = fs::read_to_string(&candidate)?;
-        fs::write(&last_good, content)?;
+        fs::write(&last_good, &content)?;
         info!("Promoted verified candidate_config.json -> {:?}", last_good);
         Ok(last_good)
     }
