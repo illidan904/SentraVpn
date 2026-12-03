@@ -4999,11 +4999,11 @@ export async function routeRequest(
         return jsonResponse(
           {
             success: false,
-            code: fetchDiag.errorCategory.toUpperCase(),
-            error: fetchDiag.errorSummary,
+            code: (fetchDiag.errorCategory ?? 'subscription_fetch_failed').toUpperCase(),
+            error: fetchDiag.errorSummary ?? 'خطا در دریافت یا پردازش لینک سابسکریپشن.',
             diagnostics: {
               http_status: fetchDiag.httpStatus,
-              error_category: fetchDiag.errorCategory,
+              error_category: fetchDiag.errorCategory ?? null,
               detected_format: fetchDiag.detectedFormat,
               payload_snippet: fetchDiag.payloadSnippet || null,
               skipped: fetchDiag.skipped,

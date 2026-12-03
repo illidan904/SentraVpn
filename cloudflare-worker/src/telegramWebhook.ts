@@ -1460,7 +1460,7 @@ async function handleAdminOutboundSubmission(
         env,
         chatId,
         `❌ <b>خطا در پردازش لینک سابسکریپشن</b>\n\n` +
-          `${escapeHtml(fetchDiag.errorSummary)}${httpLine}${sampleReason}${snippetLine}`
+          `${escapeHtml(fetchDiag.errorSummary ?? 'خطا در پردازش لینک سابسکریپشن.')}${httpLine}${sampleReason}${snippetLine}`
       );
       return;
     }
@@ -2008,7 +2008,7 @@ async function handleAdminSubSourceSubmission(
       ? `\n📄 نمونه پاسخ: <code>${escapeHtml(fetchDiag.payloadSnippet)}</code>`
       : '';
     fetchWarning =
-      `\n⚠️ <b>هشدار دریافت اولیه:</b> ${escapeHtml(fetchDiag.errorSummary)}${snippetInfo}\n` +
+      `\n⚠️ <b>هشدار دریافت اولیه:</b> ${escapeHtml(fetchDiag.errorSummary ?? 'خطا در دریافت اولیه سابسکریپشن.')}${snippetInfo}\n` +
       `<i>منبع در دیتابیس ذخیره شد تا در اجرای بعدی Quality Engine مجدداً بررسی شود.</i>`;
   }
 
