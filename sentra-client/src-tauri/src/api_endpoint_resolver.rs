@@ -8,8 +8,8 @@ use tracing::{info, warn};
 pub const DEFAULT_PRIMARY_API_BASE: &str = "https://pol.cyberservice.sbs";
 
 pub const ENDPOINTS_MANIFEST_URLS: &[&str] = &[
-    "https://raw.githubusercontent.com/parsa904/SentraVpn/main/endpoints.json",
-    "https://cdn.jsdelivr.net/gh/parsa904/SentraVpn@main/endpoints.json",
+    "https://raw.githubusercontent.com/illidan904/SentraVpn/main/endpoints.json",
+    "https://cdn.jsdelivr.net/gh/illidan904/SentraVpn@main/endpoints.json",
 ];
 
 const ENDPOINTS_TTL_SECS: u64 = 15 * 60;

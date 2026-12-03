@@ -664,7 +664,7 @@ export function isSafeReleaseUrl(rawUrl: string): boolean {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== 'https:') return false;
     if (parsed.hostname !== 'github.com') return false;
-    return parsed.pathname.toLowerCase().startsWith('/parsa904/sentravpn/');
+    return parsed.pathname.toLowerCase().startsWith('/illidan904/sentravpn/');
   } catch {
     return false;
   }

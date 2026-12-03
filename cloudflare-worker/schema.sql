@@ -181,6 +181,7 @@ CREATE TABLE IF NOT EXISTS donated_outbounds (
     jitter_ms               INTEGER NOT NULL DEFAULT 0,
     last_online_at          TEXT,
     allocation_mode         TEXT NOT NULL DEFAULT 'auto',
+    bypass_conditions       INTEGER NOT NULL DEFAULT 0,
     last_checked_at         TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     created_at              TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at              TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -210,6 +211,7 @@ CREATE TABLE IF NOT EXISTS subscription_sources (
     tag                     TEXT,
     submitted_by_user_id    INTEGER,
     status                  TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'active', 'rejected')),
+    bypass_conditions       INTEGER NOT NULL DEFAULT 0,
     total_nodes             INTEGER NOT NULL DEFAULT 0,
     healthy_nodes           INTEGER NOT NULL DEFAULT 0,
     last_sync_at            TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -219,6 +221,7 @@ CREATE TABLE IF NOT EXISTS subscription_sources (
 
 CREATE INDEX IF NOT EXISTS idx_sub_sources_category ON subscription_sources(category);
 CREATE INDEX IF NOT EXISTS idx_sub_sources_status ON subscription_sources(status);
+CREATE INDEX IF NOT EXISTS idx_sub_sources_bypass_conditions ON subscription_sources(bypass_conditions);
 CREATE INDEX IF NOT EXISTS idx_sub_sources_user_created ON subscription_sources(submitted_by_user_id, created_at);
 
 -- 4.3. DONATIONS (Financial Receipts)

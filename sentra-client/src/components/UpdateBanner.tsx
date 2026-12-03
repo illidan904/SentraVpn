@@ -20,7 +20,7 @@ export interface ReleaseUpdateInfo {
   windowsUrl?: string;
 }
 
-const DEFAULT_RELEASES_URL = 'https://github.com/parsa904/SentraVpn/releases/latest';
+const DEFAULT_RELEASES_URL = 'https://github.com/illidan904/SentraVpn/releases/latest';
 
 function isSafeHttpsUrl(raw: string | undefined | null): raw is string {
   if (!raw || typeof raw !== 'string') return false;

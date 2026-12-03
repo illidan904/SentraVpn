@@ -10,8 +10,8 @@ SentraVPN یک اپلیکیشن هوشمند و پرسرعت برای **اندر
   <a href="https://t.me/sentraconnect_bot">
     <img src="https://img.shields.io/badge/Telegram_Bot-@sentraconnect_bot-26A5E4?style=for-the-badge&logo=telegram&logoColor=white" alt="ربات تلگرام SentraVPN" />
   </a>
-  <a href="https://github.com/parsa904/SentraVpn/releases/latest">
-    <img src="https://img.shields.io/github/v/release/parsa904/SentraVpn?style=for-the-badge&label=%D8%A2%D8%AE%D8%B1%DB%8C%D9%86%20%D9%86%D8%B3%D8%AE%D9%87&color=10B981" alt="آخرین نسخه" />
+  <a href="https://github.com/illidan904/SentraVpn/releases/latest">
+    <img src="https://img.shields.io/github/v/release/illidan904/SentraVpn?style=for-the-badge&label=%D8%A2%D8%AE%D8%B1%DB%8C%D9%86%20%D9%86%D8%B3%D8%AE%D9%87&color=10B981" alt="آخرین نسخه" />
   </a>
 </p>
 
@@ -50,16 +50,16 @@ SentraVPN یک اپلیکیشن هوشمند و پرسرعت برای **اندر
     <tr>
       <td align="center"><strong>Android</strong></td>
       <td align="center">
-        <a href="https://github.com/parsa904/SentraVpn/releases/latest/download/SentraVPN-Android-Universal.apk">
+        <a href="https://github.com/illidan904/SentraVpn/releases/latest/download/SentraVPN-Android-Universal.apk">
           <img src="https://img.shields.io/badge/APK-Universal-3DDC84?style=for-the-badge&logo=android&logoColor=white" alt="Download Android Universal APK" />
         </a>
-        <a href="https://github.com/parsa904/SentraVpn/releases/latest/download/SentraVPN-Android-ARMv8.apk">
+        <a href="https://github.com/illidan904/SentraVpn/releases/latest/download/SentraVPN-Android-ARMv8.apk">
           <img src="https://img.shields.io/badge/APK-ARMv8-3DDC84?style=for-the-badge&logo=android&logoColor=white" alt="Download Android ARMv8 APK" />
         </a>
-        <a href="https://github.com/parsa904/SentraVpn/releases/latest/download/SentraVPN-Android-ARMv7.apk">
+        <a href="https://github.com/illidan904/SentraVpn/releases/latest/download/SentraVPN-Android-ARMv7.apk">
           <img src="https://img.shields.io/badge/APK-ARMv7-3DDC84?style=for-the-badge&logo=android&logoColor=white" alt="Download Android ARMv7 APK" />
         </a>
-        <a href="https://github.com/parsa904/SentraVpn/releases/latest/download/SentraVPN-Android-x64.apk">
+        <a href="https://github.com/illidan904/SentraVpn/releases/latest/download/SentraVPN-Android-x64.apk">
           <img src="https://img.shields.io/badge/APK-x64-3DDC84?style=for-the-badge&logo=android&logoColor=white" alt="Download Android x64 APK" />
         </a>
       </td>
@@ -67,10 +67,10 @@ SentraVPN یک اپلیکیشن هوشمند و پرسرعت برای **اندر
     <tr>
       <td align="center"><strong>Windows</strong></td>
       <td align="center">
-        <a href="https://github.com/parsa904/SentraVpn/releases/latest/download/SentraVPN-Windows-Setup-x64.exe">
+        <a href="https://github.com/illidan904/SentraVpn/releases/latest/download/SentraVPN-Windows-Setup-x64.exe">
           <img src="https://img.shields.io/badge/Setup-x64-0078D6?style=for-the-badge&logo=windows&logoColor=white" alt="Download Windows Setup x64" />
         </a>
-        <a href="https://github.com/parsa904/SentraVpn/releases/latest/download/SentraVPN-Windows-Portable-x64.zip">
+        <a href="https://github.com/illidan904/SentraVpn/releases/latest/download/SentraVPN-Windows-Portable-x64.zip">
           <img src="https://img.shields.io/badge/Portable-x64-0078D6?style=for-the-badge&logo=windows&logoColor=white" alt="Download Windows Portable x64" />
         </a>
       </td>
@@ -116,6 +116,6 @@ SentraVPN یک اپلیکیشن هوشمند و پرسرعت برای **اندر
 برای دریافت اشتراک، تمدید، ارتقای پلن یا ارتباط با پشتیبانی از طریق ربات رسمی تلگرام با ما در ارتباط باشید:
 
 - ربات رسمی تلگرام: [@sentraconnect_bot](https://t.me/sentraconnect_bot)
-- آخرین نسخه‌ها و فایل‌های راستی‌آزمایی (`SHA256SUMS.txt`): [GitHub Releases](https://github.com/parsa904/SentraVpn/releases/latest)
+- آخرین نسخه‌ها و فایل‌های راستی‌آزمایی (`SHA256SUMS.txt`): [GitHub Releases](https://github.com/illidan904/SentraVpn/releases/latest)
 
 </div>

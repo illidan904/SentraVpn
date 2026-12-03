@@ -368,6 +368,22 @@ export async function ensureSchemaColumns(db: D1Database): Promise<void> {
             `ALTER TABLE donated_outbounds ADD COLUMN client_fail_reports INTEGER NOT NULL DEFAULT 0`
           );
         }
+        if (!donatedCols.has('bypass_conditions')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE donated_outbounds ADD COLUMN bypass_conditions INTEGER NOT NULL DEFAULT 0`
+          );
+        }
+      }
+      const subSrcInfo = await db
+        .prepare(`SELECT name FROM pragma_table_info('subscription_sources')`)
+        .all<{ name: string }>();
+      const subSrcCols = new Set((subSrcInfo.results || []).map((r) => String(r.name)));
+      if (subSrcCols.size > 0 && !subSrcCols.has('bypass_conditions')) {
+        await runIdempotentSchemaStatement(
+          db,
+          `ALTER TABLE subscription_sources ADD COLUMN bypass_conditions INTEGER NOT NULL DEFAULT 0`
+        );
       }
     } catch (err) {
       if (isIgnorableSchemaSyncError(err)) {

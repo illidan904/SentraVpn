@@ -10,8 +10,8 @@ export const SENTRA_CLIENT_HEADER_VALUE = `SentraVPN/${SENTRA_CLIENT_VERSION}`;
 export const DEFAULT_API_BASE_URL = 'https://pol.cyberservice.sbs';
 
 export const ENDPOINTS_MANIFEST_URLS: readonly string[] = [
-  'https://raw.githubusercontent.com/parsa904/SentraVpn/main/endpoints.json',
-  'https://cdn.jsdelivr.net/gh/parsa904/SentraVpn@main/endpoints.json',
+  'https://raw.githubusercontent.com/illidan904/SentraVpn/main/endpoints.json',
+  'https://cdn.jsdelivr.net/gh/illidan904/SentraVpn@main/endpoints.json',
 ];
 
 export const DEFAULT_CUSTOM_DNS = '1.1.1.1';

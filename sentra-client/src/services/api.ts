@@ -2079,7 +2079,7 @@ export interface AppUpdateProgress {
 }
 
 const GITHUB_RELEASES_API =
-  'https://api.github.com/repos/parsa904/sentravpn/releases/latest';
+  'https://api.github.com/repos/illidan904/SentraVpn/releases/latest';
 
 export async function checkGithubLatestRelease(
   currentVersion: string

@@ -444,19 +444,19 @@ test('User panel reply buttons, inline callbacks, and multi-step telegram_states
         JSON.stringify({
           tag_name: 'v1.0.14',
           published_at: '2026-12-01T09:00:00Z',
-          html_url: 'https://github.com/parsa904/SentraVpn/releases/tag/v1.0.14',
+          html_url: 'https://github.com/illidan904/SentraVpn/releases/tag/v1.0.14',
           body: 'Release notes',
           assets: [
             {
               name: 'SentraVPN-Android-arm64-v8a.apk',
               browser_download_url:
-                'https://github.com/parsa904/SentraVpn/releases/download/v1.0.14/SentraVPN-Android-arm64-v8a.apk',
+                'https://github.com/illidan904/SentraVpn/releases/download/v1.0.14/SentraVPN-Android-arm64-v8a.apk',
               size: 44_040_192,
             },
             {
               name: 'SentraVPN-Windows-Setup-x64.exe',
               browser_download_url:
-                'https://github.com/parsa904/SentraVpn/releases/download/v1.0.14/SentraVPN-Windows-Setup-x64.exe',
+                'https://github.com/illidan904/SentraVpn/releases/download/v1.0.14/SentraVPN-Windows-Setup-x64.exe',
               size: 19_922_944,
             },
           ],

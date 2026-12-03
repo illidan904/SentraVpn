@@ -1,6 +1,6 @@
 import {
   computeOutboundFingerprint,
-  validateSingboxOutboundStrict,
+  validateSingboxOutbound,
   type SingboxOutboundConfig,
 } from './outboundAnalyzer.ts';
 import { constantTimeEquals, extractBearerOrHeaderSecret } from './security.ts';
@@ -242,14 +242,14 @@ export async function handleInternalNodesCandidates(
                   country_code, country_name, status, latency_ms, health_score,
                   is_official, assigned_tier, allocation_mode,
                   allow_web, allow_download, allow_gaming, allow_static_ip,
-                  fingerprint_sha256, last_checked_at
+                  bypass_conditions, fingerprint_sha256, last_checked_at
            FROM donated_outbounds
            WHERE status IN ('active', 'inactive', 'pending', 'quarantined')
            ORDER BY is_official DESC, health_score DESC, id ASC
            LIMIT ?`
         ).bind(MAX_CANDIDATES_LIMIT),
         env.DB.prepare(
-          `SELECT id, category, sub_url, tag, status, total_nodes, healthy_nodes, last_sync_at
+          `SELECT id, category, sub_url, tag, status, total_nodes, healthy_nodes, bypass_conditions, last_sync_at
            FROM subscription_sources
            WHERE status = 'active'
            ORDER BY id ASC
@@ -323,6 +323,7 @@ export async function handleInternalNodesCandidates(
         allow_download: row.allow_download ?? 1,
         allow_gaming: row.allow_gaming ?? 0,
         allow_static_ip: row.allow_static_ip ?? 0,
+        bypass_conditions: Number(row.bypass_conditions || 0) === 1,
         fingerprint_sha256: row.fingerprint_sha256 || null,
         last_checked_at: row.last_checked_at || null,
       })),
@@ -333,6 +334,7 @@ export async function handleInternalNodesCandidates(
         tag: src.tag || null,
         total_nodes: Number(src.total_nodes || 0),
         healthy_nodes: Number(src.healthy_nodes || 0),
+        bypass_conditions: Number(src.bypass_conditions || 0) === 1,
         last_sync_at: src.last_sync_at || null,
       })),
     });
@@ -371,6 +373,7 @@ interface NormalizedSyncCandidate {
   compiledJson: string;
   fingerprintSha256: string;
   rawLink: string | null;
+  bypassConditions: boolean;
   checkedAt: string;
 }
 
@@ -419,6 +422,93 @@ export async function handleInternalNodesSync(
       ? new Date(payload.checked_at).toISOString()
       : new Date().toISOString();
 
+  if (payload.nodes.length === 0 && !payload.allow_empty_sync) {
+    return internalJsonResponse(
+      {
+        ok: false,
+        success: false,
+        code: 'EMPTY_SYNC_REJECTED',
+        error:
+          'No valid healthy nodes in sync payload. Existing D1 active pool preserved (pass allow_empty_sync: true to force deactivation).',
+        rejected_count: 0,
+        rejected_reasons: [],
+      },
+      400
+    );
+  }
+
+  let existingRows: Array<{
+    id: number;
+    fingerprint_sha256: string | null;
+    status: string;
+    is_official: number;
+    bypass_conditions?: number;
+  }> = [];
+
+  try {
+    await ensureSchemaColumns(env.DB);
+    try {
+      const existingRes = await env.DB.prepare(
+        `SELECT id, fingerprint_sha256, status, is_official, bypass_conditions
+         FROM donated_outbounds`
+      ).all<{
+        id: number;
+        fingerprint_sha256: string | null;
+        status: string;
+        is_official: number;
+        bypass_conditions: number;
+      }>();
+      existingRows = existingRes?.results || [];
+    } catch (err) {
+      if (!isMissingSchemaElementError(err)) throw err;
+      const existingFallback = await env.DB.prepare(
+        `SELECT id, fingerprint_sha256, status, is_official
+         FROM donated_outbounds`
+      ).all<{
+        id: number;
+        fingerprint_sha256: string | null;
+        status: string;
+        is_official: number;
+      }>();
+      existingRows = existingFallback?.results || [];
+    }
+  } catch (err) {
+    const errMessage = err instanceof Error ? err.message : String(err || 'Unknown D1 read error');
+    await reportWorkerError(env, ctx, {
+      moduleOrFile: 'cloudflare-worker/src/internalQualitySync.ts',
+      actionOrRoute: 'POST /api/v1/internal/nodes/sync (read)',
+      error: err,
+      context: { endpoint: '/api/v1/internal/nodes/sync' },
+    });
+    return internalJsonResponse({ ok: false, success: false, error: errMessage }, 500);
+  }
+
+  const existingById = new Map<
+    number,
+    { id: number; fingerprint_sha256: string | null; status: string; bypass_conditions: number }
+  >();
+  const existingByFingerprint = new Map<
+    string,
+    { id: number; status: string; bypass_conditions: number }
+  >();
+
+  for (const row of existingRows) {
+    const bypassFlag = Number(row.bypass_conditions || 0) === 1 ? 1 : 0;
+    existingById.set(row.id, {
+      id: row.id,
+      fingerprint_sha256: row.fingerprint_sha256,
+      status: row.status,
+      bypass_conditions: bypassFlag,
+    });
+    if (row.fingerprint_sha256) {
+      existingByFingerprint.set(row.fingerprint_sha256, {
+        id: row.id,
+        status: row.status,
+        bypass_conditions: bypassFlag,
+      });
+    }
+  }
+
   const dedupByFingerprint = new Map<string, NormalizedSyncCandidate>();
   let rejectedCount = 0;
   const rejectedReasons: string[] = [];
@@ -453,8 +543,18 @@ export async function handleInternalNodesSync(
       continue;
     }
 
-    // Preserve original protocol without forcing multiplex/mux
-    const validated = validateSingboxOutboundStrict(outboundRaw);
+    const candidateId =
+      Number.isInteger(Number(item.candidate_id)) && Number(item.candidate_id) > 0
+        ? Number(item.candidate_id)
+        : null;
+    const existingByCandId = candidateId !== null ? existingById.get(candidateId) : undefined;
+    const bypassConditions =
+      item.bypass_conditions === true ||
+      Number(item.bypass_conditions) === 1 ||
+      existingByCandId?.bypass_conditions === 1;
+
+    // Preserve original protocol without forcing multiplex/mux; honor bypass_conditions when enabled
+    const validated = validateSingboxOutbound(outboundRaw, { bypassConditions });
     if (!validated.ok) {
       rejectedCount += 1;
       if (rejectedReasons.length < 10) rejectedReasons.push(validated.error);
@@ -482,10 +582,8 @@ export async function handleInternalNodesSync(
       canonicalOutbound
     );
 
-    const candidateId =
-      Number.isInteger(Number(item.candidate_id)) && Number(item.candidate_id) > 0
-        ? Number(item.candidate_id)
-        : null;
+    const existingByFpRow = existingByFingerprint.get(fingerprintSha256);
+    const effectiveBypass = bypassConditions || existingByFpRow?.bypass_conditions === 1;
 
     const checkedAt =
       typeof item.checked_at === 'string' && !Number.isNaN(Date.parse(item.checked_at))
@@ -515,6 +613,7 @@ export async function handleInternalNodesSync(
         typeof item.raw_link === 'string' && item.raw_link.trim().length > 0
           ? item.raw_link.trim().slice(0, 4096)
           : null,
+      bypassConditions: effectiveBypass,
       checkedAt,
     };
 
@@ -588,29 +687,6 @@ export async function handleInternalNodesSync(
   }
 
   try {
-    await ensureSchemaColumns(env.DB);
-
-    const existingRes = await env.DB.prepare(
-      `SELECT id, fingerprint_sha256, status, is_official
-       FROM donated_outbounds`
-    ).all<{
-      id: number;
-      fingerprint_sha256: string | null;
-      status: string;
-      is_official: number;
-    }>();
-
-    const existingRows = existingRes?.results || [];
-    const existingById = new Map<number, { id: number; fingerprint_sha256: string | null; status: string }>();
-    const existingByFingerprint = new Map<string, { id: number; status: string }>();
-
-    for (const row of existingRows) {
-      existingById.set(row.id, row);
-      if (row.fingerprint_sha256) {
-        existingByFingerprint.set(row.fingerprint_sha256, { id: row.id, status: row.status });
-      }
-    }
-
     const statements: D1PreparedStatement[] = [];
     const syncedExistingIds = new Set<number>();
     let updated = 0;
@@ -646,6 +722,7 @@ export async function handleInternalNodesSync(
                  health_score = ?,
                  gemini_ok = ?,
                  trading_safe = ?,
+                 bypass_conditions = ?,
                  status = 'active',
                  fail_count = 0,
                  consecutive_failures = 0,
@@ -673,6 +750,7 @@ export async function handleInternalNodesSync(
             node.healthScore,
             node.geminiOk ? 1 : 0,
             node.tradingSafe ? 1 : 0,
+            node.bypassConditions ? 1 : 0,
             node.checkedAt,
             node.checkedAt,
             targetId
@@ -690,7 +768,7 @@ export async function handleInternalNodesSync(
                gemini_ok, trading_safe, assigned_tier, status,
                fail_count, consecutive_failures, is_official,
                allow_web, allow_download, allow_gaming, allow_static_ip,
-               allocation_mode, last_online_at, last_checked_at
+               allocation_mode, bypass_conditions, last_online_at, last_checked_at
              )
              VALUES (
                NULL, ?, ?, ?, ?, ?,
@@ -700,7 +778,7 @@ export async function handleInternalNodesSync(
                ?, ?, 'web_browsing', 'active',
                0, 0, 0,
                1, 1, 0, 0,
-               'auto', ?, ?
+               'auto', ?, ?, ?
              )`
           ).bind(
             node.cleanName,
@@ -721,6 +799,7 @@ export async function handleInternalNodesSync(
             node.healthScore,
             node.geminiOk ? 1 : 0,
             node.tradingSafe ? 1 : 0,
+            node.bypassConditions ? 1 : 0,
             node.checkedAt,
             node.checkedAt
           )

@@ -147,7 +147,7 @@ test('Migration 003 applies cleanly on existing D1 schema and seeds quotas, conn
     sqlite
       .prepare(
         `INSERT INTO app_release_files (platform, version, github_url, telegram_file_id)
-         VALUES ('android', 'v1.0.0', 'https://github.com/parsa904/sentravpn/releases/latest', 'FILE_123')`
+         VALUES ('android', 'v1.0.0', 'https://github.com/illidan904/sentravpn/releases/latest', 'FILE_123')`
       )
       .run();
     const rel = sqlite
@@ -585,7 +585,7 @@ test('Telegram Bot: Free/Pro/Flow+ account views, atomic 1GB trial double-click 
       new Request('https://sentra-core.kziepr.workers.dev/api/v1/releases/sync', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ platform: 'android', version: 'v2.0.0', github_url: 'https://github.com/parsa904/sentravpn/releases/download/v2.0.0/SentraVPN-Android-Universal.apk' }),
+        body: JSON.stringify({ platform: 'android', version: 'v2.0.0', github_url: 'https://github.com/illidan904/sentravpn/releases/download/v2.0.0/SentraVPN-Android-Universal.apk' }),
       }),
       env
     );
@@ -601,7 +601,7 @@ test('Telegram Bot: Free/Pro/Flow+ account views, atomic 1GB trial double-click 
         body: JSON.stringify({
           platform: 'android',
           version: 'v2.0.0',
-          github_url: 'https://github.com/parsa904/sentravpn/releases/download/v2.0.0/SentraVPN-Android-Universal.apk',
+          github_url: 'https://github.com/illidan904/sentravpn/releases/download/v2.0.0/SentraVPN-Android-Universal.apk',
           telegram_file_id: 'BQAC_ANDROID_V2',
         }),
       }),

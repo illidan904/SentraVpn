@@ -569,7 +569,7 @@ test('GET /api/v1/bootstrap guest mode (no code/token) returns 200 with account:
   d1.sqlite
     .prepare(
       `INSERT INTO app_release_files (platform, version, github_url)
-       VALUES ('android', 'v2.9.0', 'https://github.com/parsa904/SentraVpn/releases/download/v2.9.0/SentraVPN-Android-Universal.apk')`
+       VALUES ('android', 'v2.9.0', 'https://github.com/illidan904/SentraVpn/releases/download/v2.9.0/SentraVPN-Android-Universal.apk')`
     )
     .run();
   await kv.put('SENTRA_SYSTEM_NOTICE', 'آپدیت جدید سرورها فعال شد');

@@ -111,37 +111,37 @@ test('parseGithubReleasePayload prioritizes arm64/universal .apk and .exe/.msi a
   const parsedArm64 = parseGithubReleasePayload({
     tag_name: 'v1.0.14',
     published_at: '2026-12-01T09:15:00Z',
-    html_url: 'https://github.com/parsa904/SentraVpn/releases/tag/v1.0.14',
+    html_url: 'https://github.com/illidan904/SentraVpn/releases/tag/v1.0.14',
     body: 'Improved Android stability and faster iOS updates.',
     assets: [
       {
         name: 'SentraVPN-Android-armeabi-v7a.apk',
         browser_download_url:
-          'https://github.com/parsa904/SentraVpn/releases/download/v1.0.14/SentraVPN-Android-armeabi-v7a.apk',
+          'https://github.com/illidan904/SentraVpn/releases/download/v1.0.14/SentraVPN-Android-armeabi-v7a.apk',
         size: 30 * 1024 * 1024,
       },
       {
         name: 'SentraVPN-Android-Universal.apk',
         browser_download_url:
-          'https://github.com/parsa904/SentraVpn/releases/download/v1.0.14/SentraVPN-Android-Universal.apk',
+          'https://github.com/illidan904/SentraVpn/releases/download/v1.0.14/SentraVPN-Android-Universal.apk',
         size: 52 * 1024 * 1024,
       },
       {
         name: 'SentraVPN-Android-arm64-v8a.apk',
         browser_download_url:
-          'https://github.com/parsa904/SentraVpn/releases/download/v1.0.14/SentraVPN-Android-arm64-v8a.apk',
+          'https://github.com/illidan904/SentraVpn/releases/download/v1.0.14/SentraVPN-Android-arm64-v8a.apk',
         size: 41.5 * 1024 * 1024,
       },
       {
         name: 'SentraVPN-Windows-x64.msi',
         browser_download_url:
-          'https://github.com/parsa904/SentraVpn/releases/download/v1.0.14/SentraVPN-Windows-x64.msi',
+          'https://github.com/illidan904/SentraVpn/releases/download/v1.0.14/SentraVPN-Windows-x64.msi',
         size: 21 * 1024 * 1024,
       },
       {
         name: 'SentraVPN-Windows-Setup-x64.exe',
         browser_download_url:
-          'https://github.com/parsa904/SentraVpn/releases/download/v1.0.14/SentraVPN-Windows-Setup-x64.exe',
+          'https://github.com/illidan904/SentraVpn/releases/download/v1.0.14/SentraVPN-Windows-Setup-x64.exe',
         size: 18.4 * 1024 * 1024,
       },
       // Unsafe/untrusted SSRF URLs must be ignored
@@ -170,19 +170,19 @@ test('parseGithubReleasePayload prioritizes arm64/universal .apk and .exe/.msi a
       {
         name: 'SentraVPN-Android-x86.apk',
         browser_download_url:
-          'https://github.com/parsa904/SentraVpn/releases/download/v1.0.15/SentraVPN-Android-x86.apk',
+          'https://github.com/illidan904/SentraVpn/releases/download/v1.0.15/SentraVPN-Android-x86.apk',
         size: 25 * 1024 * 1024,
       },
       {
         name: 'SentraVPN-Android-Universal.apk',
         browser_download_url:
-          'https://github.com/parsa904/SentraVpn/releases/download/v1.0.15/SentraVPN-Android-Universal.apk',
+          'https://github.com/illidan904/SentraVpn/releases/download/v1.0.15/SentraVPN-Android-Universal.apk',
         size: 48 * 1024 * 1024,
       },
       {
         name: 'SentraVPN-Installer.msi',
         browser_download_url:
-          'https://github.com/parsa904/SentraVpn/releases/download/v1.0.15/SentraVPN-Installer.msi',
+          'https://github.com/illidan904/SentraVpn/releases/download/v1.0.15/SentraVPN-Installer.msi',
         size: 22 * 1024 * 1024,
       },
     ],
@@ -193,7 +193,7 @@ test('parseGithubReleasePayload prioritizes arm64/universal .apk and .exe/.msi a
   assert.equal(parsedUniversalMsi.windowsFilename, 'SentraVPN-Installer.msi');
 
   // Security helper checks
-  assert.equal(isAllowedGithubDownloadUrl('http://github.com/parsa904/SentraVpn/releases/latest'), false);
+  assert.equal(isAllowedGithubDownloadUrl('http://github.com/illidan904/SentraVpn/releases/latest'), false);
   assert.equal(isAllowedGithubDownloadUrl('https://github.com/otheruser/otherrepo/releases/download/v1/a.apk'), false);
   assert.equal(isAllowedGithubDownloadUrl('https://127.0.0.1/a.apk'), false);
   assert.equal(
@@ -225,19 +225,19 @@ test('getLatestGithubRelease sends User-Agent + optional GITHUB_TOKEN, caches 60
       JSON.stringify({
         tag_name: 'v1.0.14',
         published_at: '2026-12-01T08:00:00Z',
-        html_url: 'https://github.com/parsa904/SentraVpn/releases/tag/v1.0.14',
+        html_url: 'https://github.com/illidan904/SentraVpn/releases/tag/v1.0.14',
         body: 'Latest build',
         assets: [
           {
             name: 'SentraVPN-Android-arm64-v8a.apk',
             browser_download_url:
-              'https://github.com/parsa904/SentraVpn/releases/download/v1.0.14/SentraVPN-Android-arm64-v8a.apk',
+              'https://github.com/illidan904/SentraVpn/releases/download/v1.0.14/SentraVPN-Android-arm64-v8a.apk',
             size: 40 * 1024 * 1024,
           },
           {
             name: 'SentraVPN-Windows-Setup-x64.exe',
             browser_download_url:
-              'https://github.com/parsa904/SentraVpn/releases/download/v1.0.14/SentraVPN-Windows-Setup-x64.exe',
+              'https://github.com/illidan904/SentraVpn/releases/download/v1.0.14/SentraVPN-Windows-Setup-x64.exe',
             size: 20 * 1024 * 1024,
           },
         ],
@@ -308,13 +308,13 @@ test('GET /api/v1/download/:platform streams APK & EXE with Content-Disposition,
             {
               name: 'SentraVPN-Android-arm64-v8a.apk',
               browser_download_url:
-                'https://github.com/parsa904/SentraVpn/releases/download/v1.0.14/SentraVPN-Android-arm64-v8a.apk',
+                'https://github.com/illidan904/SentraVpn/releases/download/v1.0.14/SentraVPN-Android-arm64-v8a.apk',
               size: 42 * 1024 * 1024,
             },
             {
               name: 'SentraVPN-Windows-Setup-x64.exe',
               browser_download_url:
-                'https://github.com/parsa904/SentraVpn/releases/download/v1.0.14/SentraVPN-Windows-Setup-x64.exe',
+                'https://github.com/illidan904/SentraVpn/releases/download/v1.0.14/SentraVPN-Windows-Setup-x64.exe',
               size: 19 * 1024 * 1024,
             },
           ],
@@ -427,19 +427,19 @@ test('Telegram bot Download menu, /api/v1/bootstrap latest_release, and miniapp/
         JSON.stringify({
           tag_name: 'v1.0.14',
           published_at: '2026-12-01T14:30:00Z',
-          html_url: 'https://github.com/parsa904/SentraVpn/releases/tag/v1.0.14',
+          html_url: 'https://github.com/illidan904/SentraVpn/releases/tag/v1.0.14',
           body: 'New release notes',
           assets: [
             {
               name: 'SentraVPN-Android-arm64-v8a.apk',
               browser_download_url:
-                'https://github.com/parsa904/SentraVpn/releases/download/v1.0.14/SentraVPN-Android-arm64-v8a.apk',
+                'https://github.com/illidan904/SentraVpn/releases/download/v1.0.14/SentraVPN-Android-arm64-v8a.apk',
               size: 44_564_480, // 42.5 MB
             },
             {
               name: 'SentraVPN-Windows-Setup-x64.exe',
               browser_download_url:
-                'https://github.com/parsa904/SentraVpn/releases/download/v1.0.14/SentraVPN-Windows-Setup-x64.exe',
+                'https://github.com/illidan904/SentraVpn/releases/download/v1.0.14/SentraVPN-Windows-Setup-x64.exe',
               size: 19_084_083, // 18.2 MB
             },
           ],

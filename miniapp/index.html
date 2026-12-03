@@ -842,6 +842,103 @@
               </button>
             </div>
           </section>
+
+          <!-- 6. Admin Panel: Node & Subscription Import (Visible ONLY to authorized outbound admins) -->
+          <section
+            id="admin-node-import-section"
+            class="hidden lg:col-span-12 surface rounded-2xl p-5 space-y-4"
+            style="border-color: var(--accent-soft);"
+          >
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 class="text-sm font-bold">🛠 مدیریت نودها و سابسکریپشن (پنل ادمین)</h2>
+                <p class="text-xs mt-0.5 leading-relaxed" style="color: var(--text-secondary);">
+                  افزودن لینک پروکسی، کانفیگ خام JSON سینگ‌باکس یا لینک سابسکریپشن (پاسارگاد، مرزبان، هیدیفای، کلش)
+                </p>
+              </div>
+              <button
+                id="btn-toggle-bypass"
+                type="button"
+                aria-pressed="false"
+                class="min-h-[42px] px-3.5 py-2 rounded-xl text-xs font-bold surface-elevated transition-all active:scale-[0.98]"
+              >
+                ➕ افزودن نود بدون شرایط
+              </button>
+            </div>
+
+            <div
+              id="admin-bypass-banner"
+              class="hidden rounded-xl px-3.5 py-2.5 text-xs leading-relaxed"
+              style="background-color: rgba(245, 158, 11, 0.14); color: var(--amber); border: 1px solid rgba(245, 158, 11, 0.35);"
+            >
+              🔓 حالت <strong>افزودن نود بدون شرایط</strong> فعال است: محدودیت‌های TLS/Reality/SNI و لیست سفید ترنسپورت‌ها نادیده گرفته می‌شوند و کانفیگ اصلی بدون تغییر ذخیره می‌گردد (فقط بررسی اتصال و مسدودسازی آدرس‌های داخلی انجام می‌شود).
+            </div>
+
+            <form id="admin-node-import-form" class="space-y-3" novalidate>
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label for="admin-node-allocation" class="block text-xs font-medium mb-1" style="color: var(--text-secondary);">
+                    تخصیص نود / سابسکریپشن
+                  </label>
+                  <select
+                    id="admin-node-allocation"
+                    name="allocation_mode"
+                    class="field-input w-full min-h-[44px] px-3 rounded-xl text-xs font-semibold"
+                  >
+                    <option value="all">🔥 کل اکوسیستم (همه حالت‌ها)</option>
+                    <option value="free_only">🌐 بخش رایگان (وب‌گردی + دانلود)</option>
+                    <option value="gaming_only">🎮 بخش گیمینگ</option>
+                    <option value="static_only">💎 بخش آی‌پی ثابت</option>
+                  </select>
+                </div>
+                <div>
+                  <label for="admin-node-tag" class="block text-xs font-medium mb-1" style="color: var(--text-secondary);">
+                    برچسب اختیاری منبع سابسکریپشن
+                  </label>
+                  <input
+                    id="admin-node-tag"
+                    name="tag"
+                    type="text"
+                    maxlength="64"
+                    placeholder="مثلاً: Pasargad-Main"
+                    class="field-input w-full min-h-[44px] px-3.5 rounded-xl text-xs"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label for="admin-node-input" class="block text-xs font-medium mb-1" style="color: var(--text-secondary);">
+                  لینک نودها (vless / vmess / trojan / ss / hy2 / tuic / wg)، کانفیگ JSON یا لینک سابسکریپشن
+                </label>
+                <textarea
+                  id="admin-node-input"
+                  name="input"
+                  dir="ltr"
+                  rows="4"
+                  spellcheck="false"
+                  placeholder="https://panel.pasargardsub.ir:2096/sub/...&#10;یا vless://...&#10;یا {&quot;type&quot;:&quot;vless&quot;,...}"
+                  class="field-input w-full p-3 rounded-xl text-xs font-mono leading-relaxed"
+                ></textarea>
+              </div>
+
+              <p id="admin-node-feedback" class="hidden text-xs font-medium leading-relaxed"></p>
+              <pre
+                id="admin-node-diagnostics"
+                dir="ltr"
+                class="hidden rounded-xl p-3 text-[11px] font-mono whitespace-pre-wrap break-all surface-elevated"
+                style="color: var(--text-secondary);"
+              ></pre>
+
+              <button
+                id="btn-submit-admin-node"
+                type="submit"
+                class="w-full min-h-[46px] px-4 py-2.5 rounded-xl text-xs font-bold text-white transition-transform active:scale-[0.98]"
+                style="background-color: var(--accent);"
+              >
+                ثبت نود / سابسکریپشن
+              </button>
+            </form>
+          </section>
         </div>
       </div>
     </main>
@@ -1125,7 +1222,19 @@
           referralText: document.getElementById('referral-link-text'),
           btnCopyReferral: document.getElementById('btn-copy-referral'),
           btnSupportClose: document.getElementById('btn-support-close'),
+          adminNodeSection: document.getElementById('admin-node-import-section'),
+          btnToggleBypass: document.getElementById('btn-toggle-bypass'),
+          adminBypassBanner: document.getElementById('admin-bypass-banner'),
+          adminNodeForm: document.getElementById('admin-node-import-form'),
+          adminNodeAllocation: document.getElementById('admin-node-allocation'),
+          adminNodeTag: document.getElementById('admin-node-tag'),
+          adminNodeInput: document.getElementById('admin-node-input'),
+          adminNodeFeedback: document.getElementById('admin-node-feedback'),
+          adminNodeDiagnostics: document.getElementById('admin-node-diagnostics'),
+          btnSubmitAdminNode: document.getElementById('btn-submit-admin-node'),
         };
+
+        let adminBypassConditions = false;
 
         function applyTelegramTheme() {
           const scheme = tg && tg.colorScheme === 'light' ? 'light' : 'dark';
@@ -1265,6 +1374,11 @@
         function renderProfile(data) {
           currentProfile = data;
           renderNotice(data.notice);
+
+          if (el.adminNodeSection) {
+            const canManage = Boolean(data && data.admin && data.admin.can_manage_outbounds);
+            el.adminNodeSection.classList.toggle('hidden', !canManage);
+          }
 
           const userObj = (data.account && data.account.user) || data.user || {};
           const subObj = data.account || data.subscription || {};
@@ -2042,6 +2156,137 @@
             } finally {
               el.btnRedeemLicense.disabled = false;
               el.btnRedeemLicense.textContent = 'تایید و فعال‌سازی کد لایسنس';
+            }
+          });
+        }
+
+        if (el.btnToggleBypass) {
+          const syncBypassUi = () => {
+            el.btnToggleBypass.setAttribute('aria-pressed', String(adminBypassConditions));
+            if (adminBypassConditions) {
+              el.btnToggleBypass.style.backgroundColor = 'var(--amber)';
+              el.btnToggleBypass.style.color = '#0b1120';
+              el.btnToggleBypass.textContent = '🔓 افزودن نود بدون شرایط (فعال)';
+              if (el.adminBypassBanner) el.adminBypassBanner.classList.remove('hidden');
+              if (el.btnSubmitAdminNode) el.btnSubmitAdminNode.textContent = '🔓 ثبت بدون شرایط نود / سابسکریپشن';
+            } else {
+              el.btnToggleBypass.style.backgroundColor = '';
+              el.btnToggleBypass.style.color = '';
+              el.btnToggleBypass.textContent = '➕ افزودن نود بدون شرایط';
+              if (el.adminBypassBanner) el.adminBypassBanner.classList.add('hidden');
+              if (el.btnSubmitAdminNode) el.btnSubmitAdminNode.textContent = 'ثبت نود / سابسکریپشن';
+            }
+          };
+          el.btnToggleBypass.addEventListener('click', () => {
+            adminBypassConditions = !adminBypassConditions;
+            triggerHaptic('light');
+            syncBypassUi();
+          });
+        }
+
+        if (el.adminNodeForm) {
+          el.adminNodeForm.addEventListener('submit', async (event) => {
+            event.preventDefault();
+            const initData = tg && typeof tg.initData === 'string' ? tg.initData.trim() : '';
+            if (!initData) {
+              showToast('نشست تلگرام معتبر نیست');
+              return;
+            }
+            const rawInput = (el.adminNodeInput ? el.adminNodeInput.value : '').trim();
+            const setAdminFeedback = (msg, isError, diagText) => {
+              if (el.adminNodeFeedback) {
+                el.adminNodeFeedback.textContent = msg;
+                el.adminNodeFeedback.style.color = isError ? 'var(--rose)' : 'var(--emerald)';
+                el.adminNodeFeedback.classList.remove('hidden');
+              }
+              if (el.adminNodeDiagnostics) {
+                if (diagText) {
+                  el.adminNodeDiagnostics.textContent = diagText;
+                  el.adminNodeDiagnostics.classList.remove('hidden');
+                } else {
+                  el.adminNodeDiagnostics.textContent = '';
+                  el.adminNodeDiagnostics.classList.add('hidden');
+                }
+              }
+            };
+
+            if (!rawInput) {
+              triggerHaptic('error');
+              setAdminFeedback('لطفاً لینک نود، کانفیگ JSON یا لینک سابسکریپشن را وارد کنید.', true, '');
+              return;
+            }
+
+            if (el.btnSubmitAdminNode) {
+              el.btnSubmitAdminNode.disabled = true;
+              el.btnSubmitAdminNode.textContent = 'در حال بررسی و ثبت...';
+            }
+            if (el.adminNodeFeedback) el.adminNodeFeedback.classList.add('hidden');
+            if (el.adminNodeDiagnostics) el.adminNodeDiagnostics.classList.add('hidden');
+
+            try {
+              const resp = await fetch(API_BASE + '/api/v1/miniapp/admin/nodes/import', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  'X-Telegram-Init-Data': initData,
+                },
+                body: JSON.stringify({
+                  initData,
+                  input: rawInput,
+                  allocation_mode: el.adminNodeAllocation ? el.adminNodeAllocation.value : 'all',
+                  tag: el.adminNodeTag ? el.adminNodeTag.value.trim() : '',
+                  bypass_conditions: adminBypassConditions,
+                }),
+              });
+              const payload = await resp.json().catch(() => ({}));
+              if (!resp.ok || !payload.success) {
+                const diagParts = [];
+                if (payload.diagnostics) {
+                  if (payload.diagnostics.http_status) {
+                    diagParts.push('HTTP: ' + payload.diagnostics.http_status);
+                  }
+                  if (payload.diagnostics.detected_format) {
+                    diagParts.push('Format: ' + payload.diagnostics.detected_format);
+                  }
+                  if (payload.diagnostics.payload_snippet) {
+                    diagParts.push('Snippet: ' + payload.diagnostics.payload_snippet);
+                  }
+                  if (Array.isArray(payload.diagnostics.rejection_reasons) && payload.diagnostics.rejection_reasons.length > 0) {
+                    diagParts.push('Reasons: ' + payload.diagnostics.rejection_reasons.join(' | '));
+                  }
+                }
+                triggerHaptic('error');
+                setAdminFeedback(payload.error || 'خطا در ثبت نود / سابسکریپشن.', true, diagParts.join('\n'));
+                return;
+              }
+
+              triggerHaptic('success');
+              if (el.adminNodeInput) el.adminNodeInput.value = '';
+              const summaryDiag =
+                'Format: ' +
+                (payload.detected_format || 'single') +
+                ' | Added: ' +
+                (payload.added || 0) +
+                ' | Duplicates: ' +
+                (payload.duplicates || 0) +
+                ' | Skipped: ' +
+                (payload.skipped || 0) +
+                (payload.bypass_conditions ? ' | Mode: bypass_conditions' : ' | Mode: strict');
+              setAdminFeedback(payload.message || 'نودها با موفقیت ثبت شدند.', false, summaryDiag);
+              showToast('عملیات ثبت نود انجام شد');
+              lastBootstrapEtag = null;
+              writeStoredValue(STORAGE_ETAG_KEY, null);
+              await loadProfile(true);
+            } catch (err) {
+              triggerHaptic('error');
+              setAdminFeedback(err instanceof Error ? err.message : 'خطای ارتباط با سرور', true, '');
+            } finally {
+              if (el.btnSubmitAdminNode) {
+                el.btnSubmitAdminNode.disabled = false;
+                el.btnSubmitAdminNode.textContent = adminBypassConditions
+                  ? '🔓 ثبت بدون شرایط نود / سابسکریپشن'
+                  : 'ثبت نود / سابسکریپشن';
+              }
             }
           });
         }

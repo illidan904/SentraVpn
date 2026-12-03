@@ -14,7 +14,7 @@ import java.net.URL
  * `SentraVpnPlugin`, and `SentraErrorReporter`).
  *
  * Maintains a cached `active_api_base` in SharedPreferences and automatically falls back to
- * `https://raw.githubusercontent.com/parsa904/SentraVpn/main/endpoints.json` (plus jsDelivr mirror)
+ * `https://raw.githubusercontent.com/illidan904/SentraVpn/main/endpoints.json` (plus jsDelivr mirror)
  * whenever the active domain fails with a network/DNS/TLS/timeout error, probing
  * `<candidate>/api/v1/health` and persisting the first healthy domain.
  */
@@ -29,8 +29,8 @@ object ApiEndpointResolver {
     const val DEFAULT_PRIMARY_API = "https://pol.cyberservice.sbs"
 
     private val MANIFEST_URLS = listOf(
-        "https://raw.githubusercontent.com/parsa904/SentraVpn/main/endpoints.json",
-        "https://cdn.jsdelivr.net/gh/parsa904/SentraVpn@main/endpoints.json"
+        "https://raw.githubusercontent.com/illidan904/SentraVpn/main/endpoints.json",
+        "https://cdn.jsdelivr.net/gh/illidan904/SentraVpn@main/endpoints.json"
     )
 
     private const val MANIFEST_TTL_MS = 15 * 60 * 1000L

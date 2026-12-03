@@ -89,6 +89,7 @@ export function extractBearerOrHeaderSecret(request: Request, customHeader: stri
 }
 
 export const MAX_USER_SUBLINK_LENGTH = 512;
+export const MAX_ADMIN_SUBLINK_LENGTH = 2048;
 
 /**
  * Anti-SSRF validator: blocks loopback, private RFC1918, link-local / cloud metadata,
@@ -168,15 +169,46 @@ export function isBlockedHost(rawHost: string): boolean {
   return false;
 }
 
+/**
+ * Validates external subscription URLs for admin ingestion (Pasargad, Marzban, X-UI, Hiddify):
+ * - Accepts `http://` and `https://` with any valid port (e.g., `:2096`, `:2083`, `:8443`, `:8080`)
+ * - Preserves tokens containing `.`, `-`, `_`, `=`, `/`, `%`, `~`
+ * - Enforces anti-SSRF host blocklist (no loopback/RFC1918/metadata/internal hosts)
+ */
 export function validateExternalHttpsUrl(rawUrl: string): URL {
+  const cleaned = rawUrl
+    .trim()
+    .replace(/^<+|>+$/g, '')
+    .replace(/^`+|`+$/g, '')
+    .trim();
+
+  if (!cleaned) {
+    throw new Error('آدرس سابسکریپشن خالی است.');
+  }
+  if (cleaned.length > MAX_ADMIN_SUBLINK_LENGTH) {
+    throw new Error(`طول آدرس سابسکریپشن نباید بیشتر از ${MAX_ADMIN_SUBLINK_LENGTH} کاراکتر باشد.`);
+  }
+  if (/[\r\n\t\s]/.test(cleaned)) {
+    throw new Error('آدرس سابسکریپشن نباید شامل فاصله یا چند خط باشد.');
+  }
+
   let parsed: URL;
   try {
-    parsed = new URL(rawUrl.trim());
+    parsed = new URL(cleaned);
   } catch {
-    throw new Error('آدرس URL نامعتبر است.');
+    throw new Error('آدرس URL نامعتبر است. فرمت صحیح: https://panel.example.com:2096/sub/token');
   }
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
     throw new Error('فقط پروتکل‌های http و https مجاز هستند.');
+  }
+  if (parsed.port) {
+    const portNum = Number(parsed.port);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      throw new Error(`پورت مشخص‌شده (${parsed.port}) نامعتبر است. پورت باید بین ۱ تا ۶۵۵۳۵ باشد.`);
+    }
+  }
+  if (!parsed.hostname) {
+    throw new Error('دامنه یا آدرس سرور در لینک سابسکریپشن یافت نشد.');
   }
   if (isBlockedHost(parsed.hostname)) {
     throw new Error('دسترسی به آدرس‌های محلی یا شبکه داخلی مجاز نیست.');
@@ -186,13 +218,18 @@ export function validateExternalHttpsUrl(rawUrl: string): URL {
 
 /**
  * Strict validation for community-submitted subscription URLs:
- * - Max 512 characters
+ * - Max 512 characters (accommodates Pasargad/Marzban tokens with dots/dashes/equals)
  * - Strictly `https://` only (blocks http, file, ftp, javascript, data, etc.)
+ * - Accepts any valid port (`1..65535`)
  * - No embedded credentials (user:pass@host)
  * - Full private/loopback/metadata/Cloudflare internal host blocklist
  */
 export function validateUserSubmittedSublink(rawUrl: string): URL {
-  const trimmed = rawUrl.trim();
+  const trimmed = rawUrl
+    .trim()
+    .replace(/^<+|>+$/g, '')
+    .replace(/^`+|`+$/g, '')
+    .trim();
   if (!trimmed) {
     throw new Error('لینک سابلینک نمی‌تواند خالی باشد.');
   }
@@ -212,6 +249,12 @@ export function validateUserSubmittedSublink(rawUrl: string): URL {
 
   if (parsed.protocol !== 'https:') {
     throw new Error('فقط لینک‌های امن با پروتکل https:// مجاز هستند.');
+  }
+  if (parsed.port) {
+    const portNum = Number(parsed.port);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      throw new Error('پورت لینک سابلینک نامعتبر است.');
+    }
   }
   if (parsed.username || parsed.password) {
     throw new Error('استفاده از نام کاربری یا رمز عبور داخل لینک مجاز نیست.');

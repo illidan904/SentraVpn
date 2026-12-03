@@ -336,7 +336,7 @@ test('Cloudflare Edge Cache serves /api/v1/nodes/active, /client/locations, /cli
         body: JSON.stringify({
           platform: 'android',
           version: 'v3.1.0',
-          github_url: 'https://github.com/parsa904/SentraVpn/releases/download/v3.1.0/SentraVPN-Android-Universal.apk',
+          github_url: 'https://github.com/illidan904/SentraVpn/releases/download/v3.1.0/SentraVPN-Android-Universal.apk',
           telegram_file_id: 'BQAC_EDGE_V310',
         }),
       }),
@@ -442,7 +442,7 @@ test('Telegram auto-captures APK/EXE/ZIP file_id from admin private chat, manage
   const normalUser = { id: 900002, first_name: 'Sara' };
 
   try {
-    // 1. Before any file_id is cached -> tapping user_dl_android returns GitHub Releases fallback (parsa904/SentraVpn) without sendDocument
+    // 1. Before any file_id is cached -> tapping user_dl_android returns GitHub Releases fallback (illidan904/SentraVpn) without sendDocument
     const fallbackCalls = await postWebhook({
       update_id: 1,
       callback_query: {
@@ -461,7 +461,7 @@ test('Telegram auto-captures APK/EXE/ZIP file_id from admin private chat, manage
     assert.ok(fbMsg);
     assert.ok(
       JSON.stringify(fbMsg.body.reply_markup).includes(
-        'https://github.com/parsa904/SentraVpn/releases/latest/download/SentraVPN-Android-Universal.apk'
+        'https://github.com/illidan904/SentraVpn/releases/latest/download/SentraVPN-Android-Universal.apk'
       )
     );
 

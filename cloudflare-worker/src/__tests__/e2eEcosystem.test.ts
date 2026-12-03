@@ -506,7 +506,7 @@ test('E2E Ecosystem Verification: Bootstrap Guest/Auth ETag/304, Bot account_rev
         body: JSON.stringify({
           platform: 'android',
           version: 'v3.4.0',
-          github_url: 'https://github.com/parsa904/SentraVpn/releases/download/v3.4.0/SentraVPN-Android-Universal.apk',
+          github_url: 'https://github.com/illidan904/SentraVpn/releases/download/v3.4.0/SentraVPN-Android-Universal.apk',
           telegram_file_id: 'BQAC_E2E_ANDROID_V340',
         }),
       }),
@@ -525,7 +525,7 @@ test('E2E Ecosystem Verification: Bootstrap Guest/Auth ETag/304, Bot account_rev
         body: JSON.stringify({
           platform: 'windows',
           version: 'v3.4.1',
-          github_url: 'https://github.com/parsa904/SentraVpn/releases/download/v3.4.1/SentraVPN-Windows-Setup-x64.exe',
+          github_url: 'https://github.com/illidan904/SentraVpn/releases/download/v3.4.1/SentraVPN-Windows-Setup-x64.exe',
           telegram_file_id: null,
         }),
       }),
@@ -542,7 +542,7 @@ test('E2E Ecosystem Verification: Bootstrap Guest/Auth ETag/304, Bot account_rev
       {
         platform: 'android',
         version: 'v3.4.0',
-        github_url: 'https://github.com/parsa904/SentraVpn/releases/download/v3.4.0/SentraVPN-Android-Universal.apk',
+        github_url: 'https://github.com/illidan904/SentraVpn/releases/download/v3.4.0/SentraVPN-Android-Universal.apk',
         telegram_file_id: 'BQAC_E2E_ANDROID_V340',
       }
     );
@@ -551,7 +551,7 @@ test('E2E Ecosystem Verification: Bootstrap Guest/Auth ETag/304, Bot account_rev
       {
         platform: 'windows',
         version: 'v3.4.1',
-        github_url: 'https://github.com/parsa904/SentraVpn/releases/download/v3.4.1/SentraVPN-Windows-Setup-x64.exe',
+        github_url: 'https://github.com/illidan904/SentraVpn/releases/download/v3.4.1/SentraVPN-Windows-Setup-x64.exe',
         telegram_file_id: null,
       }
     );
@@ -566,7 +566,7 @@ test('E2E Ecosystem Verification: Bootstrap Guest/Auth ETag/304, Bot account_rev
     assert.equal(bootWinJson.latest_app.version, 'v3.4.1');
     assert.equal(
       bootWinJson.latest_app.download_url,
-      'https://github.com/parsa904/SentraVpn/releases/download/v3.4.1/SentraVPN-Windows-Setup-x64.exe'
+      'https://github.com/illidan904/SentraVpn/releases/download/v3.4.1/SentraVPN-Windows-Setup-x64.exe'
     );
 
     const bootAndrRes = await routeRequest(
@@ -587,7 +587,7 @@ test('E2E Ecosystem Verification: Bootstrap Guest/Auth ETag/304, Bot account_rev
         body: JSON.stringify({
           platform: 'android',
           version: 'v3.5.0',
-          github_url: 'https://github.com/parsa904/SentraVpn/releases/download/v3.5.0/SentraVPN-Android-Universal.apk',
+          github_url: 'https://github.com/illidan904/SentraVpn/releases/download/v3.5.0/SentraVPN-Android-Universal.apk',
           telegram_file_id: null,
         }),
       }),

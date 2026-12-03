@@ -170,6 +170,7 @@ export interface DonatedOutboundRow {
   jitter_ms: number;
   last_online_at: string | null;
   allocation_mode: string;
+  bypass_conditions?: number;
   last_checked_at: string;
   reward_granted?: number;
   created_at?: string;
@@ -204,6 +205,7 @@ export interface SubscriptionSourceRow {
   tag: string | null;
   submitted_by_user_id?: number | null;
   status?: 'pending' | 'active' | 'rejected';
+  bypass_conditions?: number;
   total_nodes: number;
   healthy_nodes: number;
   last_sync_at: string | null;
@@ -276,6 +278,7 @@ export interface InternalQualitySyncNode {
   trading_safe?: boolean;
   protocol: string;
   outbound_json: Record<string, unknown> | string;
+  bypass_conditions?: boolean | number;
   raw_link?: string | null;
   fingerprint_sha256?: string | null;
   checked_at?: string;

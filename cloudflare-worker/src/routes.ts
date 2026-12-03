@@ -22,8 +22,11 @@ import {
 } from './security.ts';
 import {
   auditOutboundSecurity,
+  fetchAndParseSubscriptionUrl,
   parseOutboundInput,
+  parseSubscriptionPayload,
   validateSingboxOutboundStrict,
+  type ParsedProxy,
 } from './outboundAnalyzer.ts';
 import {
   buildClientRuntimeParams,
@@ -38,7 +41,12 @@ import {
   subscriptionCanAccessSpecialMode,
   type IosExportTier,
 } from './singboxCompiler.ts';
-import { redeemLicenseKeyAtomic } from './adminFeatures.ts';
+import {
+  hasAdminPermission,
+  redeemLicenseKeyAtomic,
+  resolveAdminAccess,
+} from './adminFeatures.ts';
+import { invalidateActiveNodesKvCache } from './kvCache.ts';
 import { handleTelegramWebhook } from './telegramWebhook.ts';
 import {
   dispatchErrorAlert,
@@ -1177,14 +1185,14 @@ export async function routeRequest(
                     consecutive_failures, quarantine_until, score_history_json, client_fail_reports,
                     is_official, allocation_mode,
                     assigned_tier, allow_web, allow_download, allow_gaming, allow_static_ip,
-                    fingerprint_sha256
+                    bypass_conditions, fingerprint_sha256
              FROM donated_outbounds
              WHERE status IN ('active', 'inactive')
              ORDER BY is_official DESC, id ASC
              LIMIT 200`
           ),
           env.DB.prepare(
-            `SELECT id, category, sub_url, tag, total_nodes, healthy_nodes, last_sync_at
+            `SELECT id, category, sub_url, tag, total_nodes, healthy_nodes, bypass_conditions, last_sync_at
              FROM subscription_sources
              WHERE status = 'active'
              ORDER BY id ASC
@@ -1282,6 +1290,7 @@ export async function routeRequest(
           allow_download: row.allow_download ?? 1,
           allow_gaming: row.allow_gaming ?? 0,
           allow_static_ip: row.allow_static_ip ?? 0,
+          bypass_conditions: Number(row.bypass_conditions || 0) === 1,
           fingerprint_sha256: row.fingerprint_sha256 || null,
         })),
         subscription_sources: subSourceRows.map((src) => ({
@@ -1291,6 +1300,7 @@ export async function routeRequest(
           tag: src.tag,
           total_nodes: Number(src.total_nodes || 0),
           healthy_nodes: Number(src.healthy_nodes || 0),
+          bypass_conditions: Number(src.bypass_conditions || 0) === 1,
           last_sync_at: src.last_sync_at || null,
         })),
       }, 200, {
@@ -4138,7 +4148,7 @@ export async function routeRequest(
 
   // 19b. Tauri Windows Auto-Updater Manifest Proxy (GET /api/v1/app/updater/windows.json)
   if (method === 'GET' && path === '/api/v1/app/updater/windows.json') {
-    const manifestUrl = 'https://github.com/parsa904/SentraVpn/releases/latest/download/latest.json';
+    const manifestUrl = 'https://github.com/illidan904/SentraVpn/releases/latest/download/latest.json';
     if (!isAllowedGithubDownloadUrl(manifestUrl)) {
       return errorResponse(500, 'آدرس مانیفست آپدیت نامعتبر است.', 'INVALID_UPDATER_URL');
     }
@@ -4188,7 +4198,7 @@ export async function routeRequest(
       ctx,
       producer: async () => {
         const publicOrigin = resolvePublicWorkerOrigin(env);
-        const baseReleaseUrl = 'https://github.com/parsa904/SentraVpn/releases/latest';
+        const baseReleaseUrl = 'https://github.com/illidan904/SentraVpn/releases/latest';
         const baseDownloadUrl = `${baseReleaseUrl}/download`;
 
         let releaseRows: Array<{
@@ -4438,9 +4448,19 @@ export async function routeRequest(
           };
 
     const isAuthenticated = Boolean(user && sub);
+    const adminAccessBootstrap =
+      authSource === 'telegram_miniapp' && user?.telegram_id
+        ? await resolveAdminAccess(env, user.telegram_id, user)
+        : { isAdmin: false, isSuperAdmin: false, permissions: [] as const };
+    const canManageOutboundsBootstrap = hasAdminPermission(adminAccessBootstrap, 'outbounds');
     const accountRev = sub ? Number(sub.account_rev ?? 1) : 0;
     const etag = isAuthenticated
-      ? buildRevisionEtag(['usr', snapshot.nodes_rev, accountRev, appVersion])
+      ? buildRevisionEtag([
+          canManageOutboundsBootstrap ? 'adm' : 'usr',
+          snapshot.nodes_rev,
+          accountRev,
+          appVersion,
+        ])
       : buildRevisionEtag(['pub', snapshot.nodes_rev, appVersion]);
     const cacheControl = isAuthenticated
       ? 'private, max-age=60, must-revalidate'
@@ -4661,6 +4681,11 @@ export async function routeRequest(
           referral_count: Number(user.referral_count || 0),
           referral_bonus_days: Number(user.referral_bonus_days || 0),
         },
+        admin: {
+          is_admin: adminAccessBootstrap.isAdmin,
+          is_super_admin: adminAccessBootstrap.isSuperAdmin,
+          can_manage_outbounds: canManageOutboundsBootstrap,
+        },
       },
       200,
       {
@@ -4745,8 +4770,8 @@ export async function routeRequest(
     const downloadLimitBytes = isUnlimitedGeneral ? 0 : freeQuotas.downloadQuotaBytes;
     const unifiedUsage = resolveUnifiedQuotaSnapshot(sub, freeQuotas);
 
-    // Fetch latest release download URLs (with parsa904/SentraVpn fallback)
-    const baseReleaseUrl = 'https://github.com/parsa904/SentraVpn/releases/latest';
+    // Fetch latest release download URLs (with illidan904/SentraVpn fallback)
+    const baseReleaseUrl = 'https://github.com/illidan904/SentraVpn/releases/latest';
     const baseDownloadUrl = `${baseReleaseUrl}/download`;
     let androidUrl = `${baseDownloadUrl}/SentraVPN-Android-Universal.apk`;
     let windowsUrl = `${baseDownloadUrl}/SentraVPN-Windows-Setup-x64.exe`;
@@ -4772,9 +4797,16 @@ export async function routeRequest(
     const botUsername = (env.BOT_USERNAME || 'SentraVPNBot').replace(/^@/, '').trim();
     const referralLink = `https://t.me/${botUsername}?start=ref_${tgUser.id}`;
 
+    const adminAccessMe = await resolveAdminAccess(env, tgUser.id, user);
+
     return jsonResponse({
       success: true,
       is_new_user: isNewUser,
+      admin: {
+        is_admin: adminAccessMe.isAdmin,
+        is_super_admin: adminAccessMe.isSuperAdmin,
+        can_manage_outbounds: hasAdminPermission(adminAccessMe, 'outbounds'),
+      },
       user: {
         telegram_id: tgUser.id,
         first_name: tgUser.first_name || user.first_name,
@@ -4866,6 +4898,308 @@ export async function routeRequest(
         referral_count: Number(user.referral_count || 0),
         referral_bonus_days: Number(user.referral_bonus_days || 0),
       },
+    });
+  }
+
+  // 21b. Telegram Mini App Admin Node & Subscription Import (POST /api/v1/miniapp/admin/nodes/import)
+  // Supports both strict mode and unconditional mode (`bypass_conditions: true`) as well as
+  // Pasargad / Marzban / X-UI / Hiddify subscription links on non-standard ports (e.g. :2096).
+  if (method === 'POST' && path === '/api/v1/miniapp/admin/nodes/import') {
+    const rate = checkPublicIpRateLimit('miniapp_admin_import', extractClientIp(request));
+    if (!rate.allowed) {
+      return jsonResponse(
+        {
+          success: false,
+          code: 'RATE_LIMITED',
+          error: 'تعداد درخواست‌ها بیش از حد مجاز است. لطفاً کمی بعد دوباره تلاش کنید.',
+        },
+        429,
+        { 'Retry-After': String(rate.retryAfterSec) }
+      );
+    }
+
+    let body: Record<string, unknown>;
+    try {
+      const rawBody = await request.text();
+      if (rawBody.length > 512 * 1024) {
+        return errorResponse(413, 'حجم ورودی بیش از حد مجاز (512KB) است.', 'PAYLOAD_TOO_LARGE');
+      }
+      body = (rawBody.trim() ? JSON.parse(rawBody) : {}) as Record<string, unknown>;
+    } catch {
+      return errorResponse(400, 'بدنه JSON درخواست معتبر نیست.', 'INVALID_JSON');
+    }
+
+    const authHeader = (request.headers.get('Authorization') || '').trim();
+    const tmaToken = authHeader.toLowerCase().startsWith('tma ')
+      ? authHeader.slice(4).trim()
+      : '';
+    const initData =
+      (request.headers.get('X-Telegram-Init-Data') || '').trim() ||
+      tmaToken ||
+      String(body.initData || body.init_data || '').trim();
+
+    const verified = await verifyTelegramInitData(initData, env.TELEGRAM_BOT_TOKEN || '');
+    if (!verified.ok) {
+      return errorResponse(
+        verified.code === 'BOT_TOKEN_NOT_CONFIGURED' ? 503 : 401,
+        verified.error,
+        verified.code
+      );
+    }
+
+    const { user } = await ensureMiniAppUserAndSubscription(env.DB, verified.data.user, env);
+    const adminAccess = await resolveAdminAccess(env, verified.data.user.id, user);
+    if (!hasAdminPermission(adminAccess, 'outbounds')) {
+      return errorResponse(
+        403,
+        'دسترسی غیرمجاز: شما مجوز مدیریت نودها (outbounds) را ندارید.',
+        'FORBIDDEN_ADMIN_ONLY'
+      );
+    }
+
+    const rawInput = String(body.input ?? body.payload ?? '').trim();
+    if (!rawInput) {
+      return errorResponse(400, 'ورودی نود یا لینک سابسکریپشن خالی است.', 'EMPTY_INPUT');
+    }
+
+    const bypassConditions = body.bypass_conditions === true || Number(body.bypass_conditions) === 1;
+    const rawAllocation = String(body.allocation_mode || 'all').trim().toLowerCase();
+    const allocationMode = ['free_only', 'gaming_only', 'static_only', 'all', 'auto', 'both'].includes(
+      rawAllocation
+    )
+      ? rawAllocation
+      : 'all';
+
+    const allowWeb = ['free_only', 'both', 'all', 'auto', 'web_browsing'].includes(allocationMode) ? 1 : 0;
+    const allowDownload = ['free_only', 'both', 'all', 'auto', 'download'].includes(allocationMode) ? 1 : 0;
+    const allowGaming = ['gaming_only', 'all', 'gaming'].includes(allocationMode) ? 1 : 0;
+    const allowStatic = ['static_only', 'both', 'all', 'static_ip'].includes(allocationMode) ? 1 : 0;
+    const assignedTier =
+      allocationMode === 'gaming_only'
+        ? 'gaming'
+        : allocationMode === 'static_only'
+        ? 'static_ip'
+        : 'web_browsing';
+
+    await ensureSchemaColumns(env.DB);
+
+    let parsedNodes: ParsedProxy[] = [];
+    let skipped = 0;
+    let rejectionReasons: string[] = [];
+    let detectedFormat = 'single';
+    let subscriptionSaved = false;
+    let subUrlSaved: string | null = null;
+
+    const isSingleHttpUrl =
+      /^https?:\/\/\S+$/i.test(rawInput) && !rawInput.includes('\n') && !rawInput.includes('\r');
+
+    if (isSingleHttpUrl) {
+      const fetchDiag = await fetchAndParseSubscriptionUrl(rawInput, { bypassConditions });
+      if (!fetchDiag.ok) {
+        return jsonResponse(
+          {
+            success: false,
+            code: fetchDiag.errorCategory.toUpperCase(),
+            error: fetchDiag.errorSummary,
+            diagnostics: {
+              http_status: fetchDiag.httpStatus,
+              error_category: fetchDiag.errorCategory,
+              detected_format: fetchDiag.detectedFormat,
+              payload_snippet: fetchDiag.payloadSnippet || null,
+              skipped: fetchDiag.skipped,
+              rejection_reasons: fetchDiag.rejectionReasons.slice(0, 5),
+            },
+          },
+          422
+        );
+      }
+
+      parsedNodes = fetchDiag.nodes;
+      skipped = fetchDiag.skipped;
+      rejectionReasons = fetchDiag.rejectionReasons;
+      detectedFormat = fetchDiag.detectedFormat;
+      subUrlSaved = fetchDiag.url;
+    } else {
+      // Single URI / single sing-box JSON outbound vs multi-line / full config / Clash YAML
+      const isSingleLine = !rawInput.includes('\n') && !rawInput.includes('\r');
+      let parsedSingle = false;
+      if (isSingleLine && !rawInput.startsWith('[')) {
+        let trySingle = true;
+        if (rawInput.startsWith('{') && rawInput.endsWith('}')) {
+          try {
+            const obj = JSON.parse(rawInput) as Record<string, unknown>;
+            if (Array.isArray(obj.outbounds) || typeof obj.protocol === 'string') {
+              trySingle = false;
+            }
+          } catch {
+            // Fall through so parseOutboundInput reports malformed JSON
+          }
+        }
+        if (trySingle) {
+          try {
+            const one = await parseOutboundInput(rawInput, { bypassConditions });
+            parsedNodes = [one];
+            detectedFormat = rawInput.startsWith('{') ? 'singbox_json' : 'uri_single';
+            parsedSingle = true;
+          } catch (err) {
+            return errorResponse(
+              400,
+              err instanceof Error ? err.message : 'ساختار نود نامعتبر است.',
+              'INVALID_OUTBOUND'
+            );
+          }
+        }
+      }
+
+      if (!parsedSingle) {
+        const multi = await parseSubscriptionPayload(rawInput, { bypassConditions });
+        parsedNodes = multi.nodes;
+        skipped = multi.skipped;
+        rejectionReasons = multi.rejectionReasons;
+        detectedFormat = multi.detectedFormat;
+        if (parsedNodes.length === 0) {
+          return jsonResponse(
+            {
+              success: false,
+              code: 'NO_VALID_NODES',
+              error:
+                multi.rejectionReasons[0] ||
+                'هیچ نود معتبری در ورودی ارسال‌شده شناسایی نشد.',
+              diagnostics: {
+                detected_format: multi.detectedFormat,
+                skipped: multi.skipped,
+                rejection_reasons: multi.rejectionReasons.slice(0, 5),
+              },
+            },
+            400
+          );
+        }
+      }
+    }
+
+    const limited = parsedNodes.slice(0, 100);
+    const allFps = Array.from(new Set(limited.map((n) => n.fingerprint_sha256).filter(Boolean)));
+    const existingFps = new Set<string>();
+    if (allFps.length > 0) {
+      const lookupStmts: D1PreparedStatement[] = [];
+      for (let i = 0; i < allFps.length; i += 50) {
+        const chunk = allFps.slice(i, i + 50);
+        const placeholders = chunk.map(() => '?').join(', ');
+        lookupStmts.push(
+          env.DB.prepare(
+            `SELECT fingerprint_sha256 FROM donated_outbounds WHERE fingerprint_sha256 IN (${placeholders})`
+          ).bind(...chunk)
+        );
+      }
+      const lookupRes = await executeD1Batch<{ fingerprint_sha256: string }>(env.DB, lookupStmts);
+      for (const r of lookupRes) {
+        for (const row of r.results || []) {
+          if (row.fingerprint_sha256) existingFps.add(String(row.fingerprint_sha256));
+        }
+      }
+    }
+
+    const insertSql = `INSERT INTO donated_outbounds (
+         donor_user_id, tag, protocol, server_address, server_port, config_json,
+         compiled_outbound_json, validation_error,
+         latency_ms, speed_mbps, assigned_tier, health_score, status, fail_count,
+         raw_link, fingerprint_sha256, is_official, label, country_code, country_name,
+         allow_web, allow_download, allow_gaming, allow_static_ip, allocation_mode,
+         bypass_conditions, last_online_at, last_checked_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 'active', 0, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`;
+
+    const insertStmts: D1PreparedStatement[] = [];
+    let duplicates = 0;
+    for (const parsed of limited) {
+      if (existingFps.has(parsed.fingerprint_sha256)) {
+        duplicates += 1;
+        continue;
+      }
+      existingFps.add(parsed.fingerprint_sha256);
+      insertStmts.push(
+        env.DB.prepare(insertSql).bind(
+          null,
+          parsed.tag,
+          parsed.protocol,
+          parsed.server_address,
+          parsed.server_port,
+          parsed.compiled_outbound_json,
+          parsed.compiled_outbound_json,
+          80,
+          15.0,
+          assignedTier,
+          100,
+          parsed.raw_link,
+          parsed.fingerprint_sha256,
+          parsed.tag,
+          parsed.country_code,
+          parsed.country_name,
+          allowWeb,
+          allowDownload,
+          allowGaming,
+          allowStatic,
+          allocationMode,
+          bypassConditions ? 1 : 0
+        )
+      );
+    }
+
+    if (insertStmts.length > 0) {
+      await executeD1Batch(env.DB, insertStmts);
+    }
+
+    if (subUrlSaved) {
+      const subCategory =
+        allocationMode === 'gaming_only'
+          ? 'gaming'
+          : allocationMode === 'static_only'
+          ? 'static_ip'
+          : 'web_browsing';
+      const subTag =
+        typeof body.tag === 'string' && body.tag.trim()
+          ? body.tag.trim().slice(0, 64)
+          : bypassConditions
+          ? `MiniApp Bypass (${subCategory})`
+          : `MiniApp (${subCategory})`;
+      await env.DB.prepare(
+        `INSERT INTO subscription_sources (
+           category, sub_url, tag, submitted_by_user_id, status,
+           total_nodes, healthy_nodes, bypass_conditions, last_sync_at
+         ) VALUES (?, ?, ?, NULL, 'active', ?, ?, ?, CURRENT_TIMESTAMP)`
+      )
+        .bind(
+          subCategory,
+          subUrlSaved,
+          subTag,
+          parsedNodes.length,
+          insertStmts.length,
+          bypassConditions ? 1 : 0
+        )
+        .run();
+      subscriptionSaved = true;
+    }
+
+    if (insertStmts.length > 0 || subscriptionSaved) {
+      await invalidateNodesCache(env.DB, env.SENTRA_KV, request);
+      await invalidateEdgeNodesCache(request);
+      await rebuildNodesSnapshot(env, request);
+    }
+
+    return jsonResponse({
+      success: true,
+      bypass_conditions: bypassConditions,
+      allocation_mode: allocationMode,
+      detected_format: detectedFormat,
+      total_parsed: parsedNodes.length,
+      added: insertStmts.length,
+      duplicates,
+      skipped,
+      subscription_saved: subscriptionSaved,
+      rejection_reasons: rejectionReasons.slice(0, 5),
+      message:
+        insertStmts.length > 0
+          ? `✅ ${insertStmts.length} نود با موفقیت${bypassConditions ? ' (حالت بدون شرایط)' : ''} ثبت شد.`
+          : `ℹ️ همه نودهای یافت‌شده (${duplicates} مورد) قبلاً در سیستم ثبت شده بودند.`,
     });
   }
 

@@ -43,6 +43,21 @@ export const ALLOWED_PROTOCOLS = new Set([
 
 const ALLOWED_TRANSPORTS = new Set(['tcp', 'ws', 'grpc', 'httpupgrade', 'http', 'quic']);
 
+const NON_PROXY_OUTBOUND_TYPES = new Set([
+  'direct',
+  'block',
+  'dns',
+  'selector',
+  'urltest',
+  'freedom',
+  'blackhole',
+]);
+
+const SUB_FETCH_USER_AGENTS = [
+  'sing-box/1.14.0 (v2rayNG/1.8.5)',
+  'v2rayNG/1.8.5',
+];
+
 export const COUNTRY_ENGLISH_NAMES = {
   DE: 'Germany',
   NL: 'Netherlands',
@@ -158,14 +173,27 @@ export function isBlockedHost(rawHost) {
 }
 
 export function validateExternalHttpUrl(rawUrl) {
+  const cleaned = String(rawUrl || '')
+    .trim()
+    .replace(/^[<`"']+|[>`"']+$/g, '')
+    .trim();
+  if (!cleaned || cleaned.length > 2048 || /[\s\r\n]/.test(cleaned)) {
+    return null;
+  }
   let parsed;
   try {
-    parsed = new URL(String(rawUrl || '').trim());
+    parsed = new URL(cleaned);
   } catch {
     return null;
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     return null;
+  }
+  if (parsed.port) {
+    const portNum = Number(parsed.port);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      return null;
+    }
   }
   if (isBlockedHost(parsed.hostname)) {
     return null;
@@ -173,12 +201,15 @@ export function validateExternalHttpUrl(rawUrl) {
   return parsed.toString();
 }
 
-export function normalizeProtocol(raw) {
+export function normalizeProtocol(raw, { bypassConditions = false } = {}) {
   const clean = String(raw || '').trim().toLowerCase();
+  if (!clean || NON_PROXY_OUTBOUND_TYPES.has(clean)) return null;
   if (clean === 'hy2' || clean === 'hysteria2') return 'hysteria2';
   if (clean === 'ss' || clean === 'shadowsocks') return 'shadowsocks';
   if (clean === 'wg' || clean === 'wireguard') return 'wireguard';
-  return ALLOWED_PROTOCOLS.has(clean) ? clean : null;
+  if (ALLOWED_PROTOCOLS.has(clean)) return clean;
+  if (bypassConditions && /^[a-z][a-z0-9_-]{0,31}$/.test(clean)) return clean;
+  return null;
 }
 
 function decodeBase64Flexible(input) {
@@ -213,16 +244,28 @@ export function computeFingerprint(outbound) {
 /**
  * Normalizes a sing-box outbound object while preserving its original protocol,
  * transport, TLS/Reality, and multiplex settings (NEVER force-injecting `mux`).
+ * When `bypassConditions` is true, skips strict protocol/TLS/transport rejections
+ * and preserves all custom fields untouched while still enforcing anti-SSRF host safety.
  */
-export function sanitizeOutboundObject(rawObj) {
+export function sanitizeOutboundObject(rawObj, { bypassConditions = false } = {}) {
   if (!rawObj || typeof rawObj !== 'object' || Array.isArray(rawObj)) return null;
-  const proto = normalizeProtocol(rawObj.type);
+  const proto = normalizeProtocol(rawObj.type, { bypassConditions });
   if (!proto) return null;
 
   const server = String(rawObj.server || '').trim().replace(/^\[|\]$/g, '');
   const port = Number(rawObj.server_port);
   if (!server || isBlockedHost(server) || !Number.isInteger(port) || port < 1 || port > 65535) {
     return null;
+  }
+
+  if (bypassConditions) {
+    return {
+      ...rawObj,
+      type: proto,
+      tag: String(rawObj.tag || `${proto}-${server}`).trim().slice(0, 64) || `${proto}-node`,
+      server,
+      server_port: port,
+    };
   }
 
   const outbound = {
@@ -334,13 +377,13 @@ export function sanitizeOutboundObject(rawObj) {
  * Parses a raw proxy URI (`vless://`, `vmess://`, `trojan://`, `hy2://`, `tuic://`, `ss://`, `wireguard://`)
  * into a canonical sing-box outbound object without ever forcing `mux`.
  */
-export function parseProxyUri(rawUri) {
+export function parseProxyUri(rawUri, { bypassConditions = false } = {}) {
   const trimmed = String(rawUri || '').trim();
   if (!trimmed) return null;
 
   if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
     try {
-      return sanitizeOutboundObject(JSON.parse(trimmed));
+      return sanitizeOutboundObject(JSON.parse(trimmed), { bypassConditions });
     } catch {
       return null;
     }
@@ -379,8 +422,14 @@ export function parseProxyUri(rawUri) {
         };
       } else if (netType === 'grpc') {
         obj.transport = { type: 'grpc', service_name: String(json.path || 'grpc') };
+      } else if (bypassConditions && netType && netType !== 'tcp' && netType !== 'raw') {
+        obj.transport = {
+          type: netType,
+          ...(json.path ? { path: String(json.path) } : {}),
+          ...(json.host ? { headers: { Host: String(json.host).trim() } } : {}),
+        };
       }
-      return sanitizeOutboundObject(obj);
+      return sanitizeOutboundObject(obj, { bypassConditions });
     } catch {
       return null;
     }
@@ -390,7 +439,7 @@ export function parseProxyUri(rawUri) {
     try {
       const noScheme = trimmed.slice('ss://'.length);
       const [beforeHash, rawHash] = noScheme.split('#');
-      const [mainPart] = beforeHash.split('?');
+      const [mainPart, queryPart] = beforeHash.split('?');
       const tag = rawHash ? safeDecodeURIComponent(rawHash) : 'ss-node';
       let method = '';
       let password = '';
@@ -416,23 +465,39 @@ export function parseProxyUri(rawUri) {
         password = userPart.slice(colonIdx + 1);
       }
       const u = new URL(`http://${hostPort}`);
-      return sanitizeOutboundObject({
+      const ssObj = {
         type: 'shadowsocks',
         tag,
         server: u.hostname,
-        server_port: Number(u.port),
+        server_port: Number(u.port || 443),
         method,
         password,
-      });
+      };
+      if (queryPart) {
+        const qp = new URLSearchParams(queryPart);
+        const rawPlugin = (qp.get('plugin') || '').trim();
+        if (rawPlugin) {
+          const semi = rawPlugin.indexOf(';');
+          if (semi >= 0) {
+            ssObj.plugin = rawPlugin.slice(0, semi).trim();
+            ssObj.plugin_opts = rawPlugin.slice(semi + 1).trim();
+          } else {
+            ssObj.plugin = rawPlugin;
+          }
+        }
+      }
+      return sanitizeOutboundObject(ssObj, { bypassConditions });
     } catch {
       return null;
     }
   }
 
-  const schemeMatch = /^(vless|trojan|hy2|hysteria2|tuic|wireguard|wg):\/\//i.exec(trimmed);
+  const schemeMatch = bypassConditions
+    ? /^([a-z][a-z0-9+.-]*):\/\//i.exec(trimmed)
+    : /^(vless|trojan|hy2|hysteria2|tuic|wireguard|wg):\/\//i.exec(trimmed);
   if (!schemeMatch) return null;
 
-  const proto = normalizeProtocol(schemeMatch[1]);
+  const proto = normalizeProtocol(schemeMatch[1], { bypassConditions });
   if (!proto) return null;
 
   let url;
@@ -443,7 +508,7 @@ export function parseProxyUri(rawUri) {
   }
 
   const server = url.hostname.replace(/^\[|\]$/g, '');
-  const port = Number(url.port || 443);
+  const port = Number(url.port || (proto === 'wireguard' ? 51820 : 443));
   const tag = url.hash ? safeDecodeURIComponent(url.hash.slice(1)) : `${proto}-${server}`;
   const params = url.searchParams;
   const security = (params.get('security') || '').trim().toLowerCase();
@@ -462,7 +527,7 @@ export function parseProxyUri(rawUri) {
   if (proto === 'vless') {
     obj.uuid = safeDecodeURIComponent(url.username);
     const flow = (params.get('flow') || '').trim();
-    if (flow === 'xtls-rprx-vision') obj.flow = flow;
+    if (flow && (flow === 'xtls-rprx-vision' || bypassConditions)) obj.flow = flow;
   } else if (proto === 'trojan') {
     obj.password = safeDecodeURIComponent(url.username);
   } else if (proto === 'hysteria2') {
@@ -481,10 +546,18 @@ export function parseProxyUri(rawUri) {
     const addr = (params.get('address') || '10.66.66.2/32').split(',').map((s) => s.trim()).filter(Boolean);
     obj.local_address = addr;
     if (params.get('mtu')) obj.mtu = Number(params.get('mtu'));
+  } else if (bypassConditions && url.username) {
+    obj.password = safeDecodeURIComponent(url.username);
   }
 
   // TLS / Reality
-  if (proto === 'hysteria2' || proto === 'tuic' || security === 'tls' || security === 'reality' || (proto === 'trojan' && security !== 'none')) {
+  if (
+    proto === 'hysteria2' ||
+    proto === 'tuic' ||
+    security === 'tls' ||
+    security === 'reality' ||
+    (proto === 'trojan' && security !== 'none')
+  ) {
     const tlsCfg = {
       enabled: true,
       server_name: sni || server,
@@ -511,7 +584,7 @@ export function parseProxyUri(rawUri) {
   const rawType = (params.get('type') || params.get('net') || 'tcp').trim().toLowerCase();
   const normalizedType = rawType === 'h2' || rawType === 'http2' ? 'http' : rawType === 'raw' ? 'tcp' : rawType;
   if (normalizedType !== 'tcp') {
-    if (!ALLOWED_TRANSPORTS.has(normalizedType)) return null;
+    if (!ALLOWED_TRANSPORTS.has(normalizedType) && !bypassConditions) return null;
     if (normalizedType === 'ws' || normalizedType === 'httpupgrade') {
       const hostHdr = (params.get('host') || '').trim();
       obj.transport = {
@@ -533,6 +606,15 @@ export function parseProxyUri(rawUri) {
       };
     } else if (normalizedType === 'quic') {
       obj.transport = { type: 'quic' };
+    } else if (bypassConditions) {
+      const hostHdr = (params.get('host') || '').trim();
+      const customTr = { type: normalizedType };
+      const p = params.get('path');
+      if (p) customTr.path = safeDecodeURIComponent(p);
+      if (hostHdr) customTr.host = hostHdr.split(',').map((h) => h.trim()).filter(Boolean);
+      const modeParam = (params.get('mode') || '').trim();
+      if (modeParam) customTr.mode = modeParam;
+      obj.transport = customTr;
     }
   }
 
@@ -541,7 +623,508 @@ export function parseProxyUri(rawUri) {
     obj.multiplex = { enabled: true };
   }
 
-  return sanitizeOutboundObject(obj);
+  return sanitizeOutboundObject(obj, { bypassConditions });
+}
+
+function convertXrayOutboundToSingbox(rawObj) {
+  const proto = String(rawObj?.protocol || '').trim().toLowerCase();
+  if (!proto || NON_PROXY_OUTBOUND_TYPES.has(proto)) return [];
+  const tagBase = String(rawObj.tag || `xray-${proto}`).trim() || `xray-${proto}`;
+  const settings = rawObj.settings && typeof rawObj.settings === 'object' ? rawObj.settings : {};
+  const stream = rawObj.streamSettings && typeof rawObj.streamSettings === 'object' ? rawObj.streamSettings : {};
+
+  const buildStreamFields = (serverHost) => {
+    const out = {};
+    const security = String(stream.security || '').trim().toLowerCase();
+    if (security === 'tls') {
+      const tlsSet = stream.tlsSettings && typeof stream.tlsSettings === 'object' ? stream.tlsSettings : {};
+      out.tls = {
+        enabled: true,
+        server_name: String(tlsSet.serverName || serverHost).trim(),
+        ...(tlsSet.allowInsecure === true ? { insecure: true } : {}),
+        ...(Array.isArray(tlsSet.alpn) && tlsSet.alpn.length > 0 ? { alpn: tlsSet.alpn.map(String) } : {}),
+        ...(tlsSet.fingerprint ? { utls: { enabled: true, fingerprint: String(tlsSet.fingerprint).trim() } } : {}),
+      };
+    } else if (security === 'reality') {
+      const rSet = stream.realitySettings && typeof stream.realitySettings === 'object' ? stream.realitySettings : {};
+      out.tls = {
+        enabled: true,
+        server_name: String(rSet.serverName || serverHost).trim(),
+        utls: { enabled: true, fingerprint: String(rSet.fingerprint || 'chrome').trim() || 'chrome' },
+        reality: {
+          enabled: true,
+          public_key: String(rSet.publicKey || '').trim(),
+          short_id: String(rSet.shortId || '').trim(),
+        },
+      };
+    }
+
+    const net = String(stream.network || 'tcp').trim().toLowerCase();
+    if (net === 'ws') {
+      const ws = stream.wsSettings || {};
+      out.transport = {
+        type: 'ws',
+        ...(ws.path ? { path: String(ws.path) } : {}),
+        ...(ws.headers && typeof ws.headers === 'object'
+          ? { headers: ws.headers }
+          : ws.host
+          ? { headers: { Host: String(ws.host) } }
+          : {}),
+      };
+    } else if (net === 'httpupgrade') {
+      const hu = stream.httpupgradeSettings || {};
+      out.transport = {
+        type: 'httpupgrade',
+        ...(hu.path ? { path: String(hu.path) } : {}),
+        ...(hu.host ? { headers: { Host: String(hu.host) } } : {}),
+      };
+    } else if (net === 'grpc') {
+      const gr = stream.grpcSettings || {};
+      out.transport = { type: 'grpc', service_name: String(gr.serviceName || '').trim() };
+    } else if (net === 'h2' || net === 'http') {
+      const h2 = stream.httpSettings || {};
+      out.transport = {
+        type: 'http',
+        ...(h2.path ? { path: String(h2.path) } : {}),
+        ...(Array.isArray(h2.host) ? { host: h2.host.map(String) } : {}),
+      };
+    } else if (net && net !== 'tcp' && net !== 'raw') {
+      const xh = stream.xhttpSettings || stream.splithttpSettings || {};
+      out.transport = {
+        type: net,
+        ...(xh.path ? { path: String(xh.path) } : {}),
+        ...(xh.host ? { host: [String(xh.host)] } : {}),
+      };
+    }
+    return out;
+  };
+
+  const results = [];
+  if ((proto === 'vless' || proto === 'vmess') && Array.isArray(settings.vnext)) {
+    for (const v of settings.vnext) {
+      const server = String(v?.address || '').trim();
+      const server_port = Number(v?.port);
+      const user = Array.isArray(v?.users) ? v.users[0] || {} : {};
+      const ob = {
+        type: proto,
+        tag: tagBase,
+        server,
+        server_port,
+        uuid: String(user.id || '').trim(),
+        ...buildStreamFields(server),
+      };
+      if (proto === 'vless' && user.flow) ob.flow = String(user.flow).trim();
+      if (proto === 'vmess') {
+        ob.security = String(user.security || 'auto').trim() || 'auto';
+        ob.alter_id = Number(user.alterId || 0) || 0;
+      }
+      results.push(ob);
+    }
+  } else if ((proto === 'trojan' || proto === 'shadowsocks') && Array.isArray(settings.servers)) {
+    for (const s of settings.servers) {
+      const server = String(s?.address || '').trim();
+      const server_port = Number(s?.port);
+      const ob = {
+        type: proto,
+        tag: tagBase,
+        server,
+        server_port,
+        password: String(s?.password || '').trim(),
+        ...buildStreamFields(server),
+      };
+      if (proto === 'shadowsocks') ob.method = String(s?.method || 'aes-256-gcm').trim();
+      results.push(ob);
+    }
+  }
+  return results;
+}
+
+function unquoteYamlScalar(raw) {
+  const s = String(raw || '').trim();
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    return s.slice(1, -1);
+  }
+  return s;
+}
+
+function parseClashInlineMap(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return null;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+  } catch {
+    // lenient YAML flow map
+  }
+  const inner = trimmed.slice(1, -1);
+  const parts = [];
+  let cur = '';
+  let depthBrace = 0;
+  let depthBracket = 0;
+  let inQuote = null;
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i];
+    if (inQuote) {
+      cur += ch;
+      if (ch === '\\' && i + 1 < inner.length) {
+        cur += inner[i + 1];
+        i += 1;
+      } else if (ch === inQuote) {
+        inQuote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inQuote = ch;
+      cur += ch;
+    } else if (ch === '{') {
+      depthBrace += 1;
+      cur += ch;
+    } else if (ch === '}') {
+      depthBrace = Math.max(0, depthBrace - 1);
+      cur += ch;
+    } else if (ch === '[') {
+      depthBracket += 1;
+      cur += ch;
+    } else if (ch === ']') {
+      depthBracket = Math.max(0, depthBracket - 1);
+      cur += ch;
+    } else if (ch === ',' && depthBrace === 0 && depthBracket === 0) {
+      parts.push(cur);
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.trim()) parts.push(cur);
+
+  const out = {};
+  for (const part of parts) {
+    const colon = part.indexOf(':');
+    if (colon <= 0) continue;
+    const key = unquoteYamlScalar(part.slice(0, colon));
+    const valRaw = part.slice(colon + 1).trim();
+    if (!key) continue;
+    if (valRaw.startsWith('{') && valRaw.endsWith('}')) {
+      out[key] = parseClashInlineMap(valRaw) || {};
+    } else if (valRaw.startsWith('[') && valRaw.endsWith(']')) {
+      out[key] = valRaw
+        .slice(1, -1)
+        .split(',')
+        .map((s) => unquoteYamlScalar(s))
+        .filter(Boolean);
+    } else if (valRaw === 'true') {
+      out[key] = true;
+    } else if (valRaw === 'false') {
+      out[key] = false;
+    } else if (/^-?\d+(\.\d+)?$/.test(valRaw)) {
+      out[key] = Number(valRaw);
+    } else {
+      out[key] = unquoteYamlScalar(valRaw);
+    }
+  }
+  return out;
+}
+
+function convertClashProxyToSingbox(proxy) {
+  const rawType = String(proxy?.type || '').trim().toLowerCase();
+  if (!rawType || NON_PROXY_OUTBOUND_TYPES.has(rawType)) return null;
+  const proto =
+    rawType === 'ss'
+      ? 'shadowsocks'
+      : rawType === 'hy2'
+      ? 'hysteria2'
+      : rawType === 'wg'
+      ? 'wireguard'
+      : rawType;
+  const server = String(proxy.server || '').trim();
+  const server_port = Number(proxy.port);
+  if (!server || !Number.isInteger(server_port)) return null;
+
+  const ob = {
+    type: proto,
+    tag: String(proxy.name || `${proto}-${server}`).trim(),
+    server,
+    server_port,
+  };
+
+  if (proto === 'vless' || proto === 'vmess') {
+    ob.uuid = String(proxy.uuid || '').trim();
+    if (proto === 'vless' && proxy.flow) ob.flow = String(proxy.flow).trim();
+    if (proto === 'vmess') {
+      ob.security = String(proxy.cipher || 'auto').trim() || 'auto';
+      ob.alter_id = Number(proxy.alterId || 0) || 0;
+    }
+  } else if (proto === 'trojan' || proto === 'hysteria2') {
+    ob.password = String(proxy.password || '').trim();
+  } else if (proto === 'shadowsocks') {
+    ob.method = String(proxy.cipher || 'aes-256-gcm').trim();
+    ob.password = String(proxy.password || '').trim();
+  } else if (proto === 'tuic') {
+    ob.uuid = String(proxy.uuid || '').trim();
+    ob.password = String(proxy.password || '').trim();
+  }
+
+  const tlsEnabled =
+    proxy.tls === true ||
+    proto === 'trojan' ||
+    proto === 'hysteria2' ||
+    proto === 'tuic' ||
+    Boolean(proxy['reality-opts']);
+  if (tlsEnabled) {
+    const tlsCfg = {
+      enabled: true,
+      server_name: String(proxy.servername || proxy.sni || server).trim(),
+    };
+    if (proxy['skip-cert-verify'] === true) tlsCfg.insecure = true;
+    if (Array.isArray(proxy.alpn) && proxy.alpn.length > 0) tlsCfg.alpn = proxy.alpn.map(String);
+    if (proxy['client-fingerprint']) {
+      tlsCfg.utls = { enabled: true, fingerprint: String(proxy['client-fingerprint']).trim() };
+    }
+    if (proxy['reality-opts'] && typeof proxy['reality-opts'] === 'object') {
+      const ro = proxy['reality-opts'];
+      tlsCfg.reality = {
+        enabled: true,
+        public_key: String(ro['public-key'] || '').trim(),
+        short_id: String(ro['short-id'] || '').trim(),
+      };
+      if (!tlsCfg.utls) tlsCfg.utls = { enabled: true, fingerprint: 'chrome' };
+    }
+    ob.tls = tlsCfg;
+  }
+
+  const net = String(proxy.network || 'tcp').trim().toLowerCase();
+  if (net === 'ws') {
+    const wsOpts = proxy['ws-opts'] || {};
+    ob.transport = {
+      type: 'ws',
+      ...(wsOpts.path ? { path: String(wsOpts.path) } : {}),
+      ...(wsOpts.headers && typeof wsOpts.headers === 'object' ? { headers: wsOpts.headers } : {}),
+    };
+  } else if (net === 'grpc') {
+    const grOpts = proxy['grpc-opts'] || {};
+    ob.transport = {
+      type: 'grpc',
+      service_name: String(grOpts['grpc-service-name'] || '').trim(),
+    };
+  } else if (net === 'h2' || net === 'http') {
+    const h2Opts = proxy['h2-opts'] || {};
+    ob.transport = {
+      type: 'http',
+      ...(h2Opts.path ? { path: String(h2Opts.path) } : {}),
+      ...(Array.isArray(h2Opts.host) ? { host: h2Opts.host.map(String) } : {}),
+    };
+  } else if (net && net !== 'tcp' && net !== 'raw') {
+    ob.transport = { type: net };
+  }
+
+  return ob;
+}
+
+function extractClashYamlProxies(rawYaml) {
+  const lines = String(rawYaml || '').split(/\r?\n/);
+  const proxies = [];
+  let inProxies = false;
+  let current = null;
+  let currentNestedKey = null;
+
+  const flush = () => {
+    if (current && Object.keys(current).length > 0) proxies.push(current);
+    current = null;
+    currentNestedKey = null;
+  };
+
+  for (const rawLine of lines) {
+    const stripped = rawLine.trim();
+    if (!stripped || stripped.startsWith('#')) continue;
+    if (/^proxies\s*:\s*$/i.test(stripped)) {
+      inProxies = true;
+      continue;
+    }
+    if (!inProxies) continue;
+    if (/^[a-zA-Z0-9_-]+\s*:/.test(rawLine) && !rawLine.startsWith(' ') && !rawLine.startsWith('\t')) {
+      flush();
+      break;
+    }
+    if (/^\s*-\s*\{.*\}\s*$/.test(rawLine)) {
+      flush();
+      const inlineText = rawLine.replace(/^\s*-\s*/, '').trim();
+      const obj = parseClashInlineMap(inlineText);
+      if (obj) proxies.push(obj);
+      continue;
+    }
+    const itemStart = /^\s*-\s+([a-zA-Z0-9_-]+)\s*:\s*(.*)$/.exec(rawLine);
+    if (itemStart) {
+      flush();
+      current = {};
+      const k = itemStart[1];
+      const v = itemStart[2].trim();
+      current[k] = v === 'true' ? true : v === 'false' ? false : /^\d+$/.test(v) ? Number(v) : unquoteYamlScalar(v);
+      continue;
+    }
+    if (current) {
+      const indentMatch = /^(\s+)([a-zA-Z0-9_-]+)\s*:\s*(.*)$/.exec(rawLine);
+      if (indentMatch) {
+        const indent = indentMatch[1].length;
+        const k = indentMatch[2];
+        const v = indentMatch[3].trim();
+        if (indent <= 4) {
+          if (!v) {
+            currentNestedKey = k;
+            current[k] = {};
+          } else {
+            currentNestedKey = null;
+            current[k] =
+              v.startsWith('{') && v.endsWith('}')
+                ? parseClashInlineMap(v) || {}
+                : v === 'true'
+                ? true
+                : v === 'false'
+                ? false
+                : /^\d+$/.test(v)
+                ? Number(v)
+                : unquoteYamlScalar(v);
+          }
+        } else if (currentNestedKey && typeof current[currentNestedKey] === 'object') {
+          current[currentNestedKey][k] =
+            v === 'true' ? true : v === 'false' ? false : /^\d+$/.test(v) ? Number(v) : unquoteYamlScalar(v);
+        }
+      }
+    }
+  }
+  flush();
+  return proxies;
+}
+
+/**
+ * Multi-format subscription payload parser supporting:
+ * - Base64-encoded URI lists / JSON / YAML
+ * - Plain-text URI lists
+ * - sing-box JSON configs / outbound arrays / single outbounds
+ * - Xray JSON configs (`outbounds` with `protocol`, `settings`, `streamSettings`)
+ * - Clash / Mihomo YAML `proxies:` lists
+ */
+export function parseSubscriptionPayload(rawBody, { bypassConditions = false } = {}) {
+  const trimmed = String(rawBody || '').trim();
+  if (!trimmed) return { outbounds: [], detectedFormat: 'empty' };
+
+  const collectFromJson = (parsedJson) => {
+    const items = [];
+    let isXray = false;
+    let rawList = [];
+    if (Array.isArray(parsedJson)) {
+      rawList = parsedJson;
+    } else if (parsedJson && typeof parsedJson === 'object') {
+      if (Array.isArray(parsedJson.outbounds)) {
+        rawList = parsedJson.outbounds;
+      } else if (Array.isArray(parsedJson.proxies)) {
+        rawList = parsedJson.proxies;
+      } else {
+        rawList = [parsedJson];
+      }
+    }
+
+    for (const entry of rawList) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+      if (typeof entry.protocol === 'string' && !entry.type) {
+        isXray = true;
+        for (const converted of convertXrayOutboundToSingbox(entry)) {
+          const ob = sanitizeOutboundObject(converted, { bypassConditions });
+          if (ob) items.push({ outbound: ob, raw_link: JSON.stringify(ob) });
+        }
+      } else if (entry.port && !entry.server_port && entry.name) {
+        const converted = convertClashProxyToSingbox(entry);
+        const ob = converted ? sanitizeOutboundObject(converted, { bypassConditions }) : null;
+        if (ob) items.push({ outbound: ob, raw_link: JSON.stringify(ob) });
+      } else {
+        const ob = sanitizeOutboundObject(entry, { bypassConditions });
+        if (ob) items.push({ outbound: ob, raw_link: JSON.stringify(ob) });
+      }
+    }
+
+    return {
+      outbounds: items,
+      detectedFormat: isXray ? 'xray_json' : 'singbox_json',
+    };
+  };
+
+  // 1. Direct JSON
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      return collectFromJson(parsed);
+    } catch {
+      // Fall through
+    }
+  }
+
+  // 2. Clash YAML
+  if (/^proxies\s*:/m.test(trimmed)) {
+    const clashProxies = extractClashYamlProxies(trimmed);
+    const items = [];
+    for (const p of clashProxies) {
+      const converted = convertClashProxyToSingbox(p);
+      const ob = converted ? sanitizeOutboundObject(converted, { bypassConditions }) : null;
+      if (ob) items.push({ outbound: ob, raw_link: JSON.stringify(ob) });
+    }
+    return { outbounds: items, detectedFormat: 'clash_yaml' };
+  }
+
+  // 3. Base64 decode attempt if no URI scheme visible
+  let working = trimmed;
+  let wasBase64 = false;
+  if (!/^(vless|vmess|trojan|hy2|hysteria2|tuic|ss|wireguard|wg):\/\//im.test(working)) {
+    const compact = working.replace(/\s+/g, '');
+    if (/^[A-Za-z0-9+/_-]+=*$/.test(compact) && compact.length >= 16) {
+      try {
+        const decoded = decodeBase64Flexible(compact).trim();
+        if (decoded && decoded !== working) {
+          if (decoded.startsWith('{') || decoded.startsWith('[')) {
+            try {
+              const res = collectFromJson(JSON.parse(decoded));
+              if (res.outbounds.length > 0) {
+                return { outbounds: res.outbounds, detectedFormat: `base64_${res.detectedFormat}` };
+              }
+            } catch {
+              // ignore
+            }
+          }
+          if (/^proxies\s*:/m.test(decoded)) {
+            const clashProxies = extractClashYamlProxies(decoded);
+            const items = [];
+            for (const p of clashProxies) {
+              const converted = convertClashProxyToSingbox(p);
+              const ob = converted ? sanitizeOutboundObject(converted, { bypassConditions }) : null;
+              if (ob) items.push({ outbound: ob, raw_link: JSON.stringify(ob) });
+            }
+            if (items.length > 0) return { outbounds: items, detectedFormat: 'base64_clash_yaml' };
+          }
+          if (/:\/\//.test(decoded)) {
+            working = decoded;
+            wasBase64 = true;
+          }
+        }
+      } catch {
+        // Keep original text
+      }
+    }
+  }
+
+  // 4. Plain-text URI list
+  const lines = working
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0 && !l.startsWith('#') && !l.startsWith('//'));
+
+  const items = [];
+  for (const line of lines) {
+    const ob = parseProxyUri(line, { bypassConditions });
+    if (ob) items.push({ outbound: ob, raw_link: line });
+  }
+  return {
+    outbounds: items,
+    detectedFormat: wasBase64 ? 'base64_uri_list' : 'plain_uri_list',
+  };
 }
 
 export function formatCleanNodeName(countryCode, rank) {
@@ -560,8 +1143,10 @@ export function rankAndSelectTopNodes(verifiedResults, { topPerCountry = 5, maxL
 
   for (const res of verifiedResults) {
     if (!res || !res.healthy) continue;
-    if (!Number.isFinite(res.latency_ms) || res.latency_ms <= 0 || res.latency_ms > maxLatencyMs) continue;
-    const outbound = sanitizeOutboundObject(res.outbound);
+    const bypassConditions = Boolean(res.bypass_conditions);
+    const effectiveMaxLatency = bypassConditions ? Math.max(maxLatencyMs, 8000) : maxLatencyMs;
+    if (!Number.isFinite(res.latency_ms) || res.latency_ms <= 0 || res.latency_ms > effectiveMaxLatency) continue;
+    const outbound = sanitizeOutboundObject(res.outbound, { bypassConditions });
     if (!outbound) continue;
 
     const fp = res.fingerprint_sha256 || computeFingerprint(outbound);
@@ -570,6 +1155,7 @@ export function rankAndSelectTopNodes(verifiedResults, { topPerCountry = 5, maxL
       dedup.set(fp, {
         ...res,
         outbound,
+        bypass_conditions: bypassConditions,
         fingerprint_sha256: fp,
         country_code: /^[A-Z]{2}$/.test(String(res.country_code || '').toUpperCase())
           ? String(res.country_code).toUpperCase()
@@ -618,6 +1204,7 @@ export function rankAndSelectTopNodes(verifiedResults, { topPerCountry = 5, maxL
         ),
         gemini_ok: Boolean(item.gemini_ok),
         trading_safe: Boolean(item.trading_safe),
+        bypass_conditions: Boolean(item.bypass_conditions),
         protocol: taggedOutbound.type,
         outbound_json: taggedOutbound,
         raw_link: item.raw_link || null,
@@ -986,9 +1573,14 @@ async function filterValidBatchItems(singboxBin, batchItems, tmpDir) {
 }
 
 async function probeSingleCandidateOnPort(item, port, timeoutMs, maxLatencyMs) {
+  const isBypass = Boolean(item.bypass_conditions);
+  const effectiveMaxLatency = isBypass ? Math.max(maxLatencyMs, 8000) : maxLatencyMs;
+
   // 1. End-to-end HTTP/204 connectivity + latency check #1 (Google gstatic)
   const gstatic1 = await httpsGetViaLocalHttpProxy(port, 'https://www.gstatic.com/generate_204', timeoutMs);
-  if (!gstatic1.ok || (gstatic1.statusCode !== 204 && gstatic1.statusCode !== 200)) {
+  const gstatic1Ok = gstatic1.ok && (gstatic1.statusCode === 204 || gstatic1.statusCode === 200);
+
+  if (!gstatic1Ok && !isBypass) {
     return { ...item, healthy: false, reason: gstatic1.error || `http_${gstatic1.statusCode}` };
   }
 
@@ -998,17 +1590,22 @@ async function probeSingleCandidateOnPort(item, port, timeoutMs, maxLatencyMs) {
     httpsGetViaLocalHttpProxy(port, 'https://www.gstatic.com/generate_204', timeoutMs),
   ]);
 
-  if (!cfProbe.ok && !gstatic2.ok) {
+  if (isBypass) {
+    if (!gstatic1Ok && !cfProbe.ok && !gstatic2.ok) {
+      return { ...item, healthy: false, reason: gstatic1.error || cfProbe.error || 'unreachable' };
+    }
+  } else if (!cfProbe.ok && !gstatic2.ok) {
     return { ...item, healthy: false, reason: 'unstable_second_probe' };
   }
 
-  const samples = [gstatic1.latencyMs];
+  const samples = [];
+  if (gstatic1Ok) samples.push(gstatic1.latencyMs);
   if (gstatic2.ok) samples.push(gstatic2.latencyMs);
   if (cfProbe.ok) samples.push(cfProbe.latencyMs);
-  const avgLatencyMs = Math.round(samples.reduce((a, b) => a + b, 0) / samples.length);
+  const avgLatencyMs = Math.round(samples.reduce((a, b) => a + b, 0) / Math.max(1, samples.length));
   const jitterMs = samples.length >= 2 ? Math.max(...samples) - Math.min(...samples) : 0;
 
-  if (avgLatencyMs > maxLatencyMs) {
+  if (avgLatencyMs > effectiveMaxLatency) {
     return { ...item, healthy: false, latency_ms: avgLatencyMs, reason: 'too_slow' };
   }
 
@@ -1025,8 +1622,10 @@ async function probeSingleCandidateOnPort(item, port, timeoutMs, maxLatencyMs) {
     geminiProbe.statusCode !== 451 &&
     geminiProbe.statusCode < 500;
 
-  // Reject nodes whose country cannot be verified or falls in sanctioned/blocked exit location
-  const verifiedCountry = detectedCountry || (item.country_code && item.country_code !== 'XX' ? item.country_code : null);
+  // Reject nodes in sanctioned exit locations; bypass nodes may fall back to 'XX' if geolocation is unavailable
+  const verifiedCountry =
+    detectedCountry ||
+    (item.country_code && item.country_code !== 'XX' ? item.country_code : isBypass ? 'XX' : null);
   if (!verifiedCountry || verifiedCountry === 'IR' || verifiedCountry === 'CN') {
     return { ...item, healthy: false, latency_ms: avgLatencyMs, reason: `disallowed_or_unknown_country:${verifiedCountry || 'none'}` };
   }
@@ -1039,6 +1638,7 @@ async function probeSingleCandidateOnPort(item, port, timeoutMs, maxLatencyMs) {
     jitter_ms: jitterMs,
     gemini_ok: geminiOk,
     trading_safe: verifiedCountry !== 'US' && verifiedCountry !== 'IR',
+    bypass_conditions: isBypass,
     checked_at: new Date().toISOString(),
   };
 }
@@ -1104,53 +1704,86 @@ async function fetchSubscriptionCandidates(subSources) {
       continue;
     }
 
+    const bypassConditions = Boolean(src.bypass_conditions);
+    let parsedCount = 0;
+
     try {
-      const res = await fetch(safeUrl, {
-        headers: { 'User-Agent': 'SentraVPN-QualityEngine/1.0' },
-        signal: AbortSignal.timeout(8000),
-      });
-      if (!res.ok) {
-        subStats.push({ source_id: src.id, total_nodes: 0, healthy_nodes: 0 });
-        continue;
-      }
+      let parsedItems = [];
+      let detectedFormat = 'unknown';
 
-      const rawText = (await res.text()).slice(0, MAX_SUB_BODY_BYTES).trim();
-      let decoded = rawText;
-      if (!/^(vless|vmess|trojan|hy2|hysteria2|tuic|ss|wireguard|wg):\/\//im.test(decoded) && !decoded.startsWith('{')) {
-        try {
-          const maybe = decodeBase64Flexible(decoded);
-          if (/^(vless|vmess|trojan|hy2|hysteria2|tuic|ss|wireguard|wg):\/\//im.test(maybe)) {
-            decoded = maybe;
-          }
-        } catch {
-          // Keep original text
+      for (let attempt = 0; attempt < SUB_FETCH_USER_AGENTS.length; attempt += 1) {
+        const ua = SUB_FETCH_USER_AGENTS[attempt];
+        const res = await fetch(safeUrl, {
+          method: 'GET',
+          redirect: 'follow',
+          headers: {
+            'User-Agent': ua,
+            Accept: '*/*',
+          },
+          signal: AbortSignal.timeout(15_000),
+        });
+
+        // Anti-SSRF verification on final redirect target
+        if (res.url && !validateExternalHttpUrl(res.url)) {
+          console.warn(`[QualityEngine] Blocked unsafe redirect for subscription #${src.id}`);
+          break;
         }
+
+        const rawText = (await res.text()).slice(0, MAX_SUB_BODY_BYTES).trim();
+        if (!res.ok) {
+          if (attempt === 0 && (res.status === 403 || res.status === 406 || res.status === 429)) {
+            continue;
+          }
+          console.warn(
+            `[QualityEngine] Subscription #${src.id} HTTP ${res.status} (${rawText.slice(0, 120).replace(/\s+/g, ' ')})`
+          );
+          break;
+        }
+
+        if (!rawText) {
+          if (attempt === 0) continue;
+          console.warn(`[QualityEngine] Subscription #${src.id} returned empty body`);
+          break;
+        }
+
+        const parsed = parseSubscriptionPayload(rawText, { bypassConditions });
+        detectedFormat = parsed.detectedFormat;
+        if (parsed.outbounds.length > 0) {
+          parsedItems = parsed.outbounds;
+          break;
+        }
+
+        const looksHtml = /^<!doctype html|^<html/i.test(rawText);
+        if (attempt === 0 && looksHtml) continue;
+
+        console.warn(
+          `[QualityEngine] Subscription #${src.id} produced 0 valid nodes (format=${detectedFormat}, snippet=${rawText
+            .slice(0, 120)
+            .replace(/\s+/g, ' ')})`
+        );
+        break;
       }
 
-      const lines = decoded
-        .split(/\r?\n/)
-        .map((l) => l.trim())
-        .filter((l) => l.length > 0 && !l.startsWith('#'));
-
-      let parsedCount = 0;
-      for (const line of lines) {
+      for (const entry of parsedItems) {
         if (parsedCount >= MAX_NODES_PER_SUB) break;
-        const outbound = parseProxyUri(line);
-        if (!outbound) continue;
         parsedCount += 1;
         discovered.push({
           candidate_id: null,
           source_id: src.id,
           country_code: 'XX',
-          outbound,
-          raw_link: line,
-          fingerprint_sha256: computeFingerprint(outbound),
+          outbound: entry.outbound,
+          raw_link: entry.raw_link,
+          bypass_conditions: bypassConditions,
+          fingerprint_sha256: computeFingerprint(entry.outbound),
         });
       }
 
       subStats.push({ source_id: src.id, total_nodes: parsedCount, healthy_nodes: 0 });
     } catch (err) {
-      console.warn(`[QualityEngine] Subscription source #${src.id} fetch failed:`, err instanceof Error ? err.message : err);
+      console.warn(
+        `[QualityEngine] Subscription source #${src.id} fetch failed:`,
+        err instanceof Error ? err.message : err
+      );
       subStats.push({ source_id: src.id, total_nodes: 0, healthy_nodes: 0 });
     }
   }
@@ -1200,19 +1833,20 @@ export async function runQualityEngine() {
 
   const candidateMap = new Map();
   for (const row of rawCandidates) {
+    const bypassConditions = Boolean(row.bypass_conditions);
     let outbound = null;
     const rawJson = row.outbound_json || row.compiled_outbound_json || row.config_json;
     if (typeof rawJson === 'string') {
       try {
-        outbound = sanitizeOutboundObject(JSON.parse(rawJson));
+        outbound = sanitizeOutboundObject(JSON.parse(rawJson), { bypassConditions });
       } catch {
         outbound = null;
       }
     } else if (rawJson && typeof rawJson === 'object') {
-      outbound = sanitizeOutboundObject(rawJson);
+      outbound = sanitizeOutboundObject(rawJson, { bypassConditions });
     }
     if (!outbound && row.raw_link) {
-      outbound = parseProxyUri(row.raw_link);
+      outbound = parseProxyUri(row.raw_link, { bypassConditions });
     }
     if (!outbound) continue;
 
@@ -1224,6 +1858,7 @@ export async function runQualityEngine() {
         country_code: row.country_code || 'XX',
         outbound,
         raw_link: row.raw_link || null,
+        bypass_conditions: bypassConditions,
         fingerprint_sha256: fp,
       });
     }

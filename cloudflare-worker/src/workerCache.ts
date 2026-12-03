@@ -522,7 +522,7 @@ export async function getCachedAppReleaseVersions(
   androidVersion: string;
   windowsVersion: string;
 }> {
-  const baseReleaseUrl = 'https://github.com/parsa904/SentraVpn/releases/latest';
+  const baseReleaseUrl = 'https://github.com/illidan904/SentraVpn/releases/latest';
   const baseDownloadUrl = `${baseReleaseUrl}/download`;
   const store = getStore(db);
 
@@ -628,7 +628,13 @@ export function matchesIfNoneMatch(
 // ============================================================================
 // In-Memory Per-IP Public Endpoint Rate Limiter (Zero D1 Reads / Writes)
 // ============================================================================
-type RateLimitBucket = 'sub' | 'logs' | 'node_report' | 'usage_sync' | 'license_redeem';
+type RateLimitBucket =
+  | 'sub'
+  | 'logs'
+  | 'node_report'
+  | 'usage_sync'
+  | 'license_redeem'
+  | 'miniapp_admin_import';
 
 interface IpWindowEntry {
   windowStartMs: number;
@@ -641,6 +647,7 @@ const RATE_LIMIT_CONFIG: Record<RateLimitBucket, { maxRequests: number; windowMs
   node_report: { maxRequests: 3, windowMs: 60_000 },
   usage_sync: { maxRequests: 6, windowMs: 60_000 },
   license_redeem: { maxRequests: 6, windowMs: 60_000 },
+  miniapp_admin_import: { maxRequests: 15, windowMs: 60_000 },
 };
 
 const ipRateLimitStore = new Map<string, IpWindowEntry>();

@@ -233,7 +233,7 @@ test('GET /api/v1/app/version returns SemVer, min_required_version, changelog_fa
     new Response(
       JSON.stringify({
         tag_name: 'v1.0.15',
-        html_url: 'https://github.com/parsa904/SentraVpn/releases/tag/v1.0.15',
+        html_url: 'https://github.com/illidan904/SentraVpn/releases/tag/v1.0.15',
         body: 'بهبود پایداری اندروید و سیستم آپدیت خودکار',
         assets: [],
       }),

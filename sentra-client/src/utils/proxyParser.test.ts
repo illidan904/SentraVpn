@@ -166,12 +166,12 @@ test('compares semver versions and validates GitHub Release URLs safely', () => 
   assert.equal(isNewerVersion('1.2.0', 'v1.1.9'), false);
 
   assert.equal(
-    isSafeReleaseUrl('https://github.com/parsa904/SentraVpn/releases/tag/v1.2.0'),
+    isSafeReleaseUrl('https://github.com/illidan904/SentraVpn/releases/tag/v1.2.0'),
     true
   );
   assert.equal(isSafeReleaseUrl('javascript:alert(1)'), false);
-  assert.equal(isSafeReleaseUrl('https://evil.example.com/parsa904/SentraVpn/releases'), false);
-  assert.equal(isSafeReleaseUrl('http://github.com/parsa904/SentraVpn/releases'), false);
+  assert.equal(isSafeReleaseUrl('https://evil.example.com/illidan904/SentraVpn/releases'), false);
+  assert.equal(isSafeReleaseUrl('http://github.com/illidan904/SentraVpn/releases'), false);
 });
 
 test('formats Sentra Lite / free plans as No Expiry and resolves Web/Download split quotas', () => {

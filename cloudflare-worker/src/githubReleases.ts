@@ -5,7 +5,7 @@ import {
 } from './edgeCache.ts';
 import type { Env } from './types.ts';
 
-export const GITHUB_REPO_OWNER = 'parsa904';
+export const GITHUB_REPO_OWNER = 'illidan904';
 export const GITHUB_REPO_NAME = 'SentraVpn';
 export const GITHUB_LATEST_RELEASE_API_URL = `https://api.github.com/repos/${GITHUB_REPO_OWNER}/${GITHUB_REPO_NAME}/releases/latest`;
 export const GITHUB_LATEST_RELEASE_PAGE_URL = `https://github.com/${GITHUB_REPO_OWNER}/${GITHUB_REPO_NAME}/releases/latest`;
@@ -270,7 +270,7 @@ function isValidCachedRelease(raw: unknown): raw is LatestGithubRelease {
 }
 
 /**
- * Fetches the latest GitHub Release for `parsa904/SentraVpn` and caches it
+ * Fetches the latest GitHub Release for `illidan904/SentraVpn` and caches it
  * for 10 minutes (600s) in Cloudflare Cache API (`caches.default`) with an
  * L1 in-memory fallback when running outside Workers (e.g. local Node tests).
  */

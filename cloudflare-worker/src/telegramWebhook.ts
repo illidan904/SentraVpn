@@ -1,5 +1,6 @@
 import {
   auditOutboundSecurity,
+  fetchAndParseSubscriptionUrl,
   parseOutboundInput,
   parseSubscriptionPayload,
 } from './outboundAnalyzer.ts';
@@ -204,7 +205,7 @@ const PRO_PLAN_PRICE_TOMAN = 120000;
 const FLOW_PLUS_PLAN_PRICE_TOMAN = 180000;
 const PRO_SPECIAL_QUOTA_BYTES = 30 * GIB_BYTES;
 const FLOW_PLUS_SPECIAL_QUOTA_BYTES = 50 * GIB_BYTES;
-const GITHUB_RELEASES_BASE_URL = 'https://github.com/parsa904/SentraVpn/releases/latest/download';
+const GITHUB_RELEASES_BASE_URL = 'https://github.com/illidan904/SentraVpn/releases/latest/download';
 const IOS_APP_STORE_URL = 'https://apps.apple.com/app/sing-box-vt/id6673731168';
 const HIDDIFY_IOS_APP_STORE_URL = 'https://apps.apple.com/app/hiddify-proxy-vpn/id6596777532';
 const DEFAULT_IOS_PUBLIC_ORIGIN = 'https://pol.cyberservice.sbs';
@@ -1263,8 +1264,10 @@ async function insertOfficialOutboundD1(
   db: D1Database,
   parsed: Awaited<ReturnType<typeof parseOutboundInput>>,
   allocationMode: string,
-  kv?: KVNamespace
+  kv?: KVNamespace,
+  bypassConditions = false
 ): Promise<{ inserted: boolean; duplicate: boolean }> {
+  await ensureSchemaColumns(db);
   const existing = await db
     .prepare('SELECT id FROM donated_outbounds WHERE fingerprint_sha256 = ? LIMIT 1')
     .bind(parsed.fingerprint_sha256)
@@ -1294,8 +1297,8 @@ async function insertOfficialOutboundD1(
          latency_ms, speed_mbps, assigned_tier, health_score, status, fail_count,
          raw_link, fingerprint_sha256, is_official, label, country_code, country_name,
          allow_web, allow_download, allow_gaming, allow_static_ip, allocation_mode,
-         last_online_at, last_checked_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 'active', 0, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`
+         bypass_conditions, last_online_at, last_checked_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 'active', 0, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`
     )
     .bind(
       null,
@@ -1318,7 +1321,8 @@ async function insertOfficialOutboundD1(
       allowDownload,
       allowGaming,
       allowStatic,
-      allocationMode
+      allocationMode,
+      bypassConditions ? 1 : 0
     )
     .run();
 
@@ -1330,8 +1334,10 @@ async function batchInsertOfficialOutboundsD1(
   db: D1Database,
   nodes: Array<Awaited<ReturnType<typeof parseOutboundInput>>>,
   allocationMode: string,
-  kv?: KVNamespace
+  kv?: KVNamespace,
+  bypassConditions = false
 ): Promise<{ added: number; duplicates: number }> {
+  await ensureSchemaColumns(db);
   const limited = nodes.slice(0, 100);
   if (limited.length === 0) return { added: 0, duplicates: 0 };
 
@@ -1378,8 +1384,8 @@ async function batchInsertOfficialOutboundsD1(
        latency_ms, speed_mbps, assigned_tier, health_score, status, fail_count,
        raw_link, fingerprint_sha256, is_official, label, country_code, country_name,
        allow_web, allow_download, allow_gaming, allow_static_ip, allocation_mode,
-       last_online_at, last_checked_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 'active', 0, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`;
+       bypass_conditions, last_online_at, last_checked_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 'active', 0, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`;
 
   const insertStmts: D1PreparedStatement[] = [];
   let duplicates = 0;
@@ -1414,7 +1420,8 @@ async function batchInsertOfficialOutboundsD1(
           allowDownload,
           allowGaming,
           allowStatic,
-          allocationMode
+          allocationMode,
+          bypassConditions ? 1 : 0
         )
     );
   }
@@ -1431,64 +1438,39 @@ async function handleAdminOutboundSubmission(
   env: Env,
   chatId: number,
   text: string,
-  allocationMode: string
+  allocationMode: string,
+  bypassConditions = false
 ): Promise<void> {
+  await ensureSchemaColumns(env.DB);
   const trimmed = text.trim();
+  const bypassBadge = bypassConditions ? '\n🔓 حالت واردسازی: <b>بدون شرایط (Bypass Filter)</b>' : '';
 
-  // Subscription URL support (force-imports all parseable nodes regardless of ping)
-  if (/^https?:\/\//i.test(trimmed)) {
-    let validUrl: URL;
-    try {
-      validUrl = validateExternalHttpsUrl(trimmed);
-    } catch (err) {
-      await tgSendMessage(
-        env,
-        chatId,
-        `❌ ${escapeHtml(err instanceof Error ? err.message : 'آدرس سابسکریپشن نامعتبر است.')}`
-      );
-      return;
-    }
-
-    let resp: Response;
-    try {
-      resp = await fetch(validUrl.toString(), {
-        headers: { 'User-Agent': 'SentraCore/2.0 (Cloudflare-Worker)' },
-        signal: AbortSignal.timeout(12_000),
-      });
-    } catch (err) {
-      await tgSendMessage(
-        env,
-        chatId,
-        `❌ خطا یا اتمام زمان (Timeout) در دریافت سابسکریپشن:\n<code>${escapeHtml(
-          err instanceof Error ? err.message : String(err)
-        )}</code>`
-      );
-      return;
-    }
-    if (!resp.ok) {
-      await tgSendMessage(env, chatId, `❌ خطا در دریافت سابسکریپشن (کد HTTP ${resp.status}).`);
-      return;
-    }
-
-    const body = await resp.text();
-    const { nodes, skipped, rejectionReasons } = await parseSubscriptionPayload(body);
-    if (nodes.length === 0) {
-      const sampleReason = rejectionReasons[0]
-        ? `\n\n📌 دلیل نمونه رد شدن:\n<i>${escapeHtml(rejectionReasons[0])}</i>`
+  // Subscription URL support (Pasargad / Marzban / X-UI / Hiddify / Clash YAML / sing-box JSON)
+  if (/^https?:\/\/\S+$/i.test(trimmed) && !trimmed.includes('\n') && !trimmed.includes('\r')) {
+    const fetchDiag = await fetchAndParseSubscriptionUrl(trimmed, { bypassConditions });
+    if (!fetchDiag.ok) {
+      const httpLine = fetchDiag.httpStatus ? `\n📡 کد HTTP: <code>${fetchDiag.httpStatus}</code>` : '';
+      const snippetLine = fetchDiag.payloadSnippet
+        ? `\n📄 نمونه پاسخ دریافتی:\n<code>${escapeHtml(fetchDiag.payloadSnippet)}</code>`
+        : '';
+      const sampleReason = fetchDiag.rejectionReasons[0]
+        ? `\n📌 دلیل نمونه رد شدن:\n<i>${escapeHtml(fetchDiag.rejectionReasons[0])}</i>`
         : '';
       await tgSendMessage(
         env,
         chatId,
-        `❌ هیچ نود سازگار با sing-box 1.14+ در این لینک سابسکریپشن یافت نشد.${sampleReason}`
+        `❌ <b>خطا در پردازش لینک سابسکریپشن</b>\n\n` +
+          `${escapeHtml(fetchDiag.errorSummary)}${httpLine}${sampleReason}${snippetLine}`
       );
       return;
     }
 
     const { added, duplicates } = await batchInsertOfficialOutboundsD1(
       env.DB,
-      nodes,
+      fetchDiag.nodes,
       allocationMode,
-      env.SENTRA_KV
+      env.SENTRA_KV,
+      bypassConditions
     );
 
     const category =
@@ -1501,10 +1483,19 @@ async function handleAdminOutboundSubmission(
         : 'web_browsing';
 
     await env.DB.prepare(
-      `INSERT INTO subscription_sources (category, sub_url, tag, submitted_by_user_id, status, total_nodes, healthy_nodes, last_sync_at)
-       VALUES (?, ?, ?, NULL, 'active', ?, ?, CURRENT_TIMESTAMP)`
+      `INSERT INTO subscription_sources (
+         category, sub_url, tag, submitted_by_user_id, status,
+         total_nodes, healthy_nodes, bypass_conditions, last_sync_at
+       ) VALUES (?, ?, ?, NULL, 'active', ?, ?, ?, CURRENT_TIMESTAMP)`
     )
-      .bind(category, validUrl.toString(), `Sub (${category})`, nodes.length, added)
+      .bind(
+        category,
+        fetchDiag.url,
+        bypassConditions ? `Sub Bypass (${category})` : `Sub (${category})`,
+        fetchDiag.nodes.length,
+        added,
+        bypassConditions ? 1 : 0
+      )
       .run();
 
     await rebuildNodesSnapshot(env);
@@ -1520,8 +1511,69 @@ async function handleAdminOutboundSubmission(
       `✅ <b>سابسکریپشن با موفقیت پردازش و ثبت شد</b>\n\n` +
         `🔹 نودهای اضافه شده: <b>${added}</b>\n` +
         `♻️ نودهای تکراری (SHA-256): <b>${duplicates}</b>\n` +
-        `⚠️ خطوط نامعتبر: <b>${skipped}</b>\n` +
-        `🎯 تخصیص: <code>${escapeHtml(allocationMode)}</code>${gamingNote}`
+        `⚠️ خطوط نامعتبر: <b>${fetchDiag.skipped}</b>\n` +
+        `📦 فرمت شناسایی‌شده: <code>${escapeHtml(fetchDiag.detectedFormat)}</code>\n` +
+        `🎯 تخصیص: <code>${escapeHtml(allocationMode)}</code>${bypassBadge}${gamingNote}`
+    );
+    return;
+  }
+
+  // Multi-line URIs, full sing-box/Xray JSON configs, or Clash YAML pasted directly
+  const isMultiOrComplex =
+    trimmed.includes('\n') ||
+    trimmed.includes('\r') ||
+    trimmed.startsWith('[') ||
+    (() => {
+      if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+        try {
+          const obj = JSON.parse(trimmed) as Record<string, unknown>;
+          return Array.isArray(obj.outbounds) || typeof obj.protocol === 'string';
+        } catch {
+          return false;
+        }
+      }
+      return false;
+    })();
+
+  if (isMultiOrComplex) {
+    const parsedMulti = await parseSubscriptionPayload(trimmed, { bypassConditions });
+    if (parsedMulti.nodes.length === 0) {
+      const sampleReason = parsedMulti.rejectionReasons[0]
+        ? `\n\n📌 دلیل نمونه رد شدن:\n<i>${escapeHtml(parsedMulti.rejectionReasons[0])}</i>`
+        : '';
+      await tgSendMessage(
+        env,
+        chatId,
+        `❌ هیچ نود معتبری در ورودی ارسال‌شده شناسایی نشد (فرمت: <code>${escapeHtml(
+          parsedMulti.detectedFormat
+        )}</code>).${sampleReason}`
+      );
+      return;
+    }
+
+    const { added, duplicates } = await batchInsertOfficialOutboundsD1(
+      env.DB,
+      parsedMulti.nodes,
+      allocationMode,
+      env.SENTRA_KV,
+      bypassConditions
+    );
+    await rebuildNodesSnapshot(env);
+
+    const gamingNote =
+      allocationMode === 'gaming_only' || allocationMode === 'all'
+        ? '\n\n🎮 <b>بخش گیمینگ به صورت خودکار در کل اکوسیستم فعال شد!</b>'
+        : '';
+
+    await tgSendMessage(
+      env,
+      chatId,
+      `✅ <b>نودهای ارسال‌شده با موفقیت ثبت شدند</b>\n\n` +
+        `🔹 نودهای اضافه شده: <b>${added}</b>\n` +
+        `♻️ نودهای تکراری (SHA-256): <b>${duplicates}</b>\n` +
+        `⚠️ موارد ردشده: <b>${parsedMulti.skipped}</b>\n` +
+        `📦 فرمت: <code>${escapeHtml(parsedMulti.detectedFormat)}</code>\n` +
+        `🎯 تخصیص: <code>${escapeHtml(allocationMode)}</code>${bypassBadge}${gamingNote}`
     );
     return;
   }
@@ -1529,7 +1581,7 @@ async function handleAdminOutboundSubmission(
   // Single proxy URI or raw Sing-box JSON
   let parsed: Awaited<ReturnType<typeof parseOutboundInput>>;
   try {
-    parsed = await parseOutboundInput(trimmed);
+    parsed = await parseOutboundInput(trimmed, { bypassConditions });
   } catch (err) {
     await tgSendMessage(
       env,
@@ -1539,7 +1591,7 @@ async function handleAdminOutboundSubmission(
     return;
   }
 
-  const audit = auditOutboundSecurity(parsed.protocol, parsed.config_json);
+  const audit = auditOutboundSecurity(parsed.protocol, parsed.config_json, { bypassConditions });
   if (!audit.passed) {
     await tgSendMessage(
       env,
@@ -1549,7 +1601,13 @@ async function handleAdminOutboundSubmission(
     return;
   }
 
-  const res = await insertOfficialOutboundD1(env.DB, parsed, allocationMode, env.SENTRA_KV);
+  const res = await insertOfficialOutboundD1(
+    env.DB,
+    parsed,
+    allocationMode,
+    env.SENTRA_KV,
+    bypassConditions
+  );
   if (res.duplicate) {
     await tgSendMessage(
       env,
@@ -1573,7 +1631,7 @@ async function handleAdminOutboundSubmission(
       `📡 پروتکل: <code>${escapeHtml(parsed.protocol)}</code>\n` +
       `🌍 کشور: ${escapeHtml(parsed.country_name)}\n` +
       `🔐 اثرانگشت: <code>${parsed.fingerprint_sha256.slice(0, 16)}...</code>\n` +
-      `🎯 تخصیص: <code>${escapeHtml(allocationMode)}</code>${gamingNote}`
+      `🎯 تخصیص: <code>${escapeHtml(allocationMode)}</code>${bypassBadge}${gamingNote}`
   );
 }
 
@@ -1626,10 +1684,13 @@ function buildAdminPanelHomeView(
   if (hasAdminPermission(access, 'outbounds')) {
     rows.push([
       { text: '➕ افزودن نود رسمی', callback_data: 'adm_add_node' },
-      { text: '📋 لیست نودها', callback_data: 'adm_list_nodes' },
+      { text: '➕ افزودن نود بدون شرایط', callback_data: 'adm_add_node_bypass' },
     ]);
     rows.push([
+      { text: '📋 لیست نودها', callback_data: 'adm_list_nodes' },
       { text: '🔗 منابع سابسکریپشن', callback_data: 'adm_sub_sources' },
+    ]);
+    rows.push([
       { text: '📥 اوتباندهای اهدایی (در انتظار)', callback_data: 'adm_pending_nodes' },
     ]);
   }
@@ -1797,8 +1858,9 @@ type SubSourceCategory = (typeof VALID_SUB_SOURCE_CATEGORIES)[number];
 async function buildAdminSubSourcesView(
   env: Env
 ): Promise<{ text: string; replyMarkup: Record<string, unknown> }> {
+  await ensureSchemaColumns(env.DB);
   const rows = await env.DB.prepare(
-    `SELECT id, category, sub_url, tag, status, submitted_by_user_id, total_nodes, healthy_nodes, last_sync_at
+    `SELECT id, category, sub_url, tag, status, submitted_by_user_id, total_nodes, healthy_nodes, bypass_conditions, last_sync_at
      FROM subscription_sources
      ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END, id DESC
      LIMIT 10`
@@ -1811,6 +1873,7 @@ async function buildAdminSubSourcesView(
     submitted_by_user_id: number | null;
     total_nodes: number;
     healthy_nodes: number;
+    bypass_conditions?: number;
     last_sync_at: string;
   }>();
 
@@ -1819,9 +1882,10 @@ async function buildAdminSubSourcesView(
     const shortUrl = s.sub_url.length > 48 ? `${s.sub_url.slice(0, 48)}...` : s.sub_url;
     const statusIcon =
       s.status === 'pending' ? '⏳' : s.status === 'rejected' ? '❌' : '🟢';
+    const bypassFlag = Number(s.bypass_conditions || 0) === 1 ? ' | 🔓 بدون شرایط' : '';
     const submitterTag = s.submitted_by_user_id ? ` | اهدایی کاربر #${s.submitted_by_user_id}` : '';
     return (
-      `${statusIcon} <b>#${s.id}</b> [<code>${escapeHtml(s.category)}</code>] — نودها: <b>${s.healthy_nodes}/${s.total_nodes}</b>${submitterTag}\n` +
+      `${statusIcon} <b>#${s.id}</b> [<code>${escapeHtml(s.category)}</code>] — نودها: <b>${s.healthy_nodes}/${s.total_nodes}</b>${bypassFlag}${submitterTag}\n` +
       `   🔗 <code>${escapeHtml(shortUrl)}</code>`
     );
   });
@@ -1853,7 +1917,10 @@ async function buildAdminSubSourcesView(
       (lines.length > 0 ? lines.join('\n') : '<i>هیچ منبع سابسکریپشنی هنوز ثبت نشده است.</i>'),
     replyMarkup: {
       inline_keyboard: [
-        [{ text: '➕ افزودن لینک سابسکریپشن جدید', callback_data: 'adm_subsrc_add' }],
+        [
+          { text: '➕ افزودن سابلینک (استاندارد)', callback_data: 'adm_subsrc_add' },
+          { text: '🔓 افزودن سابلینک بدون شرایط', callback_data: 'adm_subsrc_bypass_add' },
+        ],
         ...actionButtons,
         [
           { text: '🔄 بروزرسانی', callback_data: 'adm_sub_sources' },
@@ -1864,23 +1931,27 @@ async function buildAdminSubSourcesView(
   };
 }
 
-function buildAdminAddSubSourceCategoryView(): {
+function buildAdminAddSubSourceCategoryView(bypassConditions = false): {
   text: string;
   replyMarkup: Record<string, unknown>;
 } {
+  const prefix = bypassConditions ? 'adm_subsrc_bypass_cat_' : 'adm_subsrc_cat_';
+  const modeHeader = bypassConditions
+    ? '🔓 <b>افزودن منبع سابسکریپشن بدون شرایط (Bypass Filter)</b>\n\n' +
+      'در این حالت تمام نودهای قابل‌پارس بدون فیلترهای سخت‌گیرانه TLS/Reality/Transport ذخیره می‌شوند (فقط بررسی اتصال و مسدودسازی آدرس‌های داخلی انجام می‌شود).\n\n'
+    : '🔗 <b>افزودن منبع سابسکریپشن جدید</b>\n\n';
+
   return {
-    text:
-      '🔗 <b>افزودن منبع سابسکریپشن جدید</b>\n\n' +
-      'ابتدا دسته‌بندی هدف برای این لینک سابسکریپشن را انتخاب کنید:',
+    text: `${modeHeader}ابتدا دسته‌بندی هدف برای این لینک سابسکریپشن را انتخاب کنید:`,
     replyMarkup: {
       inline_keyboard: [
         [
-          { text: '🌐 وب‌گردی (web_browsing)', callback_data: 'adm_subsrc_cat_web_browsing' },
-          { text: '📥 دانلود (download)', callback_data: 'adm_subsrc_cat_download' },
+          { text: '🌐 وب‌گردی (web_browsing)', callback_data: `${prefix}web_browsing` },
+          { text: '📥 دانلود (download)', callback_data: `${prefix}download` },
         ],
         [
-          { text: '🎮 گیمینگ (gaming)', callback_data: 'adm_subsrc_cat_gaming' },
-          { text: '💎 آی‌پی ثابت (static_ip)', callback_data: 'adm_subsrc_cat_static_ip' },
+          { text: '🎮 گیمینگ (gaming)', callback_data: `${prefix}gaming` },
+          { text: '💎 آی‌پی ثابت (static_ip)', callback_data: `${prefix}static_ip` },
         ],
         [{ text: '🔙 بازگشت به منابع سابسکریپشن', callback_data: 'adm_sub_sources' }],
       ],
@@ -1892,8 +1963,10 @@ async function handleAdminSubSourceSubmission(
   env: Env,
   chatId: number,
   rawUrl: string,
-  category: SubSourceCategory
+  category: SubSourceCategory,
+  bypassConditions = false
 ): Promise<void> {
+  await ensureSchemaColumns(env.DB);
   let validUrl: URL;
   try {
     validUrl = validateExternalHttpsUrl(rawUrl.trim());
@@ -1911,40 +1984,48 @@ async function handleAdminSubSourceSubmission(
   let addedNodes = 0;
   let duplicates = 0;
   let skipped = 0;
+  let detectedFormat = 'unknown';
   let fetchWarning = '';
 
-  try {
-    const resp = await fetch(validUrl.toString(), {
-      headers: { 'User-Agent': 'SentraCore/2.0 (Cloudflare-Worker)' },
-      signal: AbortSignal.timeout(12_000),
-    });
-    if (resp.ok) {
-      const body = await resp.text();
-      const parsedSub = await parseSubscriptionPayload(body);
-      totalNodes = parsedSub.nodes.length;
-      skipped = parsedSub.skipped;
-      const batchRes = await batchInsertOfficialOutboundsD1(
-        env.DB,
-        parsedSub.nodes,
-        category,
-        env.SENTRA_KV
-      );
-      addedNodes = batchRes.added;
-      duplicates = batchRes.duplicates;
-    } else {
-      fetchWarning = `\n⚠️ دریافت اولیه نودها با کد HTTP ${resp.status} مواجه شد، اما منبع در دیتابیس ذخیره گردید.`;
-    }
-  } catch (err) {
-    fetchWarning = `\n⚠️ خطای دریافت اولیه نودها (${escapeHtml(
-      err instanceof Error ? err.message : String(err)
-    )})؛ منبع ذخیره شد.`;
+  const fetchDiag = await fetchAndParseSubscriptionUrl(validUrl.toString(), { bypassConditions });
+  if (fetchDiag.ok) {
+    totalNodes = fetchDiag.nodes.length;
+    skipped = fetchDiag.skipped;
+    detectedFormat = fetchDiag.detectedFormat;
+    const batchRes = await batchInsertOfficialOutboundsD1(
+      env.DB,
+      fetchDiag.nodes,
+      category,
+      env.SENTRA_KV,
+      bypassConditions
+    );
+    addedNodes = batchRes.added;
+    duplicates = batchRes.duplicates;
+  } else {
+    skipped = fetchDiag.skipped;
+    detectedFormat = fetchDiag.detectedFormat;
+    const snippetInfo = fetchDiag.payloadSnippet
+      ? `\n📄 نمونه پاسخ: <code>${escapeHtml(fetchDiag.payloadSnippet)}</code>`
+      : '';
+    fetchWarning =
+      `\n⚠️ <b>هشدار دریافت اولیه:</b> ${escapeHtml(fetchDiag.errorSummary)}${snippetInfo}\n` +
+      `<i>منبع در دیتابیس ذخیره شد تا در اجرای بعدی Quality Engine مجدداً بررسی شود.</i>`;
   }
 
   await env.DB.prepare(
-    `INSERT INTO subscription_sources (category, sub_url, tag, submitted_by_user_id, status, total_nodes, healthy_nodes, last_sync_at)
-     VALUES (?, ?, ?, NULL, 'active', ?, ?, CURRENT_TIMESTAMP)`
+    `INSERT INTO subscription_sources (
+       category, sub_url, tag, submitted_by_user_id, status,
+       total_nodes, healthy_nodes, bypass_conditions, last_sync_at
+     ) VALUES (?, ?, ?, NULL, 'active', ?, ?, ?, CURRENT_TIMESTAMP)`
   )
-    .bind(category, validUrl.toString(), `Source (${category})`, totalNodes, addedNodes)
+    .bind(
+      category,
+      validUrl.toString(),
+      bypassConditions ? `Source Bypass (${category})` : `Source (${category})`,
+      totalNodes,
+      addedNodes,
+      bypassConditions ? 1 : 0
+    )
     .run();
 
   await invalidateNodesCache(env.DB, env.SENTRA_KV);
@@ -1954,12 +2035,14 @@ async function handleAdminSubSourceSubmission(
     category === 'gaming' && addedNodes > 0
       ? '\n\n🎮 <b>بخش گیمینگ به صورت خودکار در کل اکوسیستم فعال شد!</b>'
       : '';
+  const bypassNote = bypassConditions ? '\n🔓 حالت: <b>بدون شرایط (Bypass Filter)</b>' : '';
 
   await tgSendMessage(
     env,
     chatId,
     `✅ <b>منبع سابسکریپشن جدید ثبت شد</b>\n\n` +
-      `📂 دسته‌بندی: <code>${escapeHtml(category)}</code>\n` +
+      `📂 دسته‌بندی: <code>${escapeHtml(category)}</code>${bypassNote}\n` +
+      `📦 فرمت: <code>${escapeHtml(detectedFormat)}</code>\n` +
       `🔗 آدرس: <code>${escapeHtml(validUrl.toString())}</code>\n` +
       `🔹 نودهای ثبت‌شده: <b>${addedNodes}</b> از <b>${totalNodes}</b> (تکراری: ${duplicates} | نامعتبر: ${skipped})${fetchWarning}${gamingNote}`,
     {
@@ -2097,17 +2180,29 @@ async function buildAdminPendingDonationsView(
   };
 }
 
-function buildAdminAddNodeView(): { text: string; replyMarkup: Record<string, unknown> } {
+function buildAdminAddNodeView(bypassConditions = false): {
+  text: string;
+  replyMarkup: Record<string, unknown>;
+} {
+  const prefix = bypassConditions ? 'adm_ob_bypass_alloc_' : 'adm_ob_alloc_';
+  const header = bypassConditions
+    ? '🔓 <b>افزودن نود بدون شرایط (Bypass Filter)</b>\n\n' +
+      'در این حالت تمام محدودیت‌های سخت‌گیرانه TLS / Reality / SNI / ALPN و لیست سفید ترنسپورت‌ها (مثل xhttp، splithttp، kcp و JSON خام sing-box) نادیده گرفته می‌شوند و تنظیمات اصلی نود بدون تغییر حفظ می‌گردد.\n\n'
+    : '➕ <b>افزودن نود یا ساب‌لینک (Serverless D1)</b>\n\n';
+
+  const modeSwitchRow = bypassConditions
+    ? [{ text: '🔒 تغییر به حالت استاندارد (فیلتر امنیتی)', callback_data: 'adm_add_node' }]
+    : [{ text: '➕ افزودن نود بدون شرایط', callback_data: 'adm_add_node_bypass' }];
+
   return {
-    text:
-      '➕ <b>افزودن نود یا ساب‌لینک (Serverless D1)</b>\n\n' +
-      'بخش هدف برای تخصیص نود یا لینک سابسکریپشن را انتخاب کنید:',
+    text: `${header}بخش هدف برای تخصیص نود یا لینک سابسکریپشن را انتخاب کنید:`,
     replyMarkup: {
       inline_keyboard: [
-        [{ text: '🌐 بخش رایگان (وب‌گردی + دانلود)', callback_data: 'adm_ob_alloc_free_only' }],
-        [{ text: '🎮 بخش گیمینگ (فعال‌سازی خودکار گیمینگ)', callback_data: 'adm_ob_alloc_gaming_only' }],
-        [{ text: '💎 بخش آی‌پی ثابت (ترید و جمنای)', callback_data: 'adm_ob_alloc_static_only' }],
-        [{ text: '🔥 کل اکوسیستم (همه حالت‌ها)', callback_data: 'adm_ob_alloc_all' }],
+        [{ text: '🌐 بخش رایگان (وب‌گردی + دانلود)', callback_data: `${prefix}free_only` }],
+        [{ text: '🎮 بخش گیمینگ (فعال‌سازی خودکار گیمینگ)', callback_data: `${prefix}gaming_only` }],
+        [{ text: '💎 بخش آی‌پی ثابت (ترید و جمنای)', callback_data: `${prefix}static_only` }],
+        [{ text: '🔥 کل اکوسیستم (همه حالت‌ها)', callback_data: `${prefix}all` }],
+        modeSwitchRow,
         [{ text: '🔙 بازگشت به پنل مدیریت', callback_data: 'adm_panel_home' }],
       ],
     },
@@ -2117,6 +2212,7 @@ function buildAdminAddNodeView(): { text: string; replyMarkup: Record<string, un
 async function buildAdminNodesView(
   env: Env
 ): Promise<{ text: string; replyMarkup: Record<string, unknown> }> {
+  await ensureSchemaColumns(env.DB);
   const [countsRes, recentRes] = await executeD1Batch<Record<string, unknown>>(env.DB, [
     env.DB.prepare(
       `SELECT
@@ -2127,7 +2223,7 @@ async function buildAdminNodesView(
        FROM donated_outbounds`
     ),
     env.DB.prepare(
-      `SELECT id, tag, protocol, country_code, status, latency_ms, allocation_mode
+      `SELECT id, tag, protocol, country_code, status, latency_ms, allocation_mode, bypass_conditions
        FROM donated_outbounds
        ORDER BY id DESC
        LIMIT 10`
@@ -2146,11 +2242,13 @@ async function buildAdminNodesView(
     status: string;
     latency_ms: number;
     allocation_mode: string;
+    bypass_conditions?: number;
   }>;
 
   const lines = recentRows.map((n) => {
     const icon = n.status === 'active' ? '🟢' : '🔴';
-    return `${icon} <b>#${n.id}</b> <code>${escapeHtml(n.protocol)}</code> | ${escapeHtml(n.tag.slice(0, 28))} (${escapeHtml(n.country_code)}) — <code>${escapeHtml(n.allocation_mode)}</code>`;
+    const bypassMark = Number(n.bypass_conditions || 0) === 1 ? ' 🔓' : '';
+    return `${icon} <b>#${n.id}</b> <code>${escapeHtml(n.protocol)}</code>${bypassMark} | ${escapeHtml(n.tag.slice(0, 28))} (${escapeHtml(n.country_code)}) — <code>${escapeHtml(n.allocation_mode)}</code>`;
   });
 
   const text =
@@ -2165,9 +2263,12 @@ async function buildAdminNodesView(
       inline_keyboard: [
         [
           { text: '➕ افزودن نود جدید', callback_data: 'adm_add_node' },
-          { text: '🔄 بروزرسانی', callback_data: 'adm_list_nodes' },
+          { text: '➕ افزودن نود بدون شرایط', callback_data: 'adm_add_node_bypass' },
         ],
-        [{ text: '🔙 بازگشت به پنل مدیریت', callback_data: 'adm_panel_home' }],
+        [
+          { text: '🔄 بروزرسانی', callback_data: 'adm_list_nodes' },
+          { text: '🔙 بازگشت به پنل مدیریت', callback_data: 'adm_panel_home' },
+        ],
       ],
     },
   };
@@ -3126,7 +3227,7 @@ async function sendPlatformReleaseDownload(
     chatId,
     `📥 <b>دانلود نسخه رسمی ${isAndroid ? 'اندروید (Android)' : 'ویندوز (Windows)'} SentraVPN</b>\n\n` +
       `🔹 نسخه: <code>${escapeHtml(version)}</code>\n` +
-      `🌐 لینک‌های مستقیم آخرین نسخه از GitHub Releases (parsa904/SentraVpn):\n\n` +
+      `🌐 لینک‌های مستقیم آخرین نسخه از GitHub Releases (illidan904/SentraVpn):\n\n` +
       `${installGuide}`,
     { inline_keyboard: urlButtons }
   );
@@ -3228,12 +3329,14 @@ function resolveAdminCallbackScope(
   }
   if (
     data === 'adm_add_node' ||
+    data === 'adm_add_node_bypass' ||
     data === 'adm_list_nodes' ||
     data === 'adm_sub_sources' ||
     data.startsWith('adm_subsrc_') ||
     data === 'adm_pending_nodes' ||
     data.startsWith('adm_node_') ||
-    data.startsWith('adm_ob_alloc_')
+    data.startsWith('adm_ob_alloc_') ||
+    data.startsWith('adm_ob_bypass_alloc_')
   ) {
     return 'outbounds';
   }
@@ -4448,7 +4551,12 @@ async function handleCallbackQuery(
       }
 
       if (data === 'adm_add_node') {
-        await sendOrEditView(env, chatId, messageId, buildAdminAddNodeView());
+        await sendOrEditView(env, chatId, messageId, buildAdminAddNodeView(false));
+        return;
+      }
+
+      if (data === 'adm_add_node_bypass') {
+        await sendOrEditView(env, chatId, messageId, buildAdminAddNodeView(true));
         return;
       }
 
@@ -4466,23 +4574,32 @@ async function handleCallbackQuery(
         return;
       }
 
-      if (data === 'adm_subsrc_add') {
-        await sendOrEditView(env, chatId, messageId, buildAdminAddSubSourceCategoryView());
+      if (data === 'adm_subsrc_add' || data === 'adm_subsrc_bypass_add') {
+        const isBypass = data === 'adm_subsrc_bypass_add';
+        await sendOrEditView(env, chatId, messageId, buildAdminAddSubSourceCategoryView(isBypass));
         return;
       }
 
-      if (data.startsWith('adm_subsrc_cat_')) {
-        const rawCat = data.slice('adm_subsrc_cat_'.length);
+      if (data.startsWith('adm_subsrc_cat_') || data.startsWith('adm_subsrc_bypass_cat_')) {
+        const isBypass = data.startsWith('adm_subsrc_bypass_cat_');
+        const rawCat = data.slice(
+          isBypass ? 'adm_subsrc_bypass_cat_'.length : 'adm_subsrc_cat_'.length
+        );
         if (!VALID_SUB_SOURCE_CATEGORIES.includes(rawCat as SubSourceCategory)) {
           await tgSendMessage(env, chatId, '❌ دسته‌بندی انتخابی نامعتبر است.');
           return;
         }
-        await setBotState(env.DB, telegramId, 'admin_awaiting_sub_source', { category: rawCat });
+        await setBotState(env.DB, telegramId, 'admin_awaiting_sub_source', {
+          category: rawCat,
+          bypassConditions: isBypass,
+        });
         await tgSendMessage(
           env,
           chatId,
-          `🔗 <b>ارسال لینک سابسکریپشن برای دسته <code>${escapeHtml(rawCat)}</code></b>\n\n` +
-            `لطفاً آدرس کامل سابسکریپشن (<code>https://...</code>) را ارسال کنید:`,
+          `🔗 <b>ارسال لینک سابسکریپشن برای دسته <code>${escapeHtml(rawCat)}</code>${
+            isBypass ? ' (🔓 بدون شرایط)' : ''
+          }</b>\n\n` +
+            `لطفاً آدرس کامل سابسکریپشن (مثل لینک‌های پاسارگاد با پورت اختصاصی <code>https://panel.example:2096/sub/...</code>، مرزبان، هیدیفای یا کلش) را ارسال کنید:`,
           buildCancelStateInlineMarkup()
         );
         return;
@@ -5045,17 +5162,26 @@ async function handleCallbackQuery(
         return;
       }
 
-      if (data.startsWith('adm_ob_alloc_')) {
-        const alloc = data.slice('adm_ob_alloc_'.length);
+      if (data.startsWith('adm_ob_alloc_') || data.startsWith('adm_ob_bypass_alloc_')) {
+        const isBypass = data.startsWith('adm_ob_bypass_alloc_');
+        const alloc = data.slice(
+          isBypass ? 'adm_ob_bypass_alloc_'.length : 'adm_ob_alloc_'.length
+        );
         if (!['free_only', 'gaming_only', 'static_only', 'all', 'auto', 'both'].includes(alloc)) {
           return;
         }
-        await setBotState(env.DB, telegramId, 'admin_awaiting_outbound', { allocation: alloc });
+        await setBotState(env.DB, telegramId, 'admin_awaiting_outbound', {
+          allocation: alloc,
+          bypassConditions: isBypass,
+        });
         await tgSendMessage(
           env,
           chatId,
-          `📥 <b>ارسال اوتباند رسمی یا ساب‌لینک (${escapeHtml(alloc)})</b>\n\n` +
-            `لینک پروکسی (<code>vless://</code>, <code>vmess://</code>, <code>trojan://</code>, <code>hysteria2://</code>, <code>ss://</code>, <code>wg://</code>)، کانفیگ JSON سینگ‌باکس یا لینک سابسکریپشن (<code>https://...</code>) را ارسال کنید:`,
+          isBypass
+            ? `🔓 <b>افزودن نود بدون شرایط (${escapeHtml(alloc)})</b>\n\n` +
+                `لینک پروکسی (<code>vless://</code>, <code>vmess://</code>, <code>trojan://</code>, <code>ss://</code>, <code>hy2://</code>, <code>hysteria2://</code>, <code>tuic://</code>, <code>wg://</code>)، کانفیگ خام JSON سینگ‌باکس (حتی با ترنسپورت‌های سفارشی مثل xhttp یا بدون TLS) یا لینک سابسکریپشن (پاسارگاد، مرزبان، کلش، Xray و...) را ارسال کنید:`
+            : `📥 <b>ارسال اوتباند رسمی یا ساب‌لینک (${escapeHtml(alloc)})</b>\n\n` +
+                `لینک پروکسی (<code>vless://</code>, <code>vmess://</code>, <code>trojan://</code>, <code>hysteria2://</code>, <code>ss://</code>, <code>wg://</code>)، کانفیگ JSON سینگ‌باکس یا لینک سابسکریپشن (<code>https://...</code>) را ارسال کنید:`,
           buildCancelStateInlineMarkup()
         );
         return;
@@ -6966,9 +7092,18 @@ async function handleTextMessage(
             await tgSendMessage(env, chatId, '⛔ دسترسی غیرمجاز');
             return;
           }
-          const payload = JSON.parse(state.payload_json || '{}') as { allocation?: string };
+          const payload = JSON.parse(state.payload_json || '{}') as {
+            allocation?: string;
+            bypassConditions?: boolean;
+          };
           await clearBotState(env.DB, telegramId);
-          await handleAdminOutboundSubmission(env, chatId, text, payload.allocation || 'auto');
+          await handleAdminOutboundSubmission(
+            env,
+            chatId,
+            text,
+            payload.allocation || 'auto',
+            Boolean(payload.bypassConditions)
+          );
           return;
         }
 
@@ -7017,14 +7152,23 @@ async function handleTextMessage(
             await tgSendMessage(env, chatId, '⛔ دسترسی غیرمجاز');
             return;
           }
-          const payload = JSON.parse(state.payload_json || '{}') as { category?: string };
+          const payload = JSON.parse(state.payload_json || '{}') as {
+            category?: string;
+            bypassConditions?: boolean;
+          };
           await clearBotState(env.DB, telegramId);
           const category = VALID_SUB_SOURCE_CATEGORIES.includes(
             payload.category as SubSourceCategory
           )
             ? (payload.category as SubSourceCategory)
             : 'web_browsing';
-          await handleAdminSubSourceSubmission(env, chatId, text, category);
+          await handleAdminSubSourceSubmission(
+            env,
+            chatId,
+            text,
+            category,
+            Boolean(payload.bypassConditions)
+          );
           return;
         }
 
