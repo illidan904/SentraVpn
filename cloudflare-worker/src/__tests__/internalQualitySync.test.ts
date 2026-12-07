@@ -331,13 +331,14 @@ test('POST /api/v1/internal/nodes/sync atomically caps top 5 per country, preser
     assert.equal(stale.status, 'inactive');
 
     const activeRows = sqlite
-      .prepare(`SELECT tag, protocol, compiled_outbound_json, latency_ms FROM donated_outbounds WHERE status = 'active' ORDER BY country_code, latency_ms`)
-      .all() as Array<{ tag: string; protocol: string; compiled_outbound_json: string; latency_ms: number }>;
+      .prepare(`SELECT tag, display_name, protocol, compiled_outbound_json, latency_ms FROM donated_outbounds WHERE status = 'active' ORDER BY country_code, latency_ms`)
+      .all() as Array<{ tag: string; display_name: string | null; protocol: string; compiled_outbound_json: string; latency_ms: number }>;
 
     assert.equal(activeRows.length, 7);
     for (const row of activeRows) {
       const cfg = JSON.parse(row.compiled_outbound_json) as Record<string, unknown>;
-      assert.equal(cfg.tag, row.tag);
+      assert.equal(row.display_name, `Sentra | ${row.tag}`);
+      assert.notEqual(cfg.tag, row.display_name, 'Original raw outbound tag must remain unmodified in D1');
       assert.equal(cfg.type, row.protocol);
       assert.equal(cfg.multiplex, undefined, 'Sync must preserve original protocol without forcing mux');
     }

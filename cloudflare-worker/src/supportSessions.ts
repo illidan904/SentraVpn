@@ -233,6 +233,22 @@ export async function ensureSchemaColumns(db: D1Database): Promise<void> {
             `ALTER TABLE subscriptions ADD COLUMN quota_exceeded_warned_at TEXT`
           );
         }
+        if (!subCols.has('last_devices_reset_at')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE subscriptions ADD COLUMN last_devices_reset_at TEXT DEFAULT NULL`
+          );
+        }
+      }
+      const devInfo = await db
+        .prepare(`SELECT name FROM pragma_table_info('device_sessions')`)
+        .all<{ name: string }>();
+      const devCols = new Set((devInfo.results || []).map((r) => String(r.name)));
+      if (devCols.size > 0 && !devCols.has('app_version')) {
+        await runIdempotentSchemaStatement(
+          db,
+          `ALTER TABLE device_sessions ADD COLUMN app_version TEXT NOT NULL DEFAULT '1.0.0'`
+        );
       }
       const receiptInfo = await db
         .prepare(`SELECT name FROM pragma_table_info('usage_sync_receipts')`)
@@ -372,6 +388,12 @@ export async function ensureSchemaColumns(db: D1Database): Promise<void> {
           await runIdempotentSchemaStatement(
             db,
             `ALTER TABLE donated_outbounds ADD COLUMN bypass_conditions INTEGER NOT NULL DEFAULT 0`
+          );
+        }
+        if (!donatedCols.has('display_name')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE donated_outbounds ADD COLUMN display_name TEXT`
           );
         }
       }

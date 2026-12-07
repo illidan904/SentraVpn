@@ -187,9 +187,9 @@ export async function getCachedActiveNodesPool(
                 compiled_outbound_json,
                 latency_ms, speed_mbps, assigned_tier, health_score, status, fail_count,
                 consecutive_failures, quarantine_until, score_history_json, client_fail_reports,
-                raw_link, fingerprint_sha256, is_official, label, country_code, country_name,
+                raw_link, fingerprint_sha256, is_official, label, display_name, country_code, country_name,
                 allow_web, allow_download, allow_gaming, allow_static_ip,
-                gemini_ok, trading_safe, speed_score, jitter_ms, allocation_mode
+                gemini_ok, trading_safe, speed_score, jitter_ms, allocation_mode, bypass_conditions
          FROM donated_outbounds
          WHERE status = 'active'
            AND (quarantine_until IS NULL OR datetime(quarantine_until) <= datetime('now'))
@@ -634,7 +634,8 @@ type RateLimitBucket =
   | 'node_report'
   | 'usage_sync'
   | 'license_redeem'
-  | 'miniapp_admin_import';
+  | 'miniapp_admin_import'
+  | 'miniapp_device_reset';
 
 interface IpWindowEntry {
   windowStartMs: number;
@@ -648,6 +649,7 @@ const RATE_LIMIT_CONFIG: Record<RateLimitBucket, { maxRequests: number; windowMs
   usage_sync: { maxRequests: 6, windowMs: 60_000 },
   license_redeem: { maxRequests: 6, windowMs: 60_000 },
   miniapp_admin_import: { maxRequests: 15, windowMs: 60_000 },
+  miniapp_device_reset: { maxRequests: 12, windowMs: 60_000 },
 };
 
 const ipRateLimitStore = new Map<string, IpWindowEntry>();

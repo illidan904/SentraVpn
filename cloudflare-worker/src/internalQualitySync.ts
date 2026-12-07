@@ -3,6 +3,7 @@ import {
   validateSingboxOutbound,
   type SingboxOutboundConfig,
 } from './outboundAnalyzer.ts';
+import { formatBrandedDisplayName, sanitizeDisplayName } from './nodeRenamer.ts';
 import { constantTimeEquals, extractBearerOrHeaderSecret } from './security.ts';
 import { ensureSchemaColumns } from './supportSessions.ts';
 import { executeD1Batch, invalidateNodesCache } from './workerCache.ts';
@@ -358,7 +359,9 @@ interface NormalizedSyncCandidate {
   countryCode: string;
   countryName: string;
   rawCleanName: string | undefined;
+  rawDisplayName: string | undefined;
   cleanName: string;
+  displayName: string;
   latencyMs: number;
   jitterMs: number;
   speedMbps: number;
@@ -370,7 +373,7 @@ interface NormalizedSyncCandidate {
   serverAddress: string;
   serverPort: number;
   outbound: SingboxOutboundConfig;
-  compiledJson: string;
+  rawOutboundJson: string;
   fingerprintSha256: string;
   rawLink: string | null;
   bypassConditions: boolean;
@@ -595,7 +598,9 @@ export async function handleInternalNodesSync(
       countryCode,
       countryName,
       rawCleanName: typeof item.clean_name === 'string' ? item.clean_name : undefined,
+      rawDisplayName: typeof item.display_name === 'string' ? item.display_name : undefined,
       cleanName: '',
+      displayName: '',
       latencyMs,
       jitterMs,
       speedMbps,
@@ -607,7 +612,9 @@ export async function handleInternalNodesSync(
       serverAddress: canonicalOutbound.server,
       serverPort: canonicalOutbound.server_port,
       outbound: canonicalOutbound,
-      compiledJson: validated.compiledJson,
+      // Store the original unmodified raw outbound JSON without overwriting tag or stripping fields;
+      // surgical non-destructive renaming is applied strictly at export/subscription generation time.
+      rawOutboundJson: JSON.stringify(outboundRaw),
       fingerprintSha256,
       rawLink:
         typeof item.raw_link === 'string' && item.raw_link.trim().length > 0
@@ -650,14 +657,13 @@ export async function handleInternalNodesSync(
       const node = topBucket[i];
       const rank = i + 1;
       const cleanName = sanitizeCleanName(node.rawCleanName, countryCode, rank);
-      // Update outbound tag to standardized clean name without touching protocol/TLS/transport/multiplex
-      const taggedOutbound: SingboxOutboundConfig = {
-        ...node.outbound,
-        tag: cleanName,
-      };
+      const defaultBranded = formatBrandedDisplayName(countryCode, node.countryName, rank);
+      const displayName =
+        node.rawDisplayName && node.rawDisplayName.trim().length > 0
+          ? sanitizeDisplayName(node.rawDisplayName, defaultBranded)
+          : defaultBranded;
       node.cleanName = cleanName;
-      node.outbound = taggedOutbound;
-      node.compiledJson = JSON.stringify(taggedOutbound);
+      node.displayName = displayName;
       selectedNodes.push(node);
       names.push(cleanName);
     }
@@ -706,11 +712,13 @@ export async function handleInternalNodesSync(
             `UPDATE donated_outbounds
              SET tag = ?,
                  label = ?,
+                 display_name = ?,
                  protocol = ?,
                  server_address = ?,
                  server_port = ?,
                  config_json = ?,
                  compiled_outbound_json = ?,
+                 raw_link = COALESCE(?, raw_link),
                  validation_error = NULL,
                  fingerprint_sha256 = ?,
                  country_code = ?,
@@ -735,11 +743,13 @@ export async function handleInternalNodesSync(
           ).bind(
             node.cleanName,
             node.cleanName,
+            node.displayName,
             node.protocol,
             node.serverAddress,
             node.serverPort,
-            node.compiledJson,
-            node.compiledJson,
+            node.rawOutboundJson,
+            node.rawOutboundJson,
+            node.rawLink,
             node.fingerprintSha256,
             node.countryCode,
             node.countryName,
@@ -761,7 +771,7 @@ export async function handleInternalNodesSync(
         statements.push(
           env.DB.prepare(
             `INSERT INTO donated_outbounds (
-               donor_user_id, tag, label, protocol, server_address, server_port,
+               donor_user_id, tag, label, display_name, protocol, server_address, server_port,
                config_json, compiled_outbound_json, validation_error,
                raw_link, fingerprint_sha256, country_code, country_name,
                latency_ms, jitter_ms, speed_mbps, speed_score, health_score,
@@ -771,7 +781,7 @@ export async function handleInternalNodesSync(
                allocation_mode, bypass_conditions, last_online_at, last_checked_at
              )
              VALUES (
-               NULL, ?, ?, ?, ?, ?,
+               NULL, ?, ?, ?, ?, ?, ?,
                ?, ?, NULL,
                ?, ?, ?, ?,
                ?, ?, ?, ?, ?,
@@ -783,11 +793,12 @@ export async function handleInternalNodesSync(
           ).bind(
             node.cleanName,
             node.cleanName,
+            node.displayName,
             node.protocol,
             node.serverAddress,
             node.serverPort,
-            node.compiledJson,
-            node.compiledJson,
+            node.rawOutboundJson,
+            node.rawOutboundJson,
             node.rawLink,
             node.fingerprintSha256,
             node.countryCode,

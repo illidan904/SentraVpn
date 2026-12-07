@@ -2,6 +2,7 @@ pub mod api_endpoint_resolver;
 pub mod auth;
 pub mod commands;
 pub mod config_manager;
+pub mod device_id;
 pub mod error;
 pub mod error_reporter;
 pub mod local_proxy;
@@ -183,6 +184,21 @@ pub fn run() {
             }
             #[cfg(not(desktop))]
             {
+                #[cfg(target_os = "android")]
+                {
+                    use tauri_plugin_sentra_vpn::SentraVpnPluginExt;
+                    match app.sentra_vpn().get_device_identity() {
+                        Ok(identity) => {
+                            device_id::set_native_device_identity(
+                                Some(identity.device_id),
+                                Some(identity.device_name),
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!("Could not hydrate native Android device identity: {}", err);
+                        }
+                    }
+                }
                 let _ = (app, vpn_for_tray, state_for_tray, vpn_for_watchdog, state_for_watchdog);
             }
             Ok(())
@@ -211,6 +227,7 @@ pub fn run() {
             commands::clear_logs,
             commands::logout,
             commands::get_current_device_id,
+            commands::get_device_metadata,
             commands::get_user_devices,
             commands::remove_user_device,
             commands::replace_user_device,

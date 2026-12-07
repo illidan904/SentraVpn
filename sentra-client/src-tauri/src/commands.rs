@@ -486,6 +486,16 @@ pub async fn get_current_device_id() -> Result<String, String> {
 }
 
 #[tauri::command]
+pub async fn get_device_metadata() -> Result<serde_json::Value, String> {
+    Ok(serde_json::json!({
+        "device_id": AuthManager::get_or_create_device_id(),
+        "device_name": AuthManager::get_device_name(),
+        "os": if cfg!(target_os = "android") { "android" } else if cfg!(target_os = "macos") { "macos" } else if cfg!(target_os = "linux") { "linux" } else { "windows" },
+        "app_version": env!("CARGO_PKG_VERSION"),
+    }))
+}
+
+#[tauri::command]
 pub async fn get_user_devices(
     state: State<'_, AppState>,
 ) -> Result<serde_json::Value, String> {

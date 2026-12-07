@@ -57,7 +57,9 @@ export interface UserDeviceItem {
   device_id: string;
   device_name: string;
   platform: string;
+  app_version?: string;
   last_active_at: string;
+  last_seen_at?: string;
   created_at: string;
 }
 

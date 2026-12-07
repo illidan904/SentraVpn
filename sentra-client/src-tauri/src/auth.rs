@@ -96,19 +96,15 @@ impl AuthManager {
         Self::app_data_dir().join("personal_configs.json")
     }
 
-    /// Return persistent unique device identifier for this client instance
+    /// Return persistent hardware-derived unique device identifier (`win-<sha256>` / `and-<sha256>`)
+    /// that survives uninstalls, reinstalls, and version upgrades on the same physical device.
     pub fn get_or_create_device_id() -> String {
-        let path = Self::app_data_dir().join("device_id.txt");
-        if let Ok(id) = fs::read_to_string(&path) {
-            let trimmed = id.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
-            }
-        }
-        let rand_val: u32 = rand::random();
-        let new_id = format!("sentra-pc-{:08x}", rand_val);
-        let _ = fs::write(path, &new_id);
-        new_id
+        crate::device_id::get_persistent_device_id()
+    }
+
+    /// Return clean OS-level device name (`COMPUTERNAME` on Windows, `Build.MODEL` on Android).
+    pub fn get_device_name() -> String {
+        crate::device_id::get_device_name()
     }
 
     /// Load persisted session from OS AppData (migrating legacy .sentra/session.json if present)
@@ -258,20 +254,19 @@ impl AuthManager {
         let client = Self::build_http_client()?;
 
         let dev_id = Self::get_or_create_device_id();
-        let dev_name = if cfg!(target_os = "android") {
-            "Android Device".to_string()
-        } else {
-            "Windows PC".to_string()
-        };
+        let dev_name = Self::get_device_name();
+        let app_ver = env!("CARGO_PKG_VERSION");
 
         let mut request_payload = json!({
             "username": clean_username,
             "password": password,
             "confirmPassword": confirm,
+            "device_id": dev_id,
             "device_identifier": dev_id,
             "device_name": dev_name,
             "os": if cfg!(target_os = "android") { "android" } else { "windows" },
-            "client_version": "1.0.15"
+            "app_version": app_ver,
+            "client_version": app_ver
         });
         if let Some(raw_email) = email {
             let clean_email = raw_email.trim().to_lowercase();
@@ -373,19 +368,18 @@ impl AuthManager {
         let client = Self::build_http_client()?;
 
         let dev_id = Self::get_or_create_device_id();
-        let dev_name = if cfg!(target_os = "android") {
-            "Android Device".to_string()
-        } else {
-            "Windows PC".to_string()
-        };
+        let dev_name = Self::get_device_name();
+        let app_ver = env!("CARGO_PKG_VERSION");
 
         let request_payload = json!({
             "username": clean_username,
             "password": password,
+            "device_id": dev_id,
             "device_identifier": dev_id,
             "device_name": dev_name,
             "os": if cfg!(target_os = "android") { "android" } else { "windows" },
-            "client_version": "1.0.15"
+            "app_version": app_ver,
+            "client_version": app_ver
         });
 
         let mut resp_opt = None;
@@ -512,18 +506,17 @@ impl AuthManager {
         let client = Self::build_http_client()?;
 
         let dev_id = Self::get_or_create_device_id();
-        let dev_name = if cfg!(target_os = "android") {
-            "Android Device".to_string()
-        } else {
-            "Windows PC".to_string()
-        };
+        let dev_name = Self::get_device_name();
+        let app_ver = env!("CARGO_PKG_VERSION");
 
         let request_payload = json!({
             "code": clean_code,
+            "device_id": dev_id,
             "device_identifier": dev_id,
             "device_name": dev_name,
             "os": if cfg!(target_os = "android") { "android" } else { "windows" },
-            "client_version": "1.0.15"
+            "app_version": app_ver,
+            "client_version": app_ver
         });
 
         // Try backend endpoints with automatic fallback + GitHub Raw recovery
@@ -619,6 +612,8 @@ impl AuthManager {
     pub async fn fetch_bootstrap(subscription_token: &str) -> Result<serde_json::Value, String> {
         let client = Self::build_http_client()?;
         let device_id = Self::get_or_create_device_id();
+        let device_name = Self::get_device_name();
+        let app_ver = env!("CARGO_PKG_VERSION");
         let mut last_err = String::new();
 
         let initial_urls = get_backend_urls();
@@ -628,6 +623,8 @@ impl AuthManager {
                 .get(&url)
                 .header("X-Subscription-Token", subscription_token)
                 .header("X-Device-Id", &device_id)
+                .header("X-Device-Name", &device_name)
+                .header("X-App-Version", app_ver)
                 .send()
                 .await
             {
@@ -659,6 +656,8 @@ impl AuthManager {
                 .get(&url)
                 .header("X-Subscription-Token", subscription_token)
                 .header("X-Device-Id", &device_id)
+                .header("X-Device-Name", &device_name)
+                .header("X-App-Version", app_ver)
                 .send()
                 .await
             {

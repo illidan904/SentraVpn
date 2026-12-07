@@ -67,6 +67,7 @@ CREATE TABLE IF NOT EXISTS subscriptions (
     expiry_warned_at        TEXT,
     quota_warned_at         TEXT,
     quota_exceeded_warned_at TEXT,
+    last_devices_reset_at   TEXT DEFAULT NULL,
     last_quota_reset        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     starts_at               TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     expires_at              TEXT NOT NULL,
@@ -90,6 +91,7 @@ CREATE TABLE IF NOT EXISTS device_sessions (
     device_name             TEXT NOT NULL,
     os                      TEXT NOT NULL DEFAULT 'web',
     client_version          TEXT NOT NULL DEFAULT '1.0.0',
+    app_version             TEXT NOT NULL DEFAULT '1.0.0',
     ip_address              TEXT NOT NULL DEFAULT '0.0.0.0',
     use_warp                INTEGER NOT NULL DEFAULT 0,
     is_active               INTEGER NOT NULL DEFAULT 1,
@@ -102,6 +104,7 @@ CREATE TABLE IF NOT EXISTS device_sessions (
 CREATE INDEX IF NOT EXISTS idx_device_sessions_sub_id ON device_sessions(subscription_id);
 CREATE INDEX IF NOT EXISTS idx_device_sessions_sub_active ON device_sessions(subscription_id, is_active);
 CREATE INDEX IF NOT EXISTS idx_device_sessions_last_seen ON device_sessions(last_seen_at);
+CREATE INDEX IF NOT EXISTS idx_device_sessions_sub_seen ON device_sessions(subscription_id, is_active, last_seen_at DESC);
 
 -- 4. OUTBOUNDS (Core Static Outbounds)
 CREATE TABLE IF NOT EXISTS outbounds (
@@ -169,6 +172,7 @@ CREATE TABLE IF NOT EXISTS donated_outbounds (
     clawback_executed       INTEGER NOT NULL DEFAULT 0,
     is_official             INTEGER NOT NULL DEFAULT 0,
     label                   TEXT,
+    display_name            TEXT,
     country_code            TEXT NOT NULL DEFAULT 'XX',
     country_name            TEXT NOT NULL DEFAULT 'جهانی 🌍',
     allow_web               INTEGER NOT NULL DEFAULT 1,

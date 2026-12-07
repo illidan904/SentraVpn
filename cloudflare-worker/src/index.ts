@@ -62,7 +62,7 @@ function applySecurityAndCorsHeaders(
     headers.set('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
     headers.set(
       'Access-Control-Allow-Headers',
-      'Content-Type, Authorization, X-Telegram-Init-Data, X-Subscription-Token, X-Sentra-Client, X-Connect-Code, X-Device-Id, X-Quality-Secret, X-App-Version, If-None-Match'
+      'Content-Type, Authorization, X-Telegram-Init-Data, X-Subscription-Token, X-Sentra-Client, X-Connect-Code, X-Device-Id, X-Device-Name, X-Quality-Secret, X-App-Version, If-None-Match'
     );
     headers.set(
       'Access-Control-Expose-Headers',

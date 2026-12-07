@@ -198,6 +198,22 @@ class SentraVpnPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     /**
+     * getDeviceIdentity: Returns persistent hardware-derived Android device_id (`and-<sha256>`)
+     * from Settings.Secure.ANDROID_ID + signing certificate salt, plus clean Build.MODEL device_name.
+     */
+    @Command
+    fun getDeviceIdentity(invoke: Invoke) {
+        val ctx = activity.applicationContext
+        val res = JSObject().apply {
+            put("device_id", SentraDeviceIdentity.getPersistentDeviceId(ctx))
+            put("device_name", SentraDeviceIdentity.getDeviceName())
+            put("os", "android")
+            put("app_version", SentraDeviceIdentity.getAppVersion(ctx))
+        }
+        invoke.resolve(res)
+    }
+
+    /**
      * startVpn: Prepares Android VPN permissions and launches SentraVpnService
      */
     @Command

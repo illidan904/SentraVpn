@@ -107,6 +107,11 @@ class SentraVpnService : VpnService() {
         private const val SLEEP_WAKE_GAP_MS = 15_000L
         private const val RECONNECT_DEBOUNCE_MS = 1_500L
 
+        fun getPersistentDeviceId(context: Context): String =
+            SentraDeviceIdentity.getPersistentDeviceId(context)
+
+        fun getDeviceName(): String = SentraDeviceIdentity.getDeviceName()
+
         @Volatile
         var autoReconnectEnabled: Boolean = true
 

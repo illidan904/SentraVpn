@@ -1,7 +1,16 @@
 import { computeEffectiveNodeScore } from './circuitBreaker.ts';
 import {
+  COUNTRY_DISPLAY_NAMES,
+  createUniqueTagAllocator,
+  formatBrandedDisplayName,
+  renameOutboundNonDestructively,
+  renameUriNonDestructively,
+  resolveCleanCountryName,
+  sanitizeDisplayName,
+} from './nodeRenamer.ts';
+import {
   enforceRealityUtls,
-  validateSingboxOutboundStrict,
+  validateSingboxOutbound,
   type SingboxOutboundConfig,
 } from './outboundAnalyzer.ts';
 import type {
@@ -14,66 +23,15 @@ import type {
   SubscriptionRow,
 } from './types.ts';
 
-export const COUNTRY_DISPLAY_NAMES: Record<string, string> = {
-  DE: 'Germany',
-  NL: 'Netherlands',
-  US: 'United States',
-  GB: 'United Kingdom',
-  UK: 'United Kingdom',
-  FR: 'France',
-  FI: 'Finland',
-  SE: 'Sweden',
-  NO: 'Norway',
-  DK: 'Denmark',
-  CH: 'Switzerland',
-  AT: 'Austria',
-  PL: 'Poland',
-  IT: 'Italy',
-  ES: 'Spain',
-  PT: 'Portugal',
-  IE: 'Ireland',
-  BE: 'Belgium',
-  CZ: 'Czechia',
-  RO: 'Romania',
-  BG: 'Bulgaria',
-  HU: 'Hungary',
-  UA: 'Ukraine',
-  TR: 'Turkey',
-  AE: 'UAE',
-  SG: 'Singapore',
-  JP: 'Japan',
-  KR: 'South Korea',
-  HK: 'Hong Kong',
-  TW: 'Taiwan',
-  IN: 'India',
-  AU: 'Australia',
-  CA: 'Canada',
-  BR: 'Brazil',
-  RU: 'Russia',
-  LV: 'Latvia',
-  LT: 'Lithuania',
-  EE: 'Estonia',
-  MD: 'Moldova',
-  GR: 'Greece',
-  IR: 'Iran',
-  XX: 'Global',
+export {
+  COUNTRY_DISPLAY_NAMES,
+  createUniqueTagAllocator,
+  formatBrandedDisplayName,
+  renameOutboundNonDestructively,
+  renameUriNonDestructively,
+  resolveCleanCountryName,
+  sanitizeDisplayName,
 };
-
-export function resolveCleanCountryName(
-  countryCode?: string | null,
-  countryName?: string | null
-): string {
-  const code = String(countryCode || '').trim().toUpperCase();
-  if (code && COUNTRY_DISPLAY_NAMES[code]) {
-    return COUNTRY_DISPLAY_NAMES[code];
-  }
-  const stripped = String(countryName || '')
-    .replace(/[\u{1F1E6}-\u{1F1FF}\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-  if (stripped) return stripped;
-  return code && code !== 'XX' ? code : 'Global';
-}
 
 export const IR_SPLIT_TUNNEL_DOMAINS = [
   '.ir',
@@ -202,12 +160,32 @@ function sanitizeOutboundTlsFields(outbound: Record<string, unknown>): Record<st
   if (!outbound.tls || typeof outbound.tls !== 'object' || Array.isArray(outbound.tls)) {
     return outbound;
   }
-  const tls = { ...(outbound.tls as Record<string, unknown>) };
-  if ('fragment' in tls) {
+  const rawTls = outbound.tls as Record<string, unknown>;
+  const hasInvalidFragment = 'fragment' in rawTls && typeof rawTls.fragment !== 'boolean';
+  const hasInvalidRecordFragment =
+    'record_fragment' in rawTls && typeof rawTls.record_fragment !== 'boolean';
+  const hasInvalidFallbackDelay =
+    'fragment_fallback_delay' in rawTls && typeof rawTls.fragment_fallback_delay !== 'string';
+  const needsRealityUtls =
+    Boolean(
+      rawTls.reality &&
+        typeof rawTls.reality === 'object' &&
+        !Array.isArray(rawTls.reality) &&
+        (rawTls.reality as Record<string, unknown>).enabled === true
+    ) && !rawTls.utls;
+
+  // Fast-path: leave valid TLS/Reality/uTLS configuration 100% untouched
+  if (!hasInvalidFragment && !hasInvalidRecordFragment && !hasInvalidFallbackDelay && !needsRealityUtls) {
+    return outbound;
+  }
+
+  const tls = { ...rawTls };
+  if (needsRealityUtls) {
+    tls.utls = { enabled: true, fingerprint: 'chrome' };
+  }
+  if (hasInvalidFragment) {
     const rawFrag = tls.fragment;
-    if (typeof rawFrag === 'boolean') {
-      // valid boolean
-    } else if (rawFrag && typeof rawFrag === 'object' && !Array.isArray(rawFrag)) {
+    if (rawFrag && typeof rawFrag === 'object' && !Array.isArray(rawFrag)) {
       const fragObj = rawFrag as Record<string, unknown>;
       tls.fragment = typeof fragObj.enabled === 'boolean' ? fragObj.enabled : true;
     } else if (typeof rawFrag === 'string') {
@@ -223,7 +201,7 @@ function sanitizeOutboundTlsFields(outbound: Record<string, unknown>): Record<st
       delete tls.fragment;
     }
   }
-  if ('record_fragment' in tls && typeof tls.record_fragment !== 'boolean') {
+  if (hasInvalidRecordFragment) {
     if (
       tls.record_fragment &&
       typeof tls.record_fragment === 'object' &&
@@ -235,7 +213,7 @@ function sanitizeOutboundTlsFields(outbound: Record<string, unknown>): Record<st
       delete tls.record_fragment;
     }
   }
-  if ('fragment_fallback_delay' in tls && typeof tls.fragment_fallback_delay !== 'string') {
+  if (hasInvalidFallbackDelay) {
     delete tls.fragment_fallback_delay;
   }
   return { ...outbound, tls };
@@ -424,24 +402,10 @@ export function compileClientSingboxConfig(
 
   const outboundTags: string[] = [];
   const concreteOutbounds: Record<string, unknown>[] = [];
-  const usedTags = new Set<string>(['Sentra Select', 'Sentra Auto', 'direct']);
+  const tagAllocator = createUniqueTagAllocator(['Sentra Select', 'Sentra Auto', 'direct']);
 
-  const makeUniqueTag = (base: string): string => {
-    const clean = base.trim() || 'Sentra Node';
-    if (!usedTags.has(clean)) {
-      usedTags.add(clean);
-      return clean;
-    }
-    let idx = 2;
-    while (usedTags.has(`${clean} (${idx})`)) {
-      idx += 1;
-    }
-    const candidate = `${clean} (${idx})`;
-    usedTags.add(candidate);
-    return candidate;
-  };
-
-  // 1. Healthy precompiled official & community donated outbounds (never re-parses raw_link)
+  // 1. Healthy precompiled official & community donated outbounds (never re-parses raw_link;
+  //    clones raw outbound non-destructively and overwrites ONLY `tag`)
   for (const dob of donatedOutbounds) {
     if (dob.status && dob.status !== 'active') continue;
     const rawJson =
@@ -450,7 +414,8 @@ export function compileClientSingboxConfig(
         : dob.config_json;
     try {
       const parsed = JSON.parse(rawJson) as Record<string, unknown>;
-      const validated = validateSingboxOutboundStrict(parsed);
+      const bypassConditions = Number(dob.bypass_conditions || 0) === 1;
+      const validated = validateSingboxOutbound(parsed, { bypassConditions });
       if (!validated.ok) {
         options.onError?.(
           'singboxCompiler.ts',
@@ -458,14 +423,18 @@ export function compileClientSingboxConfig(
         );
         continue;
       }
-      const normalized = validated.outbound;
-      const displayBase =
-        dob.label && dob.label.trim().length > 0 ? dob.label.trim() : dob.tag;
-      const prefix = dob.is_official === 1 ? '👑 ' : '🤝 ';
-      const tag = makeUniqueTag(`${prefix}${displayBase}`);
-      normalized.tag = tag;
+      const tag =
+        typeof dob.display_name === 'string' && dob.display_name.trim().length > 0
+          ? tagAllocator.reserveExact(dob.display_name.trim())
+          : dob.label && dob.label.trim().length > 0
+          ? tagAllocator.reserveExact(`${dob.is_official === 1 ? '👑 ' : '🤝 '}${dob.label.trim()}`)
+          : tagAllocator.reserveForNode({
+              countryCode: dob.country_code,
+              countryName: dob.country_name,
+            })!;
+      const renamedOutbound = renameOutboundNonDestructively(parsed, tag);
       outboundTags.push(tag);
-      concreteOutbounds.push(sanitizeOutboundTlsFields(normalized as unknown as Record<string, unknown>));
+      concreteOutbounds.push(sanitizeOutboundTlsFields(renamedOutbound));
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       options.onError?.(
@@ -485,15 +454,18 @@ export function compileClientSingboxConfig(
     if (hasRealNodes && ob.server_address === '127.0.0.1') continue;
     const built = buildCoreOutboundNode(ob, ob.tag);
     if (!built) continue;
-    const tag = makeUniqueTag(ob.tag);
-    built.tag = tag;
+    const tag = tagAllocator.reserveExact(ob.tag);
+    const renamedCore = renameOutboundNonDestructively(
+      built as unknown as Record<string, unknown>,
+      tag
+    );
     outboundTags.push(tag);
-    concreteOutbounds.push(sanitizeOutboundTlsFields(built as unknown as Record<string, unknown>));
+    concreteOutbounds.push(sanitizeOutboundTlsFields(renamedCore));
   }
 
   // Fallback node only if pool is completely empty
   if (outboundTags.length === 0) {
-    const fallbackTag = makeUniqueTag('Sentra Direct Fallback');
+    const fallbackTag = tagAllocator.reserveExact('Sentra Direct Fallback');
     outboundTags.push(fallbackTag);
     concreteOutbounds.push({
       type: 'direct',
@@ -753,14 +725,25 @@ export function compileV2RaySubscriptionBase64(
   coreOutbounds: OutboundRow[]
 ): string {
   const lines: string[] = [];
+  const nameAllocator = createUniqueTagAllocator();
+
   for (const dob of donatedOutbounds) {
-    if (dob.raw_link && /^(vless|vmess|trojan|hy2|hysteria2|tuic|ss|wireguard|wg):\/\//i.test(dob.raw_link)) {
-      lines.push(dob.raw_link.trim());
+    if (dob.raw_link && /^(vless|vmess|trojan|hy2|hysteria2|tuic|ss|wireguard|wg):\/\//i.test(dob.raw_link.trim())) {
+      const displayName = nameAllocator.reserveForNode({
+        displayName: dob.display_name,
+        countryCode: dob.country_code,
+        countryName: dob.country_name,
+      })!;
+      lines.push(renameUriNonDestructively(dob.raw_link, displayName));
     }
   }
   for (const ob of coreOutbounds) {
     if (ob.server_address === '127.0.0.1' && lines.length > 0) continue;
-    const encodedTag = encodeURIComponent(ob.tag);
+    const displayName = nameAllocator.reserveForNode({
+      countryCode: ob.country_code,
+      countryName: null,
+    })!;
+    const encodedTag = encodeURIComponent(displayName);
     if (ob.protocol === 'vless') {
       const sni = ob.tls_sni || 'learn.microsoft.com';
       const pbk = ob.reality_public_key ? `&security=reality&pbk=${encodeURIComponent(ob.reality_public_key)}&sid=${encodeURIComponent(ob.reality_short_id || '')}&fp=chrome` : '&security=tls&fp=chrome';
@@ -1019,29 +1002,9 @@ export function compileIosSingboxProfile(
     return ob.mode_category === 'web_browsing' || ob.mode_category === 'download' || ob.mode_category === 'all';
   });
 
-  const countByCountry = new Map<string, number>();
-  const usedTags = new Set<string>(['SentraVPN', 'Sentra-Auto', 'direct']);
+  const tagAllocator = createUniqueTagAllocator(['SentraVPN', 'Sentra-Auto', 'direct']);
   const outboundTags: string[] = [];
   const concreteOutbounds: Record<string, unknown>[] = [];
-
-  const reserveCleanTag = (countryCode?: string | null, countryName?: string | null): string | null => {
-    const cleanCountry = resolveCleanCountryName(countryCode, countryName);
-    const countryKey = cleanCountry.toLowerCase();
-    const currentCount = countByCountry.get(countryKey) ?? 0;
-    if (currentCount >= maxPerCountry) {
-      return null;
-    }
-    const nextRank = currentCount + 1;
-    countByCountry.set(countryKey, nextRank);
-    let candidate = `${cleanCountry} #${nextRank}`;
-    let dupIdx = 2;
-    while (usedTags.has(candidate)) {
-      candidate = `${cleanCountry} #${nextRank} (${dupIdx})`;
-      dupIdx += 1;
-    }
-    usedTags.add(candidate);
-    return candidate;
-  };
 
   for (const dob of tierDonated) {
     const rawJson =
@@ -1050,7 +1013,8 @@ export function compileIosSingboxProfile(
         : dob.config_json;
     try {
       const parsed = JSON.parse(rawJson) as Record<string, unknown>;
-      const validated = validateSingboxOutboundStrict(parsed);
+      const bypassConditions = Number(dob.bypass_conditions || 0) === 1;
+      const validated = validateSingboxOutbound(parsed, { bypassConditions });
       if (!validated.ok) {
         options.onError?.(
           'singboxCompiler.ts (iOS)',
@@ -1058,13 +1022,17 @@ export function compileIosSingboxProfile(
         );
         continue;
       }
-      const cleanTag = reserveCleanTag(dob.country_code, dob.country_name);
+      const cleanTag = tagAllocator.reserveForNode({
+        displayName: dob.display_name,
+        countryCode: dob.country_code,
+        countryName: dob.country_name,
+        maxPerCountry,
+      });
       if (!cleanTag) continue;
 
-      const normalized = validated.outbound;
-      normalized.tag = cleanTag;
+      const renamedOutbound = renameOutboundNonDestructively(parsed, cleanTag);
       outboundTags.push(cleanTag);
-      concreteOutbounds.push(sanitizeOutboundTlsFields(normalized as unknown as Record<string, unknown>));
+      concreteOutbounds.push(sanitizeOutboundTlsFields(renamedOutbound));
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       options.onError?.(
@@ -1080,18 +1048,26 @@ export function compileIosSingboxProfile(
 
   for (const ob of tierCore) {
     if (hasRealNodes && ob.server_address === '127.0.0.1') continue;
-    const cleanTag = reserveCleanTag(ob.country_code, null);
+    const cleanTag = tagAllocator.reserveForNode({
+      countryCode: ob.country_code,
+      countryName: null,
+      maxPerCountry,
+    });
     if (!cleanTag) continue;
     const built = buildCoreOutboundNode(ob, cleanTag);
     if (!built) continue;
+    const renamedCore = renameOutboundNonDestructively(
+      built as unknown as Record<string, unknown>,
+      cleanTag
+    );
     outboundTags.push(cleanTag);
-    concreteOutbounds.push(sanitizeOutboundTlsFields(built as unknown as Record<string, unknown>));
+    concreteOutbounds.push(sanitizeOutboundTlsFields(renamedCore));
   }
 
   const concreteCount = concreteOutbounds.length;
 
   if (outboundTags.length === 0) {
-    const fallbackTag = 'Global #1';
+    const fallbackTag = tagAllocator.reserveExact(formatBrandedDisplayName('XX', 'Global', 1));
     outboundTags.push(fallbackTag);
     concreteOutbounds.push({
       type: 'direct',
@@ -1324,25 +1300,9 @@ export function compileIosTierExportConfig(
     );
   });
 
-  const countByCountry = new Map<string, number>();
-  const usedTags = new Set<string>(['Auto-Best', 'SentraVPN', 'direct']);
+  const tagAllocator = createUniqueTagAllocator(['Auto-Best', 'SentraVPN', 'direct']);
   const outboundTags: string[] = [];
   const concreteOutbounds: Record<string, unknown>[] = [];
-
-  const reserveCleanTag = (countryCode?: string | null, countryName?: string | null): string => {
-    const cleanCountry = resolveCleanCountryName(countryCode, countryName);
-    const countryKey = cleanCountry.toLowerCase();
-    const nextRank = (countByCountry.get(countryKey) ?? 0) + 1;
-    countByCountry.set(countryKey, nextRank);
-    let candidate = `${cleanCountry} #${nextRank}`;
-    let dupIdx = 2;
-    while (usedTags.has(candidate)) {
-      candidate = `${cleanCountry} #${nextRank} (${dupIdx})`;
-      dupIdx += 1;
-    }
-    usedTags.add(candidate);
-    return candidate;
-  };
 
   for (const dob of healthyTierDonated) {
     const rawJson =
@@ -1351,7 +1311,8 @@ export function compileIosTierExportConfig(
         : dob.config_json;
     try {
       const parsed = JSON.parse(rawJson) as Record<string, unknown>;
-      const validated = validateSingboxOutboundStrict(parsed);
+      const bypassConditions = Number(dob.bypass_conditions || 0) === 1;
+      const validated = validateSingboxOutbound(parsed, { bypassConditions });
       if (!validated.ok) {
         options.onError?.(
           'singboxCompiler.ts (iOS Export)',
@@ -1359,13 +1320,14 @@ export function compileIosTierExportConfig(
         );
         continue;
       }
-      const cleanTag = reserveCleanTag(dob.country_code, dob.country_name);
-      const normalized = validated.outbound;
-      normalized.tag = cleanTag;
+      const cleanTag = tagAllocator.reserveForNode({
+        displayName: dob.display_name,
+        countryCode: dob.country_code,
+        countryName: dob.country_name,
+      })!;
+      const renamedOutbound = renameOutboundNonDestructively(parsed, cleanTag);
       outboundTags.push(cleanTag);
-      concreteOutbounds.push(
-        sanitizeOutboundTlsFields(normalized as unknown as Record<string, unknown>)
-      );
+      concreteOutbounds.push(sanitizeOutboundTlsFields(renamedOutbound));
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       options.onError?.(
@@ -1381,19 +1343,24 @@ export function compileIosTierExportConfig(
 
   for (const ob of tierCore) {
     if (hasRealNodes && ob.server_address === '127.0.0.1') continue;
-    const cleanTag = reserveCleanTag(ob.country_code, null);
+    const cleanTag = tagAllocator.reserveForNode({
+      countryCode: ob.country_code,
+      countryName: null,
+    })!;
     const built = buildCoreOutboundNode(ob, cleanTag);
     if (!built) continue;
-    outboundTags.push(cleanTag);
-    concreteOutbounds.push(
-      sanitizeOutboundTlsFields(built as unknown as Record<string, unknown>)
+    const renamedCore = renameOutboundNonDestructively(
+      built as unknown as Record<string, unknown>,
+      cleanTag
     );
+    outboundTags.push(cleanTag);
+    concreteOutbounds.push(sanitizeOutboundTlsFields(renamedCore));
   }
 
   const concreteCount = concreteOutbounds.length;
 
   if (outboundTags.length === 0) {
-    const fallbackTag = 'Global #1';
+    const fallbackTag = tagAllocator.reserveExact(formatBrandedDisplayName('XX', 'Global', 1));
     outboundTags.push(fallbackTag);
     concreteOutbounds.push({
       type: 'direct',

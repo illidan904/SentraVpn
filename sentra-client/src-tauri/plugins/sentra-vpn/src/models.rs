@@ -95,3 +95,14 @@ pub struct ApkUpdateResponse {
     #[serde(default)]
     pub needs_install_permission: bool,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceIdentityResponse {
+    pub device_id: String,
+    pub device_name: String,
+    #[serde(default)]
+    pub os: String,
+    #[serde(default)]
+    pub app_version: String,
+}
+

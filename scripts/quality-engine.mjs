@@ -268,109 +268,51 @@ export function sanitizeOutboundObject(rawObj, { bypassConditions = false } = {}
     };
   }
 
-  const outbound = {
+  // Non-destructive validation: preserve every original outbound field (tls, reality, utls,
+  // transport, multiplex, up_mbps, down_mbps, obfs, custom fields) untouched after verifying
+  // protocol, SSRF-safe server/port, required credentials, and allowed transport/TLS rules.
+  const preservedOutbound = {
+    ...rawObj,
     type: proto,
-    tag: String(rawObj.tag || `${proto}-${server}`).trim().slice(0, 64) || `${proto}-node`,
+    tag: String(rawObj.tag || `${proto}-${server}`).trim().slice(0, 96) || `${proto}-node`,
     server,
     server_port: port,
   };
 
   if (proto === 'vless') {
-    if (!rawObj.uuid || typeof rawObj.uuid !== 'string') return null;
-    outbound.uuid = rawObj.uuid.trim();
-    if (rawObj.flow === 'xtls-rprx-vision') outbound.flow = 'xtls-rprx-vision';
-    if (typeof rawObj.packet_encoding === 'string' && rawObj.packet_encoding.trim()) {
-      outbound.packet_encoding = rawObj.packet_encoding.trim();
-    }
+    if (!rawObj.uuid || typeof rawObj.uuid !== 'string' || !rawObj.uuid.trim()) return null;
   } else if (proto === 'vmess') {
-    if (!rawObj.uuid || typeof rawObj.uuid !== 'string') return null;
-    outbound.uuid = rawObj.uuid.trim();
-    outbound.security = typeof rawObj.security === 'string' && rawObj.security.trim() ? rawObj.security.trim() : 'auto';
-    if (Number.isInteger(Number(rawObj.alter_id))) outbound.alter_id = Number(rawObj.alter_id);
+    if (!rawObj.uuid || typeof rawObj.uuid !== 'string' || !rawObj.uuid.trim()) return null;
   } else if (proto === 'trojan') {
-    if (!rawObj.password || typeof rawObj.password !== 'string') return null;
-    outbound.password = rawObj.password.trim();
+    if (!rawObj.password || typeof rawObj.password !== 'string' || !rawObj.password.trim()) return null;
   } else if (proto === 'hysteria2') {
-    if (!rawObj.password || typeof rawObj.password !== 'string') return null;
-    outbound.password = rawObj.password.trim();
-    if (rawObj.obfs && typeof rawObj.obfs === 'object' && rawObj.obfs.type === 'salamander' && rawObj.obfs.password) {
-      outbound.obfs = { type: 'salamander', password: String(rawObj.obfs.password) };
-    }
+    if (!rawObj.password || typeof rawObj.password !== 'string' || !rawObj.password.trim()) return null;
   } else if (proto === 'tuic') {
     if (!rawObj.uuid || !rawObj.password) return null;
-    outbound.uuid = String(rawObj.uuid).trim();
-    outbound.password = String(rawObj.password).trim();
-    if (typeof rawObj.congestion_control === 'string') outbound.congestion_control = rawObj.congestion_control;
-    if (typeof rawObj.udp_relay_mode === 'string') outbound.udp_relay_mode = rawObj.udp_relay_mode;
-    if (typeof rawObj.zero_rtt_handshake === 'boolean') outbound.zero_rtt_handshake = rawObj.zero_rtt_handshake;
   } else if (proto === 'shadowsocks') {
     if (!rawObj.method || !rawObj.password) return null;
-    outbound.method = String(rawObj.method).trim();
-    outbound.password = String(rawObj.password).trim();
-    if (typeof rawObj.plugin === 'string' && rawObj.plugin.trim()) outbound.plugin = rawObj.plugin.trim();
-    if (typeof rawObj.plugin_opts === 'string' && rawObj.plugin_opts.trim()) outbound.plugin_opts = rawObj.plugin_opts.trim();
   } else if (proto === 'wireguard') {
     if (!rawObj.private_key || !rawObj.peer_public_key) return null;
-    outbound.private_key = String(rawObj.private_key).trim();
-    outbound.peer_public_key = String(rawObj.peer_public_key).trim();
-    if (Array.isArray(rawObj.local_address)) outbound.local_address = rawObj.local_address;
-    if (typeof rawObj.pre_shared_key === 'string') outbound.pre_shared_key = rawObj.pre_shared_key.trim();
-    if (Array.isArray(rawObj.reserved)) outbound.reserved = rawObj.reserved;
-    if (Number.isInteger(Number(rawObj.mtu))) outbound.mtu = Number(rawObj.mtu);
   }
 
   if (rawObj.tls && typeof rawObj.tls === 'object' && !Array.isArray(rawObj.tls)) {
     const t = rawObj.tls;
-    if (t.enabled) {
-      const tlsCfg = { enabled: true };
-      if (typeof t.server_name === 'string' && t.server_name.trim()) tlsCfg.server_name = t.server_name.trim();
-      if (typeof t.insecure === 'boolean') tlsCfg.insecure = t.insecure;
-      if (Array.isArray(t.alpn) && t.alpn.length > 0) tlsCfg.alpn = t.alpn.map(String);
-      if (t.utls && typeof t.utls === 'object' && t.utls.enabled) {
-        tlsCfg.utls = {
-          enabled: true,
-          fingerprint: typeof t.utls.fingerprint === 'string' && t.utls.fingerprint.trim() ? t.utls.fingerprint.trim() : 'chrome',
-        };
-      }
-      if (t.reality && typeof t.reality === 'object' && t.reality.enabled) {
-        const pbk = String(t.reality.public_key || '').trim();
-        const sid = String(t.reality.short_id || '').trim();
-        if (!pbk || !tlsCfg.server_name) return null;
-        tlsCfg.reality = { enabled: true, public_key: pbk, short_id: sid };
-        if (!tlsCfg.utls) tlsCfg.utls = { enabled: true, fingerprint: 'chrome' };
-      }
-      outbound.tls = tlsCfg;
+    if (t.enabled && t.reality && typeof t.reality === 'object' && t.reality.enabled) {
+      const pbk = String(t.reality.public_key || '').trim();
+      const sni = typeof t.server_name === 'string' ? t.server_name.trim() : '';
+      if (!pbk || !sni) return null;
     }
   }
 
   if (rawObj.transport && typeof rawObj.transport === 'object' && !Array.isArray(rawObj.transport)) {
     const tr = rawObj.transport;
     const trType = String(tr.type || '').trim().toLowerCase();
-    if (trType && trType !== 'tcp') {
-      if (!ALLOWED_TRANSPORTS.has(trType)) return null;
-      const transportCfg = { type: trType };
-      if (typeof tr.path === 'string' && tr.path) transportCfg.path = tr.path;
-      if (tr.headers && typeof tr.headers === 'object' && !Array.isArray(tr.headers)) {
-        transportCfg.headers = tr.headers;
-      }
-      if (Array.isArray(tr.host) && tr.host.length > 0) transportCfg.host = tr.host.map(String);
-      if (typeof tr.service_name === 'string' && tr.service_name) transportCfg.service_name = tr.service_name;
-      if (Number.isInteger(Number(tr.max_early_data)) && Number(tr.max_early_data) > 0) {
-        transportCfg.max_early_data = Number(tr.max_early_data);
-      }
-      if (typeof tr.early_data_header_name === 'string' && tr.early_data_header_name) {
-        transportCfg.early_data_header_name = tr.early_data_header_name;
-      }
-      outbound.transport = transportCfg;
+    if (trType && trType !== 'tcp' && !ALLOWED_TRANSPORTS.has(trType)) {
+      return null;
     }
   }
 
-  // Preserve explicit multiplex ONLY if the original node explicitly enabled it; NEVER force mux.
-  if (rawObj.multiplex && typeof rawObj.multiplex === 'object' && rawObj.multiplex.enabled === true) {
-    outbound.multiplex = { ...rawObj.multiplex, enabled: true };
-  }
-
-  return outbound;
+  return preservedOutbound;
 }
 
 /**
@@ -1135,8 +1077,14 @@ export function formatCleanNodeName(countryCode, rank) {
   return `${baseName} #${rank}`;
 }
 
+export function formatBrandedDisplayName(countryCode, rank) {
+  return `Sentra | ${formatCleanNodeName(countryCode, rank)}`;
+}
+
 /**
- * Filters, ranks, caps to top N per verified country, and formats clean names ("Germany #1" .. "#5").
+ * Filters, ranks, caps to top N per verified country, and assigns clean metadata names
+ * (`clean_name` + branded `display_name: "Sentra | Germany #1"`) while preserving the
+ * original unmodified raw outbound object and raw_link untouched.
  */
 export function rankAndSelectTopNodes(verifiedResults, { topPerCountry = 5, maxLatencyMs = 3500 } = {}) {
   const dedup = new Map();
@@ -1186,15 +1134,16 @@ export function rankAndSelectTopNodes(verifiedResults, { topPerCountry = 5, maxL
     for (let i = 0; i < top.length; i += 1) {
       const item = top[i];
       const cleanName = formatCleanNodeName(countryCode, i + 1);
-      const taggedOutbound = {
-        ...item.outbound,
-        tag: cleanName,
-      };
+      const displayName = formatBrandedDisplayName(countryCode, i + 1);
+      // Preserve the original raw outbound untouched (never overwrite tag or strip parameters);
+      // non-destructive branding is applied only at export/subscription generation time.
+      const originalOutbound = { ...item.outbound };
       selected.push({
         candidate_id: item.candidate_id ?? null,
         source_id: item.source_id ?? null,
         country_code: countryCode,
         clean_name: cleanName,
+        display_name: displayName,
         latency_ms: Math.round(item.latency_ms),
         jitter_ms: Math.round(Number(item.jitter_ms || 0)),
         speed_mbps: Number(item.speed_mbps || 0),
@@ -1205,8 +1154,8 @@ export function rankAndSelectTopNodes(verifiedResults, { topPerCountry = 5, maxL
         gemini_ok: Boolean(item.gemini_ok),
         trading_safe: Boolean(item.trading_safe),
         bypass_conditions: Boolean(item.bypass_conditions),
-        protocol: taggedOutbound.type,
-        outbound_json: taggedOutbound,
+        protocol: originalOutbound.type,
+        outbound_json: originalOutbound,
         raw_link: item.raw_link || null,
         fingerprint_sha256: item.fingerprint_sha256,
         checked_at: item.checked_at || new Date().toISOString(),

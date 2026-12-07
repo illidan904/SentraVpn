@@ -250,4 +250,17 @@ impl<R: Runtime> SentraVpn<R> {
             Err("In-app APK updater is only supported on Android".to_string())
         }
     }
+
+    pub fn get_device_identity(&self) -> Result<DeviceIdentityResponse, String> {
+        #[cfg(target_os = "android")]
+        {
+            self.0
+                .run_mobile_plugin("getDeviceIdentity", ())
+                .map_err(|e| e.to_string())
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            Err("Native Android device identity is only available on Android".to_string())
+        }
+    }
 }

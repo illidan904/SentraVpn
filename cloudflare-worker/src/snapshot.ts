@@ -229,9 +229,9 @@ async function queryActiveNodesFromDb(
         `SELECT id, tag, protocol, server_address, server_port, config_json,
                 compiled_outbound_json, latency_ms, health_score, status,
                 consecutive_failures, quarantine_until, score_history_json, client_fail_reports,
-                is_official, label, country_code, country_name, assigned_tier,
+                is_official, label, display_name, country_code, country_name, assigned_tier,
                 allow_web, allow_download, allow_gaming, allow_static_ip,
-                gemini_ok, trading_safe, speed_score, jitter_ms, updated_at
+                gemini_ok, trading_safe, speed_score, jitter_ms, bypass_conditions, updated_at
          FROM donated_outbounds
          WHERE status = 'active'
            AND (quarantine_until IS NULL OR datetime(quarantine_until) <= datetime('now'))

@@ -471,11 +471,7 @@ impl VpnManager {
             .map_err(|e| format!("خطا در ساخت کلاینت HTTP: {}", e))?;
 
         let dev_id = crate::auth::AuthManager::get_or_create_device_id();
-        let dev_name = if cfg!(target_os = "android") {
-            "Android Device"
-        } else {
-            "Windows PC"
-        };
+        let dev_name = crate::auth::AuthManager::get_device_name();
 
         let platform_name = if cfg!(target_os = "android") {
             "android"
@@ -555,7 +551,10 @@ impl VpnManager {
             let mut req_builder = client
                 .post(&url)
                 .header("X-Subscription-Token", token)
-                .header("X-Sentra-Client", format!("SentraVPN/{}", env!("CARGO_PKG_VERSION")))
+                .header("X-Sentra-Client", format!("SentraVPN/{}", app_version))
+                .header("X-Device-Id", &dev_id)
+                .header("X-Device-Name", &dev_name)
+                .header("X-App-Version", app_version)
                 .json(&request_body);
             if let Some(ref code_8) = normalized_connect_code {
                 req_builder = req_builder.header("X-Connect-Code", code_8);
@@ -623,6 +622,9 @@ impl VpnManager {
                 let mut req_builder = client
                     .post(&url)
                     .header("X-Subscription-Token", token)
+                    .header("X-Device-Id", &dev_id)
+                    .header("X-Device-Name", &dev_name)
+                    .header("X-App-Version", app_version)
                     .header("X-Sentra-Client", format!("SentraVPN/{}", env!("CARGO_PKG_VERSION")))
                     .json(&request_body);
                 if let Some(ref code_8) = normalized_connect_code {

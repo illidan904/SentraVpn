@@ -34,9 +34,11 @@ import {
   compileIosSingboxProfile,
   compileIosTierExportConfig,
   computeConfigShortHash,
+  createUniqueTagAllocator,
   getIosExportTierMeta,
   normalizeClientPlatform,
   normalizeIosExportTier,
+  renameUriNonDestructively,
   resolvePlanTier,
   subscriptionCanAccessSpecialMode,
   type IosExportTier,
@@ -46,6 +48,15 @@ import {
   redeemLicenseKeyAtomic,
   resolveAdminAccess,
 } from './adminFeatures.ts';
+import {
+  cleanupStaleLegacyDevices,
+  extractDeviceMetadataFromRequest,
+  formatCooldownRemainingPersian,
+  getDeviceResetCooldownStatus,
+  listSubscriptionDevices,
+  registerOrUpdateDeviceSession,
+  resetSubscriptionDevices,
+} from './deviceSessions.ts';
 import { invalidateActiveNodesKvCache } from './kvCache.ts';
 import { handleTelegramWebhook } from './telegramWebhook.ts';
 import {
@@ -561,7 +572,7 @@ function errorResponse(status: number, message: string, code?: string): Response
 }
 
 const SUB_SELECT_COLS =
-  'id, user_id, tier, plan_tier, connect_code, token, status, upload_bytes, download_bytes, used_bytes, quota_bytes, traffic_limit_bytes, speed_limit_bps, max_concurrent_devices, web_browsing_used_mb, download_used_mb, static_ip_used_mb, web_used_bytes, download_used_bytes, special_quota_bytes, special_used_bytes, has_used_special_trial, account_rev, quota_exceeded_warned_at, expires_at';
+  'id, user_id, tier, plan_tier, connect_code, token, status, upload_bytes, download_bytes, used_bytes, quota_bytes, traffic_limit_bytes, speed_limit_bps, max_concurrent_devices, web_browsing_used_mb, download_used_mb, static_ip_used_mb, web_used_bytes, download_used_bytes, special_quota_bytes, special_used_bytes, has_used_special_trial, account_rev, quota_exceeded_warned_at, last_devices_reset_at, expires_at';
 const SUB_SELECT_COLS_LEGACY =
   'id, user_id, tier, plan_tier, connect_code, token, status, upload_bytes, download_bytes, traffic_limit_bytes, speed_limit_bps, max_concurrent_devices, web_browsing_used_mb, download_used_mb, static_ip_used_mb, web_used_bytes, download_used_bytes, special_quota_bytes, special_used_bytes, has_used_special_trial, expires_at';
 const USER_SELECT_COLS =
@@ -1151,6 +1162,31 @@ export async function routeRequest(
   }
   if (method === 'POST' && path === '/api/v1/internal/nodes/sync') {
     return await handleInternalNodesSync(request, env, ctx);
+  }
+  if (method === 'POST' && path === '/api/v1/internal/devices/cleanup-legacy') {
+    const secret = env.QUALITY_SECRET || env.QUALITY_ENGINE_SECRET || '';
+    if (!secret) {
+      return errorResponse(503, 'کلید داخلی سرویس پیکربندی نشده است.');
+    }
+    const provided = extractBearerOrHeaderSecret(request, 'X-Quality-Secret');
+    if (!provided || !(await constantTimeEquals(provided, secret))) {
+      return errorResponse(401, 'دسترسی داخلی مجاز نیست.', 'UNAUTHORIZED_INTERNAL');
+    }
+    let body: Record<string, unknown> = {};
+    try {
+      const raw = await request.text();
+      if (raw.trim()) body = JSON.parse(raw) as Record<string, unknown>;
+    } catch {
+      body = {};
+    }
+    const subIdRaw = Number(body.subscription_id);
+    const targetSubId = Number.isSafeInteger(subIdRaw) && subIdRaw > 0 ? subIdRaw : undefined;
+    const cleanup = await cleanupStaleLegacyDevices(env.DB, targetSubId);
+    return jsonResponse({
+      success: true,
+      removed_count: cleanup.removedCount,
+      affected_subscriptions: cleanup.affectedSubscriptions,
+    });
   }
 
   // 3. QualityEngine — Fetch Active/Candidate Nodes (Protected by QUALITY_ENGINE_SECRET)
@@ -2242,6 +2278,30 @@ export async function routeRequest(
       return errorResponse(403, 'حساب یا اشتراک شما غیرفعال است.', 'ACCOUNT_SUSPENDED');
     }
 
+    // Persistent hardware device registration, in-place deduplication, and automatic legacy slot cleanup
+    const incomingDevice = extractDeviceMetadataFromRequest(request, body);
+    if (incomingDevice.deviceId.length >= 4) {
+      const regResult = await registerOrUpdateDeviceSession(env.DB, found.sub, incomingDevice, {
+        enforceLimit: true,
+      });
+      if (!regResult.allowed) {
+        return jsonResponse(
+          {
+            success: false,
+            code: 'MAX_DEVICES_REACHED',
+            error:
+              'ظرفیت دستگاه‌های هم‌زمان اشتراک شما تکمیل شده است. لطفاً از ربات یا مینی‌اپ سنترا گزینه «🔄 بازنشانی دستگاه‌ها» را بزنید.',
+            message:
+              'ظرفیت دستگاه‌های هم‌زمان اشتراک شما تکمیل شده است. لطفاً از ربات یا مینی‌اپ سنترا گزینه «🔄 بازنشانی دستگاه‌ها» را بزنید.',
+            active_devices_count: regResult.activeCount,
+            max_concurrent_devices: regResult.maxDevices,
+            active_devices: regResult.activeDevices || [],
+          },
+          403
+        );
+      }
+    }
+
     const mode = normalizeMode(
       typeof body.mode === 'string' ? body.mode : url.searchParams.get('mode') || 'web_browsing'
     );
@@ -2930,7 +2990,7 @@ export async function routeRequest(
       .run();
 
     const userId = userRes.meta.last_row_id;
-    await env.DB.prepare(
+    const subRes = await env.DB.prepare(
       `INSERT INTO subscriptions (
          user_id, tier, plan_tier, connect_code, token, status,
          traffic_limit_bytes, max_concurrent_devices,
@@ -2940,6 +3000,19 @@ export async function routeRequest(
     )
       .bind(userId, connectCode, token, initialTrafficLimit, expiresAt)
       .run();
+
+    const newSubId = Number(subRes.meta?.last_row_id || 0);
+    if (newSubId > 0) {
+      const regDeviceMeta = extractDeviceMetadataFromRequest(request, body);
+      if (regDeviceMeta.deviceId.length >= 4) {
+        await registerOrUpdateDeviceSession(
+          env.DB,
+          { id: newSubId, max_concurrent_devices: 3 },
+          regDeviceMeta,
+          { enforceLimit: false }
+        ).catch(() => undefined);
+      }
+    }
 
     clearAuthFailures(clientIp);
 
@@ -3078,6 +3151,13 @@ export async function routeRequest(
       };
     }
 
+    const loginDeviceMeta = extractDeviceMetadataFromRequest(request, body);
+    if (loginDeviceMeta.deviceId.length >= 4) {
+      await registerOrUpdateDeviceSession(env.DB, sub, loginDeviceMeta, {
+        enforceLimit: false,
+      }).catch(() => undefined);
+    }
+
     const planTier = resolvePlanTier(sub);
     const webUsedBytes = Number(sub.web_used_bytes ?? (sub.web_browsing_used_mb || 0) * MIB_BYTES);
     const downloadUsedBytes = Number(
@@ -3150,6 +3230,12 @@ export async function routeRequest(
       if (byCode) {
         if (byCode.user.status !== 'active' || byCode.sub.status !== 'active') {
           return errorResponse(403, 'حساب کاربری یا اشتراک شما غیرفعال است.');
+        }
+        const codeDeviceMeta = extractDeviceMetadataFromRequest(request, body);
+        if (codeDeviceMeta.deviceId.length >= 4) {
+          await registerOrUpdateDeviceSession(env.DB, byCode.sub, codeDeviceMeta, {
+            enforceLimit: false,
+          }).catch(() => undefined);
         }
         return jsonResponse({
           success: true,
@@ -3560,78 +3646,23 @@ export async function routeRequest(
       return buildNotModifiedResponse(clientBootstrapEtag, 'private, max-age=60, must-revalidate');
     }
 
-    const deviceId = (request.headers.get('X-Device-Id') || '').trim().slice(0, 128);
-
-    const devicesRes = await env.DB.prepare(
-      `SELECT id, device_identifier, device_name, os, last_seen_at, created_at
-       FROM device_sessions
-       WHERE subscription_id = ? AND is_active = 1
-       ORDER BY last_seen_at DESC
-       LIMIT 20`
-    )
-      .bind(found.sub.id)
-      .all<{
-        id: number;
-        device_identifier: string;
-        device_name: string;
-        os: string;
-        last_seen_at: string;
-        created_at: string;
-      }>();
-
-    let rawDevices = [...(devicesRes.results || [])];
-
-    // Avoid unnecessary D1 writes: only upsert device_sessions if device is new or unseen for > 6 hours
-    if (deviceId.length >= 4) {
-      const existingDevice = rawDevices.find((d) => d.device_identifier === deviceId);
-      const lastSeenMs = existingDevice ? Date.parse(existingDevice.last_seen_at) : 0;
-      const needsDeviceWrite =
-        !existingDevice ||
-        !Number.isFinite(lastSeenMs) ||
-        Date.now() - lastSeenMs > 6 * 60 * 60 * 1000;
-
-      if (needsDeviceWrite) {
-        const ua = (request.headers.get('User-Agent') || '').toLowerCase();
-        const osName = ua.includes('android') ? 'android' : ua.includes('windows') ? 'windows' : 'client';
-        const deviceName = osName === 'android' ? 'Android Device' : osName === 'windows' ? 'Windows PC' : 'Sentra Client';
-        const nowIso = new Date().toISOString();
-        try {
-          await env.DB.prepare(
-            `INSERT INTO device_sessions (subscription_id, device_identifier, device_name, os, is_active, last_seen_at)
-             VALUES (?, ?, ?, ?, 1, CURRENT_TIMESTAMP)
-             ON CONFLICT(subscription_id, device_identifier)
-             DO UPDATE SET is_active = 1, last_seen_at = CURRENT_TIMESTAMP`
-          )
-            .bind(found.sub.id, deviceId, deviceName, osName)
-            .run();
-
-          if (!existingDevice) {
-            rawDevices = [
-              {
-                id: rawDevices.length + 1,
-                device_identifier: deviceId,
-                device_name: deviceName,
-                os: osName,
-                last_seen_at: nowIso,
-                created_at: nowIso,
-              },
-              ...rawDevices.filter((d) => d.device_identifier !== deviceId),
-            ];
-          } else {
-            existingDevice.last_seen_at = nowIso;
-          }
-        } catch {
-          // Non-fatal if concurrent upsert occurs
-        }
-      }
+    const bootstrapDeviceMeta = extractDeviceMetadataFromRequest(request);
+    if (bootstrapDeviceMeta.deviceId.length >= 4) {
+      await registerOrUpdateDeviceSession(env.DB, found.sub, bootstrapDeviceMeta, {
+        enforceLimit: false,
+        minTouchIntervalMs: 6 * 60 * 60 * 1000,
+      }).catch(() => undefined);
     }
 
-    const activeDevices = rawDevices.map((d) => ({
+    const listedDevices = await listSubscriptionDevices(env.DB, found.sub.id);
+    const activeDevices = listedDevices.slice(0, 20).map((d) => ({
       id: d.id,
-      device_id: d.device_identifier,
+      device_id: d.device_id,
       device_name: d.device_name,
-      platform: d.os,
-      last_active_at: d.last_seen_at,
+      platform: d.platform,
+      app_version: d.app_version,
+      last_seen_at: d.last_seen_at,
+      last_active_at: d.last_active_at,
       created_at: d.created_at,
     }));
 
@@ -3648,25 +3679,34 @@ export async function routeRequest(
       const pingB = Number(b.latency_ms) > 0 ? Number(b.latency_ms) : 9999;
       return pingA - pingB;
     });
+    const uriNameAllocator = createUniqueTagAllocator();
     const outbounds = assignStandardizedNodeNames(
-      sortedDonated.slice(0, 100).map((row) => ({
-        id: `donated_${row.id}`,
-        db_id: row.id,
-        name: '',
-        tag: row.tag,
-        protocol: row.protocol,
-        category: row.assigned_tier || 'web_browsing',
-        country_code: (row.country_code || 'XX').toUpperCase(),
-        country_name: row.country_name || 'Global 🌐',
-        flag: (row.country_name || '🌍').split(' ').pop() || '🌍',
-        latency_ms: row.latency_ms,
-        health_score: computeEffectiveNodeScore(row.health_score, row.client_fail_reports),
-        is_official: row.is_official === 1,
-        is_online: row.status === 'active',
-        server_address: row.server_address,
-        server_port: row.server_port,
-        uri: row.raw_link || null,
-      }))
+      sortedDonated.slice(0, 100).map((row) => {
+        const brandedDisplayName = uriNameAllocator.reserveForNode({
+          displayName: row.display_name,
+          countryCode: row.country_code,
+          countryName: row.country_name,
+        })!;
+        return {
+          id: `donated_${row.id}`,
+          db_id: row.id,
+          name: '',
+          display_name: brandedDisplayName,
+          tag: row.tag,
+          protocol: row.protocol,
+          category: row.assigned_tier || 'web_browsing',
+          country_code: (row.country_code || 'XX').toUpperCase(),
+          country_name: row.country_name || 'Global 🌐',
+          flag: (row.country_name || '🌍').split(' ').pop() || '🌍',
+          latency_ms: row.latency_ms,
+          health_score: computeEffectiveNodeScore(row.health_score, row.client_fail_reports),
+          is_official: row.is_official === 1,
+          is_online: row.status === 'active',
+          server_address: row.server_address,
+          server_port: row.server_port,
+          uri: row.raw_link ? renameUriNonDestructively(row.raw_link, brandedDisplayName) : null,
+        };
+      })
     );
 
     const clientStateRow = await env.DB.prepare(
@@ -3892,40 +3932,19 @@ export async function routeRequest(
     });
   }
 
-  // 17. Client Devices Management (GET /api/v1/client/devices & POST /api/v1/client/devices/remove)
+  // 17. Client Devices Management (GET /api/v1/client/devices, remove & legacy cleanup)
   if (method === 'GET' && path === '/api/v1/client/devices') {
     const token = extractAuthToken(request);
     if (!token) return errorResponse(401, 'توکن ارسال نشده است.');
     const found = await getSubscriptionWithUser(env.DB, token);
     if (!found) return errorResponse(401, 'توکن معتبر نیست.');
 
-    const rows = await env.DB.prepare(
-      `SELECT id, device_identifier, device_name, os, last_seen_at, created_at
-       FROM device_sessions
-       WHERE subscription_id = ? AND is_active = 1
-       ORDER BY last_seen_at DESC`
-    )
-      .bind(found.sub.id)
-      .all<{
-        id: number;
-        device_identifier: string;
-        device_name: string;
-        os: string;
-        last_seen_at: string;
-        created_at: string;
-      }>();
-
+    const devices = await listSubscriptionDevices(env.DB, found.sub.id);
     return jsonResponse({
       success: true,
       max_concurrent_devices: found.sub.max_concurrent_devices,
-      devices: (rows.results || []).map((d) => ({
-        id: d.id,
-        device_id: d.device_identifier,
-        device_name: d.device_name,
-        platform: d.os,
-        last_active_at: d.last_seen_at,
-        created_at: d.created_at,
-      })),
+      active_count: devices.length,
+      devices,
     });
   }
 
@@ -3952,6 +3971,23 @@ export async function routeRequest(
       .run();
 
     return jsonResponse({ success: true, removed_device_id: deviceId });
+  }
+
+  if (method === 'POST' && path === '/api/v1/client/devices/cleanup-legacy') {
+    const token = extractAuthToken(request);
+    if (!token) return errorResponse(401, 'توکن ارسال نشده است.');
+    const found = await getSubscriptionWithUser(env.DB, token);
+    if (!found) return errorResponse(401, 'توکن معتبر نیست.');
+
+    const cleanup = await cleanupStaleLegacyDevices(env.DB, found.sub.id);
+    const devices = await listSubscriptionDevices(env.DB, found.sub.id);
+    return jsonResponse({
+      success: true,
+      removed_count: cleanup.removedCount,
+      active_count: devices.length,
+      max_concurrent_devices: found.sub.max_concurrent_devices,
+      devices,
+    });
   }
 
   // 18. Client Outbound Donation & Listing
@@ -4629,6 +4665,12 @@ export async function routeRequest(
       usage: trafficPayload,
     };
 
+    const bootstrapDevices = await listSubscriptionDevices(env.DB, sub.id).catch(() => []);
+    const bootstrapResetCooldown = getDeviceResetCooldownStatus(
+      sub.last_devices_reset_at ?? null,
+      adminAccessBootstrap.isAdmin
+    );
+
     return jsonResponse(
       {
         success: true,
@@ -4663,6 +4705,15 @@ export async function routeRequest(
           expires_at: sub.expires_at,
           max_concurrent_devices: Number(sub.max_concurrent_devices || 2),
           has_used_special_trial: Number(sub.has_used_special_trial || 0) === 1,
+        },
+        devices: {
+          max_concurrent_devices: Number(sub.max_concurrent_devices || 2),
+          active_count: bootstrapDevices.length,
+          items: bootstrapDevices,
+          can_reset: bootstrapResetCooldown.canReset,
+          reset_cooldown_remaining_seconds: bootstrapResetCooldown.cooldownRemainingSeconds,
+          next_reset_at: bootstrapResetCooldown.nextAllowedAt,
+          last_reset_at: bootstrapResetCooldown.lastResetAt,
         },
         traffic: trafficPayload,
         servers: serversPayload,
@@ -4798,6 +4849,11 @@ export async function routeRequest(
     const referralLink = `https://t.me/${botUsername}?start=ref_${tgUser.id}`;
 
     const adminAccessMe = await resolveAdminAccess(env, tgUser.id, user);
+    const miniAppDevices = await listSubscriptionDevices(env.DB, sub.id).catch(() => []);
+    const miniAppResetStatus = getDeviceResetCooldownStatus(
+      sub.last_devices_reset_at ?? null,
+      adminAccessMe.isAdmin
+    );
 
     return jsonResponse({
       success: true,
@@ -4834,6 +4890,15 @@ export async function routeRequest(
         expires_at: sub.expires_at,
         max_concurrent_devices: Number(sub.max_concurrent_devices || 2),
         has_used_special_trial: Number(sub.has_used_special_trial || 0) === 1,
+      },
+      devices: {
+        max_concurrent_devices: Number(sub.max_concurrent_devices || 2),
+        active_count: miniAppDevices.length,
+        items: miniAppDevices,
+        can_reset: miniAppResetStatus.canReset,
+        reset_cooldown_remaining_seconds: miniAppResetStatus.cooldownRemainingSeconds,
+        next_reset_at: miniAppResetStatus.nextAllowedAt,
+        last_reset_at: miniAppResetStatus.lastResetAt,
       },
       traffic: {
         total: {
@@ -4898,6 +4963,114 @@ export async function routeRequest(
         referral_count: Number(user.referral_count || 0),
         referral_bonus_days: Number(user.referral_bonus_days || 0),
       },
+    });
+  }
+
+  // 21a. Telegram Mini App Device Slot Reset (POST /api/v1/miniapp/devices/reset)
+  // Enforces 24h cooldown for regular users; unlimited resets for verified Admins.
+  if (method === 'POST' && path === '/api/v1/miniapp/devices/reset') {
+    const rate = checkPublicIpRateLimit('miniapp_device_reset', extractClientIp(request));
+    if (!rate.allowed) {
+      return jsonResponse(
+        {
+          success: false,
+          code: 'RATE_LIMITED',
+          error: 'تعداد درخواست‌ها بیش از حد مجاز است. لطفاً کمی بعد دوباره تلاش کنید.',
+        },
+        429,
+        { 'Retry-After': String(rate.retryAfterSec) }
+      );
+    }
+
+    let body: Record<string, unknown> = {};
+    try {
+      const rawText = await request.text();
+      if (rawText.trim()) {
+        body = JSON.parse(rawText) as Record<string, unknown>;
+      }
+    } catch {
+      return errorResponse(400, 'بدنه JSON معتبر نیست.', 'INVALID_JSON');
+    }
+
+    const authHeader = (request.headers.get('Authorization') || '').trim();
+    const tmaToken = authHeader.toLowerCase().startsWith('tma ')
+      ? authHeader.slice(4).trim()
+      : '';
+    const initData =
+      (request.headers.get('X-Telegram-Init-Data') || '').trim() ||
+      tmaToken ||
+      String(body.initData || body.init_data || '').trim();
+
+    const verified = await verifyTelegramInitData(initData, env.TELEGRAM_BOT_TOKEN || '');
+    if (!verified.ok) {
+      return errorResponse(
+        verified.code === 'BOT_TOKEN_NOT_CONFIGURED' ? 503 : 401,
+        verified.error,
+        verified.code
+      );
+    }
+
+    const tgUser = verified.data.user;
+    const { user, sub } = await ensureMiniAppUserAndSubscription(env.DB, tgUser, env);
+    const adminAccess = await resolveAdminAccess(env, tgUser.id, user);
+
+    let targetSub: Pick<SubscriptionRow, 'id' | 'last_devices_reset_at'> = sub;
+    const requestedSubId = Number(body.target_subscription_id);
+    if (
+      body.target_subscription_id !== undefined &&
+      body.target_subscription_id !== null &&
+      String(body.target_subscription_id).trim() !== ''
+    ) {
+      if (!Number.isSafeInteger(requestedSubId) || requestedSubId <= 0) {
+        return errorResponse(400, 'شناسه اشتراک نامعتبر است.', 'INVALID_SUBSCRIPTION_ID');
+      }
+      if (requestedSubId !== sub.id) {
+        if (!adminAccess.isAdmin || !hasAdminPermission(adminAccess, 'users')) {
+          return errorResponse(403, 'دسترسی غیرمجاز به اشتراک کاربر دیگر.', 'FORBIDDEN');
+        }
+        const foundTarget = await env.DB.prepare(
+          'SELECT id, last_devices_reset_at FROM subscriptions WHERE id = ? LIMIT 1'
+        )
+          .bind(requestedSubId)
+          .first<Pick<SubscriptionRow, 'id' | 'last_devices_reset_at'>>();
+        if (!foundTarget) {
+          return errorResponse(404, 'اشتراک موردنظر یافت نشد.', 'SUBSCRIPTION_NOT_FOUND');
+        }
+        targetSub = foundTarget;
+      }
+    }
+
+    const resetResult = await resetSubscriptionDevices(env.DB, targetSub, {
+      isAdmin: adminAccess.isAdmin,
+    });
+
+    if (!resetResult.ok) {
+      const remainingText = formatCooldownRemainingPersian(resetResult.cooldownRemainingSeconds);
+      return jsonResponse(
+        {
+          success: false,
+          code: 'RESET_COOLDOWN_ACTIVE',
+          error: `امکان بازنشانی دستگاه‌ها هر ۲۴ ساعت یک‌بار وجود دارد. زمان باقی‌مانده: ${remainingText}`,
+          message: `امکان بازنشانی دستگاه‌ها هر ۲۴ ساعت یک‌بار وجود دارد. زمان باقی‌مانده: ${remainingText}`,
+          can_reset: false,
+          cooldown_remaining_seconds: resetResult.cooldownRemainingSeconds,
+          next_reset_at: resetResult.nextAllowedAt,
+        },
+        429
+      );
+    }
+
+    return jsonResponse({
+      success: true,
+      removed_count: resetResult.removedCount,
+      is_admin_bypass: adminAccess.isAdmin,
+      can_reset: resetResult.canReset,
+      cooldown_remaining_seconds: resetResult.cooldownRemainingSeconds,
+      next_reset_at: resetResult.nextAllowedAt,
+      message:
+        resetResult.removedCount > 0
+          ? `✅ ${resetResult.removedCount} دستگاه ثبت‌شده با موفقیت پاک‌سازی شد. اکنون می‌توانید مجدداً متصل شوید.`
+          : '✅ لیست دستگاه‌های متصل هم‌اکنون خالی است و آماده اتصال جدید است.',
     });
   }
 

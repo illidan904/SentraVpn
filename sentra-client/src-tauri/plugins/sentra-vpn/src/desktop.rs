@@ -99,6 +99,10 @@ impl<R: Runtime> SentraVpn<R> {
     pub fn download_and_install_apk(&self, _url: String) -> Result<ApkUpdateResponse, String> {
         Err("In-app APK updater is only available on Android".to_string())
     }
+
+    pub fn get_device_identity(&self) -> Result<DeviceIdentityResponse, String> {
+        Err("Desktop device identity is resolved directly in Rust".to_string())
+    }
 }
 
 impl<R: Runtime> Default for SentraVpn<R> {

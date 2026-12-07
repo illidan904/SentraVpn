@@ -41,6 +41,12 @@ import {
   SUPPORT_TOPIC_ESCALATION_THRESHOLD,
   type SupportSessionRow,
 } from './supportSessions.ts';
+import {
+  formatCooldownRemainingPersian,
+  listSubscriptionDevices,
+  resetSubscriptionDevices,
+  type DeviceSessionSummary,
+} from './deviceSessions.ts';
 import { invalidateEdgeVersionCache } from './edgeCache.ts';
 import { rebuildNodesSnapshot } from './snapshot.ts';
 import {
@@ -2353,6 +2359,41 @@ async function buildAdminSubscriptionsView(
   };
 }
 
+function formatDeviceOsIcon(os: string | null | undefined): string {
+  const normalized = (os || '').toLowerCase();
+  if (normalized.includes('win')) return '💻';
+  if (normalized.includes('android')) return '📱';
+  if (normalized.includes('ios')) return '🍏';
+  if (normalized.includes('mac')) return '🖥';
+  if (normalized.includes('linux')) return '🐧';
+  return '🌐';
+}
+
+function formatDeviceLastSeen(raw: string | null | undefined): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return 'نامشخص';
+  return trimmed.replace('T', ' ').slice(0, 16);
+}
+
+function buildDevicesListSectionHtml(
+  devices: DeviceSessionSummary[],
+  maxConcurrentDevices: number
+): string {
+  const maxSlots = Math.max(1, Number(maxConcurrentDevices || 3));
+  const header = `📱 <b>دستگاه‌های متصل (${devices.length} از ${maxSlots}):</b>`;
+  if (devices.length === 0) {
+    return `${header}\n   • <i>هیچ دستگاه فعالی ثبت نشده است.</i>`;
+  }
+  const lines = devices.slice(0, 8).map((d, idx) => {
+    const icon = formatDeviceOsIcon(d.os);
+    const name = escapeHtml(d.device_name || 'Sentra Client');
+    const ver = d.app_version ? ` <code>v${escapeHtml(d.app_version)}</code>` : '';
+    const seen = escapeHtml(formatDeviceLastSeen(d.last_seen_at));
+    return `   ${idx + 1}. ${icon} <b>${name}</b>${ver} — <code>${seen}</code>`;
+  });
+  return `${header}\n${lines.join('\n')}`;
+}
+
 async function buildAdminSubscriptionDetailView(
   env: Env,
   subId: number
@@ -2360,7 +2401,8 @@ async function buildAdminSubscriptionDetailView(
   const row = await env.DB.prepare(
     `SELECT
        s.id, s.user_id, s.tier, s.connect_code, s.token, s.status,
-       s.upload_bytes, s.download_bytes, s.used_bytes, s.quota_bytes, s.traffic_limit_bytes, s.expires_at,
+       s.upload_bytes, s.download_bytes, s.used_bytes, s.quota_bytes, s.traffic_limit_bytes,
+       s.max_concurrent_devices, s.expires_at,
        u.telegram_id, u.username, u.first_name
      FROM subscriptions s
      JOIN users u ON u.id = s.user_id
@@ -2368,7 +2410,7 @@ async function buildAdminSubscriptionDetailView(
      LIMIT 1`
   )
     .bind(subId)
-    .first<AdminSubSummaryRow>();
+    .first<AdminSubSummaryRow & { max_concurrent_devices?: number }>();
 
   if (!row) return null;
 
@@ -2377,6 +2419,11 @@ async function buildAdminSubscriptionDetailView(
   const usedGb = formatGb(rawUsed);
   const limitGb = formatGb(rawQuota);
   const statusLabel = row.status === 'active' ? '🟢 فعال' : `🔴 ${escapeHtml(row.status)}`;
+  const activeDevices = await listSubscriptionDevices(env.DB, row.id).catch(() => []);
+  const devicesBlock = buildDevicesListSectionHtml(
+    activeDevices,
+    Number(row.max_concurrent_devices || 3)
+  );
 
   return {
     text:
@@ -2389,7 +2436,8 @@ async function buildAdminSubscriptionDetailView(
       `📌 وضعیت: ${statusLabel}\n` +
       `📊 مصرف: <b>${usedGb} GB</b> از <b>${limitGb} GB</b>\n` +
       `📅 انقضا: <code>${escapeHtml(row.expires_at.slice(0, 10))}</code>\n` +
-      `🔐 توکن: <code>${escapeHtml(row.token)}</code>`,
+      `🔐 توکن: <code>${escapeHtml(row.token)}</code>\n\n` +
+      `${devicesBlock}`,
     replyMarkup: {
       inline_keyboard: [
         [
@@ -2401,6 +2449,9 @@ async function buildAdminSubscriptionDetailView(
         [
           { text: '⏳ افزودن زمان/حجم دلخواه', callback_data: `adm_sub_custom_${row.id}` },
           { text: '♻️ ریست حجم', callback_data: `adm_sub_rst_${row.id}` },
+        ],
+        [
+          { text: '🔄 بازنشانی دستگاه‌ها', callback_data: `adm_sub_reset_devices_${row.id}` },
         ],
         [
           { text: '⬇️ تغییر به رایگان (Lite)', callback_data: `adm_sub_downgrade_${row.id}` },
@@ -2786,6 +2837,9 @@ async function buildUserAccountView(
     ]);
   }
   inlineRows.push([
+    { text: '🔄 بازنشانی دستگاه‌ها', callback_data: 'user_reset_devices' },
+  ]);
+  inlineRows.push([
     { text: '💎 ارتقای اشتراک', callback_data: 'user_upgrade' },
     { text: '📥 دانلود اپلیکیشن', callback_data: 'user_download_app' },
   ]);
@@ -2794,6 +2848,12 @@ async function buildUserAccountView(
     { text: '🔄 بروزرسانی', callback_data: 'user_account' },
   ]);
   inlineRows.push([{ text: '🔙 منوی اصلی', callback_data: 'user_menu_home' }]);
+
+  const activeDevices = await listSubscriptionDevices(env.DB, sub.id).catch(() => []);
+  const devicesBlock = buildDevicesListSectionHtml(
+    activeDevices,
+    Number(sub.max_concurrent_devices || 3)
+  );
 
   const botUsername = (env.BOT_USERNAME || 'sentraconnect_bot').replace(/^@/, '').trim();
   const referralCount = Math.max(0, Number(user.referral_count || 0));
@@ -2825,8 +2885,8 @@ async function buildUserAccountView(
       `<code>${escapeHtml(connectCode)}</code>\n\n` +
       `${planHeader}\n` +
       `📌 <b>وضعیت:</b> ${statusLabel}\n` +
-      `${validityLine}\n` +
-      `📱 <b>حداکثر دستگاه هم‌زمان:</b> <b>${sub.max_concurrent_devices}</b>\n\n` +
+      `${validityLine}\n\n` +
+      `${devicesBlock}\n\n` +
       `${quotaSection}\n\n` +
       `🎁 <b>دعوت دوستان (+${REFERRAL_BONUS_DAYS} روز هدیه برای هر دعوت):</b>\n` +
       `   • تعداد دعوت موفق: <b>${referralCount}</b> نفر (پاداش: <b>+${referralBonusDays} روز</b>)\n` +
@@ -3662,6 +3722,39 @@ async function handleCallbackQuery(
       }
       const view = await buildUserAccountView(env, record.user, record.sub);
       await sendOrEditView(env, chatId, messageId, view);
+      return;
+    }
+
+    // --- User Device Slot Reset (24h cooldown for users, unlimited for admins) ---
+    if (data === 'user_reset_devices') {
+      const record = await getUserAndSubByTelegramId(env.DB, telegramId);
+      if (!record || !record.sub) {
+        await sendOrEditView(env, chatId, messageId, buildUnlinkedAccountAuthView());
+        return;
+      }
+      const adminAccess = await resolveAdminAccess(env, telegramId, record.user);
+      const resetRes = await resetSubscriptionDevices(env.DB, record.sub, {
+        isAdmin: adminAccess.isAdmin,
+      });
+      if (!resetRes.ok) {
+        const remaining = formatCooldownRemainingPersian(resetRes.cooldownRemainingSeconds);
+        await tgSendMessage(
+          env,
+          chatId,
+          `⏳ <b>محدودیت بازنشانی دستگاه‌ها</b>\n\nامکان بازنشانی دستگاه‌ها هر ۲۴ ساعت یک‌بار وجود دارد.\nزمان باقی‌مانده تا بازنشانی بعدی: <b>${escapeHtml(remaining)}</b>`
+        );
+        return;
+      }
+      const notice =
+        resetRes.removedCount > 0
+          ? `✅ <b>بازنشانی دستگاه‌ها انجام شد!</b>\n\n${resetRes.removedCount} دستگاه ثبت‌شده پاک‌سازی شد و اکنون می‌توانید مجدداً متصل شوید.`
+          : '✅ <b>لیست دستگاه‌های متصل شما هم‌اکنون خالی است</b> و آماده اتصال جدید است.';
+      await tgSendMessage(env, chatId, notice);
+      const refreshed = await getUserAndSubByTelegramId(env.DB, telegramId);
+      if (refreshed?.sub) {
+        const view = await buildUserAccountView(env, refreshed.user, refreshed.sub);
+        await sendOrEditView(env, chatId, messageId, view);
+      }
       return;
     }
 
@@ -4965,6 +5058,32 @@ async function handleCallbackQuery(
           subId,
           `ℹ️ <b>تغییر پلن اشتراک</b>\n\n` +
             `اشتراک شما توسط مدیریت به پلن <b>رایگان (Lite / Free)</b> تغییر یافت.`
+        );
+        const view = await buildAdminSubscriptionDetailView(env, subId);
+        if (view) {
+          await sendOrEditView(env, chatId, messageId, view);
+        }
+        return;
+      }
+
+      if (data.startsWith('adm_sub_reset_devices_')) {
+        const subId = Number(data.slice('adm_sub_reset_devices_'.length));
+        if (!Number.isInteger(subId) || subId <= 0) return;
+        const resetRes = await resetSubscriptionDevices(
+          env.DB,
+          { id: subId, last_devices_reset_at: null },
+          { isAdmin: true }
+        );
+        await notifyUserAboutSubChange(
+          env,
+          subId,
+          `🔄 <b>بازنشانی دستگاه‌های متصل</b>\n\n` +
+            `لیست دستگاه‌های ثبت‌شده روی اشتراک شما (${resetRes.removedCount} دستگاه) توسط مدیریت پاک‌سازی شد. اکنون می‌توانید مجدداً متصل شوید.`
+        );
+        await tgSendMessage(
+          env,
+          chatId,
+          `✅ <b>${resetRes.removedCount} دستگاه</b> از اشتراک <code>#${subId}</code> با موفقیت پاک‌سازی شد (بدون محدودیت زمانی ادمین).`
         );
         const view = await buildAdminSubscriptionDetailView(env, subId);
         if (view) {

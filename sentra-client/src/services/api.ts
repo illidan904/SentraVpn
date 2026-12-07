@@ -89,6 +89,7 @@ import {
   DEVICE_ID_KEY,
   PERSONAL_CONFIGS_KEY,
   SENTRA_CLIENT_HEADER_VALUE,
+  SENTRA_CLIENT_VERSION,
   SESSION_STORAGE_KEY,
 } from '../constants';
 import {
@@ -216,6 +217,81 @@ function getOrCreateWebDeviceId(): string {
   } catch {
     return 'web-ephemeral-device';
   }
+}
+
+export interface ClientDeviceMetadata {
+  device_id: string;
+  device_name: string;
+  os: string;
+  app_version: string;
+}
+
+let cachedClientDeviceMetadata: ClientDeviceMetadata | null = null;
+
+function sanitizeHeaderValue(value: string, maxLen = 64): string {
+  return (value || '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/[^\x20-\x7E]/g, '')
+    .trim()
+    .slice(0, maxLen);
+}
+
+function getFallbackWebDeviceName(): string {
+  if (typeof navigator === 'undefined') return 'Web Browser';
+  const ua = navigator.userAgent || '';
+  if (/android/i.test(ua)) return 'Android Browser';
+  if (/windows/i.test(ua)) return 'Windows Browser';
+  if (/mac os|macintosh/i.test(ua)) return 'macOS Browser';
+  if (/linux/i.test(ua)) return 'Linux Browser';
+  return sanitizeHeaderValue(ua, 48) || 'Web Browser';
+}
+
+export async function resolveClientDeviceMetadata(): Promise<ClientDeviceMetadata> {
+  if (cachedClientDeviceMetadata) {
+    return cachedClientDeviceMetadata;
+  }
+
+  if (isTauriRuntime()) {
+    try {
+      const native = await invokeTauri<Partial<ClientDeviceMetadata>>('get_device_metadata');
+      const nativeId = (native?.device_id || '').trim();
+      if (nativeId.length >= 8) {
+        const resolved: ClientDeviceMetadata = {
+          device_id: nativeId,
+          device_name:
+            sanitizeHeaderValue(native?.device_name || '', 64) ||
+            (detectClientPlatform() === 'android' ? 'Android Device' : 'Windows PC'),
+          os: (native?.os || detectClientPlatform() || 'desktop').toLowerCase(),
+          app_version:
+            sanitizeHeaderValue(native?.app_version || '', 32) || SENTRA_CLIENT_VERSION,
+        };
+        cachedClientDeviceMetadata = resolved;
+        return resolved;
+      }
+    } catch {
+      // Fall back to browser identity below if native command isn't ready
+    }
+  }
+
+  const fallback: ClientDeviceMetadata = {
+    device_id: getOrCreateWebDeviceId(),
+    device_name: getFallbackWebDeviceName(),
+    os: detectClientPlatform() || 'web',
+    app_version: SENTRA_CLIENT_VERSION,
+  };
+  return fallback;
+}
+
+function buildDeviceHeaders(meta: ClientDeviceMetadata): Record<string, string> {
+  const headers: Record<string, string> = {
+    'X-Device-Id': meta.device_id,
+    'X-App-Version': meta.app_version,
+  };
+  const safeName = sanitizeHeaderValue(meta.device_name, 64);
+  if (safeName) {
+    headers['X-Device-Name'] = safeName;
+  }
+  return headers;
 }
 
 function saveLocalSession(session: PersistedSession | null): void {
@@ -580,6 +656,8 @@ export async function fetchSingboxClientConfig(
   const normalizedCode = normalizeSubscriptionCode(rawEffectiveCode);
   const effectiveConnectCode = /^\d{8}$/.test(normalizedCode) ? normalizedCode : null;
 
+  const deviceMeta = await resolveClientDeviceMetadata();
+
   try {
     const res = await fetchBackendConfigWithEtag(
       '/api/v1/client/config',
@@ -587,13 +665,17 @@ export async function fetchSingboxClientConfig(
         method: 'POST',
         headers: {
           'X-Subscription-Token': token,
-          'X-Device-Id': getOrCreateWebDeviceId(),
+          ...buildDeviceHeaders(deviceMeta),
           ...(effectiveConnectCode ? { 'X-Connect-Code': effectiveConnectCode } : {}),
         },
         body: JSON.stringify({
           token,
           ...(effectiveConnectCode ? { connect_code: effectiveConnectCode } : {}),
           mode,
+          device_id: deviceMeta.device_id,
+          device_name: deviceMeta.device_name,
+          os: deviceMeta.os,
+          app_version: deviceMeta.app_version,
           ...(locationCode && locationCode !== 'auto' ? { location_code: locationCode } : {}),
         }),
         timeoutMs: 12000,
@@ -703,14 +785,19 @@ export async function loginWithCredentials(
     return session;
   }
 
+  const deviceMeta = await resolveClientDeviceMetadata();
   const data = await fetchBackendJson<RawAuthApiResponse>('/api/v1/auth/login', {
     method: 'POST',
+    headers: buildDeviceHeaders(deviceMeta),
     body: JSON.stringify({
       username,
       password,
-      device_identifier: getOrCreateWebDeviceId(),
-      device_name: navigator.userAgent.slice(0, 48),
-      os: 'web',
+      device_id: deviceMeta.device_id,
+      device_identifier: deviceMeta.device_id,
+      device_name: deviceMeta.device_name,
+      os: deviceMeta.os,
+      app_version: deviceMeta.app_version,
+      client_version: deviceMeta.app_version,
     }),
   });
 
@@ -762,16 +849,21 @@ export async function registerWithCredentials(
     return session;
   }
 
+  const deviceMeta = await resolveClientDeviceMetadata();
   const data = await fetchBackendJson<RawAuthApiResponse>('/api/v1/auth/register', {
     method: 'POST',
+    headers: buildDeviceHeaders(deviceMeta),
     body: JSON.stringify({
       username,
       password,
       confirmPassword,
       ...(cleanEmail ? { email: cleanEmail } : {}),
-      device_identifier: getOrCreateWebDeviceId(),
-      device_name: navigator.userAgent.slice(0, 48),
-      os: 'web',
+      device_id: deviceMeta.device_id,
+      device_identifier: deviceMeta.device_id,
+      device_name: deviceMeta.device_name,
+      os: deviceMeta.os,
+      app_version: deviceMeta.app_version,
+      client_version: deviceMeta.app_version,
     }),
   });
 
@@ -818,14 +910,19 @@ export async function loginWithOtpCode(code: string): Promise<PersistedSession> 
     return session;
   }
 
+  const deviceMeta = await resolveClientDeviceMetadata();
   const data = await fetchBackendJson<RawAuthApiResponse>('/api/v1/auth/code-login', {
     method: 'POST',
+    headers: buildDeviceHeaders(deviceMeta),
     body: JSON.stringify({
       connect_code: normalizedCode,
       code: normalizedCode,
-      device_identifier: getOrCreateWebDeviceId(),
-      device_name: navigator.userAgent.slice(0, 48),
-      os: 'web',
+      device_id: deviceMeta.device_id,
+      device_identifier: deviceMeta.device_id,
+      device_name: deviceMeta.device_name,
+      os: deviceMeta.os,
+      app_version: deviceMeta.app_version,
+      client_version: deviceMeta.app_version,
     }),
   });
 
@@ -1043,11 +1140,15 @@ export async function fetchUnifiedBootstrap(
   const queryPath = platform
     ? `/api/v1/bootstrap?platform=${encodeURIComponent(platform)}`
     : '/api/v1/bootstrap';
-  const headers = buildBootstrapSyncHeaders({
-    token: cleanToken || null,
-    connectCode: cleanCode || null,
-    deviceId: getOrCreateWebDeviceId(),
-  });
+  const deviceMeta = await resolveClientDeviceMetadata();
+  const headers = {
+    ...buildBootstrapSyncHeaders({
+      token: cleanToken || null,
+      connectCode: cleanCode || null,
+      deviceId: deviceMeta.device_id,
+    }),
+    ...buildDeviceHeaders(deviceMeta),
+  };
 
   const res = await fetchBackendConfigWithEtag(
     queryPath,
@@ -1288,7 +1389,7 @@ function mergeUnifiedMetadataIntoBootstrap(
 
 export async function fetchBootstrap(token: string): Promise<BootstrapResponse> {
   let raw: BootstrapResponse;
-  const webDeviceId = getOrCreateWebDeviceId();
+  const deviceMeta = await resolveClientDeviceMetadata();
   const cachedEntry = clientBootstrapEtagCache.get(token) || null;
   const persistedOfflineBootstrap = cachedEntry?.data || loadCachedBootstrapSnapshot(token)?.data || null;
 
@@ -1299,7 +1400,7 @@ export async function fetchBootstrap(token: string): Promise<BootstrapResponse> 
         method: 'GET',
         headers: {
           'X-Subscription-Token': token,
-          'X-Device-Id': webDeviceId,
+          ...buildDeviceHeaders(deviceMeta),
         },
       },
       bypassClientEtag ? null : cachedEntry?.etag ?? null
@@ -1314,7 +1415,7 @@ export async function fetchBootstrap(token: string): Promise<BootstrapResponse> 
       const fresh = await fetchBackendJson<BootstrapResponse>('/api/v1/client/bootstrap', {
         headers: {
           'X-Subscription-Token': token,
-          'X-Device-Id': webDeviceId,
+          ...buildDeviceHeaders(deviceMeta),
         },
       });
       clientBootstrapEtagCache.set(token, { etag: null, data: fresh });
@@ -1456,10 +1557,11 @@ export async function fetchClientSyncState(token: string): Promise<SyncedClientS
     }
   }
 
+  const syncDeviceMeta = await resolveClientDeviceMetadata();
   const res = await fetchBackendJson<SyncedClientState>('/api/v1/client/sync-state', {
     headers: {
       'X-Subscription-Token': token,
-      'X-Device-Id': getOrCreateWebDeviceId(),
+      ...buildDeviceHeaders(syncDeviceMeta),
     },
   });
   return {
@@ -1493,11 +1595,12 @@ export async function pushClientSyncState(
     }
   }
 
+  const pushDeviceMeta = await resolveClientDeviceMetadata();
   const res = await fetchBackendJson<SyncedClientState>('/api/v1/client/sync-state', {
     method: 'PUT',
     headers: {
       'X-Subscription-Token': token,
-      'X-Device-Id': getOrCreateWebDeviceId(),
+      ...buildDeviceHeaders(pushDeviceMeta),
     },
     body: JSON.stringify(payload),
   });
@@ -1530,15 +1633,17 @@ export async function sendUsageHeartbeat(
     }
   }
 
-  const deviceId = getOrCreateWebDeviceId();
+  const hbDeviceMeta = await resolveClientDeviceMetadata();
   return fetchBackendJson<HeartbeatVerdictResponse>('/api/v1/client/heartbeat', {
     method: 'POST',
     headers: {
       'X-Subscription-Token': token,
-      'X-Device-Id': deviceId,
+      ...buildDeviceHeaders(hbDeviceMeta),
     },
     body: JSON.stringify({
-      device_id: deviceId,
+      device_id: hbDeviceMeta.device_id,
+      device_name: hbDeviceMeta.device_name,
+      app_version: hbDeviceMeta.app_version,
       mode: payload.mode || 'web_browsing',
       delta_upload_bytes: Math.max(0, Math.round(payload.delta_upload_bytes)),
       delta_download_bytes: Math.max(0, Math.round(payload.delta_download_bytes)),
@@ -2267,6 +2372,23 @@ export async function removeUserDevice(token: string, deviceId: string): Promise
     headers: { 'X-Subscription-Token': token },
     body: JSON.stringify({ device_id: deviceId }),
   });
+}
+
+export async function cleanupLegacyDevices(
+  token: string
+): Promise<{ success: boolean; removed_count: number }> {
+  const deviceMeta = await resolveClientDeviceMetadata();
+  return fetchBackendJson<{ success: boolean; removed_count: number }>(
+    '/api/v1/client/devices/cleanup-legacy',
+    {
+      method: 'POST',
+      headers: {
+        'X-Subscription-Token': token,
+        ...buildDeviceHeaders(deviceMeta),
+      },
+      body: JSON.stringify({ device_id: deviceMeta.device_id }),
+    }
+  );
 }
 
 export async function requestTelegramLinkCode(token: string): Promise<string> {

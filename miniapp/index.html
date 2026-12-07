@@ -474,6 +474,43 @@
           </section>
         </div>
 
+        <!-- 2.5 Active Devices & Slot Management -->
+        <section class="surface rounded-2xl p-5 space-y-4">
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div class="flex items-center gap-2">
+                <h2 class="text-sm font-bold">📱 دستگاه‌های متصل</h2>
+                <span
+                  id="devices-slot-badge"
+                  class="text-[11px] font-mono tabular-nums px-2 py-0.5 rounded-lg"
+                  style="background-color: var(--bg-elevated); color: var(--accent);"
+                >
+                  0 / 3
+                </span>
+              </div>
+              <p id="devices-reset-note" class="text-xs mt-0.5" style="color: var(--text-secondary);">
+                شناسه سخت‌افزاری دائمی از اشغال ظرفیت تکراری هنگام نصب مجدد جلوگیری می‌کند.
+              </p>
+            </div>
+            <button
+              id="btn-reset-devices"
+              type="button"
+              class="min-h-[42px] px-4 py-2 rounded-xl text-xs font-bold text-white transition-transform active:scale-[0.98] disabled:opacity-50"
+              style="background-color: var(--accent);"
+            >
+              🔄 بازنشانی دستگاه‌ها
+            </button>
+          </div>
+
+          <div id="devices-list" class="space-y-2">
+            <div class="p-3 rounded-xl surface-elevated text-xs" style="color: var(--text-secondary);">
+              هیچ دستگاه فعالی ثبت نشده است.
+            </div>
+          </div>
+
+          <p id="devices-reset-feedback" class="hidden text-xs font-semibold"></p>
+        </section>
+
         <!-- Bottom Responsive Grid: Downloads & Web Credentials + Referral & Support -->
         <div class="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
           <!-- 4. Direct App Downloads + Optional Web Login Credentials -->
@@ -1232,6 +1269,11 @@
           adminNodeFeedback: document.getElementById('admin-node-feedback'),
           adminNodeDiagnostics: document.getElementById('admin-node-diagnostics'),
           btnSubmitAdminNode: document.getElementById('btn-submit-admin-node'),
+          devicesSlotBadge: document.getElementById('devices-slot-badge'),
+          devicesList: document.getElementById('devices-list'),
+          devicesResetNote: document.getElementById('devices-reset-note'),
+          devicesResetFeedback: document.getElementById('devices-reset-feedback'),
+          btnResetDevices: document.getElementById('btn-reset-devices'),
         };
 
         let adminBypassConditions = false;
@@ -1371,9 +1413,117 @@
           }
         }
 
+        function formatCooldownFa(seconds) {
+          const safe = Math.max(1, Math.floor(Number(seconds) || 0));
+          const hours = Math.floor(safe / 3600);
+          const minutes = Math.floor((safe % 3600) / 60);
+          if (hours > 0 && minutes > 0) return hours + ' ساعت و ' + minutes + ' دقیقه';
+          if (hours > 0) return hours + ' ساعت';
+          return Math.max(1, minutes) + ' دقیقه';
+        }
+
+        function formatDeviceSeenText(raw) {
+          const s = String(raw || '').trim();
+          if (!s) return 'نامشخص';
+          return s.replace('T', ' ').slice(0, 16);
+        }
+
+        function getOsBadgeIcon(os) {
+          const v = String(os || '').toLowerCase();
+          if (v.includes('win')) return '💻';
+          if (v.includes('android')) return '📱';
+          if (v.includes('ios')) return '🍏';
+          if (v.includes('mac')) return '🖥';
+          if (v.includes('linux')) return '🐧';
+          return '🌐';
+        }
+
+        function renderDevices(data) {
+          if (!el.devicesList || !el.devicesSlotBadge) return;
+          const subObj = data.account || data.subscription || {};
+          const devBlock = data.devices && typeof data.devices === 'object' ? data.devices : {};
+          const items = Array.isArray(devBlock.items) ? devBlock.items : [];
+          const maxDevices = Number(devBlock.max_concurrent_devices || subObj.max_concurrent_devices || 3);
+          const isAdmin = Boolean(data && data.admin && data.admin.is_admin);
+          const canReset = isAdmin || devBlock.can_reset !== false;
+          const cooldownSec = Number(devBlock.reset_cooldown_remaining_seconds || 0);
+
+          el.devicesSlotBadge.textContent = items.length + ' / ' + maxDevices;
+
+          while (el.devicesList.firstChild) {
+            el.devicesList.removeChild(el.devicesList.firstChild);
+          }
+
+          if (items.length === 0) {
+            const emptyRow = document.createElement('div');
+            emptyRow.className = 'p-3 rounded-xl surface-elevated text-xs';
+            emptyRow.style.color = 'var(--text-secondary)';
+            emptyRow.textContent = 'هیچ دستگاه فعالی ثبت نشده است.';
+            el.devicesList.appendChild(emptyRow);
+          } else {
+            items.forEach((dev) => {
+              const row = document.createElement('div');
+              row.className = 'p-3 rounded-xl surface-elevated flex items-center justify-between gap-3';
+
+              const left = document.createElement('div');
+              left.className = 'min-w-0';
+
+              const title = document.createElement('div');
+              title.className = 'text-xs font-bold truncate';
+              title.style.color = 'var(--text-primary)';
+              title.textContent =
+                getOsBadgeIcon(dev.os || dev.platform) +
+                ' ' +
+                String(dev.device_name || 'Sentra Client');
+
+              const meta = document.createElement('div');
+              meta.className = 'text-[11px] mt-0.5 font-mono tabular-nums';
+              meta.style.color = 'var(--text-secondary)';
+              const verText = dev.app_version ? 'v' + String(dev.app_version) + ' • ' : '';
+              meta.textContent = verText + 'آخرین اتصال: ' + formatDeviceSeenText(dev.last_seen_at || dev.last_active_at);
+
+              left.appendChild(title);
+              left.appendChild(meta);
+
+              const osTag = document.createElement('span');
+              osTag.dir = 'ltr';
+              osTag.className = 'text-[11px] font-mono px-2 py-1 rounded-lg shrink-0';
+              osTag.style.backgroundColor = 'var(--bg-surface)';
+              osTag.style.color = 'var(--text-secondary)';
+              osTag.textContent = String(dev.os || dev.platform || 'client').toUpperCase();
+
+              row.appendChild(left);
+              row.appendChild(osTag);
+              el.devicesList.appendChild(row);
+            });
+          }
+
+          if (el.btnResetDevices) {
+            el.btnResetDevices.disabled = !canReset;
+            el.btnResetDevices.textContent = canReset
+              ? '🔄 بازنشانی دستگاه‌ها'
+              : '⏳ بازنشانی تا ' + formatCooldownFa(cooldownSec);
+          }
+
+          if (el.devicesResetNote) {
+            if (isAdmin) {
+              el.devicesResetNote.textContent =
+                'حالت ادمین فعال است: بازنشانی دستگاه‌ها بدون محدودیت زمانی در دسترس شماست.';
+            } else if (!canReset && cooldownSec > 0) {
+              el.devicesResetNote.textContent =
+                'محدودیت ۲۴ ساعته فعال است. زمان باقی‌مانده تا بازنشانی بعدی: ' +
+                formatCooldownFa(cooldownSec);
+            } else {
+              el.devicesResetNote.textContent =
+                'هر ۲۴ ساعت یک‌بار می‌توانید لیست دستگاه‌های متصل را پاک‌سازی کنید.';
+            }
+          }
+        }
+
         function renderProfile(data) {
           currentProfile = data;
           renderNotice(data.notice);
+          renderDevices(data);
 
           if (el.adminNodeSection) {
             const canManage = Boolean(data && data.admin && data.admin.can_manage_outbounds);
@@ -1839,6 +1989,75 @@
             showToast('کپی لینک با خطا مواجه شد');
           }
         });
+
+        if (el.btnResetDevices) {
+          el.btnResetDevices.addEventListener('click', async () => {
+            const initData = tg && typeof tg.initData === 'string' ? tg.initData.trim() : '';
+            if (!initData) {
+              showToast('لطفاً مینی‌اپ را از داخل ربات تلگرام باز کنید');
+              return;
+            }
+            el.btnResetDevices.disabled = true;
+            el.btnResetDevices.textContent = '⏳ در حال بازنشانی...';
+            if (el.devicesResetFeedback) {
+              el.devicesResetFeedback.classList.add('hidden');
+            }
+            try {
+              const resp = await fetch(API_BASE + '/api/v1/miniapp/devices/reset', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  'X-Telegram-Init-Data': initData,
+                },
+                body: JSON.stringify({}),
+              });
+              const payload = await resp.json().catch(() => ({}));
+              if (!resp.ok || !payload.success) {
+                const errMsg = payload.error || payload.message || 'بازنشانی دستگاه‌ها انجام نشد.';
+                triggerHaptic('error');
+                if (el.devicesResetFeedback) {
+                  el.devicesResetFeedback.textContent = errMsg;
+                  el.devicesResetFeedback.style.color = 'var(--amber)';
+                  el.devicesResetFeedback.classList.remove('hidden');
+                }
+                showToast(errMsg);
+                if (resp.status === 429 && currentProfile) {
+                  const nextDevices = Object.assign({}, currentProfile.devices || {}, {
+                    can_reset: false,
+                    reset_cooldown_remaining_seconds: Number(payload.cooldown_remaining_seconds || 0),
+                  });
+                  renderDevices(Object.assign({}, currentProfile, { devices: nextDevices }));
+                } else {
+                  el.btnResetDevices.disabled = false;
+                  el.btnResetDevices.textContent = '🔄 بازنشانی دستگاه‌ها';
+                }
+                return;
+              }
+              triggerHaptic('success');
+              const okMsg = payload.message || 'دستگاه‌های متصل با موفقیت بازنشانی شدند.';
+              if (el.devicesResetFeedback) {
+                el.devicesResetFeedback.textContent = okMsg;
+                el.devicesResetFeedback.style.color = 'var(--emerald)';
+                el.devicesResetFeedback.classList.remove('hidden');
+              }
+              showToast(okMsg);
+              lastBootstrapEtag = null;
+              writeStoredValue(STORAGE_ETAG_KEY, '');
+              await loadProfile(true);
+            } catch (err) {
+              triggerHaptic('error');
+              const msg = err instanceof Error ? err.message : 'خطای ارتباط با سرور';
+              if (el.devicesResetFeedback) {
+                el.devicesResetFeedback.textContent = msg;
+                el.devicesResetFeedback.style.color = 'var(--rose)';
+                el.devicesResetFeedback.classList.remove('hidden');
+              }
+              showToast(msg);
+              el.btnResetDevices.disabled = false;
+              el.btnResetDevices.textContent = '🔄 بازنشانی دستگاه‌ها';
+            }
+          });
+        }
 
         el.btnSupportClose.addEventListener('click', () => {
           triggerHaptic('light');

@@ -105,6 +105,7 @@ export interface SubscriptionRow {
   expiry_warned_at?: string | null;
   quota_warned_at?: string | null;
   quota_exceeded_warned_at?: string | null;
+  last_devices_reset_at?: string | null;
   last_quota_reset: string;
   starts_at: string;
   expires_at: string;
@@ -158,6 +159,7 @@ export interface DonatedOutboundRow {
   offline_since: string | null;
   is_official: number;
   label: string | null;
+  display_name?: string | null;
   country_code: string;
   country_name: string;
   allow_web: number;
@@ -270,6 +272,7 @@ export interface InternalQualitySyncNode {
   source_id?: number | null;
   country_code: string;
   clean_name: string;
+  display_name?: string | null;
   latency_ms: number;
   jitter_ms?: number;
   speed_mbps?: number;

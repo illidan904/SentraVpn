@@ -278,21 +278,27 @@ test('GET /api/v1/ios/profile returns valid sing-box iOS JSON with clean Top-5-p
     assert.equal(urltest.url, 'https://www.gstatic.com/generate_204');
     assert.equal(urltest.interval, '2m');
 
-    // Top 5 Germany cap + clean standardized tags + protocol preservation without mux
+    // Top 5 Germany cap + clean branded tags + protocol preservation without mux
     const deNodes = cfg.outbounds.filter(
-      (ob) => typeof ob.tag === 'string' && /^Germany #\d+$/.test(ob.tag)
+      (ob) => typeof ob.tag === 'string' && /^Sentra \| Germany #\d+$/.test(ob.tag)
     );
     assert.equal(deNodes.length, 5);
     assert.deepEqual(
       deNodes.map((n) => n.tag),
-      ['Germany #1', 'Germany #2', 'Germany #3', 'Germany #4', 'Germany #5']
+      [
+        'Sentra | Germany #1',
+        'Sentra | Germany #2',
+        'Sentra | Germany #3',
+        'Sentra | Germany #4',
+        'Sentra | Germany #5',
+      ]
     );
     assert.equal((deNodes[0].transport as Record<string, unknown>)?.type, 'ws');
     assert.equal(deNodes[0].multiplex, undefined);
     assert.equal(deNodes[1].flow, 'xtls-rprx-vision');
     assert.equal(deNodes[1].multiplex, undefined);
 
-    const nlNode = cfg.outbounds.find((ob) => ob.tag === 'Netherlands #1');
+    const nlNode = cfg.outbounds.find((ob) => ob.tag === 'Sentra | Netherlands #1');
     assert.ok(nlNode);
     assert.equal(nlNode.type, 'hysteria2');
     assert.equal(nlNode.multiplex, undefined);
@@ -738,13 +744,13 @@ test('GET /api/v1/ios/export enforces plan-tier access, emits full Quality-Engin
     assert.equal(liteCfg.route.final, 'SentraVPN');
 
     const deExportNodes = liteCfg.outbounds.filter(
-      (ob) => typeof ob.tag === 'string' && /^Germany #\d+$/.test(ob.tag)
+      (ob) => typeof ob.tag === 'string' && /^Sentra \| Germany #\d+$/.test(ob.tag)
     );
     assert.equal(deExportNodes.length, 7, 'Must export ALL 7 healthy Quality-Engine nodes without 5-node cap');
     assert.equal(deExportNodes[0].flow, 'xtls-rprx-vision');
     assert.equal(deExportNodes[0].multiplex, undefined);
-    assert.equal(liteCfg.outbounds.some((ob) => ob.tag === 'France #1'), false);
-    assert.equal(liteCfg.outbounds.some((ob) => ob.tag === 'Finland #1'), false);
+    assert.equal(liteCfg.outbounds.some((ob) => ob.tag === 'Sentra | France #1'), false);
+    assert.equal(liteCfg.outbounds.some((ob) => ob.tag === 'Sentra | Finland #1'), false);
 
     // 4. Pro export with download=1 -> Content-Disposition attachment + includes France Pro node, excludes Finland gaming node
     const proDlResp = await routeRequest(
@@ -756,10 +762,10 @@ test('GET /api/v1/ios/export enforces plan-tier access, emits full Quality-Engin
     assert.equal(proDlResp.headers.get('profile-update-interval'), '2');
     assert.equal(proDlResp.headers.get('profile-title'), `base64:${btoa('SentraVPN - Pro')}`);
     const proCfg = (await proDlResp.json()) as { outbounds: Array<Record<string, unknown>> };
-    const frNode = proCfg.outbounds.find((ob) => ob.tag === 'France #1');
+    const frNode = proCfg.outbounds.find((ob) => ob.tag === 'Sentra | France #1');
     assert.ok(frNode);
     assert.equal((frNode.transport as Record<string, unknown>)?.type, 'ws');
-    assert.equal(proCfg.outbounds.some((ob) => ob.tag === 'Finland #1'), false);
+    assert.equal(proCfg.outbounds.some((ob) => ob.tag === 'Sentra | Finland #1'), false);
 
     // 5. Flow+ export with download=1 & unlimited quota -> FlowPlus filename, total=0, includes Finland gaming node
     const flowDlResp = await routeRequest(
@@ -772,7 +778,7 @@ test('GET /api/v1/ios/export enforces plan-tier access, emits full Quality-Engin
     const flowUserInfo = flowDlResp.headers.get('subscription-userinfo') || '';
     assert.match(flowUserInfo, /^upload=0; download=2048; total=\d+; expire=\d+$/);
     const flowCfg = (await flowDlResp.json()) as { outbounds: Array<Record<string, unknown>> };
-    const fiNode = flowCfg.outbounds.find((ob) => ob.tag === 'Finland #1');
+    const fiNode = flowCfg.outbounds.find((ob) => ob.tag === 'Sentra | Finland #1');
     assert.ok(fiNode);
     assert.equal(fiNode.type, 'hysteria2');
   } finally {
@@ -960,7 +966,7 @@ test('Telegram bot iOS menu includes auto-update links & per-tier file buttons, 
     const parsedDoc = JSON.parse(docCall.docText) as { outbounds: Array<Record<string, unknown>> };
     assert.ok(parsedDoc.outbounds.some((ob) => ob.tag === 'Auto-Best' && ob.type === 'urltest'));
     assert.ok(parsedDoc.outbounds.some((ob) => ob.tag === 'SentraVPN' && ob.type === 'selector'));
-    assert.ok(parsedDoc.outbounds.some((ob) => ob.tag === 'Netherlands #1'));
+    assert.ok(parsedDoc.outbounds.some((ob) => ob.tag === 'Sentra | Netherlands #1'));
   } finally {
     globalThis.fetch = originalFetch;
     resetAllWorkerCachesForTests();
