@@ -3,7 +3,16 @@ import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 import { VitePWA } from 'vite-plugin-pwa';
 
+const rawBasePath = process.env.VITE_BASE_PATH?.trim();
+const base = rawBasePath
+  ? rawBasePath === '.' || rawBasePath === './'
+    ? './'
+    : `/${rawBasePath.replace(/^\/+|\/+$/g, '')}/`
+  : './';
+const pwaScope = base === './' ? '/' : base;
+
 export default defineConfig({
+  base,
   plugins: [
     react(),
     tailwindcss(),
@@ -18,30 +27,30 @@ export default defineConfig({
         'pwa-maskable-512x512.png',
       ],
       manifest: {
-        id: '/',
+        id: pwaScope,
         name: 'Sentra Connect',
         short_name: 'Sentra',
         description: 'Sentra Connect — Resilient anti-censorship network client with offline caching.',
         theme_color: '#0B0F17',
         background_color: '#0B0F17',
         display: 'standalone',
-        start_url: '/',
-        scope: '/',
+        start_url: pwaScope,
+        scope: pwaScope,
         icons: [
           {
-            src: '/pwa-192x192.png',
+            src: `${pwaScope}pwa-192x192.png`,
             sizes: '192x192',
             type: 'image/png',
             purpose: 'any',
           },
           {
-            src: '/pwa-512x512.png',
+            src: `${pwaScope}pwa-512x512.png`,
             sizes: '512x512',
             type: 'image/png',
             purpose: 'any',
           },
           {
-            src: '/pwa-maskable-512x512.png',
+            src: `${pwaScope}pwa-maskable-512x512.png`,
             sizes: '512x512',
             type: 'image/png',
             purpose: 'maskable',
@@ -50,7 +59,7 @@ export default defineConfig({
       },
       workbox: {
         globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
-        navigateFallback: '/index.html',
+        navigateFallback: `${pwaScope}index.html`,
         navigateFallbackDenylist: [/^\/api\//, /^\/sub\//],
         runtimeCaching: [
           {

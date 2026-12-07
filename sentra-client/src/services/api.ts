@@ -104,8 +104,10 @@ export { API_BASE_URL, DEFAULT_API_BASE_URL, SENTRA_CLIENT_HEADER_VALUE };
 export function getActiveBackendUrls(): string[] {
   const remoteUrls = getOrderedBackendUrls();
   if (!isTauriRuntime() && typeof window !== 'undefined' && window.location?.origin) {
+    const host = (window.location.hostname || '').toLowerCase();
+    const isGitHubPages = host.endsWith('.github.io');
     const sameOrigin = window.location.origin.replace(/\/+$/, '');
-    if (remoteUrls.length > 0 && !remoteUrls.includes(sameOrigin)) {
+    if (!isGitHubPages && remoteUrls.length > 0 && !remoteUrls.includes(sameOrigin)) {
       return [...remoteUrls, ''];
     }
     return remoteUrls.length > 0 ? remoteUrls : [''];
@@ -204,19 +206,127 @@ export async function openExternalUrl(rawUrl: string): Promise<boolean> {
   return false;
 }
 
-function getOrCreateWebDeviceId(): string {
+const PERSISTENT_WEB_DEVICE_ID_RE = /^web-[0-9a-f]{32,64}$/i;
+
+function sha256HexSync(input: string): string {
+  const utf8 = unescape(encodeURIComponent(input));
+  const bytes: number[] = [];
+  for (let i = 0; i < utf8.length; i += 1) {
+    bytes.push(utf8.charCodeAt(i));
+  }
+  const bitLen = bytes.length * 8;
+  bytes.push(0x80);
+  while ((bytes.length % 64) !== 56) {
+    bytes.push(0);
+  }
+  for (let i = 7; i >= 0; i -= 1) {
+    bytes.push((bitLen / Math.pow(2, i * 8)) & 0xff);
+  }
+  const K = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ];
+  const H = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+  ];
+  const rotr = (n: number, x: number) => (x >>> n) | (x << (32 - n));
+  for (let i = 0; i < bytes.length; i += 64) {
+    const W = new Array<number>(64);
+    for (let t = 0; t < 16; t += 1) {
+      const j = i + t * 4;
+      W[t] = (bytes[j] << 24) | (bytes[j + 1] << 16) | (bytes[j + 2] << 8) | bytes[j + 3];
+    }
+    for (let t = 16; t < 64; t += 1) {
+      const s0 = rotr(7, W[t - 15]) ^ rotr(18, W[t - 15]) ^ (W[t - 15] >>> 3);
+      const s1 = rotr(17, W[t - 2]) ^ rotr(19, W[t - 2]) ^ (W[t - 2] >>> 10);
+      W[t] = (W[t - 16] + s0 + W[t - 7] + s1) >>> 0;
+    }
+    let [a, b, c, d, e, f, g, h] = H;
+    for (let t = 0; t < 64; t += 1) {
+      const S1 = rotr(6, e) ^ rotr(11, e) ^ rotr(25, e);
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + K[t] + W[t]) >>> 0;
+      const S0 = rotr(2, a) ^ rotr(13, a) ^ rotr(22, a);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+    H[0] = (H[0] + a) >>> 0;
+    H[1] = (H[1] + b) >>> 0;
+    H[2] = (H[2] + c) >>> 0;
+    H[3] = (H[3] + d) >>> 0;
+    H[4] = (H[4] + e) >>> 0;
+    H[5] = (H[5] + f) >>> 0;
+    H[6] = (H[6] + g) >>> 0;
+    H[7] = (H[7] + h) >>> 0;
+  }
+  return H.map((v) => v.toString(16).padStart(8, '0')).join('');
+}
+
+async function computeSha256Hex(input: string): Promise<string> {
+  if (typeof crypto !== 'undefined' && crypto.subtle && typeof TextEncoder !== 'undefined') {
+    try {
+      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(input));
+      return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+    } catch {
+      // Fallback to synchronous SHA-256 below
+    }
+  }
+  return sha256HexSync(input);
+}
+
+function buildDeterministicWebSeed(): string {
+  const nav = typeof navigator !== 'undefined' ? navigator : undefined;
+  const scr = typeof screen !== 'undefined' ? screen : undefined;
+  let tz = 'UTC';
+  try {
+    tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  } catch {
+    tz = 'UTC';
+  }
+  return [
+    'sentra-web-v1',
+    nav?.userAgent || 'unknown-ua',
+    nav?.language || 'en',
+    nav?.platform || 'web',
+    String(nav?.hardwareConcurrency || 0),
+    `${scr?.width || 0}x${scr?.height || 0}x${scr?.colorDepth || 0}`,
+    tz,
+  ].join('|');
+}
+
+export async function getOrCreateWebDeviceId(): Promise<string> {
   try {
     const existing = localStorage.getItem(DEVICE_ID_KEY);
-    if (existing && existing.length >= 8) return existing;
-    const generated =
-      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-        ? `web-${crypto.randomUUID()}`
-        : `web-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-    localStorage.setItem(DEVICE_ID_KEY, generated);
-    return generated;
+    if (existing && PERSISTENT_WEB_DEVICE_ID_RE.test(existing.trim())) {
+      return existing.trim();
+    }
   } catch {
-    return 'web-ephemeral-device';
+    // Ignore storage read errors
   }
+
+  const digestHex = await computeSha256Hex(buildDeterministicWebSeed());
+  const generated = `web-${digestHex}`;
+  try {
+    localStorage.setItem(DEVICE_ID_KEY, generated);
+  } catch {
+    // Ignore storage write errors
+  }
+  return generated;
 }
 
 export interface ClientDeviceMetadata {
@@ -237,13 +347,7 @@ function sanitizeHeaderValue(value: string, maxLen = 64): string {
 }
 
 function getFallbackWebDeviceName(): string {
-  if (typeof navigator === 'undefined') return 'Web Browser';
-  const ua = navigator.userAgent || '';
-  if (/android/i.test(ua)) return 'Android Browser';
-  if (/windows/i.test(ua)) return 'Windows Browser';
-  if (/mac os|macintosh/i.test(ua)) return 'macOS Browser';
-  if (/linux/i.test(ua)) return 'Linux Browser';
-  return sanitizeHeaderValue(ua, 48) || 'Web Browser';
+  return 'Web Browser';
 }
 
 export async function resolveClientDeviceMetadata(): Promise<ClientDeviceMetadata> {
@@ -274,11 +378,12 @@ export async function resolveClientDeviceMetadata(): Promise<ClientDeviceMetadat
   }
 
   const fallback: ClientDeviceMetadata = {
-    device_id: getOrCreateWebDeviceId(),
+    device_id: await getOrCreateWebDeviceId(),
     device_name: getFallbackWebDeviceName(),
     os: detectClientPlatform() || 'web',
     app_version: SENTRA_CLIENT_VERSION,
   };
+  cachedClientDeviceMetadata = fallback;
   return fallback;
 }
 
@@ -422,15 +527,27 @@ async function fetchBackendJson<T>(
           let detail = isCredentialAuthPath
             ? 'نام کاربری یا رمز عبور اشتباه است.'
             : 'نشست کاربری منقضی یا لغو شده است. لطفاً دوباره وارد شوید.';
+          let errCode = '';
           try {
-            const errJson = (await response.json()) as { error?: string; message?: string };
+            const errJson = (await response.json()) as {
+              error?: string;
+              message?: string;
+              code?: string;
+            };
             if (errJson.error || errJson.message) {
               detail = errJson.error || errJson.message || detail;
+            }
+            if (typeof errJson.code === 'string') {
+              errCode = errJson.code;
             }
           } catch {
             // keep default message
           }
-          throw new Error(isCredentialAuthPath ? detail : `AUTH_EXPIRED:${detail}`);
+          const isOwnershipError =
+            response.status === 403 && errCode === 'DEVICE_OWNERSHIP_MISMATCH';
+          throw new Error(
+            isCredentialAuthPath || isOwnershipError ? detail : `AUTH_EXPIRED:${detail}`
+          );
         }
 
         const text = await response.text();
@@ -2362,16 +2479,139 @@ export async function triggerSelfUpdate(
   return { mode: 'browser' };
 }
 
-export async function removeUserDevice(token: string, deviceId: string): Promise<void> {
+export interface WebSubscriptionLinks {
+  apiBaseUrl: string;
+  connectCode: string | null;
+  exportTier: 'lite' | 'pro' | 'flow_plus';
+  iosProfileUrl: string | null;
+  iosExportUrl: string | null;
+  hiddifyImportUrl: string | null;
+  singboxImportUrl: string | null;
+  iosConnectPageUrl: string | null;
+  windowsDownloadUrl: string;
+  androidDownloadUrl: string;
+}
+
+export function resolveWebSubscriptionLinks(options: {
+  connectCode?: string | null;
+  planTier?: string | null;
+  apiBaseUrl?: string;
+}): WebSubscriptionLinks {
+  const base = (options.apiBaseUrl || resolveActiveApiBaseUrl() || DEFAULT_API_BASE_URL).replace(
+    /\/+$/,
+    ''
+  );
+  const normalizedCode = normalizeSubscriptionCode(options.connectCode);
+  const validCode = /^\d{8}$/.test(normalizedCode) ? normalizedCode : null;
+  const rawTier = (options.planTier || 'free').trim().toLowerCase();
+  const exportTier: 'lite' | 'pro' | 'flow_plus' =
+    rawTier === 'flow_plus' || rawTier === 'flow+'
+      ? 'flow_plus'
+      : rawTier === 'pro'
+      ? 'pro'
+      : 'lite';
+
+  const iosProfileUrl = validCode ? `${base}/api/v1/ios/profile?code=${validCode}` : null;
+  const iosExportUrl = validCode
+    ? `${base}/api/v1/ios/export?code=${validCode}&tier=${exportTier}`
+    : null;
+  const hiddifyImportUrl = iosExportUrl ? `hiddify://import/${iosExportUrl}#SentraVPN` : null;
+  const singboxImportUrl = iosExportUrl
+    ? `sing-box://import-remote-profile?url=${iosExportUrl}#SentraVPN`
+    : null;
+  const iosConnectPageUrl = validCode
+    ? `${base}/ios/connect?code=${validCode}&tier=${exportTier}`
+    : null;
+
+  return {
+    apiBaseUrl: base,
+    connectCode: validCode,
+    exportTier,
+    iosProfileUrl,
+    iosExportUrl,
+    hiddifyImportUrl,
+    singboxImportUrl,
+    iosConnectPageUrl,
+    windowsDownloadUrl: `${base}/api/v1/download/windows`,
+    androidDownloadUrl: `${base}/api/v1/download/android`,
+  };
+}
+
+export interface RemoveDeviceOptions {
+  subscriptionCode?: string | null;
+  authToken?: string | null;
+}
+
+export async function removeUserDevice(
+  token: string,
+  deviceId: string,
+  options?: RemoveDeviceOptions
+): Promise<{ success: boolean; removed_device_id?: string }> {
+  const persisted = loadLocalSession() || (await loadAndroidEncryptedSession());
+  const effectiveSubToken = (token || persisted?.subscription_token || '').trim();
+  const effectiveAuthToken = (
+    options?.authToken ||
+    persisted?.auth_token ||
+    effectiveSubToken ||
+    ''
+  ).trim();
+  const normalizedCode = normalizeSubscriptionCode(
+    options?.subscriptionCode ?? persisted?.connect_code ?? ''
+  );
+  const effectiveSubCode = /^\d{8}$/.test(normalizedCode) ? normalizedCode : null;
+
   if (isTauriRuntime()) {
-    await invokeTauri('remove_user_device', { deviceId });
-    return;
+    try {
+      const res = await invokeTauri<{ success?: boolean; removed_device_id?: string }>(
+        'remove_user_device',
+        {
+          deviceId,
+          subscriptionCode: effectiveSubCode,
+          authToken: effectiveAuthToken || null,
+        }
+      );
+      return {
+        success: res?.success !== false,
+        removed_device_id: res?.removed_device_id || deviceId,
+      };
+    } catch (nativeErr) {
+      const msg = nativeErr instanceof Error ? nativeErr.message : String(nativeErr || '');
+      // If native state lacked persisted credentials, fall through to direct HTTP call with resolved credentials
+      if (!msg.includes('کاربر وارد نشده است')) {
+        throw nativeErr;
+      }
+    }
   }
-  await fetchBackendJson('/api/v1/client/devices/remove', {
-    method: 'POST',
-    headers: { 'X-Subscription-Token': token },
-    body: JSON.stringify({ device_id: deviceId }),
-  });
+
+  const headers: Record<string, string> = {};
+  const bearerToken = effectiveAuthToken || effectiveSubToken;
+  if (bearerToken) {
+    headers.Authorization = `Bearer ${bearerToken}`;
+  }
+  if (effectiveSubToken) {
+    headers['X-Subscription-Token'] = effectiveSubToken;
+  }
+  if (effectiveSubCode) {
+    headers['X-Connect-Code'] = effectiveSubCode;
+  }
+
+  const payload: Record<string, unknown> = {
+    device_id: deviceId,
+    target_device_id: deviceId,
+  };
+  if (effectiveSubCode) {
+    payload.subscription_code = effectiveSubCode;
+    payload.connect_code = effectiveSubCode;
+  }
+
+  return fetchBackendJson<{ success: boolean; removed_device_id?: string }>(
+    '/api/v1/client/devices/remove',
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    }
+  );
 }
 
 export async function cleanupLegacyDevices(

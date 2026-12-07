@@ -131,6 +131,7 @@ import { LogsView } from './components/LogsView';
 import { AddConfigModal } from './components/AddConfigModal';
 import { DonateModal } from './components/DonateModal';
 import { UpgradeModal } from './components/UpgradeModal';
+import { WebConnectPreviewModal } from './components/WebConnectPreviewModal';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import {
   loadCachedActiveServer,
@@ -302,6 +303,7 @@ export const App: React.FC = () => {
 
   const [addConfigOpen, setAddConfigOpen] = useState(false);
   const [upgradeModalOpen, setUpgradeModalOpen] = useState(false);
+  const [webConnectModalOpen, setWebConnectModalOpen] = useState(false);
   const [donateModalConfig, setDonateModalConfig] = useState<PersonalConfigItem | null>(null);
   const [toast, setToast] = useState<{ kind: 'success' | 'error' | 'info'; text: string } | null>(null);
 
@@ -1706,6 +1708,12 @@ export const App: React.FC = () => {
       }
     }
 
+    if (!isTauriRuntime()) {
+      pushLog('INFO', 'Web mode connection preview opened.');
+      setWebConnectModalOpen(true);
+      return;
+    }
+
     if (!targetServer) {
       setConnectionError(t(lang, 'selectServerFirst'));
       return;
@@ -1834,10 +1842,25 @@ export const App: React.FC = () => {
 
   const handleRemoveDevice = async (deviceId: string) => {
     if (!session) return;
-    await removeUserDevice(session.subscription_token, deviceId);
-    pushLog('INFO', `Removed device ${deviceId}.`);
-    showToast('success', t(lang, 'deviceRemovedToast'));
-    await syncWithServer(session);
+    try {
+      const activeCode =
+        bootstrap?.subscription?.connect_code ?? session.connect_code ?? null;
+      await removeUserDevice(session.subscription_token, deviceId, {
+        subscriptionCode: activeCode,
+        authToken: session.auth_token || session.subscription_token,
+      });
+      pushLog('INFO', `Removed device ${deviceId}.`);
+      showToast('success', t(lang, 'deviceRemovedToast'));
+      await syncWithServer(session);
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : String(err || '');
+      const cleanMsg = rawMsg.startsWith('AUTH_EXPIRED:')
+        ? rawMsg.slice('AUTH_EXPIRED:'.length).trim()
+        : rawMsg.trim();
+      const displayMsg = cleanMsg || t(lang, 'deviceRemoveFailed');
+      pushLog('ERROR', `Remove device failed (${deviceId}): ${displayMsg}`);
+      showToast('error', displayMsg);
+    }
   };
 
   const handleRequestTelegramLink = async (): Promise<string> => {
@@ -2138,6 +2161,15 @@ export const App: React.FC = () => {
         currentPlanLabel={bootstrap?.subscription?.tier}
         onClose={() => setUpgradeModalOpen(false)}
         onRedeemLicense={handleRedeemLicense}
+      />
+
+      <WebConnectPreviewModal
+        lang={lang}
+        open={webConnectModalOpen}
+        connectCode={bootstrap?.subscription?.connect_code ?? session?.connect_code ?? null}
+        planTier={bootstrap?.subscription?.plan_tier ?? session?.plan_tier ?? null}
+        activeServer={activeServer}
+        onClose={() => setWebConnectModalOpen(false)}
       />
 
       <OfflineIndicator lang={lang} cachedAt={lastConfigCachedAt} />

@@ -114,6 +114,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 }) => {
   const [advancedNetworkOpen, setAdvancedNetworkOpen] = useState(false);
   const [removingId, setRemovingId] = useState<string | null>(null);
+  const [deviceError, setDeviceError] = useState<string | null>(null);
   const [linkCode, setLinkCode] = useState<string | null>(null);
   const [linkLoading, setLinkLoading] = useState(false);
   const [linkError, setLinkError] = useState<string | null>(null);
@@ -697,6 +698,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </span>
           </div>
 
+          {deviceError && (
+            <p
+              role="alert"
+              data-testid="device-remove-error"
+              className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2 text-xs text-rose-700 dark:text-rose-300"
+            >
+              {deviceError}
+            </p>
+          )}
+
           {devices.length === 0 ? (
             <p className="text-xs text-slate-500 dark:text-slate-400">
               {t(lang, 'noDevicesText')}
@@ -723,9 +734,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     type="button"
                     disabled={removingId === dev.device_id}
                     onClick={async () => {
+                      setDeviceError(null);
                       setRemovingId(dev.device_id);
                       try {
                         await onRemoveDevice(dev.device_id);
+                      } catch (err) {
+                        const rawMsg = err instanceof Error ? err.message : String(err || '');
+                        const cleanMsg = rawMsg.startsWith('AUTH_EXPIRED:')
+                          ? rawMsg.slice('AUTH_EXPIRED:'.length).trim()
+                          : rawMsg.trim();
+                        const displayMsg = cleanMsg || t(lang, 'deviceRemoveFailed');
+                        setDeviceError(displayMsg);
+                        onLogEvent?.(displayMsg);
                       } finally {
                         setRemovingId(null);
                       }
@@ -733,7 +753,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     aria-label={t(lang, 'removeDeviceAria', {
                       name: dev.device_name || dev.device_id,
                     })}
-                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 active:scale-[0.97] disabled:opacity-50 transition"
+                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 disabled:opacity-50"
                   >
                     <Trash2 size={14} />
                     <span>{t(lang, 'remove')}</span>

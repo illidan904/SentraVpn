@@ -654,6 +654,110 @@ async function getSubscriptionWithUserByConnectCode(
   return { user, sub };
 }
 
+function normalizeConnectCodeCandidate(raw: unknown): {
+  normalizedCode: string;
+  tokenInCodeField: string | null;
+} {
+  if (typeof raw !== 'string') {
+    return { normalizedCode: '', tokenInCodeField: null };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { normalizedCode: '', tokenInCodeField: null };
+  }
+  if (/^(?:jwt_)?sentra_/i.test(trimmed)) {
+    return {
+      normalizedCode: '',
+      tokenInCodeField: trimmed.replace(/^jwt_sentra_/, ''),
+    };
+  }
+  const normalizedCode = trimmed
+    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[\s\-_]+/g, '');
+  return { normalizedCode, tokenInCodeField: null };
+}
+
+async function resolveClientDeviceSubscription(
+  request: Request,
+  url: URL,
+  db: D1Database,
+  body?: Record<string, unknown>
+): Promise<
+  | { ok: true; found: { user: UserRow; sub: SubscriptionRow } }
+  | { ok: false; status: number; error: string; code: string }
+> {
+  const rawQueryToken = (url.searchParams.get('token') || '').trim().replace(/^jwt_sentra_/, '');
+  let token =
+    extractAuthToken(request, body?.token ?? body?.auth_token ?? body?.subscription_token) ||
+    (rawQueryToken || null);
+
+  const rawCodeSource =
+    (typeof body?.subscription_code === 'string' && body.subscription_code) ||
+    (typeof body?.connect_code === 'string' && body.connect_code) ||
+    (typeof body?.code === 'string' && body.code) ||
+    request.headers.get('X-Connect-Code') ||
+    request.headers.get('X-Subscription-Code') ||
+    url.searchParams.get('subscription_code') ||
+    url.searchParams.get('connect_code') ||
+    url.searchParams.get('code') ||
+    '';
+
+  const { normalizedCode, tokenInCodeField } = normalizeConnectCodeCandidate(rawCodeSource);
+  if (!token && tokenInCodeField) {
+    token = tokenInCodeField;
+  }
+
+  let found: { user: UserRow; sub: SubscriptionRow } | null = null;
+  if (token) {
+    found = await getSubscriptionWithUser(db, token);
+    if (!found) {
+      return {
+        ok: false,
+        status: 401,
+        error: 'توکن معتبر نیست.',
+        code: 'INVALID_TOKEN',
+      };
+    }
+  } else if (normalizedCode) {
+    if (!isValidEightDigitConnectCode(normalizedCode)) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'کد اتصال باید دقیقاً ۸ رقم عددی باشد.',
+        code: 'INVALID_CONNECT_CODE',
+      };
+    }
+    found = await getSubscriptionWithUserByConnectCode(db, normalizedCode);
+    if (!found) {
+      return {
+        ok: false,
+        status: 401,
+        error: 'کد اتصال ۸ رقمی نامعتبر است.',
+        code: 'INVALID_CONNECT_CODE',
+      };
+    }
+  } else {
+    return {
+      ok: false,
+      status: 401,
+      error: 'توکن احراز هویت یا کد اتصال ۸ رقمی ارسال نشده است.',
+      code: 'MISSING_CREDENTIALS',
+    };
+  }
+
+  if (found.user.status !== 'active' || found.sub.status !== 'active') {
+    return {
+      ok: false,
+      status: 403,
+      error: 'حساب یا اشتراک شما غیرفعال است.',
+      code: 'ACCOUNT_SUSPENDED',
+    };
+  }
+
+  return { ok: true, found };
+}
+
 function normalizeMode(raw: string | null | undefined): ConnectionMode {
   const m = (raw || 'web_browsing').trim().toLowerCase();
   if (m === 'download' || m === 'gaming' || m === 'static_ip') return m;
@@ -3934,58 +4038,148 @@ export async function routeRequest(
 
   // 17. Client Devices Management (GET /api/v1/client/devices, remove & legacy cleanup)
   if (method === 'GET' && path === '/api/v1/client/devices') {
-    const token = extractAuthToken(request);
-    if (!token) return errorResponse(401, 'توکن ارسال نشده است.');
-    const found = await getSubscriptionWithUser(env.DB, token);
-    if (!found) return errorResponse(401, 'توکن معتبر نیست.');
+    const rate = checkPublicIpRateLimit('sub', extractClientIp(request));
+    if (!rate.allowed) {
+      return jsonResponse(
+        {
+          success: false,
+          code: 'RATE_LIMITED',
+          error: 'تعداد درخواست‌های شما بیش از حد مجاز است. لطفاً کمی بعد تلاش کنید.',
+        },
+        429,
+        { 'Retry-After': String(rate.retryAfterSec) }
+      );
+    }
 
-    const devices = await listSubscriptionDevices(env.DB, found.sub.id);
+    const authRes = await resolveClientDeviceSubscription(request, url, env.DB);
+    if (!authRes.ok) {
+      return errorResponse(authRes.status, authRes.error, authRes.code);
+    }
+
+    const devices = await listSubscriptionDevices(env.DB, authRes.found.sub.id);
     return jsonResponse({
       success: true,
-      max_concurrent_devices: found.sub.max_concurrent_devices,
+      max_concurrent_devices: authRes.found.sub.max_concurrent_devices,
       active_count: devices.length,
       devices,
     });
   }
 
   if (method === 'POST' && path === '/api/v1/client/devices/remove') {
-    const token = extractAuthToken(request);
-    if (!token) return errorResponse(401, 'توکن ارسال نشده است.');
-    const found = await getSubscriptionWithUser(env.DB, token);
-    if (!found) return errorResponse(401, 'توکن معتبر نیست.');
+    const rate = checkPublicIpRateLimit('sub', extractClientIp(request));
+    if (!rate.allowed) {
+      return jsonResponse(
+        {
+          success: false,
+          code: 'RATE_LIMITED',
+          error: 'تعداد درخواست‌های شما بیش از حد مجاز است. لطفاً کمی بعد تلاش کنید.',
+        },
+        429,
+        { 'Retry-After': String(rate.retryAfterSec) }
+      );
+    }
 
     let body: Record<string, unknown> = {};
     try {
-      body = (await request.json()) as Record<string, unknown>;
+      const rawText = await request.text();
+      if (rawText.trim()) {
+        const parsed = JSON.parse(rawText) as unknown;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          return errorResponse(400, 'بدنه درخواست معتبر نیست.');
+        }
+        body = parsed as Record<string, unknown>;
+      }
     } catch {
       return errorResponse(400, 'بدنه درخواست معتبر نیست.');
     }
 
-    const deviceId = String(body.device_id || '').trim();
-    if (!deviceId) return errorResponse(400, 'شناسه دستگاه ارسال نشده است.');
+    const authRes = await resolveClientDeviceSubscription(request, url, env.DB, body);
+    if (!authRes.ok) {
+      return errorResponse(authRes.status, authRes.error, authRes.code);
+    }
+
+    const deviceId = String(
+      body.target_device_id || body.device_id || body.device_identifier || ''
+    ).trim();
+    if (!deviceId) {
+      return errorResponse(400, 'شناسه دستگاه ارسال نشده است.', 'MISSING_DEVICE_ID');
+    }
+
+    const ownedDevice = await env.DB.prepare(
+      'SELECT id FROM device_sessions WHERE subscription_id = ? AND device_identifier = ? LIMIT 1'
+    )
+      .bind(authRes.found.sub.id, deviceId)
+      .first<{ id: number }>();
+
+    if (!ownedDevice) {
+      const otherOwner = await env.DB.prepare(
+        'SELECT id FROM device_sessions WHERE device_identifier = ? LIMIT 1'
+      )
+        .bind(deviceId)
+        .first<{ id: number }>();
+
+      if (otherOwner) {
+        return errorResponse(
+          403,
+          'این دستگاه متعلق به اشتراک شما نیست.',
+          'DEVICE_OWNERSHIP_MISMATCH'
+        );
+      }
+      return errorResponse(
+        404,
+        'دستگاه مورد نظر روی اشتراک شما یافت نشد.',
+        'DEVICE_NOT_FOUND'
+      );
+    }
 
     await env.DB.prepare(
-      'DELETE FROM device_sessions WHERE subscription_id = ? AND device_identifier = ?'
+      'DELETE FROM device_sessions WHERE id = ? AND subscription_id = ?'
     )
-      .bind(found.sub.id, deviceId)
+      .bind(ownedDevice.id, authRes.found.sub.id)
       .run();
 
     return jsonResponse({ success: true, removed_device_id: deviceId });
   }
 
   if (method === 'POST' && path === '/api/v1/client/devices/cleanup-legacy') {
-    const token = extractAuthToken(request);
-    if (!token) return errorResponse(401, 'توکن ارسال نشده است.');
-    const found = await getSubscriptionWithUser(env.DB, token);
-    if (!found) return errorResponse(401, 'توکن معتبر نیست.');
+    const rate = checkPublicIpRateLimit('sub', extractClientIp(request));
+    if (!rate.allowed) {
+      return jsonResponse(
+        {
+          success: false,
+          code: 'RATE_LIMITED',
+          error: 'تعداد درخواست‌های شما بیش از حد مجاز است. لطفاً کمی بعد تلاش کنید.',
+        },
+        429,
+        { 'Retry-After': String(rate.retryAfterSec) }
+      );
+    }
 
-    const cleanup = await cleanupStaleLegacyDevices(env.DB, found.sub.id);
-    const devices = await listSubscriptionDevices(env.DB, found.sub.id);
+    let body: Record<string, unknown> = {};
+    try {
+      const rawText = await request.text();
+      if (rawText.trim()) {
+        const parsed = JSON.parse(rawText) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          body = parsed as Record<string, unknown>;
+        }
+      }
+    } catch {
+      body = {};
+    }
+
+    const authRes = await resolveClientDeviceSubscription(request, url, env.DB, body);
+    if (!authRes.ok) {
+      return errorResponse(authRes.status, authRes.error, authRes.code);
+    }
+
+    const cleanup = await cleanupStaleLegacyDevices(env.DB, authRes.found.sub.id);
+    const devices = await listSubscriptionDevices(env.DB, authRes.found.sub.id);
     return jsonResponse({
       success: true,
       removed_count: cleanup.removedCount,
       active_count: devices.length,
-      max_concurrent_devices: found.sub.max_concurrent_devices,
+      max_concurrent_devices: authRes.found.sub.max_concurrent_devices,
       devices,
     });
   }

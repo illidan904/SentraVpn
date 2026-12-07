@@ -773,3 +773,155 @@ test('Telegram Bot user_reset_devices and adm_sub_reset_devices_ callbacks work 
     globalThis.fetch = originalFetch;
   }
 });
+
+test('POST /api/v1/client/devices/remove supports Bearer token, 8-digit Sentra Lite code, enforces ownership, and allows GitHub Pages CORS', async () => {
+  resetAllWorkerCachesForTests();
+  const { db, sqlite } = createSqliteD1();
+  const env = createEnv(db);
+
+  seedActiveNodeAndUser(sqlite, {
+    userId: 30,
+    telegramId: 400401,
+    role: 'user',
+    subId: 30,
+    connectCode: '48291034',
+    token: 'sentra_tok_owner_30',
+    maxDevices: 3,
+  });
+  seedActiveNodeAndUser(sqlite, {
+    userId: 31,
+    telegramId: 400402,
+    role: 'user',
+    subId: 31,
+    connectCode: '91827364',
+    token: 'sentra_tok_other_31',
+    maxDevices: 3,
+  });
+
+  sqlite
+    .prepare(
+      `INSERT INTO device_sessions (subscription_id, device_identifier, device_name, os, client_version, app_version, is_active)
+       VALUES
+         (30, 'win-owner-device-1', 'OWNER-PC-1', 'windows', '1.0.15', '1.0.15', 1),
+         (30, 'and-owner-device-2', 'OWNER-PHONE-2', 'android', '1.0.16', '1.0.16', 1),
+         (30, 'web-owner-device-3', 'Web Browser', 'web', '1.0.16', '1.0.16', 1),
+         (31, 'win-other-user-99', 'OTHER-USER-PC', 'windows', '1.0.16', '1.0.16', 1)`
+    )
+    .run();
+
+  // 1. CORS preflight from GitHub Pages (https://illidan904.github.io) succeeds
+  const corsPreflight = await worker.fetch(
+    new Request('https://pol.cyberservice.sbs/api/v1/client/devices/remove', {
+      method: 'OPTIONS',
+      headers: {
+        Origin: 'https://illidan904.github.io',
+        'Access-Control-Request-Method': 'POST',
+        'Access-Control-Request-Headers': 'Content-Type, Authorization, X-Sentra-Client, X-Connect-Code',
+      },
+    }),
+    env,
+    dummyCtx
+  );
+  assert.equal(corsPreflight.status, 204);
+  assert.equal(corsPreflight.headers.get('Access-Control-Allow-Origin'), 'https://illidan904.github.io');
+
+  // 2. Missing credentials rejected with 401
+  const missingCredsRes = await worker.fetch(
+    new Request('https://pol.cyberservice.sbs/api/v1/client/devices/remove', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ device_id: 'win-owner-device-1' }),
+    }),
+    env,
+    dummyCtx
+  );
+  assert.equal(missingCredsRes.status, 401);
+
+  // 3. Sentra Lite (8-digit Persian subscription_code in body, no Bearer token) removes owned device
+  const liteRemoveRes = await worker.fetch(
+    new Request('https://pol.cyberservice.sbs/api/v1/client/devices/remove', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://illidan904.github.io',
+      },
+      body: JSON.stringify({
+        subscription_code: '۴۸۲۹-۱۰۳۴',
+        device_id: 'win-owner-device-1',
+      }),
+    }),
+    env,
+    dummyCtx
+  );
+  assert.equal(liteRemoveRes.status, 200);
+  assert.equal(liteRemoveRes.headers.get('Access-Control-Allow-Origin'), 'https://illidan904.github.io');
+  const liteJson = (await liteRemoveRes.json()) as { success: boolean; removed_device_id: string };
+  assert.equal(liteJson.success, true);
+  assert.equal(liteJson.removed_device_id, 'win-owner-device-1');
+
+  // 4. Cannot remove a device belonging to a DIFFERENT subscription (403 DEVICE_OWNERSHIP_MISMATCH)
+  const crossRemoveRes = await worker.fetch(
+    new Request('https://pol.cyberservice.sbs/api/v1/client/devices/remove', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer sentra_tok_owner_30',
+      },
+      body: JSON.stringify({
+        subscription_code: '48291034',
+        target_device_id: 'win-other-user-99',
+      }),
+    }),
+    env,
+    dummyCtx
+  );
+  assert.equal(crossRemoveRes.status, 403);
+  const crossJson = (await crossRemoveRes.json()) as { success: boolean; code: string };
+  assert.equal(crossJson.success, false);
+  assert.equal(crossJson.code, 'DEVICE_OWNERSHIP_MISMATCH');
+  assert.equal((await listSubscriptionDevices(db, 31)).length, 1);
+
+  // 5. Authorization: Bearer <token> removes second owned device
+  const bearerRemoveRes = await worker.fetch(
+    new Request('https://pol.cyberservice.sbs/api/v1/client/devices/remove', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer sentra_tok_owner_30',
+      },
+      body: JSON.stringify({ device_id: 'and-owner-device-2' }),
+    }),
+    env,
+    dummyCtx
+  );
+  assert.equal(bearerRemoveRes.status, 200);
+
+  // 6. Legacy v1.0.15 query ?token=... removes third owned device
+  const legacyQueryRes = await worker.fetch(
+    new Request('https://pol.cyberservice.sbs/api/v1/client/devices/remove?token=sentra_tok_owner_30', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ device_id: 'web-owner-device-3' }),
+    }),
+    env,
+    dummyCtx
+  );
+  assert.equal(legacyQueryRes.status, 200);
+  assert.equal((await listSubscriptionDevices(db, 30)).length, 0);
+
+  // 7. Removing already-deleted / unknown device returns 404 DEVICE_NOT_FOUND
+  const missingDevRes = await worker.fetch(
+    new Request('https://pol.cyberservice.sbs/api/v1/client/devices/remove', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer sentra_tok_owner_30',
+      },
+      body: JSON.stringify({ device_id: 'web-owner-device-3' }),
+    }),
+    env,
+    dummyCtx
+  );
+  assert.equal(missingDevRes.status, 404);
+});
+

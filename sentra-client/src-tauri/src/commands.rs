@@ -499,15 +499,24 @@ pub async fn get_device_metadata() -> Result<serde_json::Value, String> {
 pub async fn get_user_devices(
     state: State<'_, AppState>,
 ) -> Result<serde_json::Value, String> {
-    let token_opt = {
+    let (state_auth_token, state_sub_token, state_connect_code) = {
         let app_state = state.lock().await;
-        app_state.subscription_token.clone()
+        (
+            app_state.auth_token.clone(),
+            app_state.subscription_token.clone(),
+            app_state.connect_code.clone(),
+        )
     };
+    let saved = AuthManager::load_saved_session();
+    let sub_token = state_sub_token.or_else(|| saved.as_ref().map(|s| s.subscription_token.clone()));
+    let auth_token = state_auth_token
+        .or_else(|| saved.as_ref().map(|s| s.auth_token.clone()))
+        .or_else(|| sub_token.clone());
+    let connect_code = state_connect_code.or_else(|| saved.and_then(|s| s.connect_code));
 
-    let token = match token_opt {
-        Some(t) => t,
-        None => return Err("کاربر وارد نشده است.".to_string()),
-    };
+    if sub_token.is_none() && auth_token.is_none() && connect_code.is_none() {
+        return Err("کاربر وارد نشده است.".to_string());
+    }
 
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(8))
@@ -515,8 +524,33 @@ pub async fn get_user_devices(
         .map_err(|e| e.to_string())?;
 
     for base_url in crate::auth::get_backend_urls() {
-        let url = format!("{}/api/v1/client/devices?token={}", base_url, token);
-        if let Ok(resp) = client.get(&url).send().await {
+        let mut url = format!("{}/api/v1/client/devices", base_url);
+        if let Some(ref code) = connect_code {
+            url = format!("{}?connect_code={}", url, code);
+        }
+        let mut req = client
+            .get(&url)
+            .header(
+                "X-Sentra-Client",
+                format!("SentraVPN/{}", env!("CARGO_PKG_VERSION")),
+            );
+        if let Some(ref bearer) = auth_token {
+            if !bearer.trim().is_empty() {
+                req = req.header("Authorization", format!("Bearer {}", bearer.trim()));
+            }
+        }
+        if let Some(ref sub) = sub_token {
+            if !sub.trim().is_empty() {
+                req = req.header("X-Subscription-Token", sub.trim());
+            }
+        }
+        if let Some(ref code) = connect_code {
+            if !code.trim().is_empty() {
+                req = req.header("X-Connect-Code", code.trim());
+            }
+        }
+
+        if let Ok(resp) = req.send().await {
             if resp.status().is_success() {
                 if let Ok(json) = resp.json::<serde_json::Value>().await {
                     return Ok(json);
@@ -536,7 +570,7 @@ pub async fn replace_user_device(
     vpn: State<'_, Arc<VpnManager>>,
 ) -> Result<ClientState, String> {
     info!("Replacing device {} with current device and reconnecting...", old_device_id);
-    let _ = remove_user_device(old_device_id, state.clone()).await?;
+    let _ = remove_user_device(old_device_id, None, None, state.clone()).await?;
     vpn.start_vpn(app, state.inner().clone()).await?;
     let app_state = state.lock().await;
     Ok(app_state.clone())
@@ -545,33 +579,93 @@ pub async fn replace_user_device(
 #[tauri::command]
 pub async fn remove_user_device(
     device_id: String,
+    subscription_code: Option<String>,
+    auth_token: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<serde_json::Value, String> {
-    let token_opt = {
+    let (state_auth_token, state_sub_token, state_connect_code) = {
         let app_state = state.lock().await;
-        app_state.subscription_token.clone()
+        (
+            app_state.auth_token.clone(),
+            app_state.subscription_token.clone(),
+            app_state.connect_code.clone(),
+        )
     };
+    let saved = AuthManager::load_saved_session();
 
-    let token = match token_opt {
-        Some(t) => t,
-        None => return Err("کاربر وارد نشده است.".to_string()),
-    };
+    let sub_token = state_sub_token
+        .or_else(|| saved.as_ref().map(|s| s.subscription_token.clone()))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let bearer_token = auth_token
+        .or(state_auth_token)
+        .or_else(|| saved.as_ref().map(|s| s.auth_token.clone()))
+        .or_else(|| sub_token.clone())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let resolved_code = subscription_code
+        .or(state_connect_code)
+        .or_else(|| saved.and_then(|s| s.connect_code))
+        .map(|c| crate::vpn_manager::normalize_connect_code(&c))
+        .filter(|c| c.len() == 8 && c.bytes().all(|b| b.is_ascii_digit()));
+
+    if bearer_token.is_none() && sub_token.is_none() && resolved_code.is_none() {
+        return Err("کاربر وارد نشده است.".to_string());
+    }
 
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(8))
         .build()
         .map_err(|e| e.to_string())?;
 
+    let mut body = serde_json::json!({
+        "device_id": device_id,
+        "target_device_id": device_id,
+    });
+    if let Some(ref code) = resolved_code {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("subscription_code".to_string(), serde_json::Value::String(code.clone()));
+            obj.insert("connect_code".to_string(), serde_json::Value::String(code.clone()));
+        }
+    }
+
     for base_url in crate::auth::get_backend_urls() {
-        let url = format!("{}/api/v1/client/devices/remove?token={}", base_url, token);
-        if let Ok(resp) = client.post(&url).json(&serde_json::json!({ "device_id": device_id })).send().await {
+        let url = format!("{}/api/v1/client/devices/remove", base_url);
+        let mut req = client
+            .post(&url)
+            .header(
+                "X-Sentra-Client",
+                format!("SentraVPN/{}", env!("CARGO_PKG_VERSION")),
+            );
+        if let Some(ref bearer) = bearer_token {
+            req = req.header("Authorization", format!("Bearer {}", bearer));
+        }
+        if let Some(ref sub) = sub_token {
+            req = req.header("X-Subscription-Token", sub);
+        }
+        if let Some(ref code) = resolved_code {
+            req = req.header("X-Connect-Code", code);
+        }
+
+        if let Ok(resp) = req.json(&body).send().await {
             if resp.status().is_success() {
                 if let Ok(json) = resp.json::<serde_json::Value>().await {
                     return Ok(json);
                 }
             } else {
                 let err_text = resp.text().await.unwrap_or_default();
-                return Err(format!("خطا در حذف دستگاه: {}", err_text));
+                let parsed_msg = serde_json::from_str::<serde_json::Value>(&err_text)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("error")
+                            .or_else(|| v.get("message"))
+                            .and_then(|m| m.as_str())
+                            .map(|s| s.to_string())
+                    })
+                    .unwrap_or(err_text);
+                return Err(format!("خطا در حذف دستگاه: {}", parsed_msg));
             }
         }
     }

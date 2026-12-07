@@ -11,6 +11,8 @@ import type { Env } from './types.ts';
 
 const PAGES_DEV_ORIGIN_RE =
   /^https:\/\/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.pages\.dev$/i;
+const LOCALHOST_DEV_ORIGIN_RE =
+  /^http:\/\/(?:localhost|127\.0\.0\.1)(?::\d{1,5})?$/i;
 
 export function resolveAllowedOrigin(request: Request, env: Env): string | null {
   const origin = request.headers.get('Origin');
@@ -18,6 +20,11 @@ export function resolveAllowedOrigin(request: Request, env: Env): string | null 
 
   // Allow any HTTPS Cloudflare Pages deployment (*.pages.dev) for the Telegram Mini App
   if (PAGES_DEV_ORIGIN_RE.test(origin)) {
+    return origin;
+  }
+
+  // Allow local development/preview origins (http://localhost:* / http://127.0.0.1:*)
+  if (LOCALHOST_DEV_ORIGIN_RE.test(origin)) {
     return origin;
   }
 
@@ -37,8 +44,9 @@ export function resolveAllowedOrigin(request: Request, env: Env): string | null 
     }
   }
 
-  // Allow Tauri native desktop/Android WebView origins + explicitly configured web origins
+  // Allow Tauri native desktop/Android WebView origins, GitHub Pages dashboard, and configured origins
   const defaultOrigins = new Set([
+    'https://illidan904.github.io',
     'tauri://localhost',
     'http://tauri.localhost',
     'https://tauri.localhost',
@@ -62,7 +70,7 @@ function applySecurityAndCorsHeaders(
     headers.set('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
     headers.set(
       'Access-Control-Allow-Headers',
-      'Content-Type, Authorization, X-Telegram-Init-Data, X-Subscription-Token, X-Sentra-Client, X-Connect-Code, X-Device-Id, X-Device-Name, X-Quality-Secret, X-App-Version, If-None-Match'
+      'Content-Type, Authorization, X-Telegram-Init-Data, X-Subscription-Token, X-Sentra-Client, X-Connect-Code, X-Subscription-Code, X-Device-Id, X-Device-Name, X-Quality-Secret, X-App-Version, If-None-Match'
     );
     headers.set(
       'Access-Control-Expose-Headers',
