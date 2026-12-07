@@ -6,6 +6,7 @@ on:
       - main
     paths:
       - 'sentra-client/**'
+      - 'package.json'
       - '.github/workflows/deploy-pages.yml'
   workflow_dispatch:
 
@@ -22,34 +23,40 @@ jobs:
   build:
     name: Build sentra-client for GitHub Pages
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: sentra-client
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js 22
+      - name: Setup Node.js 20
         uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '20'
           cache: 'npm'
-          cache-dependency-path: sentra-client/package.json
+          cache-dependency-path: |
+            package.json
+            sentra-client/package.json
 
-      - name: Install dependencies
-        run: npm ci --no-audit --no-fund || npm install --no-audit --no-fund
+      - name: Install workspace & sentra-client dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci --no-audit --no-fund --legacy-peer-deps || npm install --no-audit --no-fund --legacy-peer-deps
 
       - name: Run TypeScript typecheck
+        working-directory: sentra-client
         run: npm run typecheck
 
       - name: Run unit tests
+        working-directory: sentra-client
         run: npm test
 
       - name: Build web bundle
+        working-directory: sentra-client
         env:
           VITE_BASE_PATH: /SentraVpn/
           VITE_API_BASE_URL: https://pol.cyberservice.sbs
         run: |
+          set -euo pipefail
           npm run build
           touch dist/.nojekyll
           cp dist/index.html dist/404.html
