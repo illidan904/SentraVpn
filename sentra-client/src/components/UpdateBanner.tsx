@@ -22,6 +22,42 @@ export interface ReleaseUpdateInfo {
 
 const DEFAULT_RELEASES_URL = 'https://github.com/illidan904/SentraVpn/releases/latest';
 
+export function formatReleaseBannerSummary(raw?: string | null, maxLength = 160): string {
+  if (!raw || typeof raw !== 'string') return '';
+
+  const cleanedLines = raw
+    .replace(/\r\n?/g, '\n')
+    .replace(/```[\s\S]*?```/g, (block) =>
+      block.replace(/^```[^\n]*\n?/m, '').replace(/```$/m, '')
+    )
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/<[^>]+>/g, ' ')
+    .split('\n')
+    .map((line) =>
+      line
+        .replace(/^\s*[-*_]{3,}\s*$/g, '')
+        .replace(/^\s*#{1,6}\s*/g, '')
+        .replace(/^\s*>\s*/g, '')
+        .replace(/^\s*(?:[-*+•]|\d+[.)])\s+/g, '')
+        .replace(/`([^`]*)`/g, '$1')
+        .replace(/\*\*([\s\S]*?)\*\*/g, '$1')
+        .replace(/__([\s\S]*?)__/g, '$1')
+        .replace(/~~([\s\S]*?)~~/g, '$1')
+        .replace(/(^|\s)\*([^*\n]+)\*(?=\s|$|[.,!?;:])/g, '$1$2')
+        .replace(/(^|\s)_([^_\n]+)_(?=\s|$|[.,!?;:])/g, '$1$2')
+        .replace(/[*`#]/g, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+    )
+    .filter((line) => line.length > 0);
+
+  const joined = cleanedLines.join(' · ').replace(/\s+/g, ' ').trim();
+  if (!joined) return '';
+  if (joined.length <= maxLength) return joined;
+  return `${joined.slice(0, Math.max(1, maxLength - 1)).trimEnd()}…`;
+}
+
 function isSafeHttpsUrl(raw: string | undefined | null): raw is string {
   if (!raw || typeof raw !== 'string') return false;
   try {
@@ -116,6 +152,8 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({
       progress?.stage === 'installing' ||
       progress?.stage === 'restarting');
 
+  const cleanChangelog = formatReleaseBannerSummary(resolved.changelogFa);
+
   return (
     <div
       role="status"
@@ -140,12 +178,12 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({
           <span className="truncate tabular-nums text-[11px]">
             {t(lang, 'updateVersion', { version: resolved.version })}
           </span>
-          {resolved.changelogFa && !isDownloading && (
+          {cleanChangelog && !isDownloading && (
             <span
               className="hidden sm:inline truncate text-[11px] text-emerald-800/80 dark:text-emerald-200/80"
-              title={resolved.changelogFa}
+              title={cleanChangelog}
             >
-              — {resolved.changelogFa}
+              — {cleanChangelog}
             </span>
           )}
         </div>

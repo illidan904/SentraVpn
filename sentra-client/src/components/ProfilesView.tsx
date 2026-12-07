@@ -25,6 +25,7 @@ import {
   sortOutboundsByLatency,
 } from '../utils/pingOptimization';
 import { buildGroupedCountryServers } from '../utils/serverGrouping';
+import { isTauriRuntime } from '../services/api';
 
 interface ProfilesViewProps {
   lang: Language;
@@ -95,6 +96,7 @@ export const ProfilesView: React.FC<ProfilesViewProps> = ({
 }) => {
   const [search, setSearch] = useState('');
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const isWebMode = !isTauriRuntime();
 
   useEffect(() => {
     if (!pingOptimizationEnabled || lastPingOptimizedAt === null) return;
@@ -145,6 +147,7 @@ export const ProfilesView: React.FC<ProfilesViewProps> = ({
               <button
                 type="button"
                 data-testid="test-all-btn"
+                title={isWebMode ? t(lang, 'webPingTooltip') : undefined}
                 onClick={onPingAllOutbounds}
                 disabled={totalTestable === 0 || testingAll}
                 className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:border-emerald-500/50 hover:text-emerald-600 dark:hover:text-emerald-400 disabled:opacity-50 whitespace-nowrap transition duration-150 active:scale-[0.97]"
@@ -201,10 +204,10 @@ export const ProfilesView: React.FC<ProfilesViewProps> = ({
               <span
                 dir="ltr"
                 className={`shrink-0 rounded-lg border px-2.5 py-1 font-mono text-[11px] font-semibold tabular-nums ${latencyBadgeClasses(
-                  getLatencyTier(activeServer.latency_ms, true)
+                  getLatencyTier(activeServer.latency_ms, !isWebMode)
                 )}`}
               >
-                {formatPing(activeServer.latency_ms, lang, true)}
+                {formatPing(activeServer.latency_ms, lang, !isWebMode)}
               </span>
             ) : null}
           </button>
@@ -363,10 +366,12 @@ export const ProfilesView: React.FC<ProfilesViewProps> = ({
                         activeServer?.kind === 'server' &&
                         activeServer.id === node.id;
                       const tested = node.id in livePings;
+                      const effectiveTested = isWebMode ? false : tested;
                       const resolved = resolveOutboundLatency(node, livePings);
                       const ping = resolved.latencyMs;
                       const isPinging = Boolean(pingingIds[node.id]);
-                      const tier = getLatencyTier(ping, tested);
+                      const tier = getLatencyTier(ping, effectiveTested);
+                      const showVerifiedByCore = isWebMode && ping !== null && ping > 0;
                       const isTopFastest =
                         pingOptimizationEnabled &&
                         groupedServers.fastestNodeId === node.id &&
@@ -410,6 +415,17 @@ export const ProfilesView: React.FC<ProfilesViewProps> = ({
                                     ? t(lang, 'officialServer')
                                     : t(lang, 'communityServer')}
                                 </span>
+                                {showVerifiedByCore && (
+                                  <>
+                                    <span aria-hidden="true">·</span>
+                                    <span
+                                      data-testid="verified-by-core-badge"
+                                      className="font-medium text-emerald-700 dark:text-emerald-400"
+                                    >
+                                      {t(lang, 'verifiedByCore')}
+                                    </span>
+                                  </>
+                                )}
                                 {hasHealthScore && (
                                   <>
                                     <span aria-hidden="true">·</span>
@@ -440,6 +456,7 @@ export const ProfilesView: React.FC<ProfilesViewProps> = ({
                               type="button"
                               onClick={() => onPingServerOutbound(node)}
                               disabled={isPinging}
+                              title={isWebMode ? t(lang, 'webPingTooltip') : undefined}
                               aria-label={t(lang, 'pingNodeAria', { name: node.name })}
                               className={`inline-flex min-w-[74px] items-center justify-center gap-1 rounded-lg border px-2.5 py-1.5 font-mono text-[11px] font-semibold tabular-nums transition duration-150 active:scale-95 ${latencyBadgeClasses(
                                 isPinging ? 'idle' : tier
@@ -450,7 +467,7 @@ export const ProfilesView: React.FC<ProfilesViewProps> = ({
                                 size={12}
                                 className={isPinging ? 'animate-pulse text-emerald-500' : ''}
                               />
-                              <span>{isPinging ? '...' : formatPing(ping, lang, tested)}</span>
+                              <span>{isPinging ? '...' : formatPing(ping, lang, effectiveTested)}</span>
                             </button>
                           </div>
                         </div>
@@ -501,9 +518,10 @@ export const ProfilesView: React.FC<ProfilesViewProps> = ({
                 const isSelected =
                   !autoMode && activeServer?.kind === 'personal' && activeServer.id === cfg.id;
                 const tested = cfg.id in livePings;
+                const effectiveTested = isWebMode ? false : tested;
                 const ping = tested ? livePings[cfg.id] : cfg.latency_ms;
                 const isPinging = Boolean(pingingIds[cfg.id]);
-                const tier = getLatencyTier(ping, tested);
+                const tier = getLatencyTier(ping, effectiveTested);
 
                 return (
                   <div
@@ -554,6 +572,7 @@ export const ProfilesView: React.FC<ProfilesViewProps> = ({
                           type="button"
                           onClick={() => onPingPersonalConfig(cfg)}
                           disabled={isPinging}
+                          title={isWebMode ? t(lang, 'webPingTooltip') : undefined}
                           aria-label={t(lang, 'pingNodeAria', { name: cfg.name })}
                           className={`inline-flex min-w-[74px] items-center justify-center gap-1 rounded-xl border px-3 py-2 font-mono text-xs font-semibold tabular-nums transition duration-150 active:scale-95 ${latencyBadgeClasses(
                             isPinging ? 'idle' : tier
@@ -561,7 +580,7 @@ export const ProfilesView: React.FC<ProfilesViewProps> = ({
                           dir="ltr"
                         >
                           <Activity size={13} className={isPinging ? 'animate-pulse text-emerald-500' : ''} />
-                          <span>{isPinging ? '...' : formatPing(ping, lang, tested)}</span>
+                          <span>{isPinging ? '...' : formatPing(ping, lang, effectiveTested)}</span>
                         </button>
 
                         <button

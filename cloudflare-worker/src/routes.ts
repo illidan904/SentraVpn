@@ -3039,7 +3039,7 @@ export async function routeRequest(
       body = (await request.json()) as Record<string, unknown>;
     } catch {
       recordAuthFailure(clientIp);
-      return errorResponse(400, 'بدنه درخواست معتبر نیست.');
+      return errorResponse(400, 'بدنه درخواست معتبر نیست.', 'INVALID_BODY');
     }
 
     const usernameCheck = validateUnifiedUsername(body.username);
@@ -3182,14 +3182,14 @@ export async function routeRequest(
       body = (await request.json()) as Record<string, unknown>;
     } catch {
       recordAuthFailure(clientIp);
-      return errorResponse(400, 'بدنه درخواست معتبر نیست.');
+      return errorResponse(400, 'بدنه درخواست معتبر نیست.', 'INVALID_BODY');
     }
 
     const identifier = normalizeLoginIdentifier(body.username);
     const password = typeof body.password === 'string' ? body.password : '';
     if (!identifier || !password) {
       recordAuthFailure(clientIp);
-      return errorResponse(400, 'نام کاربری و رمز عبور الزامی است.');
+      return errorResponse(400, 'نام کاربری و رمز عبور الزامی است.', 'MISSING_CREDENTIALS');
     }
 
     const user = await env.DB.prepare(
@@ -3238,7 +3238,7 @@ export async function routeRequest(
     }
 
     if (!sub) {
-      return errorResponse(500, 'خطا در بازیابی اشتراک کاربر.');
+      return errorResponse(500, 'خطا در بازیابی اشتراک کاربر.', 'SUBSCRIPTION_LOOKUP_FAILED');
     }
 
     if (!sub.connect_code) {
@@ -3320,12 +3320,12 @@ export async function routeRequest(
     try {
       body = (await request.json()) as Record<string, unknown>;
     } catch {
-      return errorResponse(400, 'بدنه درخواست معتبر نیست.');
+      return errorResponse(400, 'بدنه درخواست معتبر نیست.', 'INVALID_BODY');
     }
 
     const code = String(body.connect_code || body.code || '').trim();
     if (!/^\d{6,8}$/.test(code)) {
-      return errorResponse(400, 'کد اتصال ۸ رقمی معتبر نیست.');
+      return errorResponse(400, 'کد اتصال ۸ رقمی معتبر نیست.', 'INVALID_CONNECT_CODE');
     }
 
     // 12a. First check permanent 8-digit subscriptions.connect_code (zero D1 writes!)
@@ -3333,7 +3333,7 @@ export async function routeRequest(
       const byCode = await getSubscriptionWithUserByConnectCode(env.DB, code);
       if (byCode) {
         if (byCode.user.status !== 'active' || byCode.sub.status !== 'active') {
-          return errorResponse(403, 'حساب کاربری یا اشتراک شما غیرفعال است.');
+          return errorResponse(403, 'حساب کاربری یا اشتراک شما غیرفعال است.', 'ACCOUNT_SUSPENDED');
         }
         const codeDeviceMeta = extractDeviceMetadataFromRequest(request, body);
         if (codeDeviceMeta.deviceId.length >= 4) {
@@ -3380,7 +3380,7 @@ export async function routeRequest(
       .first<UserRow>();
 
     if (!user) {
-      return errorResponse(401, 'کد اتصال ۸ رقمی نامعتبر یا منقضی شده است.');
+      return errorResponse(401, 'کد اتصال ۸ رقمی نامعتبر یا منقضی شده است.', 'EXPIRED_CONNECT_CODE');
     }
 
     const [, subBatchRes] = await executeD1Batch<Record<string, unknown>>(env.DB, [
@@ -3394,7 +3394,7 @@ export async function routeRequest(
 
     const sub = ((subBatchRes?.results || [])[0] as unknown as SubscriptionRow | undefined) ?? null;
     if (!sub) {
-      return errorResponse(404, 'اشتراک فعالی یافت نشد.');
+      return errorResponse(404, 'اشتراک فعالی یافت نشد.', 'SUBSCRIPTION_NOT_FOUND');
     }
 
     return jsonResponse({
@@ -4085,12 +4085,12 @@ export async function routeRequest(
       if (rawText.trim()) {
         const parsed = JSON.parse(rawText) as unknown;
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-          return errorResponse(400, 'بدنه درخواست معتبر نیست.');
+          return errorResponse(400, 'بدنه درخواست معتبر نیست.', 'INVALID_BODY');
         }
         body = parsed as Record<string, unknown>;
       }
     } catch {
-      return errorResponse(400, 'بدنه درخواست معتبر نیست.');
+      return errorResponse(400, 'بدنه درخواست معتبر نیست.', 'INVALID_BODY');
     }
 
     const authRes = await resolveClientDeviceSubscription(request, url, env.DB, body);
@@ -4138,7 +4138,22 @@ export async function routeRequest(
       .bind(ownedDevice.id, authRes.found.sub.id)
       .run();
 
-    return jsonResponse({ success: true, removed_device_id: deviceId });
+    await env.DB.prepare(
+      'UPDATE subscriptions SET account_rev = COALESCE(account_rev, 1) + 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?'
+    )
+      .bind(authRes.found.sub.id)
+      .run()
+      .catch(() => undefined);
+
+    const remainingDevices = await listSubscriptionDevices(env.DB, authRes.found.sub.id);
+
+    return jsonResponse({
+      success: true,
+      removed_device_id: deviceId,
+      active_count: remainingDevices.length,
+      max_concurrent_devices: authRes.found.sub.max_concurrent_devices,
+      devices: remainingDevices.slice(0, 20),
+    });
   }
 
   if (method === 'POST' && path === '/api/v1/client/devices/cleanup-legacy') {

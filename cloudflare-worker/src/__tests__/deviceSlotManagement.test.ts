@@ -855,9 +855,21 @@ test('POST /api/v1/client/devices/remove supports Bearer token, 8-digit Sentra L
   );
   assert.equal(liteRemoveRes.status, 200);
   assert.equal(liteRemoveRes.headers.get('Access-Control-Allow-Origin'), 'https://illidan904.github.io');
-  const liteJson = (await liteRemoveRes.json()) as { success: boolean; removed_device_id: string };
+  const liteJson = (await liteRemoveRes.json()) as {
+    success: boolean;
+    removed_device_id: string;
+    active_count: number;
+    max_concurrent_devices: number;
+    devices: Array<{ device_id: string }>;
+  };
   assert.equal(liteJson.success, true);
   assert.equal(liteJson.removed_device_id, 'win-owner-device-1');
+  assert.equal(liteJson.active_count, 2);
+  assert.equal(liteJson.devices.length, 2);
+  assert.equal(
+    liteJson.devices.some((d) => d.device_id === 'win-owner-device-1'),
+    false
+  );
 
   // 4. Cannot remove a device belonging to a DIFFERENT subscription (403 DEVICE_OWNERSHIP_MISMATCH)
   const crossRemoveRes = await worker.fetch(
@@ -895,6 +907,16 @@ test('POST /api/v1/client/devices/remove supports Bearer token, 8-digit Sentra L
     dummyCtx
   );
   assert.equal(bearerRemoveRes.status, 200);
+  const bearerJson = (await bearerRemoveRes.json()) as {
+    success: boolean;
+    active_count: number;
+    devices: Array<{ device_id: string }>;
+  };
+  assert.equal(bearerJson.active_count, 1);
+  assert.deepEqual(
+    bearerJson.devices.map((d) => d.device_id),
+    ['web-owner-device-3']
+  );
 
   // 6. Legacy v1.0.15 query ?token=... removes third owned device
   const legacyQueryRes = await worker.fetch(
@@ -924,4 +946,53 @@ test('POST /api/v1/client/devices/remove supports Bearer token, 8-digit Sentra L
   );
   assert.equal(missingDevRes.status, 404);
 });
+
+test('Auth routes emit structured error codes alongside localized messages', async () => {
+  resetAllWorkerCachesForTests();
+  const { db } = createSqliteD1();
+  const env = createEnv(db);
+
+  const badFormatRes = await worker.fetch(
+    new Request('https://pol.cyberservice.sbs/api/v1/auth/code-login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: 'abc' }),
+    }),
+    env,
+    dummyCtx
+  );
+  assert.equal(badFormatRes.status, 400);
+  const badFormatJson = (await badFormatRes.json()) as { success: boolean; code: string };
+  assert.equal(badFormatJson.success, false);
+  assert.equal(badFormatJson.code, 'INVALID_CONNECT_CODE');
+
+  const expiredCodeRes = await worker.fetch(
+    new Request('https://pol.cyberservice.sbs/api/v1/auth/code-login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: '99998888' }),
+    }),
+    env,
+    dummyCtx
+  );
+  assert.equal(expiredCodeRes.status, 401);
+  const expiredJson = (await expiredCodeRes.json()) as { success: boolean; code: string };
+  assert.equal(expiredJson.success, false);
+  assert.equal(expiredJson.code, 'EXPIRED_CONNECT_CODE');
+
+  const badLoginRes = await worker.fetch(
+    new Request('https://pol.cyberservice.sbs/api/v1/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'no_such_user', password: 'wrongpassword' }),
+    }),
+    env,
+    dummyCtx
+  );
+  assert.equal(badLoginRes.status, 401);
+  const badLoginJson = (await badLoginRes.json()) as { success: boolean; code: string };
+  assert.equal(badLoginJson.success, false);
+  assert.equal(badLoginJson.code, 'INVALID_CREDENTIALS');
+});
+
 

@@ -19,6 +19,7 @@ import {
   type Language,
   applyDocumentLanguage,
   getInitialLanguage,
+  localizeAuthError,
   t,
 } from './i18n/translations';
 import {
@@ -106,6 +107,7 @@ import {
   removeUserDevice,
   reportNodeFailure,
   requestTelegramLinkCode,
+  resolveClientDeviceMetadata,
   restorePersistedSession,
   savePersonalConfigs,
   setActiveOutboundNative,
@@ -245,6 +247,7 @@ export const App: React.FC = () => {
     'splashChecking'
   );
   const [session, setSession] = useState<PersistedSession | null>(null);
+  const [currentDeviceId, setCurrentDeviceId] = useState<string | null>(null);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
 
   const [bootstrap, setBootstrap] = useState<BootstrapResponse | null>(null);
@@ -668,7 +671,7 @@ export const App: React.FC = () => {
           await logoutSession();
           setSession(null);
           setBootstrap(null);
-          setAuthNotice(clean || t(langRef.current, 'sessionExpiredNotice'));
+          setAuthNotice(localizeAuthError(err, langRef.current, 'sessionExpiredNotice'));
         } else if (!silent) {
           if (typeof navigator !== 'undefined' && !navigator.onLine) {
             pushLog('INFO', 'Offline mode active — running with locally cached configuration.');
@@ -725,6 +728,20 @@ export const App: React.FC = () => {
       window.removeEventListener('sentra:sw-offline-ready', onOfflineReady);
     };
   }, [pushLog]);
+
+  useEffect(() => {
+    let active = true;
+    void resolveClientDeviceMetadata()
+      .then((meta) => {
+        if (active && meta?.device_id) {
+          setCurrentDeviceId(meta.device_id);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // Startup bootstrap: hydrate instantly from last known local config cache (0ms offline boot), then sync in background
   useEffect(() => {
@@ -1437,6 +1454,33 @@ export const App: React.FC = () => {
 
   const handlePingNode = useCallback(
     async (id: string, host: string, port: number): Promise<number | null> => {
+      if (!isTauriRuntime()) {
+        const matchedServer = outboundsRef.current.find((o) => o.id === id);
+        if (matchedServer) {
+          const verifiedMs =
+            typeof matchedServer.latency_ms === 'number' &&
+            Number.isFinite(matchedServer.latency_ms) &&
+            matchedServer.latency_ms > 0
+              ? Math.round(matchedServer.latency_ms)
+              : null;
+          if (verifiedMs !== null) {
+            setLivePings((prev) => ({ ...prev, [id]: verifiedMs }));
+            setActiveServer((curr) =>
+              curr && curr.id === id ? { ...curr, latency_ms: verifiedMs } : curr
+            );
+          }
+          pushLog(
+            'INFO',
+            verifiedMs !== null
+              ? `Core-verified latency = ${verifiedMs} ms`
+              : 'Core-verified latency unavailable for this node in web preview.'
+          );
+          return verifiedMs;
+        }
+        const matchedPersonal = personalConfigsRef.current.find((c) => c.id === id);
+        return matchedPersonal?.latency_ms ?? null;
+      }
+
       setPingingIds((prev) => ({ ...prev, [id]: true }));
       try {
         const ms = await pingServerNode(host, port);
@@ -1455,6 +1499,41 @@ export const App: React.FC = () => {
     const serverList = bootstrap?.outbounds || [];
     const personalList = personalConfigs.filter((c) => !c.is_subscription);
     if (serverList.length === 0 && personalList.length === 0) return;
+
+    if (!isTauriRuntime()) {
+      const nextPings: Record<string, number | null> = { ...livePingsRef.current };
+      let verifiedCount = 0;
+      for (const node of serverList) {
+        if (
+          typeof node.latency_ms === 'number' &&
+          Number.isFinite(node.latency_ms) &&
+          node.latency_ms > 0
+        ) {
+          nextPings[node.id] = Math.round(node.latency_ms);
+          verifiedCount += 1;
+        }
+      }
+      livePingsRef.current = nextPings;
+      setLivePings(nextPings);
+      const currActive = activeServerRef.current;
+      if (currActive && typeof nextPings[currActive.id] === 'number') {
+        const verifiedMs = nextPings[currActive.id] as number;
+        setActiveServer((curr) =>
+          curr && curr.id === currActive.id ? { ...curr, latency_ms: verifiedMs } : curr
+        );
+      }
+      if (serverList.length > 0 && pingOptimizationEnabledRef.current) {
+        const now = Date.now();
+        lastPingOptimizedAtRef.current = now;
+        setLastPingOptimizedAt(now);
+      }
+      pushLog(
+        'INFO',
+        `Web mode: refreshed Core-verified latency for ${verifiedCount}/${serverList.length} servers.`
+      );
+      showToast('info', t(langRef.current, 'webPingToast'));
+      return;
+    }
 
     setTestingAll(true);
     pushLog(
@@ -1478,7 +1557,7 @@ export const App: React.FC = () => {
         setLastPingOptimizedAt(now);
       }
     }
-  }, [bootstrap, personalConfigs, handlePingNode, pushLog]);
+  }, [bootstrap, personalConfigs, handlePingNode, pushLog, showToast]);
 
   // Persist Ping Optimization toggle across sessions
   useEffect(() => {
@@ -1499,35 +1578,49 @@ export const App: React.FC = () => {
     pingOptimizingRef.current = true;
     setPingOptimizing(true);
     try {
-      const probeTargets = nodes.filter((node) => node.is_online !== false);
-      const results = await Promise.all(
-        probeTargets.map(async (node) => {
-          try {
-            const ms = await pingServerNode(node.server_address, node.server_port);
-            return [node.id, ms] as const;
-          } catch {
-            return [node.id, null] as const;
-          }
-        })
-      );
-
-      // Abort committing if user signed out mid-sweep
-      if (!sessionRef.current) return;
-
       const mergedPings: Record<string, number | null> = { ...livePingsRef.current };
-      for (const [id, ms] of results) {
-        mergedPings[id] = ms;
-      }
 
-      livePingsRef.current = mergedPings;
-      setLivePings(mergedPings);
-
-      const currentActive = activeServerRef.current;
-      if (currentActive && currentActive.id in mergedPings) {
-        const latestMs = mergedPings[currentActive.id];
-        setActiveServer((curr) =>
-          curr && curr.id === currentActive.id ? { ...curr, latency_ms: latestMs } : curr
+      if (isTauriRuntime()) {
+        const probeTargets = nodes.filter((node) => node.is_online !== false);
+        const results = await Promise.all(
+          probeTargets.map(async (node) => {
+            try {
+              const ms = await pingServerNode(node.server_address, node.server_port);
+              return [node.id, ms] as const;
+            } catch {
+              return [node.id, null] as const;
+            }
+          })
         );
+
+        // Abort committing if user signed out mid-sweep
+        if (!sessionRef.current) return;
+
+        for (const [id, ms] of results) {
+          mergedPings[id] = ms;
+        }
+
+        livePingsRef.current = mergedPings;
+        setLivePings(mergedPings);
+
+        const currentActive = activeServerRef.current;
+        if (currentActive && currentActive.id in mergedPings) {
+          const latestMs = mergedPings[currentActive.id];
+          setActiveServer((curr) =>
+            curr && curr.id === currentActive.id ? { ...curr, latency_ms: latestMs } : curr
+          );
+        }
+      } else {
+        if (!sessionRef.current) return;
+        for (const node of nodes) {
+          if (
+            typeof node.latency_ms === 'number' &&
+            Number.isFinite(node.latency_ms) &&
+            node.latency_ms > 0
+          ) {
+            mergedPings[node.id] = Math.round(node.latency_ms);
+          }
+        }
       }
 
       const now = Date.now();
@@ -1632,6 +1725,28 @@ export const App: React.FC = () => {
     if (list.length === 0) {
       showToast('error', t(langRef.current, 'noServersTitle'));
       return null;
+    }
+
+    if (!isTauriRuntime()) {
+      const fastest = selectFastestHealthyServer(list, livePingsRef.current);
+      if (!fastest) {
+        showToast('error', t(langRef.current, 'noHealthyServerFound'));
+        return null;
+      }
+      const selection = outboundToSelection(fastest.node, fastest.latencyMs);
+      setActiveServer(selection);
+      pushLog(
+        'INFO',
+        `Auto Select picked Core-verified fastest server ${fastest.node.name} (${fastest.latencyMs} ms).`
+      );
+      showToast(
+        'success',
+        t(langRef.current, 'autoSelectedToast', {
+          name: fastest.node.name,
+          ms: fastest.latencyMs,
+        })
+      );
+      return selection;
     }
 
     setAutoResolving(true);
@@ -1842,22 +1957,72 @@ export const App: React.FC = () => {
 
   const handleRemoveDevice = async (deviceId: string) => {
     if (!session) return;
+    const resolvedCurrentId =
+      currentDeviceId || (await resolveClientDeviceMetadata().catch(() => null))?.device_id || null;
+    const isRemovingCurrent = Boolean(resolvedCurrentId && deviceId === resolvedCurrentId);
+    const prevBootstrap = bootstrap;
+
+    if (!isRemovingCurrent && prevBootstrap) {
+      const filteredDevices = prevBootstrap.devices.filter((d) => d.device_id !== deviceId);
+      const optimisticNext: BootstrapResponse = {
+        ...prevBootstrap,
+        devices: filteredDevices,
+        subscription: {
+          ...prevBootstrap.subscription,
+          active_devices_count: filteredDevices.length,
+        },
+      };
+      setBootstrap(optimisticNext);
+      saveCachedBootstrapSnapshot(session.subscription_token, optimisticNext);
+    }
+
     try {
       const activeCode =
-        bootstrap?.subscription?.connect_code ?? session.connect_code ?? null;
-      await removeUserDevice(session.subscription_token, deviceId, {
+        prevBootstrap?.subscription?.connect_code ?? session.connect_code ?? null;
+      const res = await removeUserDevice(session.subscription_token, deviceId, {
         subscriptionCode: activeCode,
         authToken: session.auth_token || session.subscription_token,
       });
+
+      if (isRemovingCurrent) {
+        pushLog('INFO', `Removed current device ${deviceId}. Signing out cleanly.`);
+        await handleLogout();
+        showToast('info', t(lang, 'currentDeviceRemovedToast'));
+        return;
+      }
+
+      if (prevBootstrap) {
+        const nextDevices = Array.isArray(res.devices)
+          ? res.devices
+          : prevBootstrap.devices.filter((d) => d.device_id !== deviceId);
+        const nextCount =
+          typeof res.active_count === 'number' ? res.active_count : nextDevices.length;
+        const confirmedNext: BootstrapResponse = {
+          ...prevBootstrap,
+          devices: nextDevices,
+          subscription: {
+            ...prevBootstrap.subscription,
+            active_devices_count: nextCount,
+            ...(typeof res.max_concurrent_devices === 'number'
+              ? { max_concurrent_devices: res.max_concurrent_devices }
+              : {}),
+          },
+        };
+        setBootstrap(confirmedNext);
+        saveCachedBootstrapSnapshot(session.subscription_token, confirmedNext);
+      }
+
       pushLog('INFO', `Removed device ${deviceId}.`);
       showToast('success', t(lang, 'deviceRemovedToast'));
-      await syncWithServer(session);
+      if (!Array.isArray(res.devices)) {
+        await syncWithServer(session);
+      }
     } catch (err) {
-      const rawMsg = err instanceof Error ? err.message : String(err || '');
-      const cleanMsg = rawMsg.startsWith('AUTH_EXPIRED:')
-        ? rawMsg.slice('AUTH_EXPIRED:'.length).trim()
-        : rawMsg.trim();
-      const displayMsg = cleanMsg || t(lang, 'deviceRemoveFailed');
+      if (!isRemovingCurrent && prevBootstrap) {
+        setBootstrap(prevBootstrap);
+        saveCachedBootstrapSnapshot(session.subscription_token, prevBootstrap);
+      }
+      const displayMsg = localizeAuthError(err, lang, 'deviceRemoveFailed');
       pushLog('ERROR', `Remove device failed (${deviceId}): ${displayMsg}`);
       showToast('error', displayMsg);
     }
@@ -2095,6 +2260,7 @@ export const App: React.FC = () => {
               useWarp={useWarp}
               customDns={customDns}
               devices={bootstrap?.devices || []}
+              currentDeviceId={currentDeviceId}
               outbounds={outbounds}
               maxDevices={bootstrap?.subscription.max_concurrent_devices || 0}
               botUsername={bootstrap?.bot_username || DEFAULT_TELEGRAM_BOT_USERNAME}

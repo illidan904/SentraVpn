@@ -11,6 +11,7 @@ import type {
   SyncedClientPreferences,
   SyncedClientState,
   TelemetrySnapshot,
+  UserDeviceItem,
 } from '../types/sentra';
 import {
   isNewerVersion,
@@ -22,6 +23,18 @@ import {
 } from '../utils/proxyParser';
 
 export { isValidSubscriptionCode, normalizeSubscriptionCode };
+
+export class ApiRequestError extends Error {
+  readonly status?: number;
+  readonly code?: string;
+
+  constructor(message: string, options?: { status?: number; code?: string }) {
+    super(message);
+    this.name = 'ApiRequestError';
+    this.status = options?.status;
+    this.code = options?.code;
+  }
+}
 
 export class UserInputValidationError extends Error {
   readonly code: string;
@@ -545,8 +558,12 @@ async function fetchBackendJson<T>(
           }
           const isOwnershipError =
             response.status === 403 && errCode === 'DEVICE_OWNERSHIP_MISMATCH';
-          throw new Error(
-            isCredentialAuthPath || isOwnershipError ? detail : `AUTH_EXPIRED:${detail}`
+          throw new ApiRequestError(
+            isCredentialAuthPath || isOwnershipError ? detail : `AUTH_EXPIRED:${detail}`,
+            {
+              status: response.status,
+              code: errCode || (isCredentialAuthPath ? undefined : 'AUTH_EXPIRED'),
+            }
           );
         }
 
@@ -563,6 +580,7 @@ async function fetchBackendJson<T>(
             (typeof parsed.error === 'string' && parsed.error) ||
             (typeof parsed.message === 'string' && parsed.message) ||
             translateNetworkErrorToPersian(null, response.status);
+          const errCode = typeof parsed.code === 'string' ? parsed.code : undefined;
           if (response.status >= 500) {
             networkFailure = true;
             lastError = msg;
@@ -574,13 +592,16 @@ async function fetchBackendJson<T>(
             });
             continue;
           }
-          throw new Error(msg);
+          throw new ApiRequestError(msg, { status: response.status, code: errCode });
         }
 
         if (baseUrl) markBackendUrlWorking(baseUrl);
         return { ok: true, value: parsed as T };
       } catch (err) {
         clearTimeout(timer);
+        if (err instanceof ApiRequestError) {
+          throw err;
+        }
         const message = err instanceof Error ? err.message : String(err);
         if (message.startsWith('AUTH_EXPIRED:')) {
           throw err;
@@ -618,7 +639,7 @@ async function fetchBackendJson<T>(
     }
   }
 
-  throw new Error(lastError);
+  throw new ApiRequestError(lastError, { status: 0, code: 'NETWORK_UNREACHABLE' });
 }
 
 async function fetchBackendConfigWithEtag(
@@ -1858,22 +1879,8 @@ export async function pingServerNode(host: string, port: number): Promise<number
     }
   }
 
-  // Real HTTP timing probe fallback in browser preview (never synthetic random numbers)
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 3500);
-  const start = performance.now();
-  try {
-    await fetch(`https://${host}:${port}`, {
-      mode: 'no-cors',
-      cache: 'no-store',
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
-    return Math.max(1, Math.round(performance.now() - start));
-  } catch {
-    clearTimeout(timer);
-    return null;
-  }
+  // Browsers cannot open raw TCP/UDP proxy sockets; web mode uses Core-verified latency metadata.
+  return null;
 }
 
 export async function setActiveOutboundNative(
@@ -2156,6 +2163,7 @@ export interface ConnectionDoctorReport {
   core: SingboxHealthResult;
   nodes: {
     ok: boolean;
+    webVerified?: boolean;
     testedCount: number;
     reachableCount: number;
     bestName: string | null;
@@ -2232,12 +2240,45 @@ export async function runConnectionDoctorChecks(
   const corePromise = checkSingboxHealthNative();
 
   const nodesPromise = (async () => {
-    const targets = outbounds
-      .filter((node) => node.is_online !== false && node.server_address)
-      .slice(0, 5);
+    const onlineNodes = outbounds.filter(
+      (node) => node.is_online !== false && Boolean(node.server_address)
+    );
+    if (!isTauriRuntime()) {
+      if (onlineNodes.length === 0) {
+        return {
+          ok: false,
+          webVerified: true,
+          testedCount: 0,
+          reachableCount: 0,
+          bestName: null,
+          bestLatencyMs: null,
+        };
+      }
+      const verified = onlineNodes
+        .filter(
+          (node) =>
+            typeof node.latency_ms === 'number' &&
+            Number.isFinite(node.latency_ms) &&
+            node.latency_ms > 0
+        )
+        .map((node) => ({ name: node.name, ms: Math.round(node.latency_ms) }))
+        .sort((a, b) => a.ms - b.ms);
+      const best = verified[0] ?? null;
+      return {
+        ok: verified.length > 0,
+        webVerified: true,
+        testedCount: onlineNodes.length,
+        reachableCount: verified.length,
+        bestName: best?.name ?? null,
+        bestLatencyMs: best?.ms ?? null,
+      };
+    }
+
+    const targets = onlineNodes.slice(0, 5);
     if (targets.length === 0) {
       return {
         ok: false,
+        webVerified: false,
         testedCount: 0,
         reachableCount: 0,
         bestName: null,
@@ -2258,6 +2299,7 @@ export async function runConnectionDoctorChecks(
 
     return {
       ok: reachable.length > 0,
+      webVerified: false,
       testedCount: targets.length,
       reachableCount: reachable.length,
       bestName: best?.name ?? null,
@@ -2542,11 +2584,19 @@ export interface RemoveDeviceOptions {
   authToken?: string | null;
 }
 
+export interface RemoveDeviceResult {
+  success: boolean;
+  removed_device_id?: string;
+  active_count?: number;
+  max_concurrent_devices?: number;
+  devices?: UserDeviceItem[];
+}
+
 export async function removeUserDevice(
   token: string,
   deviceId: string,
   options?: RemoveDeviceOptions
-): Promise<{ success: boolean; removed_device_id?: string }> {
+): Promise<RemoveDeviceResult> {
   const persisted = loadLocalSession() || (await loadAndroidEncryptedSession());
   const effectiveSubToken = (token || persisted?.subscription_token || '').trim();
   const effectiveAuthToken = (
@@ -2560,19 +2610,29 @@ export async function removeUserDevice(
   );
   const effectiveSubCode = /^\d{8}$/.test(normalizedCode) ? normalizedCode : null;
 
+  const invalidateCachedBootstrapAfterRemoval = () => {
+    clientBootstrapEtagCache.clear();
+    unifiedBootstrapEtagCache.clear();
+    clearBootstrapSyncCache();
+  };
+
   if (isTauriRuntime()) {
     try {
-      const res = await invokeTauri<{ success?: boolean; removed_device_id?: string }>(
-        'remove_user_device',
-        {
-          deviceId,
-          subscriptionCode: effectiveSubCode,
-          authToken: effectiveAuthToken || null,
-        }
-      );
+      const res = await invokeTauri<Partial<RemoveDeviceResult>>('remove_user_device', {
+        deviceId,
+        subscriptionCode: effectiveSubCode,
+        authToken: effectiveAuthToken || null,
+      });
+      invalidateCachedBootstrapAfterRemoval();
       return {
         success: res?.success !== false,
         removed_device_id: res?.removed_device_id || deviceId,
+        active_count: typeof res?.active_count === 'number' ? res.active_count : undefined,
+        max_concurrent_devices:
+          typeof res?.max_concurrent_devices === 'number'
+            ? res.max_concurrent_devices
+            : undefined,
+        devices: Array.isArray(res?.devices) ? res.devices : undefined,
       };
     } catch (nativeErr) {
       const msg = nativeErr instanceof Error ? nativeErr.message : String(nativeErr || '');
@@ -2604,14 +2664,13 @@ export async function removeUserDevice(
     payload.connect_code = effectiveSubCode;
   }
 
-  return fetchBackendJson<{ success: boolean; removed_device_id?: string }>(
-    '/api/v1/client/devices/remove',
-    {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(payload),
-    }
-  );
+  const res = await fetchBackendJson<RemoveDeviceResult>('/api/v1/client/devices/remove', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+  });
+  invalidateCachedBootstrapAfterRemoval();
+  return res;
 }
 
 export async function cleanupLegacyDevices(

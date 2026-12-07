@@ -53,6 +53,7 @@ interface SettingsViewProps {
   useWarp: boolean;
   customDns: string;
   devices: UserDeviceItem[];
+  currentDeviceId?: string | null;
   outbounds?: LiveOutboundNode[];
   maxDevices: number;
   botUsername: string;
@@ -96,6 +97,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   useWarp,
   customDns,
   devices,
+  currentDeviceId,
   outbounds = [],
   maxDevices,
   botUsername,
@@ -631,7 +633,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   ok: doctorReport.nodes.ok,
                   detail:
                     doctorReport.nodes.testedCount === 0
-                      ? t(lang, 'doctorNodesEmpty')
+                      ? t(lang, doctorReport.nodes.webVerified ? 'doctorNodesWebEmpty' : 'doctorNodesEmpty')
+                      : doctorReport.nodes.webVerified
+                      ? doctorReport.nodes.ok && doctorReport.nodes.bestName
+                        ? t(lang, 'doctorNodesWebOk', {
+                            name: doctorReport.nodes.bestName,
+                            ms: doctorReport.nodes.bestLatencyMs ?? 1,
+                            ok: doctorReport.nodes.reachableCount,
+                            total: doctorReport.nodes.testedCount,
+                          })
+                        : t(lang, 'doctorNodesWebEmpty')
                       : doctorReport.nodes.ok && doctorReport.nodes.bestName
                       ? t(lang, 'doctorNodesOk', {
                           name: doctorReport.nodes.bestName,
@@ -714,52 +725,66 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </p>
           ) : (
             <div className="divide-y divide-slate-200/70 dark:divide-slate-800">
-              {devices.map((dev) => (
-                <div
-                  key={dev.device_id}
-                  className="flex items-center justify-between gap-3 py-3"
-                >
-                  <div className="min-w-0">
-                    <div className="truncate text-xs font-semibold text-slate-900 dark:text-white">
-                      {dev.device_name || dev.platform}
-                    </div>
-                    <div
-                      className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 font-mono"
-                      dir="ltr"
-                    >
-                      {dev.platform} · {dev.device_id.slice(0, 12)}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    disabled={removingId === dev.device_id}
-                    onClick={async () => {
-                      setDeviceError(null);
-                      setRemovingId(dev.device_id);
-                      try {
-                        await onRemoveDevice(dev.device_id);
-                      } catch (err) {
-                        const rawMsg = err instanceof Error ? err.message : String(err || '');
-                        const cleanMsg = rawMsg.startsWith('AUTH_EXPIRED:')
-                          ? rawMsg.slice('AUTH_EXPIRED:'.length).trim()
-                          : rawMsg.trim();
-                        const displayMsg = cleanMsg || t(lang, 'deviceRemoveFailed');
-                        setDeviceError(displayMsg);
-                        onLogEvent?.(displayMsg);
-                      } finally {
-                        setRemovingId(null);
-                      }
-                    }}
-                    aria-label={t(lang, 'removeDeviceAria', {
-                      name: dev.device_name || dev.device_id,
-                    })}
-                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 disabled:opacity-50"
+              {devices.map((dev) => {
+                const isCurrentDevice = Boolean(currentDeviceId && dev.device_id === currentDeviceId);
+                return (
+                  <div
+                    key={dev.device_id}
+                    data-testid={isCurrentDevice ? 'current-device-row' : 'device-row'}
+                    className="flex items-center justify-between gap-3 py-3"
                   >
-                    <Trash2 size={14} />
-                    <span>{t(lang, 'remove')}</span>
-                  </button>
-                </div>
-              ))}
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="truncate text-xs font-semibold text-slate-900 dark:text-white">
+                          {dev.device_name || dev.platform}
+                        </span>
+                        {isCurrentDevice && (
+                          <span
+                            data-testid="current-device-badge"
+                            className="inline-flex shrink-0 items-center rounded-md border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300"
+                          >
+                            {t(lang, 'currentDeviceBadge')}
+                          </span>
+                        )}
+                      </div>
+                      <div
+                        className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 font-mono"
+                        dir="ltr"
+                      >
+                        {dev.platform} · {dev.device_id.slice(0, 12)}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={removingId === dev.device_id}
+                      onClick={async () => {
+                        setDeviceError(null);
+                        setRemovingId(dev.device_id);
+                        try {
+                          await onRemoveDevice(dev.device_id);
+                        } catch (err) {
+                          const rawMsg = err instanceof Error ? err.message : String(err || '');
+                          const cleanMsg = rawMsg.startsWith('AUTH_EXPIRED:')
+                            ? rawMsg.slice('AUTH_EXPIRED:'.length).trim()
+                            : rawMsg.trim();
+                          const displayMsg = cleanMsg || t(lang, 'deviceRemoveFailed');
+                          setDeviceError(displayMsg);
+                          onLogEvent?.(displayMsg);
+                        } finally {
+                          setRemovingId(null);
+                        }
+                      }}
+                      aria-label={t(lang, 'removeDeviceAria', {
+                        name: dev.device_name || dev.device_id,
+                      })}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 disabled:opacity-50"
+                    >
+                      <Trash2 size={14} />
+                      <span>{t(lang, 'remove')}</span>
+                    </button>
+                  </div>
+                );
+              })}
             </div>
           )}
         </section>

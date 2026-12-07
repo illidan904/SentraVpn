@@ -49,6 +49,23 @@ export const translations = {
     getCodeFromBot: 'Copy your code from Account in',
     authFailed: 'Authentication failed.',
     otpFailed: 'Connect code verification failed.',
+    errInvalidConnectCode: 'Invalid 8-digit connect code. Please check and try again.',
+    errExpiredConnectCode: 'Invalid or expired 8-digit connect code.',
+    errInvalidCredentials: 'Incorrect username or password.',
+    errMissingCredentials: 'Username and password are required.',
+    errAccountSuspended: 'Your account or subscription is currently suspended.',
+    errUsernameTaken: 'This username is already taken.',
+    errInvalidUsername: 'Username must be 3–32 characters (letters, numbers, underscore, or dot).',
+    errInvalidPassword: 'Password must be at least 8 characters long.',
+    errPasswordMismatch: 'Password and confirmation password do not match.',
+    errInvalidEmail: 'Please enter a valid email address.',
+    errRateLimited: 'Too many failed attempts. Please wait a minute and try again.',
+    errDeviceLimitReached: 'Maximum concurrent device limit reached. Remove an old device first.',
+    errSubscriptionNotFound: 'No active subscription found for this account.',
+    errNetworkUnreachable: 'Unable to reach Sentra Core servers. Please check your internet connection.',
+    errDeviceOwnershipMismatch: 'This device does not belong to your subscription.',
+    errDeviceNotFound: 'Device not found on your subscription.',
+    errMissingDeviceId: 'Device identifier is missing.',
 
     // Navigation
     mainMenuAria: 'Main navigation',
@@ -183,6 +200,9 @@ export const translations = {
     countryNodesCount: '{count} servers',
     countryTopNodes: 'Top {shown} of {total}',
     healthScoreLabel: 'Score {score}',
+    verifiedByCore: 'Verified by Core',
+    webPingTooltip: 'Edge-verified latency (live socket ping is available in Windows & Android apps)',
+    webPingToast: 'Refreshed Core-verified node latencies for web preview.',
 
     // Donate Outbound / Sublink
     donateTitle: 'Donate Outbound / Sublink',
@@ -284,7 +304,10 @@ export const translations = {
     doctorNodesEmpty: 'No servers synced yet',
     doctorNodesFail: 'All {total} tested servers timed out',
     doctorNodesHint: 'Tap Refresh to fetch fresh servers or switch between Wi-Fi and mobile data.',
+    doctorNodesWebOk: 'Verified by Core: {name} ({ms} ms · {ok}/{total} online)',
+    doctorNodesWebEmpty: 'No Core-verified node latency data yet',
     devicesTitle: 'Connected Devices',
+    currentDeviceBadge: 'Current Device',
     noDevicesText: 'No active devices synced yet.',
     remove: 'Remove',
     removeDeviceAria: 'Remove device {name}',
@@ -355,6 +378,7 @@ export const translations = {
     configAddedToast: 'Added {name}',
     configDeletedToast: 'Profile removed.',
     deviceRemovedToast: 'Device removed.',
+    currentDeviceRemovedToast: 'Current device removed. Signed out cleanly.',
     deviceRemoveFailed: 'Failed to remove device. Please try again.',
     webConnectPreviewTitle: 'Web Mode Connection & Export',
     webConnectPreviewDesc: 'Browsers cannot create a system-level VPN tunnel directly. Copy your subscription link below to import into Hiddify / sing-box, or download the native Sentra Connect app.',
@@ -400,6 +424,23 @@ export const translations = {
     getCodeFromBot: 'کپی کد از بخش حساب کاربری در',
     authFailed: 'احراز هویت ناموفق بود.',
     otpFailed: 'تایید کد اتصال ناموفق بود.',
+    errInvalidConnectCode: 'کد اتصال ۸ رقمی معتبر نیست. لطفاً آن را بررسی کنید.',
+    errExpiredConnectCode: 'کد اتصال ۸ رقمی نامعتبر یا منقضی شده است.',
+    errInvalidCredentials: 'نام کاربری یا رمز عبور اشتباه است.',
+    errMissingCredentials: 'نام کاربری و رمز عبور الزامی است.',
+    errAccountSuspended: 'حساب کاربری یا اشتراک شما غیرفعال یا تعلیق شده است.',
+    errUsernameTaken: 'این نام کاربری قبلاً ثبت شده است.',
+    errInvalidUsername: 'نام کاربری باید ۳ تا ۳۲ کاراکتر (حروف انگلیسی، عدد، نقطه یا زیرخط) باشد.',
+    errInvalidPassword: 'رمز عبور باید حداقل ۸ کاراکتر باشد.',
+    errPasswordMismatch: 'رمز عبور و تکرار رمز عبور مطابقت ندارند.',
+    errInvalidEmail: 'فرمت ایمیل واردشده معتبر نیست.',
+    errRateLimited: 'تعداد تلاش‌های ناموفق بیش از حد مجاز است. لطفاً یک دقیقه دیگر دوباره تلاش کنید.',
+    errDeviceLimitReached: 'ظرفیت دستگاه‌های هم‌زمان پر شده است. ابتدا یک دستگاه قدیمی را حذف کنید.',
+    errSubscriptionNotFound: 'اشتراک فعالی برای این حساب یافت نشد.',
+    errNetworkUnreachable: 'امکان برقراری ارتباط با سرور مرکزی سنترا وجود ندارد.',
+    errDeviceOwnershipMismatch: 'این دستگاه متعلق به اشتراک شما نیست.',
+    errDeviceNotFound: 'دستگاه مورد نظر روی اشتراک شما یافت نشد.',
+    errMissingDeviceId: 'شناسه دستگاه ارسال نشده است.',
 
     // Navigation
     mainMenuAria: 'منوی اصلی',
@@ -534,6 +575,9 @@ export const translations = {
     countryNodesCount: '{count} سرور',
     countryTopNodes: '{shown} سرور برتر از {total}',
     healthScoreLabel: 'امتیاز {score}',
+    verifiedByCore: 'تأیید شده توسط هسته',
+    webPingTooltip: 'تأخیر تأییدشده توسط هسته مرکزی (پینگ زنده سوکت در نسخه نصبی ویندوز و اندروید فعال است)',
+    webPingToast: 'تاخیر نودها بر اساس آخرین سنجش هسته مرکزی بروزرسانی شد.',
 
     // Donate Outbound / Sublink
     donateTitle: 'اهدای اوتباند / سابلینک',
@@ -635,7 +679,10 @@ export const translations = {
     doctorNodesEmpty: 'هنوز سروری همگام‌سازی نشده است',
     doctorNodesFail: 'هیچ‌کدام از {total} سرور تست‌شده پاسخ نداد',
     doctorNodesHint: 'روی «بروزرسانی» بزنید تا لیست جدید دریافت شود یا بین وای‌فای و اینترنت همراه جابه‌جا شوید.',
+    doctorNodesWebOk: 'تأیید شده توسط هسته: {name} ({ms} ms · {ok} از {total} فعال)',
+    doctorNodesWebEmpty: 'هنوز اطلاعات تاخیر هسته دریافت نشده است',
     devicesTitle: 'دستگاه‌های متصل',
+    currentDeviceBadge: 'دستگاه فعلی',
     noDevicesText: 'اطلاعات دستگاه‌ها هنوز دریافت نشده است.',
     remove: 'حذف',
     removeDeviceAria: 'حذف دستگاه {name}',
@@ -706,6 +753,7 @@ export const translations = {
     configAddedToast: 'کانفیگ «{name}» اضافه شد',
     configDeletedToast: 'پروفایل حذف شد.',
     deviceRemovedToast: 'دستگاه حذف شد.',
+    currentDeviceRemovedToast: 'دستگاه فعلی حذف شد و از حساب خارج شدید.',
     deviceRemoveFailed: 'خطا در حذف دستگاه. لطفاً دوباره تلاش کنید.',
     webConnectPreviewTitle: 'اتصال در نسخه وب و خروجی سابسکریپشن',
     webConnectPreviewDesc: 'مرورگر امکان ایجاد تانل سیستمی VPN ندارد. لینک سابسکریپشن زیر را در Hiddify یا sing-box وارد کنید یا نسخه بومی Sentra Connect را دانلود نمایید.',
@@ -744,4 +792,120 @@ export function t(
     }
   }
   return value;
+}
+
+const PERSIAN_SCRIPT_RE = /[\u0600-\u06FF]/;
+
+const ERROR_CODE_TRANSLATION_MAP: Record<string, TranslationKey> = {
+  INVALID_CONNECT_CODE: 'errInvalidConnectCode',
+  EXPIRED_CONNECT_CODE: 'errExpiredConnectCode',
+  INVALID_CREDENTIALS: 'errInvalidCredentials',
+  MISSING_CREDENTIALS: 'errMissingCredentials',
+  ACCOUNT_SUSPENDED: 'errAccountSuspended',
+  USERNAME_TAKEN: 'errUsernameTaken',
+  INVALID_USERNAME: 'errInvalidUsername',
+  INVALID_PASSWORD: 'errInvalidPassword',
+  PASSWORD_MISMATCH: 'errPasswordMismatch',
+  INVALID_EMAIL: 'errInvalidEmail',
+  RATE_LIMITED: 'errRateLimited',
+  DEVICE_LIMIT_REACHED: 'errDeviceLimitReached',
+  SUBSCRIPTION_NOT_FOUND: 'errSubscriptionNotFound',
+  NETWORK_UNREACHABLE: 'errNetworkUnreachable',
+  DEVICE_OWNERSHIP_MISMATCH: 'errDeviceOwnershipMismatch',
+  DEVICE_NOT_FOUND: 'errDeviceNotFound',
+  MISSING_DEVICE_ID: 'errMissingDeviceId',
+  AUTH_EXPIRED: 'sessionExpiredNotice',
+  INVALID_TOKEN: 'sessionExpiredNotice',
+  MISSING_TOKEN: 'sessionExpiredNotice',
+};
+
+function matchKnownErrorKeyByMessage(rawMsg: string): TranslationKey | null {
+  const normalized = rawMsg.trim();
+  if (!normalized) return null;
+
+  if (normalized.startsWith('AUTH_EXPIRED:')) return 'sessionExpiredNotice';
+  if (/کد اتصال باید دقیقاً ۸ رقم/i.test(normalized) || /Connect code must be exactly 8 digits/i.test(normalized)) {
+    return 'errInvalidConnectCode';
+  }
+  if (/کد اتصال ۸ رقمی نامعتبر یا منقضی/i.test(normalized)) return 'errExpiredConnectCode';
+  if (/کد اتصال ۸ رقمی معتبر نیست|کد اتصال ۸ رقمی واردشده معتبر نیست|کد اتصال نامعتبر|کد اتصال معتبر نیست/i.test(normalized)) {
+    return 'errInvalidConnectCode';
+  }
+  if (/نام کاربری یا رمز عبور اشتباه/i.test(normalized)) return 'errInvalidCredentials';
+  if (/نام کاربری و رمز عبور الزامی/i.test(normalized)) return 'errMissingCredentials';
+  if (/تعلیق شده|غیرفعال شده|غیرفعال است/i.test(normalized)) return 'errAccountSuspended';
+  if (/نام کاربری قبلاً ثبت شده/i.test(normalized)) return 'errUsernameTaken';
+  if (/نام کاربری باید/i.test(normalized)) return 'errInvalidUsername';
+  if (/رمز عبور و تکرار رمز عبور مطابقت/i.test(normalized)) return 'errPasswordMismatch';
+  if (/رمز عبور باید/i.test(normalized)) return 'errInvalidPassword';
+  if (/ایمیل.*معتبر نیست/i.test(normalized)) return 'errInvalidEmail';
+  if (/تلاش‌های ناموفق بیش از حد|درخواست‌های شما بیش از حد/i.test(normalized)) return 'errRateLimited';
+  if (/ظرفیت دستگاه|حداکثر دستگاه|محدودیت دستگاه/i.test(normalized)) return 'errDeviceLimitReached';
+  if (/اشتراک فعالی یافت نشد/i.test(normalized)) return 'errSubscriptionNotFound';
+  if (/متعلق به اشتراک شما نیست/i.test(normalized)) return 'errDeviceOwnershipMismatch';
+  if (/دستگاه مورد نظر روی اشتراک شما یافت نشد/i.test(normalized)) return 'errDeviceNotFound';
+  if (/شناسه دستگاه ارسال نشده/i.test(normalized)) return 'errMissingDeviceId';
+  if (
+    /امکان برقراری ارتباط با سرور|Failed to fetch|NetworkError|Load failed|AbortError|timed out/i.test(
+      normalized
+    )
+  ) {
+    return 'errNetworkUnreachable';
+  }
+  return null;
+}
+
+export function localizeAuthError(
+  err: unknown,
+  lang: Language,
+  fallbackKey: TranslationKey = 'authFailed'
+): string {
+  const errObj =
+    err && typeof err === 'object'
+      ? (err as { code?: unknown; status?: unknown; message?: unknown })
+      : null;
+
+  const code = typeof errObj?.code === 'string' ? errObj.code.trim().toUpperCase() : '';
+  const status = typeof errObj?.status === 'number' ? errObj.status : undefined;
+  const rawMessage =
+    err instanceof Error
+      ? err.message
+      : typeof errObj?.message === 'string'
+      ? errObj.message
+      : typeof err === 'string'
+      ? err
+      : '';
+
+  const cleanMessage = rawMessage.startsWith('AUTH_EXPIRED:')
+    ? rawMessage.slice('AUTH_EXPIRED:'.length).trim()
+    : rawMessage.trim();
+
+  if (code && code in ERROR_CODE_TRANSLATION_MAP) {
+    return t(lang, ERROR_CODE_TRANSLATION_MAP[code]);
+  }
+
+  const matchedKey = matchKnownErrorKeyByMessage(rawMessage);
+  if (matchedKey) {
+    return t(lang, matchedKey);
+  }
+
+  if (status === 429) return t(lang, 'errRateLimited');
+  if (status === 403) return t(lang, 'errAccountSuspended');
+  if (status === 409) return t(lang, 'errUsernameTaken');
+  if (status === 404 && fallbackKey === 'otpFailed') return t(lang, 'errSubscriptionNotFound');
+  if (status === 401) {
+    return t(lang, fallbackKey === 'otpFailed' ? 'errExpiredConnectCode' : 'errInvalidCredentials');
+  }
+
+  if (cleanMessage) {
+    if (lang === 'en' && PERSIAN_SCRIPT_RE.test(cleanMessage)) {
+      return t('en', fallbackKey);
+    }
+    if (lang === 'fa' && !PERSIAN_SCRIPT_RE.test(cleanMessage) && /^(HTTP\s+\d+|Error)/i.test(cleanMessage)) {
+      return t('fa', fallbackKey);
+    }
+    return cleanMessage;
+  }
+
+  return t(lang, fallbackKey);
 }

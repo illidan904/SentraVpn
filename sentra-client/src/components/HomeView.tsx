@@ -44,6 +44,7 @@ import { TrafficHistoryChart } from './TrafficHistoryChart';
 import { QuickConnectWidget } from './QuickConnectWidget';
 import { SitePingCard } from './SitePingCard';
 import type { TrafficPoint } from '../utils/trafficHistory';
+import { isTauriRuntime } from '../services/api';
 
 interface HomeViewProps {
   lang: Language;
@@ -500,12 +501,17 @@ export const HomeView: React.FC<HomeViewProps> = ({
               type="button"
               onClick={onPingActiveServer}
               disabled={!activeServer || pingingActive}
+              title={!isTauriRuntime() ? t(lang, 'webPingTooltip') : undefined}
               aria-label={t(lang, 'testActivePingAria')}
               className={`inline-flex items-center gap-1.5 font-mono tabular-nums hover:opacity-80 disabled:opacity-50 transition ${pingColorClass}`}
               dir="ltr"
             >
               <Activity size={14} className={pingingActive ? 'animate-pulse text-emerald-500' : ''} />
-              <span>{pingingActive ? '...' : formatPing(displayPing, lang, activeServerTested)}</span>
+              <span>
+                {pingingActive
+                  ? '...'
+                  : formatPing(displayPing, lang, isTauriRuntime() ? activeServerTested : false)}
+              </span>
             </button>
           </div>
 

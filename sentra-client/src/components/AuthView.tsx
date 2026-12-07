@@ -17,7 +17,7 @@ import {
   UserPlus,
 } from 'lucide-react';
 import type { PersistedSession, ThemeMode } from '../types/sentra';
-import { type Language, t } from '../i18n/translations';
+import { type Language, type TranslationKey, localizeAuthError, t } from '../i18n/translations';
 import {
   loginWithCredentials,
   loginWithOtpCode,
@@ -59,25 +59,37 @@ export const AuthView: React.FC<AuthViewProps> = ({
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [otpCode, setOtpCode] = useState('');
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(initialNotice || null);
+  const [errorState, setErrorState] = useState<{
+    source: unknown;
+    fallbackKey: TranslationKey;
+  } | null>(() =>
+    initialNotice ? { source: initialNotice, fallbackKey: 'sessionExpiredNotice' } : null
+  );
+
+  const error = errorState
+    ? localizeAuthError(errorState.source, lang, errorState.fallbackKey)
+    : null;
 
   const isRtl = lang === 'fa';
 
   const switchTab = (next: AuthTab) => {
     setTab(next);
-    setError(null);
+    setErrorState(null);
     setShowPassword(false);
     setShowConfirmPassword(false);
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setError(null);
+    setErrorState(null);
 
     if (tab === 'otp') {
       const validationError = validateOtpCode(otpCode, lang);
       if (validationError) {
-        setError(validationError);
+        setErrorState({
+          source: new Error(validationError),
+          fallbackKey: 'errInvalidConnectCode',
+        });
         return;
       }
       setLoading(true);
@@ -85,7 +97,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
         const session = await loginWithOtpCode(normalizeSubscriptionCode(otpCode));
         onAuthenticated(session);
       } catch (err) {
-        setError(err instanceof Error ? err.message : t(lang, 'otpFailed'));
+        setErrorState({ source: err, fallbackKey: 'otpFailed' });
       } finally {
         setLoading(false);
       }
@@ -100,7 +112,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
       tab === 'register' ? { confirmPassword, email } : undefined
     );
     if (validationError) {
-      setError(validationError);
+      setErrorState({ source: new Error(validationError), fallbackKey: 'authFailed' });
       return;
     }
 
@@ -117,7 +129,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
           : await loginWithCredentials(username.trim(), password);
       onAuthenticated(session);
     } catch (err) {
-      setError(err instanceof Error ? err.message : t(lang, 'authFailed'));
+      setErrorState({ source: err, fallbackKey: 'authFailed' });
     } finally {
       setLoading(false);
     }
@@ -145,7 +157,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
             aria-checked={lang === 'en'}
             data-testid="auth-lang-en"
             onClick={() => {
-              setError(null);
+              setErrorState(null);
               onChangeLanguage('en');
             }}
             className={`rounded-lg px-2.5 py-1 text-xs font-semibold transition duration-150 active:scale-95 ${
@@ -162,7 +174,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
             aria-checked={lang === 'fa'}
             data-testid="auth-lang-fa"
             onClick={() => {
-              setError(null);
+              setErrorState(null);
               onChangeLanguage('fa');
             }}
             className={`rounded-lg px-2.5 py-1 text-xs font-semibold transition duration-150 active:scale-95 ${
