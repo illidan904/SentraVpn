@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {
+import gamingDnsDefault, {
   GAMING_DNS_COUNTS,
   GAMING_DNS_PROVIDERS,
   addCustomGamingDns,
@@ -8,23 +8,23 @@ import {
   isValidDnsIpv6,
   loadCustomGamingDns,
   removeCustomGamingDns,
-} from '../data/gamingDns.js';
-import { getGameProfileById } from '../data/gameProfiles.js';
+} from '../data/gamingDns';
+import { getGameProfileById } from '../data/gameProfiles';
 import {
   analyzeGamingConnection,
   classifySinkholeIpv4,
   detectIpv6Support,
   probeDualHopLatency,
   resolveEffectiveSecondaryDns,
-} from '../services/gamingAnalyzer.js';
-import { buildHybridGamingSingboxConfig } from './hybridGamingConfig.js';
-import { validateSingbox114Config } from './singboxConfig.ts';
+} from '../services/gamingAnalyzer';
+import { buildHybridGamingSingboxConfig } from './hybridGamingConfig';
+import { validateSingbox114Config } from './singboxConfig';
 import {
   IRAN_ISP_PROFILES,
   applyIspTuningToSingboxConfig,
   matchIranIsp,
   resolveCanonicalGamingDnsId,
-} from '../../../shared/iranIsps.js';
+} from '../../../shared/iranIsps';
 
 function createMemoryLocalStorage() {
   const store = new Map<string, string>();
@@ -40,6 +40,7 @@ function createMemoryLocalStorage() {
 }
 
 test('60-provider Gaming DNS registry covers PacketRaft (11), ExitLag (13), and DNS Jumper (36) without duplicates', () => {
+  assert.strictEqual(gamingDnsDefault, GAMING_DNS_PROVIDERS);
   assert.equal(GAMING_DNS_PROVIDERS.length, 60);
   assert.equal(GAMING_DNS_COUNTS.antiSanction, 11);
   assert.equal(GAMING_DNS_COUNTS.gamingPro, 13);

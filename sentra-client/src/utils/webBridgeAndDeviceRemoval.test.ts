@@ -8,6 +8,7 @@ import {
 } from '../services/api';
 
 function installMockLocalStorage() {
+  const prevStorage = (globalThis as Record<string, unknown>).localStorage;
   const store = new Map<string, string>();
   const mockStorage = {
     getItem(key: string) {
@@ -24,25 +25,38 @@ function installMockLocalStorage() {
     },
   };
   (globalThis as unknown as { localStorage: typeof mockStorage }).localStorage = mockStorage;
-  return store;
+  return {
+    store,
+    restore() {
+      if (prevStorage === undefined) {
+        delete (globalThis as Record<string, unknown>).localStorage;
+      } else {
+        (globalThis as Record<string, unknown>).localStorage = prevStorage;
+      }
+    },
+  };
 }
 
 test('web fallback detects non-Tauri browser runtime and produces deterministic web-<sha256> & Web Browser metadata', async () => {
-  const store = installMockLocalStorage();
-  assert.equal(isTauriRuntime(), false);
+  const { store, restore } = installMockLocalStorage();
+  try {
+    assert.equal(isTauriRuntime(), false);
 
-  const meta1 = await resolveClientDeviceMetadata();
-  assert.match(meta1.device_id, /^web-[0-9a-f]{64}$/);
-  assert.equal(meta1.device_name, 'Web Browser');
-  assert.equal(store.get('sentra_device_id_v2'), meta1.device_id);
+    const meta1 = await resolveClientDeviceMetadata();
+    assert.match(meta1.device_id, /^web-[0-9a-f]{64}$/);
+    assert.equal(meta1.device_name, 'Web Browser');
+    assert.equal(store.get('sentra_device_id_v2'), meta1.device_id);
 
-  // Calling again stays 100% deterministic
-  const meta2 = await resolveClientDeviceMetadata();
-  assert.equal(meta2.device_id, meta1.device_id);
+    // Calling again stays 100% deterministic
+    const meta2 = await resolveClientDeviceMetadata();
+    assert.equal(meta2.device_id, meta1.device_id);
+  } finally {
+    restore();
+  }
 });
 
 test('removeUserDevice attaches Authorization Bearer, X-Subscription-Token, X-Connect-Code, and subscription_code payload', async () => {
-  installMockLocalStorage();
+  const { restore } = installMockLocalStorage();
   const originalFetch = globalThis.fetch;
   const captured: Array<{ url: string; headers: Record<string, string>; body: Record<string, unknown> }> = [];
 
@@ -92,6 +106,7 @@ test('removeUserDevice attaches Authorization Bearer, X-Subscription-Token, X-Co
     assert.equal(captured[0].body.device_id, 'and-lite-999');
   } finally {
     globalThis.fetch = originalFetch;
+    restore();
   }
 });
 

@@ -9,7 +9,7 @@
     "build": "vite build",
     "typecheck": "tsc --noEmit",
     "lint": "tsc --noEmit",
-    "test": "npx --yes tsx --test src/utils/*.test.ts",
+    "test": "tsx --test src/utils/*.test.ts",
     "check": "npm run typecheck && npm run test && npm run build",
     "preview": "vite preview --host 0.0.0.0 --port 3000",
     "tauri": "npx --yes @tauri-apps/cli@2"

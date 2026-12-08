@@ -8,6 +8,7 @@ import {
   translateNetworkErrorToPersian,
   validateSingbox114Config,
 } from './singboxConfig';
+import { matchIranIsp } from '../../../shared/iranIsps';
 
 test('extractSingboxConfig supports both /api/v1/client/config wrapper and raw /sub/{token} JSON', () => {
   const sampleSingbox114 = {
@@ -279,6 +280,29 @@ test('validateSingbox114Config enforces urltest hysteresis and toggleable Iran D
   assert.equal(autoOb.interval, '3m');
   assert.equal(autoOb.tolerance, 80);
   assert.equal(autoOb.interrupt_exist_connections, false);
+
+  // ISP-specific tuning: MCI (mobile) enables boolean tls.fragment while Shatel (fixed) removes it
+  const mciProfile = matchIranIsp({ asn: 197207 }).profile;
+  const shatelProfile = matchIranIsp({ asn: 31549 }).profile;
+  const mciValidated = validateSingbox114Config(baseCfg, {
+    ispProfile: mciProfile,
+    bypassIranSites: true,
+  });
+  assert.equal(mciValidated.valid, true, mciValidated.errors.join('; '));
+  const mciVless = (mciValidated.config.outbounds as Array<Record<string, any>>).find(
+    (o) => o.tag === 'node-1'
+  );
+  assert.strictEqual(mciVless?.tls?.fragment, true);
+
+  const shatelValidated = validateSingbox114Config(mciValidated.config, {
+    ispProfile: shatelProfile,
+    bypassIranSites: true,
+  });
+  assert.equal(shatelValidated.valid, true, shatelValidated.errors.join('; '));
+  const shatelVless = (shatelValidated.config.outbounds as Array<Record<string, any>>).find(
+    (o) => o.tag === 'node-1'
+  );
+  assert.equal('fragment' in (shatelVless?.tls || {}), false);
 });
 
 
