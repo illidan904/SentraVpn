@@ -167,7 +167,7 @@ test('Public /sub/* routes return 403; /api/v1/client/connect & /config enforce 
     sqlite
       .prepare(
         `INSERT INTO users (user_uuid, telegram_id, username, first_name, role, status)
-         VALUES ('u-code-1', 777001, 'codeuser', 'CodeUser', 'user', 'active')`
+         VALUES ('u-code-1', NULL, 'codeuser', 'CodeUser', 'user', 'active')`
       )
       .run();
     const uRow = sqlite.prepare("SELECT id FROM users WHERE user_uuid = 'u-code-1'").get() as {

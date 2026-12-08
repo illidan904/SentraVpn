@@ -81,6 +81,18 @@ impl Default for DnsConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActiveGamingDnsState {
+    pub provider_id: String,
+    pub provider_name: String,
+    pub primary_dns: String,
+    pub secondary_dns: String,
+    pub game_id: String,
+    pub game_name: String,
+    pub applied_at: String,
+    pub apply_mode: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClientState {
     pub is_authenticated: bool,
     pub auth_token: Option<String>,
@@ -115,6 +127,8 @@ pub struct ClientState {
     pub user_wants_connected: bool,
     pub anti_dpi: AntiDpiSettings,
     pub dns_config: DnsConfig,
+    #[serde(default)]
+    pub active_gaming_dns: Option<ActiveGamingDnsState>,
     pub connected_since: Option<DateTime<Utc>>,
     pub metrics: TelemetryMetrics,
     pub logs: Vec<String>,
@@ -152,6 +166,7 @@ impl Default for ClientState {
             user_wants_connected: false,
             anti_dpi: AntiDpiSettings::default(),
             dns_config: DnsConfig::default(),
+            active_gaming_dns: None,
             connected_since: None,
             metrics: TelemetryMetrics::default(),
             logs: vec![

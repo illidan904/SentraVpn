@@ -1,0 +1,95 @@
+name: Synthetic QA Monitor
+
+on:
+  workflow_run:
+    workflows:
+      - Deploy Sentra Web Dashboard to GitHub Pages
+    types:
+      - completed
+  push:
+    branches:
+      - main
+    paths:
+      - 'qa-monitor/**'
+      - '.github/workflows/synthetic-qa.yml'
+  schedule:
+    - cron: '0 */3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: synthetic-qa
+  cancel-in-progress: true
+
+jobs:
+  synthetic-qa:
+    name: Run Playwright Synthetic QA
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install QA monitor dependencies
+        working-directory: qa-monitor
+        run: npm install --no-audit --no-fund
+
+      - name: Install Playwright Chromium
+        working-directory: qa-monitor
+        run: npx playwright install chromium --with-deps
+
+      - name: Run Sentra Web synthetic health tests
+        working-directory: qa-monitor
+        env:
+          SENTRA_TEST_CODE: ${{ secrets.SENTRA_TEST_CODE || '80281109' }}
+          QA_WORKER_BASE_URL: ${{ secrets.WORKER_BASE_URL || secrets.SENTRA_WORKER_URL || 'https://pol.cyberservice.sbs' }}
+        run: npx playwright test
+
+      - name: Write internal QA failure diagnostics summary
+        if: failure()
+        working-directory: qa-monitor
+        run: |
+          node -e '
+            const fs = require("fs");
+            const p = "test-results/failure-diagnostics.json";
+            if (!fs.existsSync(p)) process.exit(0);
+            const d = JSON.parse(fs.readFileSync(p, "utf8"));
+            const lines = ["### Internal Synthetic QA Failure Diagnostics", ""];
+            for (const f of d.failures || []) {
+              lines.push("- **" + f.title + "**: `" + String(f.error || "").replace(/\s+/g, " ").slice(0, 300) + "`");
+              if ((f.page_errors || []).length) lines.push("  - Page errors: " + f.page_errors.join("; ").slice(0, 300));
+              if ((f.failed_requests || []).length) lines.push("  - Failed requests: " + f.failed_requests.map(r => r.method + " " + r.url + " (" + r.failure + ")").join("; ").slice(0, 300));
+              if ((f.http_errors || []).length) lines.push("  - HTTP >=400: " + f.http_errors.map(r => r.status + " " + r.url).join("; ").slice(0, 300));
+            }
+            if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join("\n") + "\n");
+          '
+
+      - name: Upload Playwright failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-failure-artifacts
+          path: |
+            qa-monitor/test-results
+            qa-monitor/playwright-report
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Notify Sentry on synthetic QA failure
+        if: failure()
+        working-directory: qa-monitor
+        env:
+          SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
+          TARGET_URL: https://illidan904.github.io/SentraVpn/
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: node scripts/report-sentry.mjs

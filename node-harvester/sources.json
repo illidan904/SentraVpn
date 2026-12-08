@@ -1,0 +1,91 @@
+{
+  "version": 1,
+  "description": "Free public community anti-censorship subscription feeds (plain-text URI, Base64, Clash YAML, and sing-box JSON)",
+  "defaults": {
+    "timeoutMs": 15000,
+    "maxBodyBytes": 2097152,
+    "maxNodesPerSource": 180
+  },
+  "sources": [
+    {
+      "id": "barry-far-sub1",
+      "name": "barry-far/V2ray-Config Sub1",
+      "url": "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Sub1.txt",
+      "format": "auto",
+      "enabled": true,
+      "max_nodes": 150
+    },
+    {
+      "id": "barry-far-vless",
+      "name": "barry-far/V2ray-Config VLESS",
+      "url": "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Splitted-By-Protocol/vless.txt",
+      "format": "text",
+      "enabled": true,
+      "max_nodes": 150
+    },
+    {
+      "id": "barry-far-trojan",
+      "name": "barry-far/V2ray-Config Trojan",
+      "url": "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Splitted-By-Protocol/trojan.txt",
+      "format": "text",
+      "enabled": true,
+      "max_nodes": 100
+    },
+    {
+      "id": "yebekhe-tvc-mix",
+      "name": "yebekhe/TVC Mix",
+      "url": "https://raw.githubusercontent.com/yebekhe/TVC/main/subscriptions/xray/normal/mix",
+      "format": "auto",
+      "enabled": true,
+      "max_nodes": 150
+    },
+    {
+      "id": "yebekhe-tvc-clash",
+      "name": "yebekhe/TVC Clash",
+      "url": "https://raw.githubusercontent.com/yebekhe/TVC/main/subscriptions/clash/mix",
+      "format": "clash",
+      "enabled": true,
+      "max_nodes": 120
+    },
+    {
+      "id": "epodonios-all",
+      "name": "Epodonios/v2ray-configs Mix",
+      "url": "https://raw.githubusercontent.com/Epodonios/v2ray-configs/main/All_Configs_Sub.txt",
+      "format": "auto",
+      "enabled": true,
+      "max_nodes": 180
+    },
+    {
+      "id": "mahdi0024-collector",
+      "name": "Mahdi0024/ProxyCollector",
+      "url": "https://raw.githubusercontent.com/Mahdi0024/ProxyCollector/master/sub/ProxyCollector.txt",
+      "format": "base64",
+      "enabled": true,
+      "max_nodes": 150
+    },
+    {
+      "id": "soroush-reality",
+      "name": "soroushmirzaei Reality",
+      "url": "https://raw.githubusercontent.com/soroushmirzaei/telegram-configs-collector/main/protocols/reality",
+      "format": "auto",
+      "enabled": true,
+      "max_nodes": 150
+    },
+    {
+      "id": "soroush-hysteria",
+      "name": "soroushmirzaei Hysteria2",
+      "url": "https://raw.githubusercontent.com/soroushmirzaei/telegram-configs-collector/main/protocols/hysteria",
+      "format": "auto",
+      "enabled": true,
+      "max_nodes": 100
+    },
+    {
+      "id": "soroush-tuic",
+      "name": "soroushmirzaei TUIC",
+      "url": "https://raw.githubusercontent.com/soroushmirzaei/telegram-configs-collector/main/protocols/tuic",
+      "format": "auto",
+      "enabled": true,
+      "max_nodes": 100
+    }
+  ]
+}

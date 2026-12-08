@@ -1,4 +1,4 @@
-export type NavTab = 'home' | 'profiles' | 'donate' | 'settings' | 'logs';
+export type NavTab = 'home' | 'profiles' | 'gaming' | 'donate' | 'settings' | 'logs';
 export type ConnectionStatus = 'disconnected' | 'connecting' | 'connected' | 'error';
 export type RoutingMode = 'tunnel' | 'system_proxy' | 'proxy';
 export type ConnectionModeId = 'web_browsing' | 'download' | 'gaming' | 'static_ip';
@@ -212,3 +212,15 @@ export interface LogEntry {
   level: 'INFO' | 'WARN' | 'ERROR' | 'SYNC';
   message: string;
 }
+
+export interface ActiveGamingDnsState {
+  provider_id: string;
+  provider_name: string;
+  primary_dns: string;
+  secondary_dns: string;
+  game_id: string;
+  game_name: string;
+  applied_at: string;
+  apply_mode: string;
+}
+

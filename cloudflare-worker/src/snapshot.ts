@@ -9,6 +9,7 @@ import { computeEffectiveNodeScore } from './circuitBreaker.ts';
 import type { CachedLocationSummary } from './kvCache.ts';
 import { compilePlanTierSingboxConfig, resolveCleanCountryName } from './singboxCompiler.ts';
 export { resolveCleanCountryName };
+import { filterEligibleActiveDonatedNodes } from './nodeFilters.ts';
 import { executeD1Batch } from './workerCache.ts';
 import type { DonatedOutboundRow, Env, OutboundRow, PlanTier } from './types.ts';
 
@@ -231,7 +232,9 @@ async function queryActiveNodesFromDb(
                 consecutive_failures, quarantine_until, score_history_json, client_fail_reports,
                 is_official, label, display_name, country_code, country_name, assigned_tier,
                 allow_web, allow_download, allow_gaming, allow_static_ip,
-                gemini_ok, trading_safe, speed_score, jitter_ms, bypass_conditions, updated_at
+                gemini_ok, trading_safe, speed_score, jitter_ms, bypass_conditions,
+                is_harvested, consecutive_passes, avg_latency_ms, quality_score, last_verified_at,
+                last_checked_at, updated_at
          FROM donated_outbounds
          WHERE status = 'active'
            AND (quarantine_until IS NULL OR datetime(quarantine_until) <= datetime('now'))
@@ -252,7 +255,7 @@ async function queryActiveNodesFromDb(
     donated = ((donatedRes?.results || []) as unknown) as DonatedOutboundRow[];
     core = ((coreRes?.results || []) as unknown) as OutboundRow[];
   } catch {
-    // Fallback for schemas without migration 004/008 columns or `outbounds`
+    // Fallback for schemas without migration 004/008/014 columns or `outbounds`
     try {
       const res = await db
         .prepare(
@@ -273,7 +276,7 @@ async function queryActiveNodesFromDb(
     core = [];
   }
 
-  return { donated, core };
+  return { donated: filterEligibleActiveDonatedNodes(donated), core };
 }
 
 function buildSnapshotPayload(

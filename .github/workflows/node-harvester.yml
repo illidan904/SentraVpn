@@ -1,0 +1,82 @@
+name: Zero-Cost Node Harvester & Quality Pipeline
+
+on:
+  schedule:
+    # Run every 2 hours to harvest, strictly test via sing-box, and sync top 25 verified nodes to D1
+    - cron: '0 */2 * * *'
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - 'node-harvester/**'
+      - '.github/workflows/node-harvester.yml'
+
+concurrency:
+  group: sentra-node-harvester
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  SINGBOX_VERSION: '1.14.0'
+  SINGBOX_CACHE_DIR: /tmp/sentra-singbox-cache
+
+jobs:
+  node-harvester:
+    name: Harvest, Strict 4-Gate sing-box Test & Sync Top 25 Nodes
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run Node Harvester unit tests
+        run: npm --prefix node-harvester test
+
+      - name: Cache Linux amd64 sing-box binary
+        id: cache-singbox
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.SINGBOX_CACHE_DIR }}
+          key: sentra-singbox-${{ runner.os }}-amd64-v${{ env.SINGBOX_VERSION }}
+
+      - name: Install sing-box binary (from cache or official release)
+        run: |
+          set -euo pipefail
+          mkdir -p "${SINGBOX_CACHE_DIR}"
+          CACHED_BIN="${SINGBOX_CACHE_DIR}/sing-box"
+          if [ ! -x "${CACHED_BIN}" ]; then
+            TARGET_VER="${SINGBOX_VERSION}"
+            ARCHIVE="sing-box-${TARGET_VER}-linux-amd64.tar.gz"
+            URL="https://github.com/SagerNet/sing-box/releases/download/v${TARGET_VER}/${ARCHIVE}"
+            if ! curl -fsSL "${URL}" -o "/tmp/${ARCHIVE}"; then
+              echo "Version v${TARGET_VER} archive not found; resolving latest 1.14+ release from GitHub API..."
+              LATEST_TAG="$(curl -fsSL https://api.github.com/repos/SagerNet/sing-box/releases \
+                | node -e "const d = JSON.parse(require('fs').readFileSync(0,'utf8')); const r = d.find(x => /^v1\.1[4-9]\./.test(x.tag_name) && !x.draft) || d.find(x => !x.draft && !x.prerelease); console.log((r?.tag_name || 'v1.14.0').replace(/^v/, ''));")"
+              TARGET_VER="${LATEST_TAG}"
+              ARCHIVE="sing-box-${TARGET_VER}-linux-amd64.tar.gz"
+              curl -fsSL "https://github.com/SagerNet/sing-box/releases/download/v${TARGET_VER}/${ARCHIVE}" -o "/tmp/${ARCHIVE}"
+            fi
+            tar -xzf "/tmp/${ARCHIVE}" -C /tmp
+            install -m 0755 "/tmp/sing-box-${TARGET_VER}-linux-amd64/sing-box" "${CACHED_BIN}"
+            rm -rf "/tmp/${ARCHIVE}" "/tmp/sing-box-${TARGET_VER}-linux-amd64"
+          fi
+          sudo install -m 0755 "${CACHED_BIN}" /usr/local/bin/sing-box
+          sing-box version
+
+      - name: Run 3-Stage Node Harvester Pipeline & Sync Top 25 Nodes
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        env:
+          WORKER_BASE_URL: ${{ secrets.WORKER_BASE_URL || secrets.SENTRA_WORKER_URL || 'https://pol.cyberservice.sbs' }}
+          HARVESTER_SECRET: ${{ secrets.HARVESTER_SECRET || secrets.QUALITY_SECRET || secrets.QUALITY_ENGINE_SECRET }}
+          SINGBOX_BIN: /usr/local/bin/sing-box
+          HARVESTER_TOP_LIMIT: '25'
+        run: npm --prefix node-harvester run pipeline

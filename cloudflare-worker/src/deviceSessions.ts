@@ -32,10 +32,12 @@ export interface DeviceSessionSummary {
 export interface RegisterDeviceResult {
   allowed: boolean;
   action: 'updated' | 'inserted' | 'skipped' | 'rejected';
-  code?: 'MAX_DEVICES_REACHED';
+  code?: 'MAX_DEVICES_REACHED' | 'DEVICE_REVOKED';
   activeCount: number;
   maxDevices: number;
   prunedLegacyCount: number;
+  sessionRowId?: number;
+  sessionToken?: string | null;
   activeDevices?: DeviceSessionSummary[];
 }
 
@@ -66,8 +68,17 @@ interface RawDeviceSessionRow {
   client_version?: string | null;
   app_version?: string | null;
   is_active: number;
+  session_token?: string | null;
+  revoked_at?: string | null;
   last_seen_at: string;
   created_at: string;
+}
+
+export function generateDeviceSessionToken(): string {
+  const bytes = new Uint8Array(24);
+  crypto.getRandomValues(bytes);
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `dev_${hex}`;
 }
 
 export function isPersistentHardwareDeviceId(deviceId: string | null | undefined): boolean {
@@ -280,9 +291,9 @@ export async function listSubscriptionDevices(
   await ensureSchemaColumns(db);
   const res = await db
     .prepare(
-      `SELECT id, subscription_id, device_identifier, device_name, os, client_version, app_version, is_active, last_seen_at, created_at
+      `SELECT id, subscription_id, device_identifier, device_name, os, client_version, app_version, is_active, session_token, revoked_at, last_seen_at, created_at
        FROM device_sessions
-       WHERE subscription_id = ? AND is_active = 1
+       WHERE subscription_id = ? AND is_active = 1 AND revoked_at IS NULL
        ORDER BY last_seen_at DESC, id DESC`
     )
     .bind(subscriptionId)
@@ -297,6 +308,8 @@ export async function registerOrUpdateDeviceSession(
   options?: {
     enforceLimit?: boolean;
     minTouchIntervalMs?: number;
+    issueSessionToken?: boolean;
+    clearRevoked?: boolean;
   }
 ): Promise<RegisterDeviceResult> {
   const maxDevices = Math.max(1, Number(sub.max_concurrent_devices || 3));
@@ -308,6 +321,7 @@ export async function registerOrUpdateDeviceSession(
       activeCount: 0,
       maxDevices,
       prunedLegacyCount: 0,
+      sessionToken: null,
     };
   }
 
@@ -315,7 +329,7 @@ export async function registerOrUpdateDeviceSession(
 
   const existing = await db
     .prepare(
-      `SELECT id, subscription_id, device_identifier, device_name, os, client_version, app_version, is_active, last_seen_at, created_at
+      `SELECT id, subscription_id, device_identifier, device_name, os, client_version, app_version, is_active, session_token, revoked_at, last_seen_at, created_at
        FROM device_sessions
        WHERE subscription_id = ? AND device_identifier = ?
        LIMIT 1`
@@ -324,8 +338,24 @@ export async function registerOrUpdateDeviceSession(
     .first<RawDeviceSessionRow>();
 
   if (existing) {
+    if (existing.revoked_at && !options?.clearRevoked) {
+      return {
+        allowed: false,
+        action: 'rejected',
+        code: 'DEVICE_REVOKED',
+        activeCount: 0,
+        maxDevices,
+        prunedLegacyCount: 0,
+      };
+    }
+
+    const nextSessionToken = options?.issueSessionToken
+      ? generateDeviceSessionToken()
+      : existing.session_token ?? null;
     const prevVersion = existing.app_version || existing.client_version || '1.0.0';
     const metadataChanged =
+      Boolean(options?.issueSessionToken) ||
+      Boolean(options?.clearRevoked && existing.revoked_at) ||
       existing.is_active !== 1 ||
       existing.device_name !== meta.deviceName ||
       existing.os !== meta.os ||
@@ -349,6 +379,8 @@ export async function registerOrUpdateDeviceSession(
                app_version = ?,
                ip_address = ?,
                is_active = 1,
+               session_token = ?,
+               revoked_at = NULL,
                last_seen_at = CURRENT_TIMESTAMP
            WHERE id = ?`
         )
@@ -358,6 +390,7 @@ export async function registerOrUpdateDeviceSession(
           meta.appVersion,
           meta.appVersion,
           meta.ipAddress,
+          nextSessionToken,
           existing.id
         )
         .run();
@@ -365,7 +398,7 @@ export async function registerOrUpdateDeviceSession(
 
     const activeRow = await db
       .prepare(
-        `SELECT COUNT(*) AS cnt FROM device_sessions WHERE subscription_id = ? AND is_active = 1`
+        `SELECT COUNT(*) AS cnt FROM device_sessions WHERE subscription_id = ? AND is_active = 1 AND revoked_at IS NULL`
       )
       .bind(sub.id)
       .first<{ cnt: number }>();
@@ -376,15 +409,17 @@ export async function registerOrUpdateDeviceSession(
       activeCount: Number(activeRow?.cnt ?? 1),
       maxDevices,
       prunedLegacyCount: 0,
+      sessionRowId: Number(existing.id),
+      sessionToken: nextSessionToken,
     };
   }
 
   // New device_id for this subscription: check slot limit and auto-prune stale legacy slots if needed
   const activeRes = await db
     .prepare(
-      `SELECT id, subscription_id, device_identifier, device_name, os, client_version, app_version, is_active, last_seen_at, created_at
+      `SELECT id, subscription_id, device_identifier, device_name, os, client_version, app_version, is_active, session_token, revoked_at, last_seen_at, created_at
        FROM device_sessions
-       WHERE subscription_id = ? AND is_active = 1
+       WHERE subscription_id = ? AND is_active = 1 AND revoked_at IS NULL
        ORDER BY last_seen_at ASC, id ASC`
     )
     .bind(sub.id)
@@ -437,11 +472,12 @@ export async function registerOrUpdateDeviceSession(
     };
   }
 
+  const issuedToken = options?.issueSessionToken ? generateDeviceSessionToken() : null;
   await db
     .prepare(
       `INSERT INTO device_sessions
-         (subscription_id, device_identifier, device_name, os, client_version, app_version, ip_address, is_active, last_seen_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 1, CURRENT_TIMESTAMP)
+         (subscription_id, device_identifier, device_name, os, client_version, app_version, ip_address, is_active, session_token, revoked_at, last_seen_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, NULL, CURRENT_TIMESTAMP)
        ON CONFLICT(subscription_id, device_identifier) DO UPDATE SET
          device_name = excluded.device_name,
          os = excluded.os,
@@ -449,6 +485,8 @@ export async function registerOrUpdateDeviceSession(
          app_version = excluded.app_version,
          ip_address = excluded.ip_address,
          is_active = 1,
+         session_token = COALESCE(excluded.session_token, device_sessions.session_token),
+         revoked_at = NULL,
          last_seen_at = CURRENT_TIMESTAMP`
     )
     .bind(
@@ -458,9 +496,17 @@ export async function registerOrUpdateDeviceSession(
       meta.os,
       meta.appVersion,
       meta.appVersion,
-      meta.ipAddress
+      meta.ipAddress,
+      issuedToken
     )
     .run();
+
+  const insertedRow = await db
+    .prepare(
+      `SELECT id, session_token FROM device_sessions WHERE subscription_id = ? AND device_identifier = ? LIMIT 1`
+    )
+    .bind(sub.id, deviceId)
+    .first<{ id: number; session_token: string | null }>();
 
   return {
     allowed: true,
@@ -468,6 +514,169 @@ export async function registerOrUpdateDeviceSession(
     activeCount: activeRows.length + 1,
     maxDevices,
     prunedLegacyCount,
+    sessionRowId: insertedRow ? Number(insertedRow.id) : undefined,
+    sessionToken: insertedRow?.session_token ?? issuedToken,
+  };
+}
+
+export async function assertDeviceSessionNotRevoked(
+  db: D1Database,
+  subscriptionId: number,
+  request: Request,
+  body?: Record<string, unknown> | null
+): Promise<{ ok: true } | { ok: false; status: number; code: string; error: string }> {
+  const rawDeviceId =
+    (typeof body?.device_id === 'string' && body.device_id) ||
+    (typeof body?.device_identifier === 'string' && body.device_identifier) ||
+    request.headers.get('X-Device-Id') ||
+    '';
+  const deviceId = sanitizeDeviceId(rawDeviceId);
+  const deviceSessionToken = (
+    (typeof body?.device_session_token === 'string' && body.device_session_token) ||
+    request.headers.get('X-Device-Session-Token') ||
+    ''
+  ).trim();
+
+  if (!deviceId && !deviceSessionToken) {
+    return { ok: true };
+  }
+
+  await ensureSchemaColumns(db);
+
+  if (deviceSessionToken) {
+    const byToken = await db
+      .prepare(
+        `SELECT id, subscription_id, device_identifier, is_active, session_token, revoked_at
+         FROM device_sessions
+         WHERE subscription_id = ? AND session_token = ?
+         LIMIT 1`
+      )
+      .bind(subscriptionId, deviceSessionToken)
+      .first<{
+        id: number;
+        subscription_id: number;
+        device_identifier: string;
+        is_active: number;
+        session_token: string | null;
+        revoked_at: string | null;
+      }>();
+
+    if (!byToken || byToken.is_active !== 1 || Boolean(byToken.revoked_at)) {
+      return {
+        ok: false,
+        status: 401,
+        code: 'DEVICE_REVOKED',
+        error: 'این دستگاه توسط مالک حساب مسدود و خارج شده است. لطفاً دوباره وارد شوید.',
+      };
+    }
+    if (deviceId && deviceId.length >= 4 && byToken.device_identifier !== deviceId) {
+      return {
+        ok: false,
+        status: 401,
+        code: 'DEVICE_REVOKED',
+        error: 'نشست دستگاه معتبر نیست. لطفاً دوباره وارد شوید.',
+      };
+    }
+    return { ok: true };
+  }
+
+  if (deviceId.length >= 4) {
+    const byDevice = await db
+      .prepare(
+        `SELECT id, is_active, revoked_at
+         FROM device_sessions
+         WHERE subscription_id = ? AND device_identifier = ?
+         LIMIT 1`
+      )
+      .bind(subscriptionId, deviceId)
+      .first<{ id: number; is_active: number; revoked_at: string | null }>();
+
+    if (byDevice && (Boolean(byDevice.revoked_at) || byDevice.is_active !== 1)) {
+      return {
+        ok: false,
+        status: 401,
+        code: 'DEVICE_REVOKED',
+        error: 'این دستگاه توسط مالک حساب مسدود و خارج شده است. لطفاً دوباره وارد شوید.',
+      };
+    }
+  }
+
+  return { ok: true };
+}
+
+export async function revokeDeviceSessionById(
+  db: D1Database,
+  options: { userId: number; sessionRowId: number }
+): Promise<{
+  ok: boolean;
+  reason?: 'NOT_FOUND' | 'FORBIDDEN' | 'ALREADY_REVOKED';
+  subscriptionId?: number;
+  deviceName?: string;
+  deviceOs?: string;
+}> {
+  await ensureSchemaColumns(db);
+  const row = await db
+    .prepare(
+      `SELECT ds.id, ds.subscription_id, ds.device_name, ds.os, ds.revoked_at, ds.is_active, s.user_id
+       FROM device_sessions ds
+       JOIN subscriptions s ON s.id = ds.subscription_id
+       WHERE ds.id = ?
+       LIMIT 1`
+    )
+    .bind(options.sessionRowId)
+    .first<{
+      id: number;
+      subscription_id: number;
+      device_name: string;
+      os: string;
+      revoked_at: string | null;
+      is_active: number;
+      user_id: number;
+    }>();
+
+  if (!row) {
+    return { ok: false, reason: 'NOT_FOUND' };
+  }
+  if (Number(row.user_id) !== Number(options.userId)) {
+    return { ok: false, reason: 'FORBIDDEN' };
+  }
+  if (row.revoked_at || row.is_active === 0) {
+    return {
+      ok: false,
+      reason: 'ALREADY_REVOKED',
+      subscriptionId: Number(row.subscription_id),
+      deviceName: row.device_name,
+      deviceOs: row.os,
+    };
+  }
+
+  await db
+    .prepare(
+      `UPDATE device_sessions
+       SET is_active = 0,
+           revoked_at = CURRENT_TIMESTAMP,
+           session_token = NULL
+       WHERE id = ? AND subscription_id = ?`
+    )
+    .bind(row.id, row.subscription_id)
+    .run();
+
+  await db
+    .prepare(
+      `UPDATE subscriptions
+       SET account_rev = COALESCE(account_rev, 1) + 1,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = ?`
+    )
+    .bind(row.subscription_id)
+    .run()
+    .catch(() => undefined);
+
+  return {
+    ok: true,
+    subscriptionId: Number(row.subscription_id),
+    deviceName: row.device_name,
+    deviceOs: row.os,
   };
 }
 

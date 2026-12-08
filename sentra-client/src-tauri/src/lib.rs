@@ -5,6 +5,7 @@ pub mod config_manager;
 pub mod device_id;
 pub mod error;
 pub mod error_reporter;
+pub mod gaming_dns;
 pub mod local_proxy;
 pub mod process_util;
 pub mod sandbox;
@@ -14,6 +15,7 @@ pub mod telemetry;
 pub mod vpn_manager;
 
 use auth::AuthManager;
+use gaming_dns::GamingDnsManager;
 use state::{AppState, ClientState};
 use std::sync::Arc;
 use tauri::Manager;
@@ -25,6 +27,7 @@ use vpn_manager::VpnManager;
 fn setup_desktop_tray(
     app: &tauri::App,
     vpn_manager: Arc<VpnManager>,
+    gaming_manager: Arc<GamingDnsManager>,
     app_state: AppState,
 ) -> tauri::Result<()> {
     use tauri::menu::{Menu, MenuItem};
@@ -51,6 +54,7 @@ fn setup_desktop_tray(
             }
             "tray_toggle" => {
                 let vpn = Arc::clone(&vpn_manager);
+                let gaming = Arc::clone(&gaming_manager);
                 let state = Arc::clone(&app_state);
                 let handle = app_handle.clone();
                 tauri::async_runtime::spawn(async move {
@@ -65,6 +69,7 @@ fn setup_desktop_tray(
                     if is_active {
                         let _ = vpn.stop_vpn(handle, state).await;
                     } else {
+                        let _ = gaming.stop_gaming_dns(&state).await;
                         let _ = vpn.start_vpn(handle, state).await;
                     }
                 });
@@ -72,9 +77,11 @@ fn setup_desktop_tray(
             "tray_quit" => {
                 info!("Tray Quit triggered: disconnecting VPN & running silent network/core cleanup...");
                 let vpn = Arc::clone(&vpn_manager);
+                let gaming = Arc::clone(&gaming_manager);
                 let state = Arc::clone(&app_state);
                 let handle = app_handle.clone();
                 tauri::async_runtime::spawn(async move {
+                    let _ = gaming.stop_gaming_dns(&state).await;
                     let _ = vpn.stop_vpn(handle.clone(), state).await;
                     vpn.cleanup_network_and_core().await;
                     handle.exit(0);
@@ -143,23 +150,28 @@ pub fn run() {
 
     let app_state: AppState = Arc::new(Mutex::new(initial_state));
     let vpn_manager = Arc::new(VpnManager::new());
+    let gaming_dns_manager = Arc::new(GamingDnsManager::new());
 
     let vpn_for_tray = Arc::clone(&vpn_manager);
+    let gaming_for_tray = Arc::clone(&gaming_dns_manager);
     let state_for_tray = Arc::clone(&app_state);
 
     let vpn_for_watchdog = Arc::clone(&vpn_manager);
     let state_for_watchdog = Arc::clone(&app_state);
 
     let vpn_for_close = Arc::clone(&vpn_manager);
+    let gaming_for_close = Arc::clone(&gaming_dns_manager);
     let state_for_close = Arc::clone(&app_state);
 
     let vpn_for_exit = Arc::clone(&vpn_manager);
+    let gaming_for_exit = Arc::clone(&gaming_dns_manager);
     let state_for_exit = Arc::clone(&app_state);
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_sentra_vpn::init())
         .manage(app_state)
         .manage(vpn_manager)
+        .manage(gaming_dns_manager)
         .setup(move |app| {
             // Startup check: immediately clear any leftover 127.0.0.1:2080 / 10809 proxy from a prior crash
             sysproxy::cleanup_stale_sentra_proxy_on_startup();
@@ -174,7 +186,12 @@ pub fn run() {
                 if let Err(err) = app.handle().plugin(tauri_plugin_updater::Builder::new().build()) {
                     tracing::warn!("Desktop auto-updater plugin not active: {}", err);
                 }
-                if let Err(err) = setup_desktop_tray(app, vpn_for_tray, state_for_tray) {
+                if let Err(err) = setup_desktop_tray(
+                    app,
+                    vpn_for_tray,
+                    gaming_for_tray,
+                    state_for_tray,
+                ) {
                     tracing::warn!("Failed to initialize System Tray icon: {}", err);
                 }
                 vpn_for_watchdog.spawn_network_and_wake_watchdog(
@@ -199,7 +216,14 @@ pub fn run() {
                         }
                     }
                 }
-                let _ = (app, vpn_for_tray, state_for_tray, vpn_for_watchdog, state_for_watchdog);
+                let _ = (
+                    app,
+                    vpn_for_tray,
+                    gaming_for_tray,
+                    state_for_tray,
+                    vpn_for_watchdog,
+                    state_for_watchdog,
+                );
             }
             Ok(())
         })
@@ -260,11 +284,16 @@ pub fn run() {
             commands::check_site_ping,
             commands::install_windows_update,
             commands::download_and_install_android_apk,
-            commands::refresh_api_endpoints
+            commands::refresh_api_endpoints,
+            commands::probe_gaming_dns,
+            commands::apply_gaming_dns,
+            commands::restore_default_dns,
+            commands::get_active_gaming_dns
         ])
         .on_window_event(move |window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let vpn = Arc::clone(&vpn_for_close);
+                let gaming = Arc::clone(&gaming_for_close);
                 let state = Arc::clone(&state_for_close);
 
                 #[cfg(desktop)]
@@ -293,6 +322,7 @@ pub fn run() {
                 info!("Window close requested while disconnected. Running silent network/core cleanup...");
                 let handle = window.app_handle().clone();
                 tauri::async_runtime::block_on(async move {
+                    let _ = gaming.stop_gaming_dns(&state).await;
                     let _ = vpn.stop_vpn(handle, state).await;
                     vpn.cleanup_network_and_core().await;
                 });
@@ -305,9 +335,11 @@ pub fn run() {
         tauri::RunEvent::ExitRequested { .. } => {
             info!("Application ExitRequested: running silent VPN & Windows proxy cleanup.");
             let vpn = Arc::clone(&vpn_for_exit);
+            let gaming = Arc::clone(&gaming_for_exit);
             let state = Arc::clone(&state_for_exit);
             let handle = app_handle.clone();
             tauri::async_runtime::block_on(async move {
+                let _ = gaming.stop_gaming_dns(&state).await;
                 let _ = vpn.stop_vpn(handle, state).await;
                 vpn.cleanup_network_and_core().await;
             });
@@ -315,9 +347,11 @@ pub fn run() {
         tauri::RunEvent::Exit => {
             info!("Application Exit: running final silent disconnect & Windows system proxy reset.");
             let vpn = Arc::clone(&vpn_for_exit);
+            let gaming = Arc::clone(&gaming_for_exit);
             let state = Arc::clone(&state_for_exit);
             let handle = app_handle.clone();
             tauri::async_runtime::block_on(async move {
+                let _ = gaming.stop_gaming_dns(&state).await;
                 let _ = vpn.stop_vpn(handle, state).await;
                 vpn.cleanup_network_and_core().await;
             });

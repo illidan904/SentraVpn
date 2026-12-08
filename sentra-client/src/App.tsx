@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type {
+  ActiveGamingDnsState,
   ActiveServerSelection,
   BootstrapResponse,
   ConnectionModeId,
@@ -127,9 +128,14 @@ import { UpdateBanner, resolveBannerUpdate } from './components/UpdateBanner';
 import { BatteryOptimizationBanner } from './components/BatteryOptimizationBanner';
 import { HomeView } from './components/HomeView';
 import { ProfilesView } from './components/ProfilesView';
+import { GamingView } from './components/GamingView.jsx';
 import { DonateOutboundView } from './components/DonateOutboundView';
 import { SettingsView } from './components/SettingsView';
 import { LogsView } from './components/LogsView';
+import {
+  disconnectGamingDns,
+  getActiveGamingDns,
+} from './services/gamingAnalyzer.js';
 import { AddConfigModal } from './components/AddConfigModal';
 import { DonateModal } from './components/DonateModal';
 import { UpgradeModal } from './components/UpgradeModal';
@@ -278,6 +284,7 @@ export const App: React.FC = () => {
   );
   const [useWarp, setUseWarp] = useState(false);
   const [customDns, setCustomDns] = useState(DEFAULT_CUSTOM_DNS);
+  const [activeGamingDns, setActiveGamingDns] = useState<ActiveGamingDnsState | null>(null);
 
   const [personalConfigs, setPersonalConfigs] = useState<PersonalConfigItem[]>([]);
   const [activeServer, setActiveServer] = useState<ActiveServerSelection | null>(null);
@@ -735,6 +742,13 @@ export const App: React.FC = () => {
       .then((meta) => {
         if (active && meta?.device_id) {
           setCurrentDeviceId(meta.device_id);
+        }
+      })
+      .catch(() => undefined);
+    void getActiveGamingDns()
+      .then((state) => {
+        if (active && state) {
+          setActiveGamingDns(state);
         }
       })
       .catch(() => undefined);
@@ -1410,6 +1424,8 @@ export const App: React.FC = () => {
         // ignore disconnect errors during logout
       }
     }
+    await disconnectGamingDns().catch(() => {});
+    setActiveGamingDns(null);
     await logoutSession();
     setSession(null);
     setBootstrap(null);
@@ -1842,6 +1858,7 @@ export const App: React.FC = () => {
       const hydratedConnectCode =
         bootstrap?.subscription?.connect_code ?? session?.connect_code ?? null;
       await connectVpnNative(hydratedConnectCode);
+      setActiveGamingDns(null);
       const now = Date.now();
       setSessionNowMs(now);
       setSessionTimer((prev) => startOrResumeSessionTimer(prev, now));
@@ -2229,6 +2246,18 @@ export const App: React.FC = () => {
               pingOptimizing={pingOptimizing}
               lastPingOptimizedAt={lastPingOptimizedAt}
               onTogglePingOptimization={handleTogglePingOptimization}
+            />
+          )}
+
+          {activeTab === 'gaming' && (
+            <GamingView
+              lang={lang}
+              outbounds={outbounds}
+              personalConfigs={personalConfigs}
+              activeGamingDns={activeGamingDns}
+              onChangeActiveGamingDns={setActiveGamingDns}
+              onShowToast={showToast}
+              onPushLog={pushLog}
             />
           )}
 

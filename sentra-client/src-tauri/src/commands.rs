@@ -118,9 +118,11 @@ pub async fn connect_vpn(
     app: AppHandle,
     state: State<'_, AppState>,
     vpn: State<'_, Arc<VpnManager>>,
+    gaming: State<'_, Arc<crate::gaming_dns::GamingDnsManager>>,
     connect_code: Option<String>,
 ) -> Result<ClientState, String> {
     info!("Connect VPN requested by UI");
+    let _ = gaming.stop_gaming_dns(state.inner()).await;
     let proxy_port = crate::vpn_manager::find_available_port(2080);
     let mut clash_port = crate::vpn_manager::find_available_port(9090);
     if clash_port == proxy_port {
@@ -187,7 +189,7 @@ pub async fn toggle_split_tunneling(
 }
 
 #[cfg(target_os = "windows")]
-fn is_windows_admin() -> bool {
+pub fn is_windows_admin() -> bool {
     use crate::process_util::NoWindowCommandExt;
 
     std::process::Command::new("net")
@@ -201,7 +203,7 @@ fn is_windows_admin() -> bool {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn is_windows_admin() -> bool {
+pub fn is_windows_admin() -> bool {
     true
 }
 
@@ -1795,6 +1797,68 @@ pub async fn check_site_ping(
             message: "عدم دسترسی / تایم‌اوت".to_string(),
         }),
     }
+}
+
+#[tauri::command]
+pub async fn probe_gaming_dns(
+    dns_ip: String,
+    domains: Vec<String>,
+    probe_port: u16,
+    timeout_ms: Option<u64>,
+) -> Result<crate::gaming_dns::GamingDnsProbeResult, String> {
+    crate::gaming_dns::probe_gaming_dns_impl(
+        &dns_ip,
+        domains,
+        probe_port,
+        timeout_ms.unwrap_or(1400),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn apply_gaming_dns(
+    provider_id: String,
+    provider_name: String,
+    primary_dns: String,
+    secondary_dns: String,
+    game_id: String,
+    game_name: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+    gaming: State<'_, Arc<crate::gaming_dns::GamingDnsManager>>,
+) -> Result<ClientState, String> {
+    let _ = gaming
+        .apply_gaming_dns(
+            &app,
+            state.inner(),
+            provider_id,
+            provider_name,
+            primary_dns,
+            secondary_dns,
+            game_id,
+            game_name,
+        )
+        .await?;
+    let s = state.lock().await;
+    Ok(s.clone())
+}
+
+#[tauri::command]
+pub async fn restore_default_dns(
+    state: State<'_, AppState>,
+    gaming: State<'_, Arc<crate::gaming_dns::GamingDnsManager>>,
+) -> Result<ClientState, String> {
+    gaming.stop_gaming_dns(state.inner()).await?;
+    let s = state.lock().await;
+    Ok(s.clone())
+}
+
+#[tauri::command]
+pub async fn get_active_gaming_dns(
+    state: State<'_, AppState>,
+) -> Result<Option<crate::state::ActiveGamingDnsState>, String> {
+    let s = state.lock().await;
+    Ok(s.active_gaming_dns.clone())
 }
 
 #[cfg(test)]

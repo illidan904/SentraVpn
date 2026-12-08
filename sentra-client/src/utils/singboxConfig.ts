@@ -1,3 +1,10 @@
+import {
+  type IranIspProfile,
+  applyIspTuningToSingboxConfig,
+} from '../../../shared/iranIsps.js';
+
+export { applyIspTuningToSingboxConfig };
+
 export interface SingboxConfigValidationResult {
   valid: boolean;
   errors: string[];
@@ -6,6 +13,7 @@ export interface SingboxConfigValidationResult {
 
 export interface SingboxNormalizeOptions {
   platform?: 'desktop' | 'android';
+  ispProfile?: IranIspProfile | null;
 }
 
 /**
@@ -282,11 +290,15 @@ export function normalizeToSingbox114(
     }
   }
 
+  const tuned = options?.ispProfile
+    ? applyIspTuningToSingboxConfig(config, options.ispProfile)
+    : config;
+
   if (options?.platform === 'android') {
-    return stripAndroidNetlinkFields(config);
+    return stripAndroidNetlinkFields(tuned);
   }
 
-  return config;
+  return tuned;
 }
 
 /**

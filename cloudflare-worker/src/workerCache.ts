@@ -19,6 +19,7 @@ import {
   type CompiledPlanConfigSnapshot,
 } from './kvCache.ts';
 import { invalidateEdgeNodesCache } from './edgeCache.ts';
+import { filterEligibleActiveDonatedNodes } from './nodeFilters.ts';
 import type {
   ClientPlatform,
   ClientRuntimeParams,
@@ -189,7 +190,9 @@ export async function getCachedActiveNodesPool(
                 consecutive_failures, quarantine_until, score_history_json, client_fail_reports,
                 raw_link, fingerprint_sha256, is_official, label, display_name, country_code, country_name,
                 allow_web, allow_download, allow_gaming, allow_static_ip,
-                gemini_ok, trading_safe, speed_score, jitter_ms, allocation_mode, bypass_conditions
+                gemini_ok, trading_safe, speed_score, jitter_ms, allocation_mode, bypass_conditions,
+                is_harvested, consecutive_passes, avg_latency_ms, quality_score, last_verified_at,
+                last_checked_at, updated_at
          FROM donated_outbounds
          WHERE status = 'active'
            AND (quarantine_until IS NULL OR datetime(quarantine_until) <= datetime('now'))
@@ -236,7 +239,8 @@ export async function getCachedActiveNodesPool(
         ]);
       }
 
-      const donated = ((donatedRes?.results || []) as unknown) as DonatedOutboundRow[];
+      const donatedRaw = ((donatedRes?.results || []) as unknown) as DonatedOutboundRow[];
+      const donated = filterEligibleActiveDonatedNodes(donatedRaw, nowMs);
       const core = ((coreRes?.results || []) as unknown) as OutboundRow[];
 
       return {

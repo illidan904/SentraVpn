@@ -45,6 +45,7 @@ import {
   formatCooldownRemainingPersian,
   listSubscriptionDevices,
   resetSubscriptionDevices,
+  revokeDeviceSessionById,
   type DeviceSessionSummary,
 } from './deviceSessions.ts';
 import { invalidateEdgeVersionCache } from './edgeCache.ts';
@@ -3651,6 +3652,200 @@ async function handleCallbackQuery(
 
       // 4. Notify user in private chat that the support session was closed
       await tgSendMessage(env, targetUserId, '🔒 گفتگوی پشتیبانی توسط پشتیبانی بسته شد.');
+      return;
+    }
+
+    // --- Telegram 2FA Approval / Denial Callbacks (`approve_login:<id>` / `deny_login:<id>`) ---
+    if (data.startsWith('approve_login:') || data.startsWith('deny_login:')) {
+      await ensureSchemaColumns(env.DB);
+      const isApprove = data.startsWith('approve_login:');
+      const pendingId = data.slice(isApprove ? 'approve_login:'.length : 'deny_login:'.length).trim();
+      if (!/^[a-zA-Z0-9_-]{8,64}$/.test(pendingId)) return;
+
+      const row = await env.DB.prepare(
+        `SELECT p.id, p.user_id, p.subscription_id, p.subscription_code, p.device_name, p.device_os,
+                p.ip, p.country, p.status, p.expires_at, u.telegram_id AS owner_telegram_id
+         FROM pending_logins p
+         JOIN users u ON u.id = p.user_id
+         WHERE p.id = ?
+         LIMIT 1`
+      )
+        .bind(pendingId)
+        .first<{
+          id: string;
+          user_id: number;
+          subscription_id: number;
+          subscription_code: string;
+          device_name: string;
+          device_os: string;
+          ip: string;
+          country: string;
+          status: string;
+          expires_at: string;
+          owner_telegram_id: number | null;
+        }>();
+
+      if (!row) {
+        const missingMsg = '❌ درخواست ورود یافت نشد یا منقضی شده است.';
+        if (messageId) {
+          await tgEditMessageText(env, chatId, messageId, missingMsg);
+        } else {
+          await tgSendMessage(env, chatId, missingMsg);
+        }
+        return;
+      }
+
+      if (!row.owner_telegram_id || Number(row.owner_telegram_id) !== Number(telegramId)) {
+        await tgSendMessage(env, chatId, '⛔ شما مجاز به تغییر وضعیت این درخواست ورود نیستید.');
+        return;
+      }
+
+      const expMs = Date.parse(row.expires_at);
+      if (row.status === 'pending' && Number.isFinite(expMs) && expMs <= Date.now()) {
+        await env.DB.prepare(
+          `UPDATE pending_logins SET status = 'expired' WHERE id = ? AND status = 'pending'`
+        )
+          .bind(pendingId)
+          .run();
+        const expiredMsg =
+          `⌛ <b>مهلت تأیید این درخواست ورود به پایان رسیده است</b>\n\n` +
+          `📱 دستگاه: <b>${escapeHtml(row.device_name)}</b> (${escapeHtml(row.device_os)})`;
+        if (messageId) {
+          await tgEditMessageText(env, chatId, messageId, expiredMsg);
+        } else {
+          await tgSendMessage(env, chatId, expiredMsg);
+        }
+        return;
+      }
+
+      if (row.status !== 'pending') {
+        const alreadyLabel =
+          row.status === 'approved'
+            ? '✅ این درخواست ورود قبلاً تایید شده است.'
+            : row.status === 'denied'
+            ? '❌ این درخواست ورود قبلاً رد شده است.'
+            : '⌛ این درخواست ورود منقضی شده است.';
+        if (messageId) {
+          await tgEditMessageText(env, chatId, messageId, alreadyLabel);
+        } else {
+          await tgSendMessage(env, chatId, alreadyLabel);
+        }
+        return;
+      }
+
+      if (isApprove) {
+        await env.DB.prepare(
+          `UPDATE pending_logins
+           SET status = 'approved',
+               approved_at = CURRENT_TIMESTAMP
+           WHERE id = ? AND status = 'pending'`
+        )
+          .bind(pendingId)
+          .run();
+
+        const approvedMsg =
+          `✅ <b>ورود دستگاه با موفقیت تایید شد</b>\n\n` +
+          `📱 دستگاه: <b>${escapeHtml(row.device_name)}</b> (${escapeHtml(row.device_os)})\n` +
+          `🌐 IP: <code>${escapeHtml(row.ip)}</code> (${escapeHtml(row.country)})\n` +
+          `🔑 کد اشتراک: <code>${escapeHtml(row.subscription_code)}</code>`;
+        if (messageId) {
+          await tgEditMessageText(env, chatId, messageId, approvedMsg);
+        } else {
+          await tgSendMessage(env, chatId, approvedMsg);
+        }
+      } else {
+        await env.DB.prepare(
+          `UPDATE pending_logins
+           SET status = 'denied',
+               denied_at = CURRENT_TIMESTAMP
+           WHERE id = ? AND status = 'pending'`
+        )
+          .bind(pendingId)
+          .run();
+
+        const deniedMsg =
+          `❌ <b>درخواست ورود رد شد</b>\n\n` +
+          `📱 دستگاه: <b>${escapeHtml(row.device_name)}</b> (${escapeHtml(row.device_os)})\n` +
+          `🌐 IP: <code>${escapeHtml(row.ip)}</code>\n` +
+          `این دستگاه اجازه دسترسی به اشتراک شما را دریافت نکرد.`;
+        if (messageId) {
+          await tgEditMessageText(env, chatId, messageId, deniedMsg);
+        } else {
+          await tgSendMessage(env, chatId, deniedMsg);
+        }
+      }
+      return;
+    }
+
+    // --- Remote Device Revoke Security Callback (`revoke_device:<user_id>:<session_row_id>`) ---
+    if (data.startsWith('revoke_device:')) {
+      const match = /^revoke_device:(\d+):(\d+)$/.exec(data);
+      if (!match) return;
+      const targetUserId = Number(match[1]);
+      const sessionRowId = Number(match[2]);
+      if (
+        !Number.isSafeInteger(targetUserId) ||
+        targetUserId <= 0 ||
+        !Number.isSafeInteger(sessionRowId) ||
+        sessionRowId <= 0
+      ) {
+        return;
+      }
+
+      const targetUser = await env.DB.prepare(
+        `SELECT id, telegram_id, email FROM users WHERE id = ? LIMIT 1`
+      )
+        .bind(targetUserId)
+        .first<{ id: number; telegram_id: number | null; email: string | null }>();
+
+      let isAuthorizedOwner = Boolean(
+        targetUser && targetUser.telegram_id && Number(targetUser.telegram_id) === Number(telegramId)
+      );
+      if (!isAuthorizedOwner && targetUser?.email) {
+        const emailOwner = await env.DB.prepare(
+          `SELECT id FROM users WHERE LOWER(email) = LOWER(?) AND telegram_id = ? LIMIT 1`
+        )
+          .bind(targetUser.email, telegramId)
+          .first<{ id: number }>();
+        if (emailOwner) {
+          isAuthorizedOwner = true;
+        }
+      }
+
+      if (!targetUser || !isAuthorizedOwner) {
+        await tgSendMessage(env, chatId, '⛔ شما مجاز به مسدودسازی دستگاه این حساب نیستید.');
+        return;
+      }
+
+      const revokeRes = await revokeDeviceSessionById(env.DB, {
+        userId: targetUserId,
+        sessionRowId,
+      });
+
+      if (!revokeRes.ok) {
+        const msg =
+          revokeRes.reason === 'ALREADY_REVOKED'
+            ? `ℹ️ دستگاه <b>${escapeHtml(revokeRes.deviceName || 'نامشخص')}</b> قبلاً مسدود یا از حساب خارج شده است.`
+            : 'ℹ️ این نشست دستگاه هم‌اکنون غیرفعال یا حذف شده است.';
+        if (messageId) {
+          await tgEditMessageText(env, chatId, messageId, msg);
+        } else {
+          await tgSendMessage(env, chatId, msg);
+        }
+        return;
+      }
+
+      const revokedText =
+        `🚫 <b>دستگاه مسدود و نشست آن فوراً لغو شد</b>\n\n` +
+        `📱 دستگاه: <b>${escapeHtml(revokeRes.deviceName || 'Sentra Device')}</b> (${escapeHtml(revokeRes.deviceOs || 'unknown')})\n` +
+        `🔒 دسترسی این دستگاه به VPN و حساب شما بلافاصله قطع شد.\n` +
+        `💡 در صورت نیاز، تغییر رمز عبور را نیز بررسی کنید.`;
+
+      if (messageId) {
+        await tgEditMessageText(env, chatId, messageId, revokedText);
+      } else {
+        await tgSendMessage(env, chatId, revokedText);
+      }
       return;
     }
 

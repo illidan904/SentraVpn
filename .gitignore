@@ -71,6 +71,8 @@ npm-debug.log*
 *.bak
 *.tmp
 .playwright-cli/
+qa-monitor/test-results/
+qa-monitor/playwright-report/
 public/assets/aistudio/
 
 # OS & IDE files

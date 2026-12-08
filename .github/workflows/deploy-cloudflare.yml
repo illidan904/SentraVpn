@@ -6,6 +6,7 @@ on:
       - main
     paths:
       - 'cloudflare-worker/**'
+      - 'shared/**'
       - '.github/workflows/deploy-cloudflare.yml'
       - '.github/scripts/verify-env.ts'
       - '.github/scripts/apply-d1-migrations.mjs'
@@ -126,6 +127,7 @@ jobs:
           TELEGRAM_WEBHOOK_SECRET: ${{ secrets.TELEGRAM_WEBHOOK_SECRET }}
           QUALITY_SECRET: ${{ secrets.QUALITY_SECRET || secrets.QUALITY_ENGINE_SECRET }}
           QUALITY_ENGINE_SECRET: ${{ secrets.QUALITY_ENGINE_SECRET || secrets.QUALITY_SECRET }}
+          HARVESTER_SECRET: ${{ secrets.HARVESTER_SECRET }}
           ADMIN_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID }}
           ADMIN_CHAT_IDS: ${{ secrets.ADMIN_CHAT_IDS }}
           ADMIN_TELEGRAM_ID: ${{ secrets.ADMIN_TELEGRAM_ID }}
@@ -144,6 +146,7 @@ jobs:
               "TELEGRAM_WEBHOOK_SECRET",
               "QUALITY_SECRET",
               "QUALITY_ENGINE_SECRET",
+              "HARVESTER_SECRET",
               "ADMIN_CHAT_ID",
               "ADMIN_CHAT_IDS",
               "ADMIN_TELEGRAM_ID",

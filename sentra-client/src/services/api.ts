@@ -827,7 +827,15 @@ export async function fetchSingboxClientConfig(
       throw new Error('پیکربندی کش‌شده روی دستگاه یافت نشد.');
     }
     const extracted = extractSingboxConfig(res.data);
-    const validated = validateSingbox114Config(extracted);
+    const serverIspProfile =
+      res.data &&
+      typeof res.data === 'object' &&
+      !Array.isArray(res.data) &&
+      (res.data as Record<string, unknown>).isp_profile &&
+      typeof (res.data as Record<string, unknown>).isp_profile === 'object'
+        ? ((res.data as Record<string, unknown>).isp_profile as import('../../../shared/iranIsps.js').IranIspProfile)
+        : null;
+    const validated = validateSingbox114Config(extracted, { ispProfile: serverIspProfile });
     if (!validated.valid) {
       const err = new Error(validated.errors[0] || 'پیکربندی دریافتی با sing-box 1.14+ سازگار نیست.');
       void reportClientError({

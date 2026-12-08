@@ -1,0 +1,836 @@
+/**
+ * High-Speed Concurrent Gaming DNS Benchmarking & Activation Engine
+ * - Worker pool concurrency = 15, timeout = 1400ms per probe (~4-5s full 60-server scan)
+ * - Native Tauri: pure Rust UDP port-53 resolution + 4-sample TCP connect ping/jitter/loss
+ * - Web Preview: real DoH (dns-json + RFC 8484 wireformat fallback) + 4-sample HTTPS timing
+ * - Honest reporting: UDP-only servers in browser sandbox report `udp_only` (zero fake pings)
+ */
+
+import { isValidDnsIpv4 } from '../data/gamingDns.js';
+import { getActiveBackendUrls, isTauriRuntime } from './api';
+
+export const BENCHMARK_CONCURRENCY = 15;
+export const PROBE_TIMEOUT_MS = 1400;
+const WEB_GAMING_DNS_STORAGE_KEY = 'sentra_web_active_gaming_dns_v1';
+
+/**
+ * Checks whether an IPv4 answer is a known Iranian DPI/ISP sinkhole or non-routable trap.
+ * @param {string} ip
+ * @returns {string | null}
+ */
+export function classifySinkholeIpv4(ip) {
+  const clean = String(ip || '').trim();
+  const parts = clean.split('.');
+  if (parts.length !== 4) return null;
+  const nums = parts.map(Number);
+  if (nums.some((n) => Number.isNaN(n) || n < 0 || n > 255)) return null;
+
+  if (nums[0] === 10 && nums[1] === 10 && nums[2] === 34) {
+    return 'sinkhole_10_10_34';
+  }
+  if (nums[0] === 0 || nums[0] === 127) {
+    return 'sinkhole_loopback';
+  }
+  if ((nums[0] === 169 && nums[1] === 254) || (nums[0] === 192 && nums[1] === 168)) {
+    return 'sinkhole_private';
+  }
+  if (nums[0] >= 224) {
+    return 'sinkhole_invalid';
+  }
+  return null;
+}
+
+/**
+ * Builds a minimal RFC 1035 DNS A query packet for DoH wireformat fallback.
+ * @param {string} domain
+ * @returns {Uint8Array}
+ */
+function buildWireDnsQuery(domain) {
+  const clean = String(domain || '').trim().replace(/\.+$/, '').toLowerCase();
+  const labels = clean.split('.').filter(Boolean);
+  const bytes = [
+    0xab, 0xcd, // ID
+    0x01, 0x00, // Standard query, RD=1
+    0x00, 0x01, // QDCOUNT=1
+    0x00, 0x00, // ANCOUNT=0
+    0x00, 0x00, // NSCOUNT=0
+    0x00, 0x00, // ARCOUNT=0
+  ];
+  for (const lbl of labels) {
+    bytes.push(lbl.length & 0x3f);
+    for (let i = 0; i < lbl.length; i += 1) {
+      bytes.push(lbl.charCodeAt(i) & 0x7f);
+    }
+  }
+  bytes.push(0x00); // root
+  bytes.push(0x00, 0x01); // QTYPE A
+  bytes.push(0x00, 0x01); // QCLASS IN
+  return new Uint8Array(bytes);
+}
+
+/**
+ * Encodes Uint8Array to base64url without padding.
+ * @param {Uint8Array} buf
+ * @returns {string}
+ */
+function toBase64Url(buf) {
+  let bin = '';
+  for (let i = 0; i < buf.length; i += 1) {
+    bin += String.fromCharCode(buf[i]);
+  }
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+/**
+ * Parses RCODE and IPv4 A records from an RFC 1035 wireformat packet.
+ * @param {Uint8Array} buf
+ * @returns {{ rcode: number; ips: string[] }}
+ */
+function parseWireDnsResponse(buf) {
+  if (!buf || buf.length < 12) {
+    throw new Error('Malformed DNS response');
+  }
+  const rcode = buf[3] & 0x0f;
+  const qdCount = (buf[4] << 8) | buf[5];
+  const anCount = (buf[6] << 8) | buf[7];
+
+  const skipName = (start) => {
+    let idx = start;
+    let hops = 0;
+    while (idx < buf.length && hops < 64) {
+      hops += 1;
+      const len = buf[idx];
+      if (len === 0) return idx + 1;
+      if ((len & 0xc0) === 0xc0) return idx + 2;
+      idx += 1 + len;
+    }
+    return buf.length;
+  };
+
+  let offset = 12;
+  for (let i = 0; i < qdCount; i += 1) {
+    offset = skipName(offset) + 4;
+  }
+
+  const ips = [];
+  for (let i = 0; i < anCount && offset + 10 <= buf.length; i += 1) {
+    offset = skipName(offset);
+    if (offset + 10 > buf.length) break;
+    const rtype = (buf[offset] << 8) | buf[offset + 1];
+    const rclass = (buf[offset + 2] << 8) | buf[offset + 3];
+    const rdLength = (buf[offset + 8] << 8) | buf[offset + 9];
+    offset += 10;
+    if (offset + rdLength > buf.length) break;
+    if (rtype === 1 && rclass === 1 && rdLength === 4) {
+      ips.push(`${buf[offset]}.${buf[offset + 1]}.${buf[offset + 2]}.${buf[offset + 3]}`);
+    }
+    offset += rdLength;
+  }
+
+  return { rcode, ips };
+}
+
+/**
+ * Performs a timeout-bounded fetch.
+ * @param {string} url
+ * @param {RequestInit} init
+ * @param {number} timeoutMs
+ * @returns {Promise<Response>}
+ */
+async function fetchWithTimeout(url, init, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Resolves a domain via DoH using dns-json first, then RFC 8484 wireformat GET fallback.
+ * @param {string} dohBase
+ * @param {string} domain
+ * @param {number} timeoutMs
+ * @returns {Promise<{ latencyMs: number; rcode: number; ips: string[] }>}
+ */
+async function querySingleDomainDoh(dohBase, domain, timeoutMs) {
+  const sep = dohBase.includes('?') ? '&' : '?';
+  const jsonUrl = `${dohBase}${sep}name=${encodeURIComponent(domain)}&type=A`;
+  const started = performance.now();
+
+  try {
+    const resp = await fetchWithTimeout(
+      jsonUrl,
+      {
+        method: 'GET',
+        headers: { Accept: 'application/dns-json' },
+        cache: 'no-store',
+      },
+      timeoutMs
+    );
+    if (resp.ok) {
+      const ct = resp.headers.get('content-type') || '';
+      if (ct.includes('json')) {
+        const data = await resp.json();
+        const rcode = typeof data?.Status === 'number' ? data.Status : 0;
+        const ips = Array.isArray(data?.Answer)
+          ? data.Answer.filter((a) => a && a.type === 1 && typeof a.data === 'string').map((a) =>
+              a.data.trim()
+            )
+          : [];
+        return {
+          latencyMs: Math.max(1, Math.round(performance.now() - started)),
+          rcode,
+          ips,
+        };
+      }
+    }
+  } catch {
+    // Fallback to wireformat DoH below
+  }
+
+  const wireStart = performance.now();
+  const wireParam = toBase64Url(buildWireDnsQuery(domain));
+  const wireUrl = `${dohBase}${sep}dns=${wireParam}`;
+  const wireResp = await fetchWithTimeout(
+    wireUrl,
+    {
+      method: 'GET',
+      headers: { Accept: 'application/dns-message' },
+      cache: 'no-store',
+    },
+    timeoutMs
+  );
+  if (!wireResp.ok) {
+    throw new Error(`HTTP_${wireResp.status}`);
+  }
+  const ab = await wireResp.arrayBuffer();
+  const parsed = parseWireDnsResponse(new Uint8Array(ab));
+  return {
+    latencyMs: Math.max(1, Math.round(performance.now() - wireStart)),
+    rcode: parsed.rcode,
+    ips: parsed.ips,
+  };
+}
+
+/**
+ * 4-sample HTTPS reachability & jitter probe for browser web preview.
+ * @param {string[]} webProbeUrls
+ * @param {number} timeoutMs
+ * @returns {Promise<{ gamePingMs: number | null; jitterMs: number | null; packetLossPct: number; samplesMs: number[] }>}
+ */
+async function probeGameHttps4Samples(webProbeUrls, timeoutMs) {
+  const urls =
+    Array.isArray(webProbeUrls) && webProbeUrls.length > 0
+      ? webProbeUrls
+      : ['https://auth.riotgames.com'];
+  /** @type {number[]} */
+  const samples = [];
+  const total = 4;
+
+  for (let i = 0; i < total; i += 1) {
+    const targetUrl = urls[i % urls.length];
+    const started = performance.now();
+    try {
+      await fetchWithTimeout(
+        targetUrl,
+        {
+          method: 'HEAD',
+          mode: 'no-cors',
+          cache: 'no-store',
+        },
+        timeoutMs
+      );
+      samples.push(Math.max(1, Math.round(performance.now() - started)));
+    } catch {
+      // sample dropped/timed out
+    }
+  }
+
+  if (samples.length === 0) {
+    return { gamePingMs: null, jitterMs: null, packetLossPct: 100, samplesMs: [] };
+  }
+
+  const avg = Math.round(samples.reduce((sum, v) => sum + v, 0) / samples.length);
+  let jitter = 0;
+  if (samples.length >= 2) {
+    let diffSum = 0;
+    for (let i = 1; i < samples.length; i += 1) {
+      diffSum += Math.abs(samples[i] - samples[i - 1]);
+    }
+    jitter = Math.round(diffSum / (samples.length - 1));
+  }
+  const lossPct = Math.round(((total - samples.length) / total) * 100);
+  return { gamePingMs: avg, jitterMs: jitter, packetLossPct: lossPct, samplesMs: samples };
+}
+
+/**
+ * Invokes Tauri's native Rust `probe_gaming_dns` command.
+ * @param {string} dnsIp
+ * @param {string[]} domains
+ * @param {number} probePort
+ * @param {number} timeoutMs
+ */
+async function invokeNativeProbe(dnsIp, domains, probePort, timeoutMs) {
+  const w = /** @type {any} */ (window);
+  const invoker = w.__TAURI__?.core?.invoke || w.__TAURI_INTERNALS__?.invoke;
+  if (!invoker) {
+    throw new Error('Tauri runtime unavailable');
+  }
+  return invoker('probe_gaming_dns', {
+    dnsIp,
+    domains,
+    probePort,
+    timeoutMs,
+  });
+}
+
+/**
+ * Invokes any Tauri command cleanly.
+ * @param {string} cmd
+ * @param {Record<string, unknown>} [args]
+ */
+async function invokeTauriRaw(cmd, args) {
+  const w = /** @type {any} */ (window);
+  const invoker = w.__TAURI__?.core?.invoke || w.__TAURI_INTERNALS__?.invoke;
+  if (!invoker) {
+    throw new Error('Tauri runtime unavailable');
+  }
+  return invoker(cmd, args);
+}
+
+/**
+ * Probes a single DNS provider using native UDP in Tauri, or DoH + HTTPS in Web preview.
+ * @param {any} provider
+ * @param {any} gameProfile
+ * @param {number} [timeoutMs]
+ */
+export async function probeSingleGamingDns(provider, gameProfile, timeoutMs = PROBE_TIMEOUT_MS) {
+  const domains = Array.isArray(gameProfile?.testDomains)
+    ? gameProfile.testDomains
+    : ['auth.riotgames.com'];
+  const probePort = Number(gameProfile?.probePort || 443);
+
+  if (isTauriRuntime()) {
+    try {
+      const native = await invokeNativeProbe(provider.primary, domains, probePort, timeoutMs);
+      return {
+        provider,
+        dnsLatencyMs: native.dns_latency_ms ?? null,
+        resolvedIps: Array.isArray(native.resolved_ips) ? native.resolved_ips : [],
+        isPoisoned: Boolean(native.is_poisoned),
+        blockReason: native.block_reason || null,
+        gamePingMs: native.game_ping_ms ?? null,
+        jitterMs: native.jitter_ms ?? null,
+        packetLossPct:
+          typeof native.packet_loss_pct === 'number' ? native.packet_loss_pct : 100,
+        samplesMs: Array.isArray(native.samples_ms) ? native.samples_ms : [],
+        sanctionStatus: native.sanction_status || 'timeout',
+        probeMode: 'udp_native',
+      };
+    } catch (err) {
+      return {
+        provider,
+        dnsLatencyMs: null,
+        resolvedIps: [],
+        isPoisoned: false,
+        blockReason: err instanceof Error ? err.message : 'native_probe_error',
+        gamePingMs: null,
+        jitterMs: null,
+        packetLossPct: 100,
+        samplesMs: [],
+        sanctionStatus: 'timeout',
+        probeMode: 'udp_native',
+      };
+    }
+  }
+
+  // Browser Web Preview: honest DoH benchmark when doh URL is available; udp_only otherwise
+  if (!provider.doh) {
+    return {
+      provider,
+      dnsLatencyMs: null,
+      resolvedIps: [],
+      isPoisoned: false,
+      blockReason: 'desktop_udp_required',
+      gamePingMs: null,
+      jitterMs: null,
+      packetLossPct: 0,
+      samplesMs: [],
+      sanctionStatus: 'udp_only',
+      probeMode: 'udp_only',
+    };
+  }
+
+  /** @type {number[]} */
+  const dnsLatencies = [];
+  /** @type {string[]} */
+  const resolvedIps = [];
+  let isPoisoned = false;
+  /** @type {string | null} */
+  let blockReason = null;
+  let hadTimeout = false;
+
+  const targetDomains = domains.slice(0, 2);
+  const responses = await Promise.all(
+    targetDomains.map(async (domain) => {
+      try {
+        const res = await querySingleDomainDoh(provider.doh, domain, timeoutMs);
+        return { ok: true, res };
+      } catch (e) {
+        return { ok: false, err: e instanceof Error ? e.message : 'timeout' };
+      }
+    })
+  );
+
+  for (const item of responses) {
+    if (!item.ok) {
+      hadTimeout = true;
+      if (!blockReason) blockReason = item.err;
+      continue;
+    }
+    const { latencyMs, rcode, ips } = item.res;
+    dnsLatencies.push(latencyMs);
+    if (rcode === 3) {
+      isPoisoned = true;
+      if (!blockReason) blockReason = 'nxdomain';
+      continue;
+    }
+    if (rcode !== 0) {
+      isPoisoned = true;
+      if (!blockReason) blockReason = `dns_rcode_${rcode}`;
+      continue;
+    }
+    for (const ip of ips) {
+      const sinkhole = classifySinkholeIpv4(ip);
+      if (sinkhole) {
+        isPoisoned = true;
+        if (!blockReason) blockReason = sinkhole;
+      }
+      if (!resolvedIps.includes(ip)) {
+        resolvedIps.push(ip);
+      }
+    }
+  }
+
+  const avgDnsMs =
+    dnsLatencies.length > 0
+      ? Math.round(dnsLatencies.reduce((s, x) => s + x, 0) / dnsLatencies.length)
+      : null;
+
+  if (isPoisoned) {
+    return {
+      provider,
+      dnsLatencyMs: avgDnsMs,
+      resolvedIps,
+      isPoisoned: true,
+      blockReason,
+      gamePingMs: null,
+      jitterMs: null,
+      packetLossPct: 100,
+      samplesMs: [],
+      sanctionStatus: 'blocked',
+      probeMode: 'doh_web',
+    };
+  }
+
+  if (resolvedIps.length === 0) {
+    return {
+      provider,
+      dnsLatencyMs: avgDnsMs,
+      resolvedIps,
+      isPoisoned: false,
+      blockReason: blockReason || (hadTimeout ? 'dns_timeout' : 'empty_a_records'),
+      gamePingMs: null,
+      jitterMs: null,
+      packetLossPct: 100,
+      samplesMs: [],
+      sanctionStatus: 'timeout',
+      probeMode: 'doh_web',
+    };
+  }
+
+  const probe = await probeGameHttps4Samples(gameProfile?.webProbeUrls, timeoutMs);
+  return {
+    provider,
+    dnsLatencyMs: avgDnsMs,
+    resolvedIps,
+    isPoisoned: false,
+    blockReason: probe.gamePingMs !== null ? null : 'game_timeout',
+    gamePingMs: probe.gamePingMs,
+    jitterMs: probe.jitterMs,
+    packetLossPct: probe.packetLossPct,
+    samplesMs: probe.samplesMs,
+    sanctionStatus: probe.gamePingMs !== null ? 'passed' : 'timeout',
+    probeMode: 'doh_web',
+  };
+}
+
+/**
+ * Computes deterministic gaming score (lower is better; poisoned/timeout penalized).
+ * @param {any} result
+ * @returns {number}
+ */
+export function computeGamingDnsScore(result) {
+  if (!result || result.sanctionStatus !== 'passed' || typeof result.gamePingMs !== 'number') {
+    return Number.POSITIVE_INFINITY;
+  }
+  const ping = result.gamePingMs;
+  const jitter = typeof result.jitterMs === 'number' ? result.jitterMs : 0;
+  const loss = typeof result.packetLossPct === 'number' ? result.packetLossPct : 0;
+  const dns = typeof result.dnsLatencyMs === 'number' ? result.dnsLatencyMs : 0;
+  return Math.round(ping + jitter * 1.5 + loss * 8 + dns * 0.25);
+}
+
+const STATUS_RANK = {
+  passed: 0,
+  udp_only: 1,
+  timeout: 2,
+  blocked: 3,
+};
+
+/**
+ * Ranks benchmark results live: passed lowest score -> udp_only -> timeout -> blocked.
+ * @param {any[]} results
+ * @returns {any[]}
+ */
+export function rankProvidersForGaming(results) {
+  return [...results]
+    .map((r) => ({ ...r, score: computeGamingDnsScore(r) }))
+    .sort((a, b) => {
+      const rankA = STATUS_RANK[a.sanctionStatus] ?? 9;
+      const rankB = STATUS_RANK[b.sanctionStatus] ?? 9;
+      if (rankA !== rankB) return rankA - rankB;
+      if (a.score !== b.score) return a.score - b.score;
+      const dnsA = a.dnsLatencyMs ?? 99999;
+      const dnsB = b.dnsLatencyMs ?? 99999;
+      if (dnsA !== dnsB) return dnsA - dnsB;
+      return String(a.provider?.name || '').localeCompare(String(b.provider?.name || ''));
+    });
+}
+
+/**
+ * Finds the top working provider and automatic #2 working fallback provider.
+ * @param {any[]} sortedResults
+ */
+export function extractTopGamingProviders(sortedResults) {
+  const passed = sortedResults.filter((r) => r.sanctionStatus === 'passed');
+  const bestProvider = passed[0] || null;
+  const fallbackSecondaryProvider =
+    passed.find(
+      (r) =>
+        bestProvider &&
+        r.provider.id !== bestProvider.provider.id &&
+        r.provider.primary !== bestProvider.provider.primary &&
+        isValidDnsIpv4(r.provider.primary)
+    ) || null;
+  return { bestProvider, fallbackSecondaryProvider };
+}
+
+/**
+ * Resolves effective Secondary DNS: prefers #2 ranked working provider IPv4 when different,
+ * otherwise uses the chosen provider's own secondary IP.
+ * @param {any} chosenProvider
+ * @param {any[]} sortedResults
+ * @returns {{ secondaryDns: string; isAutoFallback: boolean; fallbackName: string | null }}
+ */
+export function resolveEffectiveSecondaryDns(chosenProvider, sortedResults) {
+  const workingAlternate = (sortedResults || []).find(
+    (r) =>
+      r.sanctionStatus === 'passed' &&
+      r.provider?.id !== chosenProvider?.id &&
+      r.provider?.primary !== chosenProvider?.primary &&
+      isValidDnsIpv4(r.provider?.primary)
+  );
+  if (workingAlternate) {
+    return {
+      secondaryDns: workingAlternate.provider.primary,
+      isAutoFallback: true,
+      fallbackName: workingAlternate.provider.name,
+    };
+  }
+  return {
+    secondaryDns: chosenProvider?.secondary || '',
+    isAutoFallback: false,
+    fallbackName: null,
+  };
+}
+
+/**
+ * Runs a fixed-concurrency worker pool across all Gaming DNS servers, emitting live sorted snapshots.
+ * @param {any} gameProfile
+ * @param {any[]} providers
+ * @param {{
+ *   concurrency?: number;
+ *   timeoutMs?: number;
+ *   signal?: AbortSignal;
+ *   prober?: (provider: any, gameProfile: any, timeoutMs: number) => Promise<any>;
+ *   onProgress?: (snapshot: {
+ *     completed: number;
+ *     total: number;
+ *     sortedResults: any[];
+ *     bestProvider: any | null;
+ *     fallbackSecondaryProvider: any | null;
+ *   }) => void;
+ * }} [options]
+ */
+export async function analyzeGamingConnection(gameProfile, providers, options = {}) {
+  const list = Array.isArray(providers) ? providers : [];
+  const total = list.length;
+  const concurrency = Math.max(1, Math.min(options.concurrency || BENCHMARK_CONCURRENCY, total || 1));
+  const timeoutMs = options.timeoutMs || PROBE_TIMEOUT_MS;
+  const prober = options.prober || probeSingleGamingDns;
+  const signal = options.signal;
+
+  if (total === 0) {
+    return {
+      completed: 0,
+      total: 0,
+      sortedResults: [],
+      bestProvider: null,
+      fallbackSecondaryProvider: null,
+      cancelled: false,
+    };
+  }
+
+  /** @type {any[]} */
+  const collected = [];
+  let cursor = 0;
+  let completed = 0;
+
+  const emitProgress = () => {
+    const sortedResults = rankProvidersForGaming(collected);
+    const { bestProvider, fallbackSecondaryProvider } = extractTopGamingProviders(sortedResults);
+    if (typeof options.onProgress === 'function') {
+      options.onProgress({
+        completed,
+        total,
+        sortedResults,
+        bestProvider,
+        fallbackSecondaryProvider,
+      });
+    }
+    return { sortedResults, bestProvider, fallbackSecondaryProvider };
+  };
+
+  const worker = async () => {
+    while (true) {
+      if (signal?.aborted) break;
+      const idx = cursor;
+      cursor += 1;
+      if (idx >= total) break;
+
+      const provider = list[idx];
+      let result;
+      try {
+        result = await prober(provider, gameProfile, timeoutMs);
+      } catch (err) {
+        result = {
+          provider,
+          dnsLatencyMs: null,
+          resolvedIps: [],
+          isPoisoned: false,
+          blockReason: err instanceof Error ? err.message : 'probe_failed',
+          gamePingMs: null,
+          jitterMs: null,
+          packetLossPct: 100,
+          samplesMs: [],
+          sanctionStatus: 'timeout',
+          probeMode: isTauriRuntime() ? 'udp_native' : 'doh_web',
+        };
+      }
+
+      if (signal?.aborted) break;
+      collected.push(result);
+      completed += 1;
+      emitProgress();
+    }
+  };
+
+  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+
+  const finalState = emitProgress();
+  return {
+    completed,
+    total,
+    sortedResults: finalState.sortedResults,
+    bestProvider: finalState.bestProvider,
+    fallbackSecondaryProvider: finalState.fallbackSecondaryProvider,
+    cancelled: Boolean(signal?.aborted),
+  };
+}
+
+/**
+ * Applies the selected Gaming DNS via native sing-box direct DNS-only TUN (Tauri)
+ * or activates the Web preview session banner with copyable OS DNS settings.
+ * @param {{
+ *   provider: any;
+ *   secondaryDnsOverride?: string;
+ *   gameProfile: any;
+ *   lang: 'en' | 'fa';
+ * }} params
+ */
+export async function connectGamingDns({ provider, secondaryDnsOverride, gameProfile, lang }) {
+  const effectiveSecondary =
+    typeof secondaryDnsOverride === 'string' && secondaryDnsOverride.trim()
+      ? secondaryDnsOverride.trim()
+      : provider.secondary || '';
+  const gameName = gameProfile?.name?.[lang] || gameProfile?.shortName || 'All Games';
+  const gameId = gameProfile?.id || 'all';
+
+  if (isTauriRuntime()) {
+    const clientState = await invokeTauriRaw('apply_gaming_dns', {
+      providerId: provider.id,
+      providerName: provider.name,
+      primaryDns: provider.primary,
+      secondaryDns: effectiveSecondary,
+      gameId,
+      gameName,
+    });
+    return clientState?.active_gaming_dns || null;
+  }
+
+  /** @type {import('../types/sentra').ActiveGamingDnsState} */
+  const webState = {
+    provider_id: provider.id,
+    provider_name: provider.name,
+    primary_dns: provider.primary,
+    secondary_dns: effectiveSecondary,
+    game_id: gameId,
+    game_name: gameName,
+    applied_at: new Date().toISOString(),
+    apply_mode: 'web_guide',
+  };
+  if (typeof localStorage !== 'undefined') {
+    try {
+      localStorage.setItem(WEB_GAMING_DNS_STORAGE_KEY, JSON.stringify(webState));
+    } catch {
+      // ignore storage errors
+    }
+  }
+  return webState;
+}
+
+/**
+ * Disconnects active Gaming DNS TUN and restores default ISP/system DNS.
+ */
+export async function disconnectGamingDns() {
+  if (isTauriRuntime()) {
+    await invokeTauriRaw('restore_default_dns');
+    return null;
+  }
+  if (typeof localStorage !== 'undefined') {
+    try {
+      localStorage.removeItem(WEB_GAMING_DNS_STORAGE_KEY);
+    } catch {
+      // ignore storage errors
+    }
+  }
+  return null;
+}
+
+/**
+ * Loads currently active Gaming DNS state from Tauri backend or browser preview storage.
+ */
+export async function getActiveGamingDns() {
+  if (isTauriRuntime()) {
+    try {
+      const res = await invokeTauriRaw('get_active_gaming_dns');
+      return res || null;
+    } catch {
+      return null;
+    }
+  }
+  if (typeof localStorage === 'undefined') return null;
+  try {
+    const raw = localStorage.getItem(WEB_GAMING_DNS_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed.primary_dns === 'string' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Detects user's ISP/ASN via Cloudflare Worker (`GET /api/network/isp`) and fetches
+ * crowdsourced top Gaming DNS recommendations for the user's ISP & game.
+ * @param {string} [gameId]
+ * @param {string | null} [ispIdOverride]
+ */
+export async function detectNetworkIsp(gameId = 'all', ispIdOverride = null) {
+  const urls = getActiveBackendUrls();
+  const cleanGameId = encodeURIComponent(String(gameId || 'all').trim() || 'all');
+  const ispQuery = ispIdOverride
+    ? `&isp_id=${encodeURIComponent(String(ispIdOverride).trim())}`
+    : '';
+
+  for (const baseUrl of urls) {
+    const cleanBase = String(baseUrl || '').replace(/\/+$/, '');
+    const target = `${cleanBase}/api/network/isp?game_id=${cleanGameId}${ispQuery}`;
+    try {
+      const res = await fetchWithTimeout(
+        target,
+        {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+          cache: 'no-store',
+        },
+        4500
+      );
+      if (!res.ok) continue;
+      const data = await res.json();
+      if (data && data.success) {
+        return data;
+      }
+    } catch {
+      // try next backend mirror
+    }
+  }
+  return null;
+}
+
+/**
+ * Submits anonymized Gaming DNS benchmark latency telemetry (`POST /api/gaming/telemetry`)
+ * for crowdsourced ISP recommendations (zero user identifiers sent).
+ * @param {{ ispName: string; gameId: string; dnsId: string; pingMs: number }} payload
+ */
+export async function submitGamingDnsTelemetry({ ispName, gameId, dnsId, pingMs }) {
+  if (
+    !ispName ||
+    !dnsId ||
+    typeof pingMs !== 'number' ||
+    !Number.isFinite(pingMs) ||
+    pingMs <= 0 ||
+    pingMs > 2500
+  ) {
+    return false;
+  }
+  const urls = getActiveBackendUrls();
+  for (const baseUrl of urls) {
+    const cleanBase = String(baseUrl || '').replace(/\/+$/, '');
+    const target = `${cleanBase}/api/gaming/telemetry`;
+    try {
+      const res = await fetchWithTimeout(
+        target,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            isp_name: String(ispName).trim().slice(0, 64),
+            game_id: String(gameId || 'all').trim().slice(0, 32),
+            dns_id: String(dnsId).trim().slice(0, 64),
+            ping_ms: Math.round(pingMs),
+          }),
+        },
+        3500
+      );
+      if (res.ok) return true;
+    } catch {
+      // ignore non-critical background telemetry error
+    }
+  }
+  return false;
+}
+

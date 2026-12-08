@@ -1,0 +1,763 @@
+use crate::config_manager::ConfigManager;
+#[cfg(not(target_os = "android"))]
+use crate::process_util::NoWindowCommandExt;
+use crate::state::{ActiveGamingDnsState, AppState};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::PathBuf;
+#[cfg(not(target_os = "android"))]
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tauri::AppHandle;
+#[cfg(not(target_os = "android"))]
+use tokio::process::{Child, Command};
+use tokio::sync::Mutex;
+use tracing::{info, warn};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GamingDnsProbeResult {
+    pub dns_ip: String,
+    pub dns_latency_ms: Option<u32>,
+    pub resolved_ips: Vec<String>,
+    pub is_poisoned: bool,
+    pub block_reason: Option<String>,
+    pub game_ping_ms: Option<u32>,
+    pub jitter_ms: Option<u32>,
+    pub packet_loss_pct: u32,
+    pub samples_ms: Vec<u32>,
+    pub sanction_status: String, // "passed" | "blocked" | "timeout"
+}
+
+pub fn validate_dns_ipv4(raw: &str) -> Result<Ipv4Addr, String> {
+    let clean = raw.trim();
+    let ip: Ipv4Addr = clean
+        .parse()
+        .map_err(|_| format!("آی‌پی DNS نامعتبر است: {}", clean))?;
+    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || ip.is_broadcast() {
+        return Err(format!("آی‌پی DNS مجاز نیست: {}", clean));
+    }
+    Ok(ip)
+}
+
+pub fn validate_optional_secondary_ip(raw: &str) -> Result<Option<IpAddr>, String> {
+    let clean = raw.trim();
+    if clean.is_empty() {
+        return Ok(None);
+    }
+    let ip: IpAddr = clean
+        .parse()
+        .map_err(|_| format!("آی‌پی DNS دوم نامعتبر است: {}", clean))?;
+    match ip {
+        IpAddr::V4(v4) => {
+            if v4.is_unspecified()
+                || v4.is_loopback()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+            {
+                return Err(format!("آی‌پی DNS دوم مجاز نیست: {}", clean));
+            }
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_unspecified() || v6.is_loopback() || v6.is_multicast() {
+                return Err(format!("آی‌پی DNS دوم نامعتبر است: {}", clean));
+            }
+        }
+    }
+    Ok(Some(ip))
+}
+
+pub fn validate_probe_hostname(raw: &str) -> Result<String, String> {
+    let clean = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if clean.is_empty() || clean.len() > 253 || !clean.contains('.') {
+        return Err(format!("دامنه نامعتبر است: {}", raw));
+    }
+    for label in clean.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || label.starts_with('-')
+            || label.ends_with('-')
+        {
+            return Err(format!("برچسب دامنه نامعتبر است: {}", raw));
+        }
+    }
+    Ok(clean)
+}
+
+pub fn classify_poisoned_answer_ipv4(ip: Ipv4Addr) -> Option<&'static str> {
+    let oct = ip.octets();
+    if oct[0] == 10 && oct[1] == 10 && oct[2] == 34 {
+        return Some("sinkhole_10_10_34");
+    }
+    if ip.is_unspecified() || ip.is_loopback() {
+        return Some("sinkhole_loopback");
+    }
+    if ip.is_link_local() || (oct[0] == 192 && oct[1] == 168) {
+        return Some("sinkhole_private");
+    }
+    if ip.is_multicast() || ip.is_broadcast() {
+        return Some("sinkhole_invalid");
+    }
+    None
+}
+
+pub fn build_dns_a_query(tx_id: u16, domain: &str) -> Result<Vec<u8>, String> {
+    let clean = validate_probe_hostname(domain)?;
+    let mut packet = Vec::with_capacity(64);
+
+    // RFC 1035 Header (12 bytes)
+    packet.extend_from_slice(&tx_id.to_be_bytes());
+    packet.extend_from_slice(&0x0100u16.to_be_bytes()); // Standard query, Recursion Desired
+    packet.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT = 1
+    packet.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT = 0
+    packet.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT = 0
+    packet.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT = 0
+
+    for label in clean.split('.') {
+        packet.push(label.len() as u8);
+        packet.extend_from_slice(label.as_bytes());
+    }
+    packet.push(0); // Root label
+    packet.extend_from_slice(&1u16.to_be_bytes()); // QTYPE = A (1)
+    packet.extend_from_slice(&1u16.to_be_bytes()); // QCLASS = IN (1)
+
+    Ok(packet)
+}
+
+fn skip_dns_name(packet: &[u8], start_offset: usize) -> Option<usize> {
+    let mut idx = start_offset;
+    let mut hops = 0u8;
+    while idx < packet.len() {
+        hops = hops.saturating_add(1);
+        if hops > 64 {
+            return None;
+        }
+        let len = packet[idx];
+        if len == 0 {
+            return Some(idx + 1);
+        }
+        if (len & 0xC0) == 0xC0 {
+            if idx + 1 >= packet.len() {
+                return None;
+            }
+            return Some(idx + 2);
+        }
+        if (len & 0xC0) != 0 {
+            return None;
+        }
+        let advance = 1 + (len as usize);
+        if idx + advance > packet.len() {
+            return None;
+        }
+        idx += advance;
+    }
+    None
+}
+
+pub fn parse_dns_a_response(
+    packet: &[u8],
+    expected_tx_id: u16,
+) -> Result<(u8, Vec<Ipv4Addr>), String> {
+    if packet.len() < 12 {
+        return Err("پاسخ DNS ناقص است.".to_string());
+    }
+    let rx_id = u16::from_be_bytes([packet[0], packet[1]]);
+    if rx_id != expected_tx_id {
+        return Err("شناسه بسته DNS هم‌خوان نیست.".to_string());
+    }
+
+    let rcode = packet[3] & 0x0F;
+    let qdcount = u16::from_be_bytes([packet[4], packet[5]]);
+    let ancount = u16::from_be_bytes([packet[6], packet[7]]);
+
+    let mut offset = 12usize;
+    for _ in 0..qdcount {
+        offset = skip_dns_name(packet, offset)
+            .ok_or_else(|| "ساختار Question در پاسخ DNS نامعتبر است.".to_string())?;
+        if offset + 4 > packet.len() {
+            return Err("طول Question در پاسخ DNS نامعتبر است.".to_string());
+        }
+        offset += 4; // QTYPE + QCLASS
+    }
+
+    let mut ips = Vec::new();
+    for _ in 0..ancount {
+        offset = match skip_dns_name(packet, offset) {
+            Some(next) => next,
+            None => break,
+        };
+        if offset + 10 > packet.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([packet[offset], packet[offset + 1]]);
+        let rclass = u16::from_be_bytes([packet[offset + 2], packet[offset + 3]]);
+        let rdlength = u16::from_be_bytes([packet[offset + 8], packet[offset + 9]]) as usize;
+        offset += 10;
+        if offset + rdlength > packet.len() {
+            break;
+        }
+        if rtype == 1 && rclass == 1 && rdlength == 4 {
+            ips.push(Ipv4Addr::new(
+                packet[offset],
+                packet[offset + 1],
+                packet[offset + 2],
+                packet[offset + 3],
+            ));
+        }
+        offset += rdlength;
+    }
+
+    Ok((rcode, ips))
+}
+
+async fn query_single_domain_udp(
+    dns_ip: Ipv4Addr,
+    domain: &str,
+    timeout_ms: u64,
+) -> Result<(u32, u8, Vec<Ipv4Addr>), &'static str> {
+    let tx_id: u16 = rand::random();
+    let query_bytes = build_dns_a_query(tx_id, domain).map_err(|_| "invalid_domain")?;
+    let timeout_dur = Duration::from_millis(timeout_ms);
+
+    let fut = async {
+        let socket = tokio::net::UdpSocket::bind("0.0.0.0:0")
+            .await
+            .map_err(|_| "socket_bind_failed")?;
+        socket
+            .connect((dns_ip, 53))
+            .await
+            .map_err(|_| "socket_connect_failed")?;
+        let started = Instant::now();
+        socket
+            .send(&query_bytes)
+            .await
+            .map_err(|_| "udp_send_failed")?;
+        let mut buf = [0u8; 1024];
+        let len = socket
+            .recv(&mut buf)
+            .await
+            .map_err(|_| "udp_recv_failed")?;
+        let elapsed_ms = started.elapsed().as_millis().max(1) as u32;
+        let (rcode, ips) =
+            parse_dns_a_response(&buf[..len], tx_id).map_err(|_| "dns_parse_failed")?;
+        Ok::<(u32, u8, Vec<Ipv4Addr>), &'static str>((elapsed_ms, rcode, ips))
+    };
+
+    match tokio::time::timeout(timeout_dur, fut).await {
+        Ok(res) => res,
+        Err(_) => Err("dns_timeout"),
+    }
+}
+
+async fn probe_game_server_tcp_4(
+    target_ip: Ipv4Addr,
+    port: u16,
+    timeout_ms: u64,
+) -> (Option<u32>, Option<u32>, u32, Vec<u32>) {
+    const TOTAL_SAMPLES: usize = 4;
+    let timeout_dur = Duration::from_millis(timeout_ms);
+    let effective_port = if port == 0 { 443 } else { port };
+    let mut samples: Vec<u32> = Vec::with_capacity(TOTAL_SAMPLES);
+
+    for idx in 0..TOTAL_SAMPLES {
+        let started = Instant::now();
+        let conn = tokio::time::timeout(
+            timeout_dur,
+            tokio::net::TcpStream::connect((target_ip, effective_port)),
+        )
+        .await;
+        if let Ok(Ok(stream)) = conn {
+            drop(stream);
+            samples.push(started.elapsed().as_millis().max(1) as u32);
+        }
+        if idx + 1 < TOTAL_SAMPLES {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    if samples.is_empty() {
+        return (None, None, 100, samples);
+    }
+
+    let sum: u64 = samples.iter().map(|&v| v as u64).sum();
+    let avg = ((sum as f64) / (samples.len() as f64)).round() as u32;
+
+    let jitter = if samples.len() >= 2 {
+        let diffs: u64 = samples
+            .windows(2)
+            .map(|w| w[0].abs_diff(w[1]) as u64)
+            .sum();
+        ((diffs as f64) / ((samples.len() - 1) as f64)).round() as u32
+    } else {
+        0
+    };
+
+    let lost = TOTAL_SAMPLES.saturating_sub(samples.len());
+    let loss_pct = (((lost as f64) / (TOTAL_SAMPLES as f64)) * 100.0).round() as u32;
+
+    (Some(avg), Some(jitter), loss_pct, samples)
+}
+
+pub async fn probe_gaming_dns_impl(
+    dns_ip_raw: &str,
+    domains: Vec<String>,
+    probe_port: u16,
+    timeout_ms: u64,
+) -> Result<GamingDnsProbeResult, String> {
+    let dns_ip = validate_dns_ipv4(dns_ip_raw)?;
+    let clamped_timeout = timeout_ms.clamp(400, 5000);
+
+    let valid_domains: Vec<String> = domains
+        .into_iter()
+        .filter_map(|d| validate_probe_hostname(&d).ok())
+        .take(3)
+        .collect();
+
+    if valid_domains.is_empty() {
+        return Err("حداقل یک دامنه معتبر برای تست لازم است.".to_string());
+    }
+
+    let mut handles = Vec::with_capacity(valid_domains.len());
+    for dom in valid_domains {
+        handles.push(tokio::spawn(async move {
+            query_single_domain_udp(dns_ip, &dom, clamped_timeout).await
+        }));
+    }
+
+    let mut dns_latencies: Vec<u32> = Vec::new();
+    let mut resolved_ips_v4: Vec<Ipv4Addr> = Vec::new();
+    let mut poisoned = false;
+    let mut block_reason: Option<String> = None;
+    let mut had_timeout = false;
+
+    for h in handles {
+        match h.await {
+            Ok(Ok((lat_ms, rcode, ips))) => {
+                dns_latencies.push(lat_ms);
+                if rcode == 3 {
+                    poisoned = true;
+                    block_reason.get_or_insert_with(|| "nxdomain".to_string());
+                    continue;
+                }
+                if rcode != 0 {
+                    poisoned = true;
+                    block_reason.get_or_insert_with(|| format!("dns_rcode_{}", rcode));
+                    continue;
+                }
+                for ip in ips {
+                    if let Some(reason) = classify_poisoned_answer_ipv4(ip) {
+                        poisoned = true;
+                        block_reason.get_or_insert_with(|| reason.to_string());
+                    }
+                    if !resolved_ips_v4.contains(&ip) {
+                        resolved_ips_v4.push(ip);
+                    }
+                }
+            }
+            Ok(Err(err_code)) => {
+                if err_code == "dns_timeout" || err_code == "udp_recv_failed" {
+                    had_timeout = true;
+                    block_reason.get_or_insert_with(|| err_code.to_string());
+                } else {
+                    poisoned = true;
+                    block_reason.get_or_insert_with(|| err_code.to_string());
+                }
+            }
+            Err(_) => {
+                had_timeout = true;
+                block_reason.get_or_insert_with(|| "task_join_error".to_string());
+            }
+        }
+    }
+
+    let avg_dns_ms = if dns_latencies.is_empty() {
+        None
+    } else {
+        let sum: u64 = dns_latencies.iter().map(|&x| x as u64).sum();
+        Some(((sum as f64) / (dns_latencies.len() as f64)).round() as u32)
+    };
+
+    let resolved_strings: Vec<String> = resolved_ips_v4.iter().map(|ip| ip.to_string()).collect();
+
+    if poisoned {
+        return Ok(GamingDnsProbeResult {
+            dns_ip: dns_ip.to_string(),
+            dns_latency_ms: avg_dns_ms,
+            resolved_ips: resolved_strings,
+            is_poisoned: true,
+            block_reason,
+            game_ping_ms: None,
+            jitter_ms: None,
+            packet_loss_pct: 100,
+            samples_ms: Vec::new(),
+            sanction_status: "blocked".to_string(),
+        });
+    }
+
+    let Some(first_ip) = resolved_ips_v4.first().copied() else {
+        return Ok(GamingDnsProbeResult {
+            dns_ip: dns_ip.to_string(),
+            dns_latency_ms: avg_dns_ms,
+            resolved_ips: resolved_strings,
+            is_poisoned: false,
+            block_reason: block_reason.or_else(|| {
+                Some(if had_timeout {
+                    "dns_timeout".to_string()
+                } else {
+                    "empty_a_records".to_string()
+                })
+            }),
+            game_ping_ms: None,
+            jitter_ms: None,
+            packet_loss_pct: 100,
+            samples_ms: Vec::new(),
+            sanction_status: "timeout".to_string(),
+        });
+    };
+
+    let (game_ping_ms, jitter_ms, packet_loss_pct, samples_ms) =
+        probe_game_server_tcp_4(first_ip, probe_port, clamped_timeout).await;
+
+    Ok(GamingDnsProbeResult {
+        dns_ip: dns_ip.to_string(),
+        dns_latency_ms: avg_dns_ms,
+        resolved_ips: resolved_strings,
+        is_poisoned: false,
+        block_reason: None,
+        game_ping_ms,
+        jitter_ms,
+        packet_loss_pct,
+        samples_ms,
+        sanction_status: if game_ping_ms.is_some() {
+            "passed".to_string()
+        } else {
+            "timeout".to_string()
+        },
+    })
+}
+
+pub fn build_gaming_dns_singbox_config(
+    primary_ip: Ipv4Addr,
+    secondary_ip: Option<IpAddr>,
+    tun_interface_name: &str,
+    is_windows: bool,
+) -> Value {
+    let mut servers = vec![json!({
+        "type": "udp",
+        "tag": "dns-gaming-primary",
+        "server": primary_ip.to_string()
+    })];
+    if let Some(sec) = secondary_ip {
+        if sec != IpAddr::V4(primary_ip) {
+            servers.push(json!({
+                "type": "udp",
+                "tag": "dns-gaming-secondary",
+                "server": sec.to_string()
+            }));
+        }
+    }
+
+    let stack = if is_windows { "gvisor" } else { "mixed" };
+
+    json!({
+        "log": {
+            "level": "warn",
+            "timestamp": true
+        },
+        "dns": {
+            "servers": servers,
+            "final": "dns-gaming-primary",
+            "strategy": "prefer_ipv4"
+        },
+        "inbounds": [
+            {
+                "type": "tun",
+                "tag": "tun-gaming-dns",
+                "interface_name": tun_interface_name,
+                "address": ["172.19.0.1/30"],
+                "mtu": 1400,
+                "auto_route": true,
+                "strict_route": true,
+                "stack": stack
+            }
+        ],
+        "outbounds": [
+            {
+                "type": "direct",
+                "tag": "direct"
+            }
+        ],
+        "route": {
+            "auto_detect_interface": true,
+            "default_domain_resolver": "dns-gaming-primary",
+            "final": "direct",
+            "rules": [
+                { "action": "sniff", "timeout": "300ms" },
+                { "protocol": "dns", "action": "hijack-dns" },
+                { "ip_is_private": true, "outbound": "direct" }
+            ]
+        }
+    })
+}
+
+pub struct GamingDnsManager {
+    #[cfg(not(target_os = "android"))]
+    child_process: Arc<Mutex<Option<Child>>>,
+}
+
+impl Default for GamingDnsManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GamingDnsManager {
+    pub fn new() -> Self {
+        Self {
+            #[cfg(not(target_os = "android"))]
+            child_process: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn config_path() -> PathBuf {
+        crate::auth::AuthManager::app_data_dir().join("gaming_dns_config.json")
+    }
+
+    pub async fn stop_gaming_dns(&self, app_state: &AppState) -> Result<(), String> {
+        #[cfg(not(target_os = "android"))]
+        {
+            let mut guard = self.child_process.lock().await;
+            if let Some(mut child) = guard.take() {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+            }
+            drop(guard);
+            let cfg_path = Self::config_path();
+            if cfg_path.exists() {
+                let _ = std::fs::remove_file(&cfg_path);
+            }
+        }
+
+        let mut s = app_state.lock().await;
+        if let Some(prev) = s.active_gaming_dns.take() {
+            s.logs.push(format!(
+                "[DNS] Restored default DNS (disconnected {}).",
+                prev.provider_name
+            ));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn apply_gaming_dns(
+        &self,
+        app_handle: &AppHandle,
+        app_state: &AppState,
+        provider_id: String,
+        provider_name: String,
+        primary_dns: String,
+        secondary_dns: String,
+        game_id: String,
+        game_name: String,
+    ) -> Result<ActiveGamingDnsState, String> {
+        let primary_v4 = validate_dns_ipv4(&primary_dns)?;
+        let secondary_opt = validate_optional_secondary_ip(&secondary_dns)?;
+
+        {
+            let s = app_state.lock().await;
+            if matches!(
+                s.status,
+                crate::state::ConnectionStatus::Connected | crate::state::ConnectionStatus::Connecting
+            ) {
+                return Err(
+                    "برای اعمال DNS مستقیم گیمینگ، ابتدا اتصال فعلی VPN را قطع کنید."
+                        .to_string(),
+                );
+            }
+        }
+
+        #[cfg(target_os = "android")]
+        {
+            let _ = (app_handle, &secondary_opt);
+            return Err(
+                "تغییر DNS سیستمی بدون VPN روی اندروید از طریق تنظیمات Private DNS یا کپی آی‌پی انجام می‌شود."
+                    .to_string(),
+            );
+        }
+
+        #[cfg(not(target_os = "android"))]
+        {
+            #[cfg(target_os = "windows")]
+            {
+                if !crate::commands::is_windows_admin() {
+                    return Err(
+                        "برای اعمال خودکار DNS گیمینگ روی ویندوز، برنامه را با Run as administrator اجرا کنید یا آی‌پی‌ها را در تنظیمات آداپتور شبکه وارد نمایید."
+                            .to_string(),
+                    );
+                }
+            }
+
+            let bin_path = crate::vpn_manager::VpnManager::locate_singbox_binary(Some(app_handle))
+                .ok_or_else(|| {
+                    "هسته sing-box برای اعمال DNS-only TUN یافت نشد.".to_string()
+                })?;
+
+            // Stop any existing Gaming DNS session before starting the new one
+            self.stop_gaming_dns(app_state).await?;
+
+            let iface_name = if cfg!(target_os = "linux") {
+                format!("sgdns-{}", std::process::id() % 100000)
+            } else {
+                format!("{}-gdns", ConfigManager::unique_tun_interface_name())
+            };
+            let cfg = build_gaming_dns_singbox_config(
+                primary_v4,
+                secondary_opt,
+                &iface_name,
+                cfg!(target_os = "windows"),
+            );
+            ConfigManager::validate_singbox_structure(&cfg)?;
+
+            let cfg_dir = crate::auth::AuthManager::app_data_dir();
+            let _ = std::fs::create_dir_all(&cfg_dir);
+            let cfg_path = Self::config_path();
+            ConfigManager::save_config(&cfg, &cfg_path)
+                .map_err(|e| format!("خطا در ذخیره پیکربندی DNS گیمینگ: {}", e))?;
+
+            ConfigManager::run_singbox_check(&bin_path, &cfg_path)?;
+
+            let mut cmd = Command::new(&bin_path);
+            cmd.arg("run")
+                .arg("-c")
+                .arg(&cfg_path)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .hide_console_window();
+
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| format!("خطا در اجرای هسته DNS گیمینگ: {}", e))?;
+
+            tokio::time::sleep(Duration::from_millis(450)).await;
+            if let Ok(Some(exit_status)) = child.try_wait() {
+                warn!(
+                    "Gaming DNS sing-box TUN exited immediately with status: {}",
+                    exit_status
+                );
+                let _ = std::fs::remove_file(&cfg_path);
+                return Err(
+                    "ایجاد آداپتور DNS گیمینگ با خطا مواجه شد. دسترسی Administrator را بررسی کنید."
+                        .to_string(),
+                );
+            }
+
+            {
+                let mut guard = self.child_process.lock().await;
+                *guard = Some(child);
+            }
+
+            let sec_display = secondary_opt
+                .map(|ip| ip.to_string())
+                .unwrap_or_default();
+
+            let active = ActiveGamingDnsState {
+                provider_id: provider_id.trim().to_string(),
+                provider_name: provider_name.trim().to_string(),
+                primary_dns: primary_v4.to_string(),
+                secondary_dns: sec_display.clone(),
+                game_id: game_id.trim().to_string(),
+                game_name: game_name.trim().to_string(),
+                applied_at: Utc::now().to_rfc3339(),
+                apply_mode: "singbox_tun".to_string(),
+            };
+
+            info!(
+                "Gaming DNS applied via sing-box direct DNS hijack: {} ({} / {})",
+                active.provider_name, active.primary_dns, active.secondary_dns
+            );
+
+            {
+                let mut s = app_state.lock().await;
+                s.dns_config.selected_dns_address = primary_v4.to_string();
+                s.active_gaming_dns = Some(active.clone());
+                s.logs.push(format!(
+                    "[DNS] [Gaming] Applied {} ({} / {}) for {}.",
+                    active.provider_name,
+                    active.primary_dns,
+                    if active.secondary_dns.is_empty() {
+                        "-"
+                    } else {
+                        &active.secondary_dns
+                    },
+                    active.game_name
+                ));
+            }
+
+            Ok(active)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_and_allows_iranian_gaming_dns_ips_while_blocking_loopback() {
+        assert!(validate_dns_ipv4("10.202.10.10").is_ok());
+        assert!(validate_dns_ipv4("172.29.0.100").is_ok());
+        assert!(validate_dns_ipv4("1.1.1.1").is_ok());
+        assert!(validate_dns_ipv4("127.0.0.1").is_err());
+        assert!(validate_dns_ipv4("0.0.0.0").is_err());
+        assert!(validate_dns_ipv4("not-an-ip").is_err());
+    }
+
+    #[test]
+    fn detects_sinkholed_answer_ips() {
+        assert_eq!(
+            classify_poisoned_answer_ipv4(Ipv4Addr::new(10, 10, 34, 35)),
+            Some("sinkhole_10_10_34")
+        );
+        assert_eq!(
+            classify_poisoned_answer_ipv4(Ipv4Addr::new(127, 0, 0, 1)),
+            Some("sinkhole_loopback")
+        );
+        assert_eq!(
+            classify_poisoned_answer_ipv4(Ipv4Addr::new(0, 0, 0, 0)),
+            Some("sinkhole_loopback")
+        );
+        assert_eq!(
+            classify_poisoned_answer_ipv4(Ipv4Addr::new(104, 18, 22, 1)),
+            None
+        );
+    }
+
+    #[test]
+    fn builds_and_parses_rfc1035_dns_a_packets() {
+        let query = build_dns_a_query(0x1234, "auth.riotgames.com").expect("valid query");
+        assert_eq!(&query[0..2], &[0x12, 0x34]);
+
+        // Mock minimal DNS response with 1 compressed pointer answer -> 104.18.22.1
+        let mut resp = query.clone();
+        resp[2] = 0x81;
+        resp[3] = 0x80; // RCODE 0
+        resp[7] = 0x01; // ANCOUNT = 1
+        resp.extend_from_slice(&[
+            0xC0, 0x0C, // Name pointer to QNAME at offset 12
+            0x00, 0x01, // TYPE A
+            0x00, 0x01, // CLASS IN
+            0x00, 0x00, 0x00, 0x3C, // TTL 60
+            0x00, 0x04, // RDLENGTH 4
+            104, 18, 22, 1,
+        ]);
+
+        let (rcode, ips) = parse_dns_a_response(&resp, 0x1234).expect("valid response");
+        assert_eq!(rcode, 0);
+        assert_eq!(ips, vec![Ipv4Addr::new(104, 18, 22, 1)]);
+    }
+}

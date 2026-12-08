@@ -11,6 +11,7 @@ export interface Env {
   PUBLIC_BASE_URL?: string;
   QUALITY_SECRET?: string;
   QUALITY_ENGINE_SECRET?: string;
+  HARVESTER_SECRET?: string;
   PRO_SUBSCRIPTION_PRICE?: string;
   ALLOWED_ORIGINS?: string;
   WIREGUARD_SERVER_PUBLIC_KEY?: string;
@@ -173,10 +174,47 @@ export interface DonatedOutboundRow {
   last_online_at: string | null;
   allocation_mode: string;
   bypass_conditions?: number;
+  reliability_score?: number;
+  uptime_score?: number;
+  probe_success_count?: number;
+  probe_total_count?: number;
+  is_metered?: number;
+  panel_type?: string | null;
+  panel_api_url?: string | null;
+  panel_credentials_json?: string | null;
+  panel_inbound_id?: string | null;
+  last_panel_usage_bytes?: number;
+  is_harvested?: number;
+  consecutive_passes?: number;
+  avg_latency_ms?: number;
+  quality_score?: number;
+  last_verified_at?: string | null;
   last_checked_at: string;
   reward_granted?: number;
   created_at?: string;
   updated_at?: string;
+}
+
+export type ExternalSubPolicy = 'all' | 'metered_only' | 'pro_only' | 'disabled';
+
+export interface PendingLoginRow {
+  id: string;
+  subscription_id: number;
+  user_id: number;
+  subscription_code: string;
+  device_id: string;
+  device_name: string;
+  device_os: string;
+  app_version: string;
+  device_info: string;
+  ip: string;
+  country: string;
+  status: 'pending' | 'approved' | 'denied' | 'expired';
+  approved_at?: string | null;
+  denied_at?: string | null;
+  telegram_message_id?: number | null;
+  expires_at: string;
+  created_at: string;
 }
 
 export interface HealthReportNodeResult {

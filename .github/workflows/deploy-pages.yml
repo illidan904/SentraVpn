@@ -6,6 +6,7 @@ on:
       - main
     paths:
       - 'sentra-client/**'
+      - 'shared/**'
       - 'package.json'
       - '.github/workflows/deploy-pages.yml'
   workflow_dispatch:

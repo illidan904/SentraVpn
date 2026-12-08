@@ -13,6 +13,10 @@ import {
   validateSingboxOutbound,
   type SingboxOutboundConfig,
 } from './outboundAnalyzer.ts';
+import {
+  applyIspTuningToSingboxConfig,
+  type IranIspProfile,
+} from '../../shared/iranIsps.js';
 import type {
   ClientPlatform,
   ClientRuntimeParams,
@@ -350,6 +354,7 @@ export interface CompileClientOptions {
   runtimeParams?: Partial<ClientRuntimeParams>;
   preferFirstAsDefault?: boolean;
   includeClashApi?: boolean;
+  ispProfile?: IranIspProfile | null;
   onError?: (source: string, errorDetails: string) => void;
 }
 
@@ -712,7 +717,7 @@ export function compileClientSingboxConfig(
     };
   }
 
-  return config;
+  return options.ispProfile ? applyIspTuningToSingboxConfig(config, options.ispProfile) : config;
 }
 
 export function buildSubscriptionUserInfoHeader(sub: SubscriptionRow): string {

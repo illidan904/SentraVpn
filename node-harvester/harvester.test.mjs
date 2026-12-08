@@ -1,0 +1,312 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  deduplicateNodes,
+  isPrivateOrBogonHost,
+  parseFeedPayload,
+  validateAndNormalizeOutbound,
+} from './harvest.js';
+import { computeCompositeScore, probeNodeWithGates } from './tester.js';
+import {
+  buildPipelineSummaryMarkdown,
+  rankTopHarvestedNodes,
+  syncHarvestedNodesToWorker,
+} from './sync-to-worker.js';
+
+const VALID_UUID = '11111111-2222-4333-8444-555555555555';
+const REALITY_PBK = 'abcdefghijklmnopqrstuvwxyz0123456789ABCD';
+
+test('Stage 1 harvest.js parses plain URIs, Base64, Clash YAML, and sing-box JSON while dropping insecure/bogon configs', () => {
+  // 1. Plain-text URI list: keeps valid VLESS-Reality & Hysteria2, drops bogon IP, drops missing SNI, drops weak VMess cipher
+  const plainFeed = [
+    '# public feed',
+    `vless://${VALID_UUID}@93.184.216.34:443?security=reality&sni=www.microsoft.com&pbk=${REALITY_PBK}&sid=1a2b&fp=chrome#DE-Node`,
+    `hy2://hy2pass@de1.example.org:8443?sni=de1.example.org#HY2-Node`,
+    `vless://${VALID_UUID}@192.168.1.50:443?security=reality&sni=www.microsoft.com&pbk=${REALITY_PBK}#Private-Bogon`,
+    `vless://${VALID_UUID}@93.184.216.35:443?security=tls#Missing-SNI`,
+    `vmess://${Buffer.from(JSON.stringify({ add: '93.184.216.36', port: 443, id: VALID_UUID, scy: 'none', tls: 'tls', sni: 'cdn.example.org' })).toString('base64')}`,
+  ].join('\n');
+
+  const plainRes = parseFeedPayload(plainFeed);
+  assert.equal(plainRes.detectedFormat, 'plain_uri_list');
+  assert.equal(plainRes.items.length, 2);
+  assert.equal(plainRes.items[0].outbound.type, 'vless');
+  assert.equal(plainRes.items[1].outbound.type, 'hysteria2');
+  assert.ok((plainRes.dropped.private_or_bogon_host || 0) >= 1);
+  assert.ok((plainRes.dropped.missing_or_invalid_sni || 0) >= 1);
+  assert.ok((plainRes.dropped.weak_vmess_cipher || 0) >= 1);
+
+  // 2. Base64-encoded subscription feed
+  const b64Feed = Buffer.from(
+    `trojan://trpass@tr1.example.org:443?sni=tr1.example.org&fp=chrome#Trojan-1\n` +
+      `vless://${VALID_UUID}@1.1.1.1:443?type=ws&security=tls&sni=ws.example.org&path=%2Fws#VLESS-WS`,
+    'utf8'
+  ).toString('base64');
+  const b64Res = parseFeedPayload(b64Feed);
+  assert.equal(b64Res.detectedFormat, 'base64_uri_list');
+  assert.equal(b64Res.items.length, 2);
+
+  // 3. Clash YAML feed
+  const clashYaml = [
+    'proxies:',
+    '  - name: Clash-TUIC',
+    '    type: tuic',
+    '    server: tuic.example.org',
+    '    port: 8443',
+    `    uuid: ${VALID_UUID}`,
+    '    password: secret',
+    '    sni: tuic.example.org',
+    '    tls: true',
+  ].join('\n');
+  const yamlRes = parseFeedPayload(clashYaml);
+  assert.equal(yamlRes.detectedFormat, 'clash_yaml');
+  assert.equal(yamlRes.items.length, 1);
+  assert.equal(yamlRes.items[0].outbound.type, 'tuic');
+
+  // 4. sing-box JSON feed
+  const singboxJson = JSON.stringify({
+    outbounds: [
+      {
+        type: 'vless',
+        tag: 'sb-1',
+        server: '8.8.8.8',
+        server_port: 443,
+        uuid: VALID_UUID,
+        tls: {
+          enabled: true,
+          server_name: 'www.cloudflare.com',
+          reality: { enabled: true, public_key: REALITY_PBK, short_id: 'ab' },
+        },
+      },
+      { type: 'direct', tag: 'direct' },
+    ],
+  });
+  const jsonRes = parseFeedPayload(singboxJson);
+  assert.equal(jsonRes.detectedFormat, 'singbox_json');
+  assert.equal(jsonRes.items.length, 1);
+  assert.equal(jsonRes.items[0].outbound.tls.utls.fingerprint, 'chrome');
+
+  // 5. Bogon & private host detection
+  assert.equal(isPrivateOrBogonHost('127.0.0.1'), true);
+  assert.equal(isPrivateOrBogonHost('10.20.30.40'), true);
+  assert.equal(isPrivateOrBogonHost('169.254.169.254'), true);
+  assert.equal(isPrivateOrBogonHost('93.184.216.34'), false);
+
+  // 6. Strict deduplication across identical tuples
+  const dupAttempt = [
+    ...plainRes.items,
+    ...plainRes.items,
+    ...b64Res.items,
+  ];
+  const dedup = deduplicateNodes(dupAttempt);
+  assert.equal(dedup.unique.length, 4);
+  assert.equal(dedup.duplicateCount, 2);
+
+  // 7. Reject unencrypted VLESS
+  const unencryptedVless = validateAndNormalizeOutbound({
+    type: 'vless',
+    server: '93.184.216.34',
+    server_port: 80,
+    uuid: VALID_UUID,
+  });
+  assert.equal(unencryptedVless.ok, false);
+  assert.equal(unencryptedVless.reason, 'missing_tls_transport_security');
+});
+
+test('Stage 2 tester.js enforces all 4 strict quality gates & composite scoring', async () => {
+  const candidate = {
+    fingerprint_sha256: 'fp-test-1',
+    outbound: {
+      type: 'vless',
+      server: '93.184.216.34',
+      server_port: 443,
+      uuid: VALID_UUID,
+    },
+  };
+
+  // Happy path: passes all 4 gates
+  const passResult = await probeNodeWithGates(candidate, 18080, {
+    probeFn: async (_port, url) => {
+      if (url.includes('generate_204')) {
+        return { ok: true, statusCode: 204, latencyMs: 140, body: '', bodyBytes: 0 };
+      }
+      if (url.includes('api.github.com/zen')) {
+        return { ok: true, statusCode: 200, latencyMs: 120, body: 'Keep it logically awesome.', bodyBytes: 26 };
+      }
+      if (url.includes('cdn-cgi/trace')) {
+        return { ok: true, statusCode: 200, latencyMs: 110, body: 'ip=1.2.3.4\nloc=DE\n', bodyBytes: 18 };
+      }
+      if (url.includes('speed.cloudflare.com/__down')) {
+        return {
+          ok: true,
+          statusCode: 200,
+          latencyMs: 100,
+          downloadDurationMs: 100,
+          body: '',
+          bodyBytes: 262_144,
+        };
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    },
+  });
+
+  assert.equal(passResult.passed, true);
+  assert.equal(passResult.country_code, 'DE');
+  assert.equal(passResult.avg_latency_ms, 140);
+  assert.equal(passResult.jitter_ms, 0);
+  assert.ok(passResult.speed_mbps > 15);
+  assert.ok(passResult.quality_score > 90);
+
+  // Gate 1 failure: round 2 fails
+  let cfCalls = 0;
+  const gate1Fail = await probeNodeWithGates(candidate, 18081, {
+    probeFn: async (_port, url) => {
+      if (url.includes('cp.cloudflare.com')) {
+        cfCalls += 1;
+        if (cfCalls === 2) return { ok: false, statusCode: 0, latencyMs: 5000, body: '', bodyBytes: 0, error: 'timeout' };
+      }
+      return { ok: true, statusCode: 204, latencyMs: 120, body: '', bodyBytes: 0 };
+    },
+  });
+  assert.equal(gate1Fail.passed, false);
+  assert.equal(gate1Fail.failed_gate, 'gate1_stability');
+
+  // Gate 2 failure: high latency
+  const gate2Fail = await probeNodeWithGates(candidate, 18082, {
+    maxLatencyMs: 550,
+    probeFn: async () => ({ ok: true, statusCode: 204, latencyMs: 700, body: '', bodyBytes: 0 }),
+  });
+  assert.equal(gate2Fail.passed, false);
+  assert.equal(gate2Fail.failed_gate, 'gate2_latency');
+
+  // Gate 3 failure: GitHub API blocked (403)
+  const gate3Fail = await probeNodeWithGates(candidate, 18083, {
+    probeFn: async (_port, url) => {
+      if (url.includes('generate_204')) {
+        return { ok: true, statusCode: 204, latencyMs: 120, body: '', bodyBytes: 0 };
+      }
+      if (url.includes('api.github.com/zen')) {
+        return { ok: false, statusCode: 403, latencyMs: 150, body: 'Forbidden', bodyBytes: 9 };
+      }
+      return { ok: true, statusCode: 200, latencyMs: 120, body: 'loc=DE\n', bodyBytes: 7 };
+    },
+  });
+  assert.equal(gate3Fail.passed, false);
+  assert.equal(gate3Fail.failed_gate, 'gate3_antisanction');
+
+  // Gate 3 failure: sanctioned exit country
+  const gate3Sanctioned = await probeNodeWithGates(candidate, 18084, {
+    probeFn: async (_port, url) => {
+      if (url.includes('generate_204')) {
+        return { ok: true, statusCode: 204, latencyMs: 120, body: '', bodyBytes: 0 };
+      }
+      if (url.includes('api.github.com/zen')) {
+        return { ok: true, statusCode: 200, latencyMs: 120, body: 'Zen', bodyBytes: 3 };
+      }
+      return { ok: true, statusCode: 200, latencyMs: 120, body: 'loc=IR\n', bodyBytes: 7 };
+    },
+  });
+  assert.equal(gate3Sanctioned.passed, false);
+  assert.equal(gate3Sanctioned.failed_gate, 'gate3_country');
+
+  // Gate 4 failure: slow throughput (< minSpeedMbps)
+  const gate4Fail = await probeNodeWithGates(candidate, 18085, {
+    minSpeedMbps: 2.0,
+    probeFn: async (_port, url) => {
+      if (url.includes('generate_204')) {
+        return { ok: true, statusCode: 204, latencyMs: 120, body: '', bodyBytes: 0 };
+      }
+      if (url.includes('api.github.com/zen')) {
+        return { ok: true, statusCode: 200, latencyMs: 120, body: 'Zen', bodyBytes: 3 };
+      }
+      if (url.includes('cdn-cgi/trace')) {
+        return { ok: true, statusCode: 200, latencyMs: 120, body: 'loc=FI\n', bodyBytes: 7 };
+      }
+      return {
+        ok: true,
+        statusCode: 200,
+        latencyMs: 5000,
+        downloadDurationMs: 5000,
+        body: '',
+        bodyBytes: 262_144, // ~0.42 Mbps
+      };
+    },
+  });
+  assert.equal(gate4Fail.passed, false);
+  assert.equal(gate4Fail.failed_gate, 'gate4_throughput');
+
+  // Score calculation check
+  const scored = computeCompositeScore({ avgLatencyMs: 100, jitterMs: 20, speedMbps: 20 });
+  assert.equal(scored.speedBonus, 12);
+  assert.equal(scored.score, 101);
+});
+
+test('Stage 3 sync-to-worker.js ranks top nodes, pushes authenticated payload to Worker, and formats markdown report', async () => {
+  const passedNodes = Array.from({ length: 30 }, (_, idx) => ({
+    fingerprint_sha256: `fp-${idx + 1}`,
+    country_code: idx % 2 === 0 ? 'DE' : 'FI',
+    avg_latency_ms: 80 + idx * 10,
+    jitter_ms: 5 + idx,
+    speed_mbps: 30 - idx * 0.5,
+    outbound: {
+      type: 'vless',
+      server: `93.184.216.${idx + 1}`,
+      server_port: 443,
+      uuid: VALID_UUID,
+      tls: {
+        enabled: true,
+        server_name: 'www.microsoft.com',
+        reality: { enabled: true, public_key: REALITY_PBK, short_id: '1a' },
+      },
+    },
+  }));
+
+  const top25 = rankTopHarvestedNodes(passedNodes, 25);
+  assert.equal(top25.length, 25);
+  assert.ok(top25[0].quality_score >= top25[24].quality_score);
+  assert.equal(top25[0].fingerprint_sha256, 'fp-1');
+
+  let capturedUrl = '';
+  let capturedHeaders = {};
+  let capturedBody = null;
+
+  const syncResult = await syncHarvestedNodesToWorker({
+    verifiedData: {
+      harvested_summary: {
+        sources_total: 4,
+        sources_succeeded: 4,
+        raw_parsed_count: 120,
+        duplicate_count: 20,
+        unique_count: 100,
+      },
+      tested_count: 100,
+      passed_count: 30,
+      failed_count: 70,
+      passed_nodes: passedNodes,
+    },
+    workerBaseUrl: 'https://pol.cyberservice.sbs',
+    harvesterSecret: 'super-secret-harvester',
+    topLimit: 25,
+    fetchImpl: async (url, init) => {
+      capturedUrl = String(url);
+      capturedHeaders = init.headers;
+      capturedBody = JSON.parse(String(init.body));
+      return new Response(JSON.stringify({ success: true, synced_count: 25 }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    },
+  });
+
+  assert.equal(syncResult.ok, true);
+  assert.equal(syncResult.synced_count, 25);
+  assert.equal(capturedUrl, 'https://pol.cyberservice.sbs/api/admin/sync-harvested-nodes');
+  assert.equal(capturedHeaders.Authorization, 'Bearer super-secret-harvester');
+  assert.equal(capturedHeaders['X-Harvester-Secret'], 'super-secret-harvester');
+  assert.equal(capturedBody.nodes.length, 25);
+
+  const md = buildPipelineSummaryMarkdown(syncResult);
+  assert.ok(md.includes('Sentra Zero-Cost Node Harvester Report'));
+  assert.ok(md.includes('VLESS-Reality'));
+  assert.ok(md.includes('HTTP 200'));
+});

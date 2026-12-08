@@ -1,6 +1,7 @@
 import React from 'react';
 import {
   FileTerminal,
+  Gamepad2,
   Gift,
   Home,
   Layers,
@@ -33,6 +34,7 @@ const NAV_ITEMS: Array<{
 }> = [
   { id: 'home', labelKey: 'navHome', shortKey: 'navHomeShort', icon: Home },
   { id: 'profiles', labelKey: 'navProfiles', shortKey: 'navProfilesShort', icon: Layers },
+  { id: 'gaming', labelKey: 'navGaming', shortKey: 'navGamingShort', icon: Gamepad2 },
   { id: 'donate', labelKey: 'navDonate', shortKey: 'navDonateShort', icon: Gift },
   { id: 'settings', labelKey: 'navSettings', shortKey: 'navSettingsShort', icon: Settings },
   { id: 'logs', labelKey: 'navLogs', shortKey: 'navLogsShort', icon: FileTerminal },
@@ -80,6 +82,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 <button
                   key={item.id}
                   type="button"
+                  data-testid={`nav-tab-${item.id}`}
                   onClick={() => onSelectTab(item.id)}
                   aria-current={active ? 'page' : undefined}
                   className={`flex w-full items-center justify-between gap-3 rounded-xl px-3.5 py-2.5 text-start text-[13px] font-medium transition duration-150 active:scale-[0.98] ${

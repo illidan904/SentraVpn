@@ -244,11 +244,25 @@ export async function ensureSchemaColumns(db: D1Database): Promise<void> {
         .prepare(`SELECT name FROM pragma_table_info('device_sessions')`)
         .all<{ name: string }>();
       const devCols = new Set((devInfo.results || []).map((r) => String(r.name)));
-      if (devCols.size > 0 && !devCols.has('app_version')) {
-        await runIdempotentSchemaStatement(
-          db,
-          `ALTER TABLE device_sessions ADD COLUMN app_version TEXT NOT NULL DEFAULT '1.0.0'`
-        );
+      if (devCols.size > 0) {
+        if (!devCols.has('app_version')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE device_sessions ADD COLUMN app_version TEXT NOT NULL DEFAULT '1.0.0'`
+          );
+        }
+        if (!devCols.has('session_token')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE device_sessions ADD COLUMN session_token TEXT DEFAULT NULL`
+          );
+        }
+        if (!devCols.has('revoked_at')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE device_sessions ADD COLUMN revoked_at TEXT DEFAULT NULL`
+          );
+        }
       }
       const receiptInfo = await db
         .prepare(`SELECT name FROM pragma_table_info('usage_sync_receipts')`)
@@ -394,6 +408,66 @@ export async function ensureSchemaColumns(db: D1Database): Promise<void> {
           await runIdempotentSchemaStatement(
             db,
             `ALTER TABLE donated_outbounds ADD COLUMN display_name TEXT`
+          );
+        }
+        if (!donatedCols.has('reliability_score')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE donated_outbounds ADD COLUMN reliability_score INTEGER NOT NULL DEFAULT 100`
+          );
+        }
+        if (!donatedCols.has('uptime_score')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE donated_outbounds ADD COLUMN uptime_score REAL NOT NULL DEFAULT 100.0`
+          );
+        }
+        if (!donatedCols.has('probe_success_count')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE donated_outbounds ADD COLUMN probe_success_count INTEGER NOT NULL DEFAULT 0`
+          );
+        }
+        if (!donatedCols.has('probe_total_count')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE donated_outbounds ADD COLUMN probe_total_count INTEGER NOT NULL DEFAULT 0`
+          );
+        }
+        if (!donatedCols.has('is_metered')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE donated_outbounds ADD COLUMN is_metered INTEGER NOT NULL DEFAULT 0`
+          );
+        }
+        if (!donatedCols.has('panel_type')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE donated_outbounds ADD COLUMN panel_type TEXT DEFAULT NULL`
+          );
+        }
+        if (!donatedCols.has('panel_api_url')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE donated_outbounds ADD COLUMN panel_api_url TEXT DEFAULT NULL`
+          );
+        }
+        if (!donatedCols.has('panel_credentials_json')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE donated_outbounds ADD COLUMN panel_credentials_json TEXT DEFAULT NULL`
+          );
+        }
+        if (!donatedCols.has('panel_inbound_id')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE donated_outbounds ADD COLUMN panel_inbound_id TEXT DEFAULT NULL`
+          );
+        }
+        if (!donatedCols.has('last_panel_usage_bytes')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE donated_outbounds ADD COLUMN last_panel_usage_bytes INTEGER NOT NULL DEFAULT 0`
           );
         }
       }
@@ -617,6 +691,142 @@ export async function ensureSchemaColumns(db: D1Database): Promise<void> {
             `ALTER TABLE payments ADD COLUMN reviewed_at TEXT`
           );
         }
+      }
+    } catch (err) {
+      if (isIgnorableSchemaSyncError(err)) {
+        return;
+      }
+    }
+
+    // 10. Ensure `pending_logins` & `external_usage_sync_cursors` tables exist
+    try {
+      const pendingInfo = await db
+        .prepare(`SELECT name FROM pragma_table_info('pending_logins')`)
+        .all<{ name: string }>();
+      if ((pendingInfo.results || []).length === 0) {
+        await runIdempotentSchemaStatement(
+          db,
+          `CREATE TABLE IF NOT EXISTS pending_logins (
+            id                  TEXT PRIMARY KEY,
+            subscription_id     INTEGER NOT NULL,
+            user_id             INTEGER NOT NULL,
+            subscription_code   TEXT NOT NULL,
+            device_id           TEXT NOT NULL,
+            device_name         TEXT NOT NULL DEFAULT 'Sentra Device',
+            device_os           TEXT NOT NULL DEFAULT 'web',
+            app_version         TEXT NOT NULL DEFAULT '1.0.0',
+            device_info         TEXT NOT NULL DEFAULT '',
+            ip                  TEXT NOT NULL DEFAULT '0.0.0.0',
+            country             TEXT NOT NULL DEFAULT 'XX',
+            status              TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'approved', 'denied', 'expired')),
+            approved_at         TEXT DEFAULT NULL,
+            denied_at           TEXT DEFAULT NULL,
+            telegram_message_id INTEGER DEFAULT NULL,
+            expires_at          TEXT NOT NULL,
+            created_at          TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (subscription_id) REFERENCES subscriptions(id) ON DELETE CASCADE,
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+          )`
+        );
+        await runIdempotentSchemaStatement(
+          db,
+          `CREATE INDEX IF NOT EXISTS idx_pending_logins_status_exp ON pending_logins(status, expires_at)`
+        );
+        await runIdempotentSchemaStatement(
+          db,
+          `CREATE INDEX IF NOT EXISTS idx_pending_logins_user ON pending_logins(user_id, created_at DESC)`
+        );
+      }
+
+      const cursorInfo = await db
+        .prepare(`SELECT name FROM pragma_table_info('external_usage_sync_cursors')`)
+        .all<{ name: string }>();
+      if ((cursorInfo.results || []).length === 0) {
+        await runIdempotentSchemaStatement(
+          db,
+          `CREATE TABLE IF NOT EXISTS external_usage_sync_cursors (
+            id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+            outbound_id         INTEGER NOT NULL,
+            client_identifier   TEXT NOT NULL,
+            last_upload_bytes   INTEGER NOT NULL DEFAULT 0,
+            last_download_bytes INTEGER NOT NULL DEFAULT 0,
+            last_total_bytes    INTEGER NOT NULL DEFAULT 0,
+            updated_at          TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (outbound_id) REFERENCES donated_outbounds(id) ON DELETE CASCADE,
+            UNIQUE(outbound_id, client_identifier)
+          )`
+        );
+        await runIdempotentSchemaStatement(
+          db,
+          `CREATE INDEX IF NOT EXISTS idx_ext_usage_cursors_outbound ON external_usage_sync_cursors(outbound_id)`
+        );
+      }
+    } catch (err) {
+      if (isIgnorableSchemaSyncError(err)) {
+        return;
+      }
+    }
+
+    // 11. Ensure `donated_outbounds` harvested node columns & `gaming_isp_telemetry` table (migration 014)
+    try {
+      const donated014Info = await db
+        .prepare(`SELECT name FROM pragma_table_info('donated_outbounds')`)
+        .all<{ name: string }>();
+      const dCols = new Set((donated014Info.results || []).map((r) => String(r.name)));
+      if (dCols.size > 0) {
+        if (!dCols.has('is_harvested')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE donated_outbounds ADD COLUMN is_harvested INTEGER NOT NULL DEFAULT 0`
+          );
+        }
+        if (!dCols.has('consecutive_passes')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE donated_outbounds ADD COLUMN consecutive_passes INTEGER NOT NULL DEFAULT 0`
+          );
+        }
+        if (!dCols.has('avg_latency_ms')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE donated_outbounds ADD COLUMN avg_latency_ms INTEGER NOT NULL DEFAULT 0`
+          );
+        }
+        if (!dCols.has('quality_score')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE donated_outbounds ADD COLUMN quality_score INTEGER NOT NULL DEFAULT 0`
+          );
+        }
+        if (!dCols.has('last_verified_at')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE donated_outbounds ADD COLUMN last_verified_at TEXT DEFAULT NULL`
+          );
+        }
+      }
+
+      const ispTelInfo = await db
+        .prepare(`SELECT name FROM pragma_table_info('gaming_isp_telemetry')`)
+        .all<{ name: string }>();
+      if ((ispTelInfo.results || []).length === 0) {
+        await runIdempotentSchemaStatement(
+          db,
+          `CREATE TABLE IF NOT EXISTS gaming_isp_telemetry (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            isp_name        TEXT NOT NULL,
+            game_id         TEXT NOT NULL,
+            dns_id          TEXT NOT NULL,
+            avg_ping_ms     REAL NOT NULL DEFAULT 0,
+            success_count   INTEGER NOT NULL DEFAULT 1,
+            updated_at      TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(isp_name, game_id, dns_id)
+          )`
+        );
+        await runIdempotentSchemaStatement(
+          db,
+          `CREATE INDEX IF NOT EXISTS idx_gaming_isp_telemetry_lookup ON gaming_isp_telemetry(isp_name, game_id)`
+        );
       }
     } catch (err) {
       if (isIgnorableSchemaSyncError(err)) {

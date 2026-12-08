@@ -95,6 +95,8 @@ CREATE TABLE IF NOT EXISTS device_sessions (
     ip_address              TEXT NOT NULL DEFAULT '0.0.0.0',
     use_warp                INTEGER NOT NULL DEFAULT 0,
     is_active               INTEGER NOT NULL DEFAULT 1,
+    session_token           TEXT DEFAULT NULL,
+    revoked_at              TEXT DEFAULT NULL,
     last_seen_at            TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     created_at              TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (subscription_id) REFERENCES subscriptions(id) ON DELETE CASCADE,
@@ -105,6 +107,8 @@ CREATE INDEX IF NOT EXISTS idx_device_sessions_sub_id ON device_sessions(subscri
 CREATE INDEX IF NOT EXISTS idx_device_sessions_sub_active ON device_sessions(subscription_id, is_active);
 CREATE INDEX IF NOT EXISTS idx_device_sessions_last_seen ON device_sessions(last_seen_at);
 CREATE INDEX IF NOT EXISTS idx_device_sessions_sub_seen ON device_sessions(subscription_id, is_active, last_seen_at DESC);
+CREATE INDEX IF NOT EXISTS idx_device_sessions_token ON device_sessions(session_token);
+CREATE INDEX IF NOT EXISTS idx_device_sessions_sub_revoked ON device_sessions(subscription_id, device_identifier, revoked_at);
 
 -- 4. OUTBOUNDS (Core Static Outbounds)
 CREATE TABLE IF NOT EXISTS outbounds (
@@ -186,6 +190,21 @@ CREATE TABLE IF NOT EXISTS donated_outbounds (
     last_online_at          TEXT,
     allocation_mode         TEXT NOT NULL DEFAULT 'auto',
     bypass_conditions       INTEGER NOT NULL DEFAULT 0,
+    reliability_score       INTEGER NOT NULL DEFAULT 100,
+    uptime_score            REAL NOT NULL DEFAULT 100.0,
+    probe_success_count     INTEGER NOT NULL DEFAULT 0,
+    probe_total_count       INTEGER NOT NULL DEFAULT 0,
+    is_metered              INTEGER NOT NULL DEFAULT 0,
+    panel_type              TEXT DEFAULT NULL,
+    panel_api_url           TEXT DEFAULT NULL,
+    panel_credentials_json  TEXT DEFAULT NULL,
+    panel_inbound_id        TEXT DEFAULT NULL,
+    last_panel_usage_bytes  INTEGER NOT NULL DEFAULT 0,
+    is_harvested            INTEGER NOT NULL DEFAULT 0,
+    consecutive_passes      INTEGER NOT NULL DEFAULT 0,
+    avg_latency_ms          INTEGER NOT NULL DEFAULT 0,
+    quality_score           INTEGER NOT NULL DEFAULT 0,
+    last_verified_at        TEXT DEFAULT NULL,
     last_checked_at         TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     created_at              TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at              TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -205,6 +224,9 @@ CREATE INDEX IF NOT EXISTS idx_donated_allow_dl ON donated_outbounds(allow_downl
 CREATE INDEX IF NOT EXISTS idx_donated_status_official_health ON donated_outbounds(status, is_official, health_score);
 CREATE INDEX IF NOT EXISTS idx_donated_status_updated_at ON donated_outbounds(status, updated_at);
 CREATE INDEX IF NOT EXISTS idx_donated_quarantine_until ON donated_outbounds(status, quarantine_until);
+CREATE INDEX IF NOT EXISTS idx_donated_reliability ON donated_outbounds(status, reliability_score);
+CREATE INDEX IF NOT EXISTS idx_donated_metered ON donated_outbounds(is_metered, panel_type);
+CREATE INDEX IF NOT EXISTS idx_donated_harvested_verified ON donated_outbounds(status, is_harvested, consecutive_passes, last_verified_at);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_donated_fingerprint ON donated_outbounds(fingerprint_sha256);
 
 -- 4.2. SUBSCRIPTION_SOURCES (Admin & Community-Submitted Subscription URLs)
@@ -353,6 +375,7 @@ CREATE TABLE IF NOT EXISTS system_settings (
 
 INSERT OR IGNORE INTO system_settings (key, value) VALUES ('free_web_quota_gb', '2');
 INSERT OR IGNORE INTO system_settings (key, value) VALUES ('free_download_quota_gb', '3');
+INSERT OR IGNORE INTO system_settings (key, value) VALUES ('external_sub_policy', 'all');
 
 -- 11. APP_RELEASE_FILES (Automated GitHub Release + Telegram file_id Sync)
 CREATE TABLE IF NOT EXISTS app_release_files (
@@ -459,4 +482,61 @@ CREATE TABLE IF NOT EXISTS payments (
 CREATE INDEX IF NOT EXISTS idx_payments_status_created ON payments(status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_payments_user_created ON payments(user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_payments_file_unique_id ON payments(file_unique_id);
+
+-- 19. PENDING_LOGINS (Telegram 2FA Approval for 8-Digit Code Logins)
+CREATE TABLE IF NOT EXISTS pending_logins (
+    id                  TEXT PRIMARY KEY,
+    subscription_id     INTEGER NOT NULL,
+    user_id             INTEGER NOT NULL,
+    subscription_code   TEXT NOT NULL,
+    device_id           TEXT NOT NULL,
+    device_name         TEXT NOT NULL DEFAULT 'Sentra Device',
+    device_os           TEXT NOT NULL DEFAULT 'web',
+    app_version         TEXT NOT NULL DEFAULT '1.0.0',
+    device_info         TEXT NOT NULL DEFAULT '',
+    ip                  TEXT NOT NULL DEFAULT '0.0.0.0',
+    country             TEXT NOT NULL DEFAULT 'XX',
+    status              TEXT NOT NULL DEFAULT 'pending'
+                        CHECK(status IN ('pending', 'approved', 'denied', 'expired')),
+    approved_at         TEXT DEFAULT NULL,
+    denied_at           TEXT DEFAULT NULL,
+    telegram_message_id INTEGER DEFAULT NULL,
+    expires_at          TEXT NOT NULL,
+    created_at          TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (subscription_id) REFERENCES subscriptions(id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_pending_logins_status_exp ON pending_logins(status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_pending_logins_user ON pending_logins(user_id, created_at DESC);
+
+-- 20. EXTERNAL_USAGE_SYNC_CURSORS (Idempotent Panel Traffic Accounting Cursors)
+CREATE TABLE IF NOT EXISTS external_usage_sync_cursors (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    outbound_id         INTEGER NOT NULL,
+    client_identifier   TEXT NOT NULL,
+    last_upload_bytes   INTEGER NOT NULL DEFAULT 0,
+    last_download_bytes INTEGER NOT NULL DEFAULT 0,
+    last_total_bytes    INTEGER NOT NULL DEFAULT 0,
+    updated_at          TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (outbound_id) REFERENCES donated_outbounds(id) ON DELETE CASCADE,
+    UNIQUE(outbound_id, client_identifier)
+);
+
+CREATE INDEX IF NOT EXISTS idx_ext_usage_cursors_outbound ON external_usage_sync_cursors(outbound_id);
+
+-- 21. GAMING_ISP_TELEMETRY (Crowdsourced Latency Benchmarks per Iranian ISP & Game)
+CREATE TABLE IF NOT EXISTS gaming_isp_telemetry (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    isp_name            TEXT NOT NULL,
+    game_id             TEXT NOT NULL,
+    dns_id              TEXT NOT NULL,
+    avg_ping_ms         REAL NOT NULL DEFAULT 0,
+    success_count       INTEGER NOT NULL DEFAULT 1,
+    updated_at          TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(isp_name, game_id, dns_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_gaming_isp_telemetry_lookup ON gaming_isp_telemetry(isp_name, game_id);
+
 
