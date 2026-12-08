@@ -218,6 +218,7 @@ export async function handleNetworkIspRequest(
     tuning: profile?.tuning ?? null,
     recommendedDns: defaultDnsIds,
     recommended_dns: defaultDnsIds,
+    recommended_dns_ids: defaultDnsIds,
     recommendations,
     available_isps: IRAN_ISP_PROFILES.map((p) => ({
       id: p.id,

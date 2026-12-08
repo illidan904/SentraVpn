@@ -26,6 +26,8 @@ export interface Env {
   GITHUB_TOKEN?: string;
   ADMIN_CARD_NUMBER?: string;
   ADMIN_CARD_HOLDER?: string;
+  QA_BYPASS_SECRET?: string;
+  SENTRA_TEST_CODE?: string;
 }
 
 export type ClientPlatform = 'windows' | 'android' | 'ios';

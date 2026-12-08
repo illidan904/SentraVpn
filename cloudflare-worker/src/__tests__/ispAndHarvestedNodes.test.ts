@@ -165,6 +165,7 @@ test('GET /api/network/isp detects request.cf ASN & merges crowdsourced POST /ap
       asn: number;
       matched_by: string;
       tuning: { tlsFragment: boolean; tcpKeepAlive: string };
+      recommended_dns_ids: string[];
       recommendations: Array<{ dns_id: string; avg_ping_ms: number | null; success_count: number; source: string }>;
       available_isps: unknown[];
     };
@@ -176,6 +177,8 @@ test('GET /api/network/isp detects request.cf ASN & merges crowdsourced POST /ap
     assert.equal(data.matched_by, 'asn');
     assert.equal(data.tuning.tlsFragment, true);
     assert.equal(data.tuning.tcpKeepAlive, '10m');
+    assert.equal(Array.isArray(data.recommended_dns_ids), true);
+    assert.ok(data.recommended_dns_ids.length > 0);
     assert.equal(data.available_isps.length, 10);
 
     const electroRec = data.recommendations.find((r) => r.dns_id === 'electro');

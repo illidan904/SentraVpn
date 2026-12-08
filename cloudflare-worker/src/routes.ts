@@ -3614,7 +3614,17 @@ export async function routeRequest(
         const codeDeviceMeta = extractDeviceMetadataFromRequest(request, body);
         const ownerTelegramId = await resolveOwnerTelegramIdForUser(env.DB, byCode.user);
 
-        if (ownerTelegramId) {
+        const qaSecretHeader = (request.headers.get('X-QA-Bypass-Secret') || '').trim();
+        const configuredQaSecret = (env.QA_BYPASS_SECRET || '').trim();
+        const configuredTestCode = (env.SENTRA_TEST_CODE || '').trim();
+        const hasValidQaHeader =
+          configuredQaSecret.length > 0 &&
+          qaSecretHeader.length > 0 &&
+          (await constantTimeEquals(qaSecretHeader, configuredQaSecret));
+        const matchesTestCodeGate = !configuredTestCode || code === configuredTestCode;
+        const isQaBypassApproved = hasValidQaHeader && matchesTestCodeGate;
+
+        if (ownerTelegramId && !isQaBypassApproved) {
           await ensureSchemaColumns(env.DB);
           const pendingId = generatePendingLoginId();
           const expiresAt = new Date(Date.now() + 2 * 60 * 1000).toISOString();

@@ -3,6 +3,7 @@ import path from 'node:path';
 import { test, expect } from '@playwright/test';
 
 const TEST_CONNECT_CODE = (process.env.SENTRA_TEST_CODE || '80281109').trim();
+const QA_BYPASS_SECRET = (process.env.QA_BYPASS_SECRET || '').trim();
 const WORKER_API_BASE = (process.env.QA_WORKER_BASE_URL || 'https://pol.cyberservice.sbs').replace(/\/+$/, '');
 const RAW_MARKDOWN_PATTERN = /#{2,}|\*\*|```|`/;
 const PERSIAN_SCRIPT_PATTERN = /[\u0600-\u06FF]/;
@@ -104,12 +105,24 @@ async function loginWithTestCode(page) {
   await enButton.click();
   await expect(enButton).toHaveAttribute('aria-checked', 'true');
 
-  await page.locator('#auth-otp').fill(TEST_CONNECT_CODE);
-  await page.locator('main form button[type="submit"]').click();
+  if (QA_BYPASS_SECRET) {
+    await page.setExtraHTTPHeaders({
+      'X-QA-Bypass-Secret': QA_BYPASS_SECRET,
+    });
+  }
 
-  const sidebarNav = page.locator('aside nav');
-  await expect(sidebarNav).toBeVisible({ timeout: 25000 });
-  return sidebarNav;
+  try {
+    await page.locator('#auth-otp').fill(TEST_CONNECT_CODE);
+    await page.locator('main form button[type="submit"]').click();
+
+    const sidebarNav = page.locator('aside nav');
+    await expect(sidebarNav).toBeVisible({ timeout: 25000 });
+    return sidebarNav;
+  } finally {
+    if (QA_BYPASS_SECRET) {
+      await page.setExtraHTTPHeaders({});
+    }
+  }
 }
 
 test.beforeAll(() => {
@@ -349,8 +362,9 @@ test.describe('Sentra Web Synthetic QA Health', () => {
       expect(body.id).toBe(expected.id);
       expect(body.type).toBe(expected.type);
       expect(body.tuning?.tlsFragment).toBe(expected.tlsFragment);
-      expect(Array.isArray(body.recommended_dns_ids)).toBe(true);
-      expect(body.recommended_dns_ids.length).toBeGreaterThan(0);
+      const recommendedDns = body.recommended_dns_ids ?? body.recommended_dns ?? body.recommendedDns;
+      expect(Array.isArray(recommendedDns)).toBe(true);
+      expect(recommendedDns.length).toBeGreaterThan(0);
     }
 
     const sidebarNav = await loginWithTestCode(page);

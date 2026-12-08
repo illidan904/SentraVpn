@@ -995,4 +995,136 @@ test('Auth routes emit structured error codes alongside localized messages', asy
   assert.equal(badLoginJson.code, 'INVALID_CREDENTIALS');
 });
 
+test('POST /api/v1/auth/code-login bypasses Telegram 2FA only when valid X-QA-Bypass-Secret matches QA_BYPASS_SECRET', async () => {
+  resetAllWorkerCachesForTests();
+  const { db, sqlite } = createSqliteD1();
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () =>
+    new Response(JSON.stringify({ ok: true, result: { message_id: 777 } }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+
+  try {
+    sqlite
+      .prepare(
+        `INSERT INTO users (id, user_uuid, telegram_id, username, first_name, role, status)
+         VALUES (101, 'qa-uuid-101', 99887766, 'qa_tester', 'QA', 'user', 'active'),
+                (102, 'user-uuid-102', 55443322, 'normal_user', 'Normal', 'user', 'active')`
+      )
+      .run();
+    sqlite
+      .prepare(
+        `INSERT INTO subscriptions (id, user_id, tier, plan_tier, connect_code, token, status, traffic_limit_bytes, max_concurrent_devices, starts_at, expires_at)
+         VALUES (201, 101, 'Sentra Pro', 'pro', '80281109', 'sentra_qa_tok_101', 'active', 10737418240, 5, '2025-01-01T00:00:00Z', '2099-01-01T00:00:00Z'),
+                (202, 102, 'Sentra Pro', 'pro', '11223344', 'sentra_usr_tok_102', 'active', 10737418240, 5, '2025-01-01T00:00:00Z', '2099-01-01T00:00:00Z')`
+      )
+      .run();
+
+    const env: Env = {
+      ...createEnv(db),
+      QA_BYPASS_SECRET: 'super-secret-qa-bypass-header',
+      SENTRA_TEST_CODE: '80281109',
+    };
+
+    // 1. CORS OPTIONS preflight permits X-QA-Bypass-Secret from GitHub Pages origin
+    const preflight = await worker.fetch(
+      new Request('https://pol.cyberservice.sbs/api/v1/auth/code-login', {
+        method: 'OPTIONS',
+        headers: {
+          Origin: 'https://illidan904.github.io',
+          'Access-Control-Request-Method': 'POST',
+          'Access-Control-Request-Headers': 'Content-Type, X-QA-Bypass-Secret',
+        },
+      }),
+      env,
+      dummyCtx
+    );
+    assert.equal(preflight.status, 204);
+    assert.match(
+      preflight.headers.get('Access-Control-Allow-Headers') || '',
+      /X-QA-Bypass-Secret/
+    );
+
+    // 2. Without X-QA-Bypass-Secret, even SENTRA_TEST_CODE strictly requires Telegram 2FA
+    const noHeaderRes = await worker.fetch(
+      new Request('https://pol.cyberservice.sbs/api/v1/auth/code-login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Device-Id': 'pw-qa-dev-01' },
+        body: JSON.stringify({ code: '80281109' }),
+      }),
+      env,
+      dummyCtx
+    );
+    assert.equal(noHeaderRes.status, 200);
+    const noHeaderJson = (await noHeaderRes.json()) as { requires_2fa?: boolean; status?: string };
+    assert.equal(noHeaderJson.requires_2fa, true);
+    assert.equal(noHeaderJson.status, 'pending');
+
+    // 3. With wrong X-QA-Bypass-Secret, Telegram 2FA is still strictly enforced
+    const wrongHeaderRes = await worker.fetch(
+      new Request('https://pol.cyberservice.sbs/api/v1/auth/code-login', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Device-Id': 'pw-qa-dev-01',
+          'X-QA-Bypass-Secret': 'wrong-secret',
+        },
+        body: JSON.stringify({ code: '80281109' }),
+      }),
+      env,
+      dummyCtx
+    );
+    const wrongHeaderJson = (await wrongHeaderRes.json()) as { requires_2fa?: boolean };
+    assert.equal(wrongHeaderJson.requires_2fa, true);
+
+    // 4. With valid X-QA-Bypass-Secret on a non-test code, Telegram 2FA is still strictly enforced
+    const otherUserRes = await worker.fetch(
+      new Request('https://pol.cyberservice.sbs/api/v1/auth/code-login', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Device-Id': 'pw-qa-dev-01',
+          'X-QA-Bypass-Secret': 'super-secret-qa-bypass-header',
+        },
+        body: JSON.stringify({ code: '11223344' }),
+      }),
+      env,
+      dummyCtx
+    );
+    const otherUserJson = (await otherUserRes.json()) as { requires_2fa?: boolean };
+    assert.equal(otherUserJson.requires_2fa, true);
+
+    // 5. Valid X-QA-Bypass-Secret + SENTRA_TEST_CODE issues session directly
+    const bypassRes = await worker.fetch(
+      new Request('https://pol.cyberservice.sbs/api/v1/auth/code-login', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Device-Id': 'pw-qa-dev-01',
+          'X-QA-Bypass-Secret': 'super-secret-qa-bypass-header',
+        },
+        body: JSON.stringify({ code: '80281109' }),
+      }),
+      env,
+      dummyCtx
+    );
+    assert.equal(bypassRes.status, 200);
+    const bypassJson = (await bypassRes.json()) as {
+      success: boolean;
+      requires_2fa: boolean;
+      access_token?: string;
+      subscription?: { connect_code?: string };
+    };
+    assert.equal(bypassJson.success, true);
+    assert.equal(bypassJson.requires_2fa, false);
+    assert.equal(bypassJson.access_token, 'jwt_sentra_sentra_qa_tok_101');
+    assert.equal(bypassJson.subscription?.connect_code, '80281109');
+  } finally {
+    globalThis.fetch = originalFetch;
+    sqlite.close();
+  }
+});
+
+
 
