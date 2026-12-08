@@ -276,7 +276,9 @@ test('GET /api/v1/ios/profile returns valid sing-box iOS JSON with clean Top-5-p
     const urltest = cfg.outbounds.find((ob) => ob.type === 'urltest' && ob.tag === 'Sentra-Auto');
     assert.ok(urltest);
     assert.equal(urltest.url, 'https://www.gstatic.com/generate_204');
-    assert.equal(urltest.interval, '2m');
+    assert.equal(urltest.interval, '3m');
+    assert.equal(urltest.tolerance, 80);
+    assert.equal(urltest.interrupt_exist_connections, false);
 
     // Top 5 Germany cap + clean branded tags + protocol preservation without mux
     const deNodes = cfg.outbounds.filter(

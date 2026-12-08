@@ -493,8 +493,9 @@ export function compileClientSingboxConfig(
       tag: 'Sentra Auto',
       outbounds: outboundTags,
       url: 'https://www.gstatic.com/generate_204',
-      interval: isAndroid ? (isGaming ? '2m' : '5m') : isGaming ? '1m' : '2m',
+      interval: isAndroid ? (isGaming ? '2m' : '5m') : isGaming ? '1m' : '3m',
       tolerance: isGaming ? 15 : 80,
+      interrupt_exist_connections: false,
     },
     ...concreteOutbounds,
     {
@@ -1150,8 +1151,9 @@ export function compileIosSingboxProfile(
         tag: 'Sentra-Auto',
         outbounds: outboundTags,
         url: 'https://www.gstatic.com/generate_204',
-        interval: '2m',
+        interval: '3m',
         tolerance: 80,
+        interrupt_exist_connections: false,
       },
       ...concreteOutbounds,
       {
@@ -1437,8 +1439,9 @@ export function compileIosTierExportConfig(
         tag: 'Auto-Best',
         outbounds: outboundTags,
         url: 'https://www.gstatic.com/generate_204',
-        interval: '2m',
+        interval: '3m',
         tolerance: 80,
+        interrupt_exist_connections: false,
       },
       {
         type: 'selector',

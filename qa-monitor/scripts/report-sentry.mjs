@@ -63,6 +63,9 @@ async function main() {
   const consoleErrors = failures.flatMap((f) => f.console_errors || []).slice(0, 20);
   const failedRequests = failures.flatMap((f) => f.failed_requests || []).slice(0, 20);
   const httpErrors = failures.flatMap((f) => f.http_errors || []).slice(0, 20);
+  const serverErrors5xx = failures
+    .flatMap((f) => f.server_errors_5xx || (f.http_errors || []).filter((e) => Number(e?.status) >= 500))
+    .slice(0, 20);
   const pageErrors = failures.flatMap((f) => f.page_errors || []).slice(0, 20);
 
   const formattedMessage =
@@ -83,6 +86,7 @@ async function main() {
       workflow: process.env.GITHUB_WORKFLOW || 'Synthetic QA Monitor',
       event_name: process.env.GITHUB_EVENT_NAME || 'unknown',
       failure_count: String(failures.length),
+      has_5xx_errors: serverErrors5xx.length > 0 ? 'true' : 'false',
       ...(firstFailure?.title ? { failed_test: String(firstFailure.title).slice(0, 120) } : {}),
     },
     message: {
@@ -100,6 +104,7 @@ async function main() {
       console_errors: consoleErrors,
       failed_requests: failedRequests,
       http_errors: httpErrors,
+      server_errors_5xx: serverErrors5xx,
     },
   };
 

@@ -1,15 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  CACHED_PROFILE_STORAGE_KEY,
   clearOfflineConfigCache,
   hashCacheScope,
   loadCachedActiveServer,
   loadCachedBootstrapSnapshot,
   loadCachedDonationsSnapshot,
+  loadCachedProfileV1,
   loadCachedSingboxConfig,
   saveCachedActiveServer,
   saveCachedBootstrapSnapshot,
   saveCachedDonationsSnapshot,
+  saveCachedProfileV1,
   saveCachedSingboxConfig,
 } from './offlineCache.ts';
 import type { ActiveServerSelection, BootstrapResponse, DonatedOutboundRecord } from '../types/sentra.ts';
@@ -192,3 +195,58 @@ test('caches and restores last known configuration synchronously with token scop
   assert.equal(loadCachedActiveServer(tokenA, storage), null);
   assert.equal(loadCachedSingboxConfig(tokenA, 'web_browsing', 'DE', storage), null);
 });
+
+test('persists and merges unified offline fallback profile under sentra_cached_profile_v1', async () => {
+  const storage = new MemoryStorage();
+  const sampleBootstrap = makeSampleBootstrap('offline_tester');
+
+  saveCachedProfileV1(
+    {
+      outbounds: sampleBootstrap.outbounds,
+      lastWorkingEndpoint: 'https://pol.cyberservice.sbs',
+    },
+    storage
+  );
+
+  // Merge ISP profile and sing-box config without clobbering outbounds
+  saveCachedProfileV1(
+    {
+      ispProfile: {
+        id: 'irancell',
+        nameEn: 'Irancell',
+        nameFa: 'ایرانسل',
+        type: 'mobile',
+        asns: [44244],
+        dpiCharacteristics: 'Aggressive TLS SNI DPI',
+        tuning: {
+          tlsFragment: true,
+          fragmentLength: '10-30',
+          fragmentInterval: '10-20',
+          preferredProtocol: 'vless-reality',
+          mux: false,
+          mtu: 1280,
+        },
+        recommendedDns: ['radar_game', 'electro'],
+      } as any,
+      singboxConfig: {
+        outbounds: [{ type: 'urltest', tag: 'Sentra Auto', interval: '3m', tolerance: 80 }],
+      },
+    },
+    storage
+  );
+
+  assert.ok(storage.getItem(CACHED_PROFILE_STORAGE_KEY), 'Expected exact storage key sentra_cached_profile_v1');
+
+  const restored = loadCachedProfileV1(storage);
+  assert.ok(restored);
+  assert.equal(restored.version, 1);
+  assert.equal(restored.outbounds.length, 1);
+  assert.equal(restored.outbounds[0].id, 'node-1');
+  assert.equal(restored.ispProfile?.id, 'irancell');
+  assert.equal(restored.lastWorkingEndpoint, 'https://pol.cyberservice.sbs');
+  assert.ok(restored.singboxConfig);
+
+  await clearOfflineConfigCache(null, storage);
+  assert.equal(loadCachedProfileV1(storage), null);
+});
+

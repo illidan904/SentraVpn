@@ -6,7 +6,7 @@
  *  - Ads blocked via modern sing-box 1.14+ remote rule_set + `action: "reject"`
  */
 
-import { isValidDnsIpv4 } from '../data/gamingDns.js';
+import { isValidDnsIpv4, isValidDnsIpv6 } from '../data/gamingDns.js';
 import { applyIspTuningToSingboxConfig } from '../../../shared/iranIsps.js';
 import { validateSingbox114Config } from './singboxConfig';
 
@@ -95,6 +95,8 @@ function buildHybridProxyOutbounds(outbounds, personalConfigs) {
  * @param {{
  *   primaryDns: string;
  *   secondaryDns?: string;
+ *   ipv6Primary?: string | null;
+ *   bypassIranSites?: boolean;
  *   gameProfile?: any;
  *   outbounds?: any[];
  *   personalConfigs?: any[];
@@ -104,6 +106,8 @@ function buildHybridProxyOutbounds(outbounds, personalConfigs) {
 export function buildHybridGamingSingboxConfig({
   primaryDns,
   secondaryDns,
+  ipv6Primary = null,
+  bypassIranSites = true,
   gameProfile,
   outbounds = [],
   personalConfigs = [],
@@ -114,6 +118,8 @@ export function buildHybridGamingSingboxConfig({
     secondaryDns && isValidDnsIpv4(secondaryDns) && String(secondaryDns).trim() !== safePrimary
       ? String(secondaryDns).trim()
       : null;
+  const safeIpv6Primary =
+    ipv6Primary && isValidDnsIpv6(ipv6Primary) ? String(ipv6Primary).trim() : null;
 
   const gameDomains = Array.isArray(gameProfile?.testDomains)
     ? gameProfile.testDomains
@@ -142,6 +148,14 @@ export function buildHybridGamingSingboxConfig({
       type: 'udp',
       tag: 'dns-gaming-secondary',
       server: safeSecondary,
+      server_port: 53,
+    });
+  }
+  if (safeIpv6Primary) {
+    dnsServers.push({
+      type: 'udp',
+      tag: 'dns-gaming-ipv6',
+      server: safeIpv6Primary,
       server_port: 53,
     });
   }
@@ -183,8 +197,9 @@ export function buildHybridGamingSingboxConfig({
       tag: 'proxy-auto',
       outbounds: proxyTags,
       url: 'https://www.gstatic.com/generate_204',
-      interval: '1m',
-      tolerance: 20,
+      interval: '3m',
+      tolerance: 80,
+      interrupt_exist_connections: false,
     });
   }
   compiledOutbounds.push({
@@ -252,5 +267,9 @@ export function buildHybridGamingSingboxConfig({
   };
 
   const adapted = ispProfile ? applyIspTuningToSingboxConfig(rawConfig, ispProfile) : rawConfig;
-  return validateSingbox114Config(adapted, { ispProfile });
+  return validateSingbox114Config(adapted, {
+    ispProfile,
+    applyHysteresis: true,
+    bypassIranSites,
+  });
 }

@@ -2,14 +2,27 @@ import type {
   ActiveServerSelection,
   BootstrapResponse,
   DonatedOutboundRecord,
+  LiveOutboundNode,
 } from '../types/sentra';
+import type { IranIspProfile } from '../../../shared/iranIsps.js';
 
 const BOOTSTRAP_CACHE_PREFIX = 'sentra_offline_bootstrap_v1_';
 const DONATIONS_CACHE_PREFIX = 'sentra_offline_donations_v1_';
 const ACTIVE_SERVER_CACHE_PREFIX = 'sentra_offline_active_server_v1_';
 const SINGBOX_CONFIG_CACHE_PREFIX = 'sentra_offline_singbox_cfg_v1_';
+export const CACHED_PROFILE_STORAGE_KEY = 'sentra_cached_profile_v1';
 export const OFFLINE_CONFIG_CACHE_NAME = 'sentra-last-config-v1';
 export const SW_RUNTIME_CONFIG_CACHE_NAME = 'sentra-config-cache';
+
+export interface CachedProfileV1 {
+  version: 1;
+  cachedAt: string;
+  outbounds: LiveOutboundNode[];
+  ispProfile: IranIspProfile | null;
+  ispDetectedAt: string | null;
+  singboxConfig: Record<string, unknown> | null;
+  lastWorkingEndpoint: string | null;
+}
 
 export interface CachedBootstrapEnvelope {
   version: 1;
@@ -338,6 +351,92 @@ export function loadCachedSingboxConfig(
   }
 }
 
+/**
+ * Loads the last verified healthy node list, ISP tuning profile, and sing-box config
+ * from `localStorage` (`sentra_cached_profile_v1`) for instant offline/degraded boot.
+ */
+export function loadCachedProfileV1(
+  storage?: Pick<Storage, 'getItem' | 'setItem' | 'removeItem' | 'length' | 'key'>
+): CachedProfileV1 | null {
+  const store = getStorage(storage);
+  if (!store) return null;
+  try {
+    const raw = store.getItem(CACHED_PROFILE_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<CachedProfileV1>;
+    if (parsed.version !== 1) return null;
+    return {
+      version: 1,
+      cachedAt: typeof parsed.cachedAt === 'string' ? parsed.cachedAt : new Date().toISOString(),
+      outbounds: Array.isArray(parsed.outbounds) ? parsed.outbounds : [],
+      ispProfile:
+        parsed.ispProfile && typeof parsed.ispProfile === 'object' && !Array.isArray(parsed.ispProfile)
+          ? (parsed.ispProfile as IranIspProfile)
+          : null,
+      ispDetectedAt: typeof parsed.ispDetectedAt === 'string' ? parsed.ispDetectedAt : null,
+      singboxConfig:
+        parsed.singboxConfig &&
+        typeof parsed.singboxConfig === 'object' &&
+        !Array.isArray(parsed.singboxConfig)
+          ? (parsed.singboxConfig as Record<string, unknown>)
+          : null,
+      lastWorkingEndpoint:
+        typeof parsed.lastWorkingEndpoint === 'string' && parsed.lastWorkingEndpoint.trim()
+          ? parsed.lastWorkingEndpoint.trim()
+          : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Merges and persists the latest verified healthy node list, ISP tuning profile, and sing-box
+ * configuration under `localStorage` key `sentra_cached_profile_v1`.
+ */
+export function saveCachedProfileV1(
+  partial: Partial<Omit<CachedProfileV1, 'version' | 'cachedAt'>>,
+  storage?: Pick<Storage, 'getItem' | 'setItem' | 'removeItem' | 'length' | 'key'>
+): CachedProfileV1 | null {
+  const store = getStorage(storage);
+  const existing = loadCachedProfileV1(storage);
+  const next: CachedProfileV1 = {
+    version: 1,
+    cachedAt: new Date().toISOString(),
+    outbounds: Array.isArray(partial.outbounds)
+      ? partial.outbounds
+      : existing?.outbounds ?? [],
+    ispProfile:
+      partial.ispProfile !== undefined
+        ? partial.ispProfile
+        : existing?.ispProfile ?? null,
+    ispDetectedAt:
+      partial.ispDetectedAt !== undefined
+        ? partial.ispDetectedAt
+        : partial.ispProfile
+        ? new Date().toISOString()
+        : existing?.ispDetectedAt ?? null,
+    singboxConfig:
+      partial.singboxConfig !== undefined
+        ? partial.singboxConfig
+        : existing?.singboxConfig ?? null,
+    lastWorkingEndpoint:
+      partial.lastWorkingEndpoint !== undefined
+        ? partial.lastWorkingEndpoint
+        : existing?.lastWorkingEndpoint ?? null,
+  };
+
+  if (store) {
+    try {
+      store.setItem(CACHED_PROFILE_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // ignore quota errors
+    }
+  }
+  void mirrorToCacheStorage('/_sentra_offline_cache/profile_v1.json', next);
+  return next;
+}
+
 export async function clearOfflineConfigCache(
   token?: string | null,
   storage?: Pick<Storage, 'getItem' | 'setItem' | 'removeItem' | 'length' | 'key'>
@@ -345,6 +444,7 @@ export async function clearOfflineConfigCache(
   const store = getStorage(storage);
   if (store) {
     try {
+      store.removeItem(CACHED_PROFILE_STORAGE_KEY);
       if (token && token.trim()) {
         const scope = hashCacheScope(token);
         store.removeItem(`${BOOTSTRAP_CACHE_PREFIX}${scope}`);

@@ -737,6 +737,7 @@ async function main() {
           raw_parsed_count: raw.raw_parsed_count,
           duplicate_count: raw.duplicate_count,
           unique_count: raw.unique_count,
+          source_stats: Array.isArray(raw.source_stats) ? raw.source_stats : [],
         },
     ...summary,
   };

@@ -334,6 +334,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 type="button"
                 role="switch"
                 dir="ltr"
+                data-testid="iran-bypass-switch"
                 aria-checked={splitTunneling}
                 aria-label={t(lang, 'splitTunnelAria')}
                 onClick={() => onToggleSplitTunneling(!splitTunneling)}

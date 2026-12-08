@@ -31,11 +31,13 @@ import {
 import {
   analyzeGamingConnection,
   connectGamingDns,
-  detectNetworkIsp,
+  detectIpv6Support,
   disconnectGamingDns,
+  probeDualHopLatency,
   resolveEffectiveSecondaryDns,
   submitGamingDnsTelemetry,
 } from '../services/gamingAnalyzer.js';
+import { useNetworkRoaming } from '../hooks/useNetworkRoaming';
 import { buildHybridGamingSingboxConfig } from '../utils/hybridGamingConfig.js';
 import { isTauriRuntime } from '../services/api';
 import { t } from '../i18n/translations';
@@ -104,6 +106,7 @@ function statusBadgeStyle(status) {
  *   outbounds?: import('../types/sentra').LiveOutboundNode[];
  *   personalConfigs?: import('../types/sentra').PersonalConfigItem[];
  *   activeGamingDns?: import('../types/sentra').ActiveGamingDnsState | null;
+ *   bypassIranSites?: boolean;
  *   onChangeActiveGamingDns?: (next: import('../types/sentra').ActiveGamingDnsState | null) => void;
  *   onShowToast?: (kind: 'success' | 'error' | 'info', text: string) => void;
  *   onPushLog?: (level: 'INFO' | 'WARN' | 'ERROR' | 'SYNC', message: string) => void;
@@ -114,6 +117,7 @@ export const GamingView = ({
   outbounds = [],
   personalConfigs = [],
   activeGamingDns = null,
+  bypassIranSites = true,
   onChangeActiveGamingDns,
   onShowToast,
   onPushLog,
@@ -131,8 +135,13 @@ export const GamingView = ({
   const [bestResult, setBestResult] = useState(null);
   const [fallbackResult, setFallbackResult] = useState(null);
 
-  const [ispInfo, setIspInfo] = useState(null);
-  const [ispLoading, setIspLoading] = useState(true);
+  const [ipv6Status, setIpv6Status] = useState({
+    checked: false,
+    supported: false,
+    latencyMs: null,
+  });
+  const [dualHopLive, setDualHopLive] = useState(true);
+  const [dualHopSample, setDualHopSample] = useState(null);
 
   const [applyingId, setApplyingId] = useState(null);
   const [disconnectingDns, setDisconnectingDns] = useState(false);
@@ -156,26 +165,64 @@ export const GamingView = ({
     [selectedGameId]
   );
 
-  // Detect ISP & fetch crowdsourced recommendations when tab opens, game switches, or operator changes
+  // Auto network-change / roaming ISP detection (Wi-Fi <-> Mobile Data + periodic refresh)
+  const { ispInfo, ispLoading } = useNetworkRoaming({
+    gameId: selectedGameId,
+    ispOverride: selectedIspOverride,
+    onIspChanged: (nextIsp, _prev, reason) => {
+      const nextLabel = nextIsp?.isp_name || nextIsp?.id || t(lang, 'gamingIspUnknown');
+      onPushLog?.('INFO', `[Roaming:${reason}] ISP switched -> ${nextLabel}`);
+      onShowToast?.('info', t(lang, 'gamingRoamingUpdated', { isp: nextLabel }));
+      // Re-check IPv6 capability on the new network bearer
+      void detectIpv6Support().then((v6) => {
+        setIpv6Status({
+          checked: true,
+          supported: Boolean(v6?.supported),
+          latencyMs: v6?.latencyMs ?? null,
+        });
+      });
+    },
+  });
+
+  // Detect IPv6 dual-stack connectivity on mount
   useEffect(() => {
     let cancelled = false;
-    setIspLoading(true);
-    const overrideParam = selectedIspOverride !== 'auto' ? selectedIspOverride : null;
-    void detectNetworkIsp(selectedGameId, overrideParam)
-      .then((res) => {
-        if (!cancelled) {
-          setIspInfo(res);
-        }
-      })
-      .finally(() => {
-        if (!cancelled) {
-          setIspLoading(false);
-        }
-      });
+    void detectIpv6Support().then((v6) => {
+      if (!cancelled) {
+        setIpv6Status({
+          checked: true,
+          supported: Boolean(v6?.supported),
+          latencyMs: v6?.latencyMs ?? null,
+        });
+      }
+    });
     return () => {
       cancelled = true;
     };
-  }, [selectedGameId, selectedIspOverride]);
+  }, []);
+
+  // Dual-Hop Live Ping Ticker (every 5s while Gaming Mode DNS is active or live monitor enabled)
+  useEffect(() => {
+    if (!activeGamingDns || !dualHopLive) {
+      return;
+    }
+    let cancelled = false;
+    const runProbe = async () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      const sample = await probeDualHopLatency(selectedGame);
+      if (!cancelled) {
+        setDualHopSample(sample);
+      }
+    };
+    void runProbe();
+    const timer = window.setInterval(() => {
+      void runProbe();
+    }, 5000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activeGamingDns, dualHopLive, selectedGame]);
 
   useEffect(() => {
     return () => {
@@ -255,6 +302,7 @@ export const GamingView = ({
     try {
       const finalRun = await analyzeGamingConnection(selectedGame, targetProviders, {
         signal: controller.signal,
+        ipv6Supported: ipv6Status.supported,
         onProgress: (snap) => {
           setScanProgress({ completed: snap.completed, total: snap.total });
           setScanResults(snap.sortedResults);
@@ -291,7 +339,7 @@ export const GamingView = ({
       }
       setScanning(false);
     }
-  }, [scanning, allProviders, selectedGame, activeIspProfile, ispInfo, onPushLog]);
+  }, [scanning, allProviders, selectedGame, ipv6Status.supported, activeIspProfile, ispInfo, onPushLog]);
 
   const handleConnectProvider = useCallback(
     async (provider) => {
@@ -366,9 +414,13 @@ export const GamingView = ({
       GAMING_DNS_PROVIDERS[0].secondary;
 
     try {
+      const activeProviderObj =
+        allProviders.find((p) => p.primary === chosenPrimary) || bestResult?.provider || null;
       const compiled = buildHybridGamingSingboxConfig({
         primaryDns: chosenPrimary,
         secondaryDns: chosenSecondary,
+        ipv6Primary: ipv6Status.supported ? activeProviderObj?.ipv6Primary || null : null,
+        bypassIranSites,
         gameProfile: selectedGame,
         outbounds,
         personalConfigs,
@@ -382,8 +434,11 @@ export const GamingView = ({
     }
   }, [
     activeGamingDns,
+    allProviders,
     bestResult,
     fallbackResult,
+    ipv6Status.supported,
+    bypassIranSites,
     selectedGame,
     outbounds,
     personalConfigs,
@@ -565,22 +620,46 @@ export const GamingView = ({
             </p>
           </div>
 
-          <div
-            data-testid="gaming-isp-badge"
-            className="flex items-center gap-2 rounded-lg border border-slate-200 dark:border-slate-700/90 bg-white dark:bg-[#0D1628] px-3 py-2 text-xs"
-          >
-            <Globe size={14} className="shrink-0 text-emerald-500" />
-            <span className="text-slate-500 dark:text-slate-400">
-              {t(lang, 'gamingDetectedIsp')}:
-            </span>
-            <span className="font-semibold text-slate-900 dark:text-slate-100">
-              {ispLoading ? '...' : detectedIspDisplay}
-            </span>
-            {ispInfo?.asn ? (
-              <span className="font-mono text-[11px] tabular-nums text-slate-400" dir="ltr">
-                AS{ispInfo.asn}
+          <div className="flex flex-wrap items-center gap-2">
+            <div
+              data-testid="gaming-ipv6-badge"
+              className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-2 text-[11px] font-semibold ${
+                ipv6Status.supported
+                  ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                  : 'border-slate-200 dark:border-slate-700/90 bg-white dark:bg-[#0D1628] text-slate-500 dark:text-slate-400'
+              }`}
+            >
+              <span>
+                {ipv6Status.checked
+                  ? ipv6Status.supported
+                    ? t(lang, 'gamingIpv6Active')
+                    : t(lang, 'gamingIpv6Unavailable')
+                  : 'IPv6...'}
               </span>
-            ) : null}
+              {ipv6Status.supported && typeof ipv6Status.latencyMs === 'number' ? (
+                <span className="font-mono tabular-nums" dir="ltr">
+                  {ipv6Status.latencyMs}ms
+                </span>
+              ) : null}
+            </div>
+
+            <div
+              data-testid="gaming-isp-badge"
+              className="flex items-center gap-2 rounded-lg border border-slate-200 dark:border-slate-700/90 bg-white dark:bg-[#0D1628] px-3 py-2 text-xs"
+            >
+              <Globe size={14} className="shrink-0 text-emerald-500" />
+              <span className="text-slate-500 dark:text-slate-400">
+                {t(lang, 'gamingDetectedIsp')}:
+              </span>
+              <span className="font-semibold text-slate-900 dark:text-slate-100">
+                {ispLoading ? '...' : detectedIspDisplay}
+              </span>
+              {ispInfo?.asn ? (
+                <span className="font-mono text-[11px] tabular-nums text-slate-400" dir="ltr">
+                  AS{ispInfo.asn}
+                </span>
+              ) : null}
+            </div>
           </div>
         </div>
 
@@ -630,6 +709,75 @@ export const GamingView = ({
               <Power size={14} />
               <span>{t(lang, 'gamingDisconnectBtn')}</span>
             </button>
+
+            {/* Dual-Hop Live Ping Ticker (Local ISP Edge vs Target Game Server every 5s) */}
+            <div
+              data-testid="gaming-dual-hop-ticker"
+              className="w-full flex flex-wrap items-center justify-between gap-2 border-t border-emerald-500/25 pt-2.5 text-[11px]"
+            >
+              <div className="flex flex-wrap items-center gap-3">
+                <span className="inline-flex items-center gap-1.5 font-semibold text-slate-700 dark:text-slate-200">
+                  <Activity size={13} className="text-emerald-500" />
+                  <span>{t(lang, 'gamingDualHopTitle')}</span>
+                </span>
+                <span className="flex items-center gap-1 text-slate-600 dark:text-slate-300">
+                  <span>{t(lang, 'gamingDualHopLocalEdge')}:</span>
+                  <strong
+                    data-testid="dual-hop-local-ms"
+                    className={`font-mono tabular-nums ${getLatencyColorClass(
+                      dualHopSample?.localEdgeMs ?? null
+                    )}`}
+                    dir="ltr"
+                  >
+                    {typeof dualHopSample?.localEdgeMs === 'number'
+                      ? `${dualHopSample.localEdgeMs} ms`
+                      : '—'}
+                  </strong>
+                </span>
+                <span className="flex items-center gap-1 text-slate-600 dark:text-slate-300">
+                  <span>{t(lang, 'gamingDualHopGameTarget')}:</span>
+                  <strong
+                    data-testid="dual-hop-game-ms"
+                    className={`font-mono tabular-nums ${getLatencyColorClass(
+                      dualHopSample?.gameEndpointMs ?? null
+                    )}`}
+                    dir="ltr"
+                  >
+                    {typeof dualHopSample?.gameEndpointMs === 'number'
+                      ? `${dualHopSample.gameEndpointMs} ms`
+                      : '—'}
+                  </strong>
+                </span>
+                {dualHopSample && (
+                  <span
+                    className={`rounded border px-1.5 py-0.5 font-medium ${
+                      dualHopSample.bottleneck === 'healthy'
+                        ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                        : dualHopSample.bottleneck === 'local'
+                        ? 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                        : 'border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                    }`}
+                  >
+                    {dualHopSample.bottleneck === 'healthy'
+                      ? t(lang, 'gamingDualHopHealthy')
+                      : dualHopSample.bottleneck === 'local'
+                      ? t(lang, 'gamingDualHopLocalJitter')
+                      : dualHopSample.bottleneck === 'game'
+                      ? t(lang, 'gamingDualHopGameLag')
+                      : t(lang, 'gamingDualHopOffline')}
+                  </span>
+                )}
+              </div>
+
+              <button
+                type="button"
+                data-testid="dual-hop-toggle-btn"
+                onClick={() => setDualHopLive((prev) => !prev)}
+                className="rounded border border-slate-300 dark:border-slate-700 bg-white/80 dark:bg-slate-900/80 px-2 py-0.5 text-[10px] font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                {dualHopLive ? t(lang, 'gamingDualHopPause') : t(lang, 'gamingDualHopResume')}
+              </button>
+            </div>
           </div>
         )}
 
@@ -1090,6 +1238,18 @@ export const GamingView = ({
                           <div>{provider.primary}</div>
                           {provider.secondary ? (
                             <div className="text-[11px] text-slate-400">{provider.secondary}</div>
+                          ) : null}
+                          {provider.ipv6Primary ? (
+                            <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-sky-600 dark:text-sky-400">
+                              <span className="truncate max-w-[165px]" title={provider.ipv6Primary}>
+                                {provider.ipv6Primary}
+                              </span>
+                              {typeof row.ipv6LatencyMs === 'number' ? (
+                                <span className="rounded border border-sky-500/35 bg-sky-500/10 px-1 text-[9px] font-semibold">
+                                  v6 {row.ipv6LatencyMs}ms
+                                </span>
+                              ) : null}
+                            </div>
                           ) : null}
                         </td>
                         <td

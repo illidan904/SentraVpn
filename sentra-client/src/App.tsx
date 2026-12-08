@@ -146,9 +146,11 @@ import {
   loadCachedBootstrapFromCacheStorage,
   loadCachedBootstrapSnapshot,
   loadCachedDonationsSnapshot,
+  loadCachedProfileV1,
   saveCachedActiveServer,
   saveCachedBootstrapSnapshot,
   saveCachedDonationsSnapshot,
+  saveCachedProfileV1,
 } from './utils/offlineCache';
 import {
   API_BASE_URL,
@@ -488,6 +490,9 @@ export const App: React.FC = () => {
         const cachedEnv = saveCachedBootstrapSnapshot(activeSession.subscription_token, data);
         if (cachedEnv) {
           setLastConfigCachedAt(cachedEnv.cachedAt);
+        }
+        if (data.outbounds.length > 0) {
+          saveCachedProfileV1({ outbounds: data.outbounds });
         }
         setSyncError(null);
 
@@ -876,6 +881,64 @@ export const App: React.FC = () => {
             void loadDonations(restored);
           } else {
             pushLog('INFO', 'Initialized instantly in offline mode from locally cached configuration.');
+          }
+          return;
+        }
+
+        // Fallback to `sentra_cached_profile_v1` if scoped bootstrap cache is absent (e.g. cold boot with Worker unreachable)
+        const cachedProfileV1 = loadCachedProfileV1();
+        if (cachedProfileV1 && cachedProfileV1.outbounds.length > 0) {
+          const normalizedNodes = normalizeOutboundsDisplayNames(cachedProfileV1.outbounds);
+          const syntheticBootstrap: BootstrapResponse = {
+            success: true,
+            server_time: cachedProfileV1.cachedAt,
+            bot_username: DEFAULT_TELEGRAM_BOT_USERNAME,
+            user: {
+              id: 0,
+              user_uuid: 'cached-offline',
+              username: restored.username || 'Sentra User',
+              first_name: restored.username || 'Sentra User',
+              telegram_id: null,
+              role: 'user',
+              status: 'active',
+            },
+            subscription: {
+              tier: restored.tier || 'Sentra Lite',
+              plan_tier: restored.plan_tier || 'free',
+              connect_code: restored.connect_code ?? null,
+              token: restored.subscription_token,
+              status: 'active',
+              upload_bytes: 0,
+              download_bytes: 0,
+              used_bytes: 0,
+              traffic_limit_bytes: 0,
+              remaining_bytes: 0,
+              web_browsing_used_mb: 0,
+              download_used_mb: 0,
+              static_ip_used_mb: 0,
+              active_devices_count: 1,
+              max_concurrent_devices: 2,
+              remaining_days: 30,
+              expires_at: restored.expires_at || new Date(Date.now() + 30 * 86400_000).toISOString(),
+            },
+            devices: [],
+            modes: [],
+            outbounds: normalizedNodes,
+          };
+          setBootstrap(syntheticBootstrap);
+          setLastConfigCachedAt(cachedProfileV1.cachedAt);
+          const fastest = selectFastestHealthyServer(normalizedNodes, {});
+          const fallbackNode = fastest?.node || normalizedNodes[0];
+          if (fallbackNode) {
+            setActiveServer(outboundToSelection(fallbackNode, undefined));
+          }
+          setSplashDone(true);
+          if (typeof navigator !== 'undefined' && navigator.onLine) {
+            pushLog('SYNC', 'Hydrated immediately from sentra_cached_profile_v1; syncing live server in background...');
+            void syncWithServer(restored, { silent: true });
+            void loadDonations(restored);
+          } else {
+            pushLog('INFO', 'Offline mode active — booted from sentra_cached_profile_v1.');
           }
           return;
         }
@@ -2255,6 +2318,7 @@ export const App: React.FC = () => {
               outbounds={outbounds}
               personalConfigs={personalConfigs}
               activeGamingDns={activeGamingDns}
+              bypassIranSites={splitTunneling}
               onChangeActiveGamingDns={setActiveGamingDns}
               onShowToast={showToast}
               onPushLog={pushLog}

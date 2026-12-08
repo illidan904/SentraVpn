@@ -825,9 +825,12 @@ test('compileClientSingboxConfig: modern split tunneling keywords without geosit
 
   const autoUrltest = cfg.outbounds.find(
     (o) => o.type === 'urltest' && o.tag === 'Sentra Auto'
-  ) as { url?: string; interval?: string; tolerance?: number } | undefined;
+  ) as
+    | { url?: string; interval?: string; tolerance?: number; interrupt_exist_connections?: boolean }
+    | undefined;
   assert.ok(autoUrltest, 'Expected Sentra Auto urltest outbound');
   assert.equal(autoUrltest.url, 'https://www.gstatic.com/generate_204');
-  assert.equal(autoUrltest.interval, '2m');
+  assert.equal(autoUrltest.interval, '3m');
   assert.equal(autoUrltest.tolerance, 80);
+  assert.equal(autoUrltest.interrupt_exist_connections, false);
 });

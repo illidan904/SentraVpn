@@ -18,12 +18,13 @@ function createDiagnosticsBucket() {
     consoleErrors: [],
     failedRequests: [],
     httpErrors: [],
+    serverErrors5xx: [],
   };
 }
 
 /**
  * Attaches internal listeners for uncaught page errors, console errors,
- * failed network requests, and >=400 HTTP responses.
+ * failed network requests, and >=400 / >=500 HTTP responses.
  */
 function trackDiagnostics(page, testId) {
   const bucket = createDiagnosticsBucket();
@@ -54,11 +55,12 @@ function trackDiagnostics(page, testId) {
 
   page.on('response', (res) => {
     const status = res.status();
+    const url = res.url().slice(0, 300);
     if (status >= 400 && bucket.httpErrors.length < 30) {
-      bucket.httpErrors.push({
-        url: res.url().slice(0, 300),
-        status,
-      });
+      bucket.httpErrors.push({ url, status });
+    }
+    if (status >= 500 && bucket.serverErrors5xx.length < 30) {
+      bucket.serverErrors5xx.push({ url, status });
     }
   });
 
@@ -135,6 +137,7 @@ test.afterEach(async ({ page: _page }, testInfo) => {
       console_errors: bucket?.consoleErrors || [],
       failed_requests: bucket?.failedRequests || [],
       http_errors: bucket?.httpErrors || [],
+      server_errors_5xx: bucket?.serverErrors5xx || [],
       recorded_at: new Date().toISOString(),
     });
   }
@@ -159,6 +162,7 @@ test.describe('Sentra Web Synthetic QA Health', () => {
     }
 
     expect(diag.pageErrors).toEqual([]);
+    expect(diag.serverErrors5xx).toEqual([]);
   });
 
   test('2. Invalid connect code in English mode renders localized English error without Persian fallback', async ({
@@ -190,6 +194,7 @@ test.describe('Sentra Web Synthetic QA Health', () => {
     expect(errorText).not.toMatch(PERSIAN_SCRIPT_PATTERN);
 
     expect(diag.pageErrors).toEqual([]);
+    expect(diag.serverErrors5xx).toEqual([]);
   });
 
   test('3. Authenticated dashboard, Connected Devices, Connection Doctor, and Web-mode pings stay healthy', async ({
@@ -262,6 +267,7 @@ test.describe('Sentra Web Synthetic QA Health', () => {
     expect(latencyCardCount).toBeGreaterThan(0);
 
     expect(diag.pageErrors).toEqual([]);
+    expect(diag.serverErrors5xx).toEqual([]);
   });
 
   test('4. Worker ISP intelligence API & Gaming Mode (60+ DNS table, analyzer, Hybrid split-tunnel) work cleanly', async ({
@@ -319,5 +325,256 @@ test.describe('Sentra Web Synthetic QA Health', () => {
     await expect(page.getByTestId('gaming-hybrid-routes')).toBeVisible({ timeout: 10000 });
 
     expect(diag.pageErrors).toEqual([]);
+    expect(diag.serverErrors5xx).toEqual([]);
+  });
+
+  test('5. Multi-ISP config validation (mobile & fixed operators) produces valid sing-box 1.14+ configs with hysteresis & Iran bypass', async ({
+    page,
+    request,
+  }, testInfo) => {
+    const diag = trackDiagnostics(page, testInfo.testId);
+
+    // Verify mobile (MCI, Irancell) and fixed (TCI, Shatel) ISP intelligence profiles from Worker
+    const ispExpectations = [
+      { id: 'mci', type: 'mobile', tlsFragment: true },
+      { id: 'irancell', type: 'mobile', tlsFragment: true },
+      { id: 'tci', type: 'fixed', tlsFragment: true },
+      { id: 'shatel', type: 'fixed', tlsFragment: false },
+    ];
+
+    for (const expected of ispExpectations) {
+      const res = await request.get(`${WORKER_API_BASE}/api/network/isp?isp_id=${expected.id}`);
+      expect(res.ok(), `ISP API failed for ${expected.id}`).toBeTruthy();
+      const body = await res.json();
+      expect(body.id).toBe(expected.id);
+      expect(body.type).toBe(expected.type);
+      expect(body.tuning?.tlsFragment).toBe(expected.tlsFragment);
+      expect(Array.isArray(body.recommended_dns_ids)).toBe(true);
+      expect(body.recommended_dns_ids.length).toBeGreaterThan(0);
+    }
+
+    const sidebarNav = await loginWithTestCode(page);
+
+    // Confirm Iran Direct Bypass toggle is enabled by default in Settings
+    await sidebarNav.locator('button', { hasText: /Settings/i }).click();
+    const iranBypassSwitch = page.getByTestId('iran-bypass-switch');
+    await expect(iranBypassSwitch).toBeVisible({ timeout: 15000 });
+    await expect(iranBypassSwitch).toHaveAttribute('aria-checked', 'true');
+
+    // Open Gaming Mode, enable Hybrid Gaming Mode, and validate exported sing-box 1.14+ JSON across all 4 ISPs
+    await page.getByTestId('nav-tab-gaming').click();
+    await expect(page.getByTestId('gaming-view')).toBeVisible({ timeout: 15000 });
+
+    const hybridToggle = page.getByTestId('gaming-hybrid-toggle');
+    if ((await hybridToggle.getAttribute('aria-checked')) !== 'true') {
+      await hybridToggle.click();
+    }
+    await expect(page.getByTestId('gaming-hybrid-export-btn')).toBeVisible({ timeout: 10000 });
+
+    // Capture clipboard writes cleanly in browser context
+    await page.evaluate(() => {
+      window.__sentraLastCopiedConfig = '';
+      try {
+        Object.defineProperty(navigator, 'clipboard', {
+          configurable: true,
+          value: {
+            writeText: async (text) => {
+              window.__sentraLastCopiedConfig = String(text || '');
+            },
+          },
+        });
+      } catch {
+        if (navigator.clipboard) {
+          navigator.clipboard.writeText = async (text) => {
+            window.__sentraLastCopiedConfig = String(text || '');
+          };
+        }
+      }
+    });
+
+    const ispSelect = page.getByTestId('gaming-isp-select');
+    const exportBtn = page.getByTestId('gaming-hybrid-export-btn');
+
+    for (const expected of ispExpectations) {
+      await ispSelect.selectOption(expected.id);
+      await exportBtn.click();
+
+      const rawJson = await page.evaluate(() => window.__sentraLastCopiedConfig || '');
+      expect(rawJson.length, `Empty Hybrid config exported for ${expected.id}`).toBeGreaterThan(100);
+
+      const parsed = JSON.parse(rawJson);
+      expect(parsed.dns).toBeTruthy();
+      expect(Array.isArray(parsed.outbounds)).toBe(true);
+      expect(parsed.route).toBeTruthy();
+
+      // Hysteresis check on urltest selector
+      const urltest = parsed.outbounds.find((o) => o && o.type === 'urltest');
+      if (urltest) {
+        expect(urltest.interval).toBe('3m');
+        expect(urltest.tolerance).toBe(80);
+        expect(urltest.interrupt_exist_connections).toBe(false);
+      }
+
+      // sing-box 1.14+ TLS fragment must strictly be boolean (never object)
+      for (const ob of parsed.outbounds) {
+        if (ob?.tls && ob.tls.fragment !== undefined) {
+          expect(typeof ob.tls.fragment).toBe('boolean');
+        }
+      }
+
+      // sing-box 1.14+ Iran direct bypass uses remote binary rule_set (no deprecated inline geoip/geosite)
+      const ruleSets = Array.isArray(parsed.route?.rule_set) ? parsed.route.rule_set : [];
+      const iranRuleSet = ruleSets.find((rs) => rs?.tag === 'geoip-ir');
+      expect(iranRuleSet, `Missing geoip-ir rule_set for ${expected.id}`).toBeTruthy();
+      expect(iranRuleSet.type).toBe('remote');
+      expect(iranRuleSet.format).toBe('binary');
+
+      for (const rule of parsed.route?.rules || []) {
+        expect(rule.geoip, 'Deprecated inline geoip field detected').toBeUndefined();
+        expect(rule.geosite, 'Deprecated inline geosite field detected').toBeUndefined();
+      }
+    }
+
+    expect(diag.pageErrors).toEqual([]);
+    expect(diag.serverErrors5xx).toEqual([]);
+  });
+
+  test('6. Offline cached profile fallback (sentra_cached_profile_v1) renders cleanly when Worker API is unreachable', async ({
+    page,
+  }, testInfo) => {
+    const diag = trackDiagnostics(page, testInfo.testId);
+
+    // Pre-seed persisted session + sentra_cached_profile_v1 prior to page load
+    await page.addInitScript(() => {
+      try {
+        localStorage.setItem('sentra_lang', 'en');
+        localStorage.setItem(
+          'sentra_session_v2',
+          JSON.stringify({
+            auth_token: 'qa-offline-session-token',
+            subscription_token: 'qa-offline-sub-token',
+            connect_code: '80281109',
+            plan_tier: 'pro',
+            username: 'qa_offline_user',
+            tier: 'pro',
+            expires_at: new Date(Date.now() + 30 * 86400 * 1000).toISOString(),
+          })
+        );
+        localStorage.setItem(
+          'sentra_cached_profile_v1',
+          JSON.stringify({
+            version: 1,
+            cachedAt: new Date().toISOString(),
+            lastWorkingEndpoint: 'https://pol.cyberservice.sbs',
+            ispDetectedAt: new Date().toISOString(),
+            ispProfile: {
+              id: 'irancell',
+              nameEn: 'Irancell',
+              nameFa: 'ایرانسل',
+              type: 'mobile',
+              asns: [44244],
+              tuning: {
+                tlsFragment: true,
+                fragmentLength: '10-30',
+                fragmentInterval: '10-20',
+                preferredProtocol: 'vless-reality',
+                mux: false,
+                mtu: 1280,
+              },
+              recommendedDnsIds: ['radar-game', 'electro', 'shecan-free'],
+            },
+            outbounds: [
+              {
+                id: 'offline-de-1',
+                db_id: 9001,
+                name: 'Germany Offline Cache 01',
+                tag: 'offline-de-1',
+                protocol: 'vless',
+                category: 'web_browsing',
+                country_code: 'DE',
+                country_name: 'Germany',
+                flag: '🇩🇪',
+                latency_ms: 82,
+                health_score: 97,
+                is_official: true,
+                is_online: true,
+                server_address: '93.184.216.34',
+                server_port: 443,
+                uri: 'vless://11111111-2222-4333-8444-555555555555@93.184.216.34:443?security=reality&sni=www.microsoft.com&pbk=abcdefghijklmnopqrstuvwxyz0123456789ABCD&sid=1a#DE-Offline-1',
+              },
+              {
+                id: 'offline-fi-2',
+                db_id: 9002,
+                name: 'Finland Offline Cache 02',
+                tag: 'offline-fi-2',
+                protocol: 'vless',
+                category: 'web_browsing',
+                country_code: 'FI',
+                country_name: 'Finland',
+                flag: '🇫🇮',
+                latency_ms: 94,
+                health_score: 95,
+                is_official: true,
+                is_online: true,
+                server_address: '93.184.216.35',
+                server_port: 443,
+                uri: 'vless://11111111-2222-4333-8444-555555555555@93.184.216.35:443?security=reality&sni=www.cloudflare.com&pbk=abcdefghijklmnopqrstuvwxyz0123456789ABCD&sid=2b#FI-Offline-2',
+              },
+            ],
+            singboxConfig: {
+              log: { level: 'warn' },
+              outbounds: [
+                {
+                  type: 'urltest',
+                  tag: 'Sentra Auto',
+                  outbounds: ['offline-de-1', 'offline-fi-2'],
+                  interval: '3m',
+                  tolerance: 80,
+                  interrupt_exist_connections: false,
+                },
+                { type: 'direct', tag: 'direct' },
+              ],
+            },
+          })
+        );
+      } catch {
+        // ignore
+      }
+    });
+
+    // Simulate total Worker/mirror network outage
+    await page.route('**/*', (route) => {
+      const url = route.request().url();
+      if (
+        url.includes('cyberservice.sbs') ||
+        url.includes('/api/') ||
+        url.includes('endpoints.json') ||
+        url.includes('api.github.com/repos/')
+      ) {
+        return route.abort('failed');
+      }
+      return route.continue();
+    });
+
+    await page.goto('./?autostart=1', { waitUntil: 'domcontentloaded' });
+
+    const sidebarNav = page.locator('aside nav');
+    await expect(sidebarNav).toBeVisible({ timeout: 20000 });
+
+    // Verify cached outbounds render in Servers & Profiles even while Worker API is offline
+    await sidebarNav.locator('button', { hasText: /Servers/i }).click();
+    const outboundsList = page.getByTestId('outbounds-list');
+    await expect(outboundsList).toBeVisible({ timeout: 15000 });
+    const cachedCards = page.getByTestId('outbound-card');
+    expect(await cachedCards.count()).toBeGreaterThanOrEqual(2);
+
+    // Verify Gaming Mode hydrates cached ISP profile cleanly while offline
+    await page.getByTestId('nav-tab-gaming').click();
+    await expect(page.getByTestId('gaming-view')).toBeVisible({ timeout: 15000 });
+    await expect(page.getByTestId('gaming-isp-badge')).toBeVisible();
+    await expect(page.getByTestId('gaming-dns-table')).toBeVisible();
+
+    expect(diag.pageErrors).toEqual([]);
   });
 });
+

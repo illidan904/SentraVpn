@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  URLTEST_HYSTERESIS_DEFAULTS,
+  applyIranBypassRules,
+  applyUrltestHysteresis,
   extractSingboxConfig,
   translateNetworkErrorToPersian,
   validateSingbox114Config,
@@ -207,5 +210,76 @@ test('validateSingbox114Config strips Android-banned Netlink fields when platfor
   assert.equal(desktopInbounds[0].strict_route, true);
   assert.equal(desktopInbounds[0].interface_name, 'sentra-tun');
 });
+
+test('validateSingbox114Config enforces urltest hysteresis and toggleable Iran Direct Bypass (geoip-ir remote rule_set)', () => {
+  const baseCfg = {
+    inbounds: [{ type: 'tun', tag: 'tun-in', address: ['172.19.0.1/30'] }],
+    outbounds: [
+      { type: 'selector', tag: 'Sentra Select', outbounds: ['Sentra Auto', 'node-1'] },
+      { type: 'urltest', tag: 'Sentra Auto', outbounds: ['node-1'] },
+      {
+        type: 'vless',
+        tag: 'node-1',
+        server: '203.0.113.10',
+        server_port: 443,
+        uuid: '11111111-1111-4111-8111-111111111111',
+        tls: { enabled: true, server_name: 'example.com' },
+      },
+      { type: 'direct', tag: 'direct' },
+    ],
+    route: {
+      rules: [{ protocol: 'dns', action: 'hijack-dns' }],
+      final: 'Sentra Select',
+    },
+  };
+
+  // Hysteresis applied automatically on urltest
+  const withBypass = validateSingbox114Config(baseCfg, { bypassIranSites: true });
+  assert.equal(withBypass.valid, true, withBypass.errors.join('; '));
+
+  const outbounds = withBypass.config.outbounds as Array<Record<string, any>>;
+  const urltest = outbounds.find((o) => o.type === 'urltest');
+  assert.equal(urltest.interval, URLTEST_HYSTERESIS_DEFAULTS.interval);
+  assert.equal(urltest.tolerance, URLTEST_HYSTERESIS_DEFAULTS.tolerance);
+  assert.equal(urltest.interrupt_exist_connections, false);
+
+  // Iran bypass ON -> injects remote binary geoip-ir rule_set & direct rules (zero deprecated inline geoip:)
+  const routeOn = withBypass.config.route as Record<string, any>;
+  assert.ok(Array.isArray(routeOn.rule_set));
+  const geoipIr = routeOn.rule_set.find((rs: any) => rs.tag === 'geoip-ir');
+  assert.ok(geoipIr);
+  assert.equal(geoipIr.type, 'remote');
+  assert.equal(geoipIr.format, 'binary');
+  assert.ok(
+    routeOn.rules.some(
+      (r: any) =>
+        (r.rule_set === 'geoip-ir' || (Array.isArray(r.rule_set) && r.rule_set.includes('geoip-ir'))) &&
+        r.outbound === 'direct'
+    )
+  );
+  assert.ok(routeOn.rules.some((r: any) => Array.isArray(r.domain_suffix) && r.domain_suffix.includes('.ir') && r.outbound === 'direct'));
+  assert.equal(JSON.stringify(withBypass.config).includes('"geoip":'), false);
+
+  // Iran bypass OFF -> removes geoip-ir rule_set & direct Iran rules cleanly
+  const withoutBypass = applyIranBypassRules(structuredClone(withBypass.config), false);
+  const routeOff = withoutBypass.route as Record<string, any>;
+  assert.equal((routeOff.rule_set || []).some((rs: any) => rs.tag === 'geoip-ir'), false);
+  assert.equal(
+    (routeOff.rules || []).some(
+      (r: any) => r.rule_set === 'geoip-ir' || (Array.isArray(r.rule_set) && r.rule_set.includes('geoip-ir'))
+    ),
+    false
+  );
+
+  // Standalone applyUrltestHysteresis helper check
+  const hystOnly = applyUrltestHysteresis({
+    outbounds: [{ type: 'urltest', tag: 'Auto', outbounds: ['node-1'] }],
+  });
+  const autoOb = (hystOnly.outbounds as Array<Record<string, any>>)[0];
+  assert.equal(autoOb.interval, '3m');
+  assert.equal(autoOb.tolerance, 80);
+  assert.equal(autoOb.interrupt_exist_connections, false);
+});
+
 
 

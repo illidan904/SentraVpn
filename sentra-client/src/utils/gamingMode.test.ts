@@ -5,6 +5,7 @@ import {
   GAMING_DNS_PROVIDERS,
   addCustomGamingDns,
   isValidDnsIpv4,
+  isValidDnsIpv6,
   loadCustomGamingDns,
   removeCustomGamingDns,
 } from '../data/gamingDns.js';
@@ -12,6 +13,8 @@ import { getGameProfileById } from '../data/gameProfiles.js';
 import {
   analyzeGamingConnection,
   classifySinkholeIpv4,
+  detectIpv6Support,
+  probeDualHopLatency,
   resolveEffectiveSecondaryDns,
 } from '../services/gamingAnalyzer.js';
 import { buildHybridGamingSingboxConfig } from './hybridGamingConfig.js';
@@ -240,3 +243,116 @@ test('Iranian ISP Intelligence registry covers 10 operators, matches ASNs accura
   const recheck = validateSingbox114Config(hybrid.config, { ispProfile: mci.profile });
   assert.equal(recheck.valid, true);
 });
+
+test('IPv6 Gaming DNS pairs, detectIpv6Support, probeDualHopLatency, and Hybrid hysteresis/IPv6/Iran-bypass work cleanly', async () => {
+  // 1. IPv6 DNS metadata validation across the 60-provider database
+  assert.ok(GAMING_DNS_COUNTS.ipv6Supported >= 20, 'Expected >= 20 IPv6-capable DNS providers');
+  assert.equal(isValidDnsIpv6('2606:4700:4700::1111'), true);
+  assert.equal(isValidDnsIpv6('::1'), false);
+  assert.equal(isValidDnsIpv6('1.1.1.1'), false);
+
+  for (const p of GAMING_DNS_PROVIDERS) {
+    if (p.ipv6Primary) {
+      assert.ok(isValidDnsIpv6(p.ipv6Primary), `Invalid ipv6Primary on ${p.id}: ${p.ipv6Primary}`);
+    }
+    if (p.ipv6Secondary) {
+      assert.ok(isValidDnsIpv6(p.ipv6Secondary), `Invalid ipv6Secondary on ${p.id}: ${p.ipv6Secondary}`);
+    }
+  }
+
+  // 2. detectIpv6Support: direct ipv6_edge success, doh_aaaa fallback, and offline failure
+  const directV6 = await detectIpv6Support({
+    fetchImpl: async (url) => {
+      if (String(url).includes('2606:4700:4700::1111')) {
+        return new Response('ip=2001:4860:4860::8888\n', { status: 200 });
+      }
+      throw new Error('unexpected');
+    },
+  });
+  assert.equal(directV6.supported, true);
+  assert.equal(directV6.source, 'ipv6_edge');
+
+  const dohV6 = await detectIpv6Support({
+    fetchImpl: async (url) => {
+      if (String(url).includes('2606:4700:4700::1111')) {
+        throw new Error('network unreachable');
+      }
+      return new Response(
+        JSON.stringify({ Answer: [{ type: 28, data: '2606:4700:4700::1111' }] }),
+        { status: 200 }
+      );
+    },
+  });
+  assert.equal(dohV6.supported, true);
+  assert.equal(dohV6.source, 'doh_aaaa');
+
+  const noV6 = await detectIpv6Support({
+    fetchImpl: async () => {
+      throw new Error('offline');
+    },
+  });
+  assert.equal(noV6.supported, false);
+  assert.equal(noV6.source, 'none');
+
+  // 3. probeDualHopLatency classification (healthy, local ISP spike, game server lag, offline)
+  const game = getGameProfileById('valorant');
+  const isLocalProbe = (url: string) =>
+    url.includes('/api/v1/health') || url.includes('1.1.1.1');
+
+  const healthyHop = await probeDualHopLatency(game, {
+    probeUrlFn: async (url) => (isLocalProbe(String(url)) ? 22 : 68),
+  });
+  assert.equal(healthyHop.localEdgeMs, 22);
+  assert.equal(healthyHop.gameEndpointMs, 68);
+  assert.equal(healthyHop.deltaMs, 46);
+  assert.equal(healthyHop.bottleneck, 'healthy');
+
+  const ispSpike = await probeDualHopLatency(game, {
+    probeUrlFn: async (url) => (isLocalProbe(String(url)) ? 165 : 190),
+  });
+  assert.equal(ispSpike.bottleneck, 'local');
+
+  const gameLag = await probeDualHopLatency(game, {
+    probeUrlFn: async (url) => (isLocalProbe(String(url)) ? 35 : 215),
+  });
+  assert.equal(gameLag.bottleneck, 'game');
+
+  const offlineHop = await probeDualHopLatency(game, {
+    probeUrlFn: async () => null,
+  });
+  assert.equal(offlineHop.bottleneck, 'offline');
+
+  // 4. Hybrid Gaming Mode includes urltest hysteresis, optional IPv6 DNS server, and geoip-ir remote rule_set
+  const mci = matchIranIsp({ asn: 197207 });
+  const hybridV6 = buildHybridGamingSingboxConfig({
+    primaryDns: '1.1.1.1',
+    secondaryDns: '1.0.0.1',
+    ipv6Primary: '2606:4700:4700::1111',
+    bypassIranSites: true,
+    gameProfile: game,
+    outbounds: [
+      { id: 'n1', tag: 'DE #1', server_address: '95.1.2.3', server_port: 443, is_online: true },
+    ],
+    ispProfile: mci.profile,
+  });
+
+  assert.equal(hybridV6.valid, true, hybridV6.errors.join('; '));
+  const outbounds = hybridV6.config.outbounds as Array<Record<string, any>>;
+  const proxyAuto = outbounds.find((o) => o.tag === 'proxy-auto');
+  assert.equal(proxyAuto.type, 'urltest');
+  assert.equal(proxyAuto.interval, '3m');
+  assert.equal(proxyAuto.tolerance, 80);
+  assert.equal(proxyAuto.interrupt_exist_connections, false);
+
+  const dnsServers = (hybridV6.config.dns as Record<string, any>).servers as Array<Record<string, any>>;
+  const v6Dns = dnsServers.find((s) => s.tag === 'dns-gaming-ipv6');
+  assert.ok(v6Dns, 'Expected dns-gaming-ipv6 server when ipv6Primary is supplied');
+  assert.equal(v6Dns.server, '2606:4700:4700::1111');
+
+  const route = hybridV6.config.route as Record<string, any>;
+  const iranRuleSet = (route.rule_set as Array<Record<string, any>>).find((rs) => rs.tag === 'geoip-ir');
+  assert.ok(iranRuleSet, 'Expected geoip-ir remote binary rule_set when bypassIranSites is enabled');
+  assert.equal(iranRuleSet.type, 'remote');
+  assert.equal(iranRuleSet.format, 'binary');
+});
+

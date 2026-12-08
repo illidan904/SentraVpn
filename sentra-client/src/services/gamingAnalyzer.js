@@ -215,6 +215,43 @@ async function querySingleDomainDoh(dohBase, domain, timeoutMs) {
 }
 
 /**
+ * Resolves AAAA (IPv6) records via DoH dns-json to benchmark dual-stack routes.
+ * @param {string} dohBase
+ * @param {string} domain
+ * @param {number} timeoutMs
+ * @returns {Promise<{ latencyMs: number; rcode: number; ipv6s: string[] }>}
+ */
+async function querySingleDomainDohAaaa(dohBase, domain, timeoutMs) {
+  const sep = dohBase.includes('?') ? '&' : '?';
+  const jsonUrl = `${dohBase}${sep}name=${encodeURIComponent(domain)}&type=AAAA`;
+  const started = performance.now();
+  const resp = await fetchWithTimeout(
+    jsonUrl,
+    {
+      method: 'GET',
+      headers: { Accept: 'application/dns-json' },
+      cache: 'no-store',
+    },
+    timeoutMs
+  );
+  if (!resp.ok) {
+    throw new Error(`HTTP_${resp.status}`);
+  }
+  const data = await resp.json();
+  const rcode = typeof data?.Status === 'number' ? data.Status : 0;
+  const ipv6s = Array.isArray(data?.Answer)
+    ? data.Answer.filter((a) => a && a.type === 28 && typeof a.data === 'string').map((a) =>
+        a.data.trim()
+      )
+    : [];
+  return {
+    latencyMs: Math.max(1, Math.round(performance.now() - started)),
+    rcode,
+    ipv6s,
+  };
+}
+
+/**
  * 4-sample HTTPS reachability & jitter probe for browser web preview.
  * @param {string[]} webProbeUrls
  * @param {number} timeoutMs
@@ -302,15 +339,24 @@ async function invokeTauriRaw(cmd, args) {
 
 /**
  * Probes a single DNS provider using native UDP in Tauri, or DoH + HTTPS in Web preview.
+ * When `options.ipv6Supported` is enabled and the provider exposes an IPv6 pair, benchmarks
+ * IPv6 AAAA resolution alongside IPv4.
  * @param {any} provider
  * @param {any} gameProfile
  * @param {number} [timeoutMs]
+ * @param {{ ipv6Supported?: boolean }} [options]
  */
-export async function probeSingleGamingDns(provider, gameProfile, timeoutMs = PROBE_TIMEOUT_MS) {
+export async function probeSingleGamingDns(
+  provider,
+  gameProfile,
+  timeoutMs = PROBE_TIMEOUT_MS,
+  options = {}
+) {
   const domains = Array.isArray(gameProfile?.testDomains)
     ? gameProfile.testDomains
     : ['auth.riotgames.com'];
   const probePort = Number(gameProfile?.probePort || 443);
+  const shouldProbeIpv6 = Boolean(options?.ipv6Supported && provider?.ipv6Primary);
 
   if (isTauriRuntime()) {
     try {
@@ -451,11 +497,34 @@ export async function probeSingleGamingDns(provider, gameProfile, timeoutMs = PR
     };
   }
 
-  const probe = await probeGameHttps4Samples(gameProfile?.webProbeUrls, timeoutMs);
+  const [probe, ipv6Probe] = await Promise.all([
+    probeGameHttps4Samples(gameProfile?.webProbeUrls, timeoutMs),
+    shouldProbeIpv6
+      ? querySingleDomainDohAaaa(provider.doh, targetDomains[0], timeoutMs)
+          .then((res) => ({
+            ipv6Reachable: res.rcode === 0 && res.ipv6s.length > 0,
+            ipv6LatencyMs: res.latencyMs,
+            ipv6ResolvedIps: res.ipv6s,
+          }))
+          .catch(() => ({
+            ipv6Reachable: false,
+            ipv6LatencyMs: null,
+            ipv6ResolvedIps: [],
+          }))
+      : Promise.resolve({
+          ipv6Reachable: false,
+          ipv6LatencyMs: null,
+          ipv6ResolvedIps: [],
+        }),
+  ]);
+
   return {
     provider,
     dnsLatencyMs: avgDnsMs,
     resolvedIps,
+    ipv6LatencyMs: ipv6Probe.ipv6LatencyMs,
+    ipv6Reachable: ipv6Probe.ipv6Reachable,
+    ipv6ResolvedIps: ipv6Probe.ipv6ResolvedIps,
     isPoisoned: false,
     blockReason: probe.gamePingMs !== null ? null : 'game_timeout',
     gamePingMs: probe.gamePingMs,
@@ -564,8 +633,9 @@ export function resolveEffectiveSecondaryDns(chosenProvider, sortedResults) {
  * @param {{
  *   concurrency?: number;
  *   timeoutMs?: number;
+ *   ipv6Supported?: boolean;
  *   signal?: AbortSignal;
- *   prober?: (provider: any, gameProfile: any, timeoutMs: number) => Promise<any>;
+ *   prober?: (provider: any, gameProfile: any, timeoutMs: number, options?: { ipv6Supported?: boolean }) => Promise<any>;
  *   onProgress?: (snapshot: {
  *     completed: number;
  *     total: number;
@@ -580,6 +650,7 @@ export async function analyzeGamingConnection(gameProfile, providers, options = 
   const total = list.length;
   const concurrency = Math.max(1, Math.min(options.concurrency || BENCHMARK_CONCURRENCY, total || 1));
   const timeoutMs = options.timeoutMs || PROBE_TIMEOUT_MS;
+  const ipv6Supported = Boolean(options.ipv6Supported);
   const prober = options.prober || probeSingleGamingDns;
   const signal = options.signal;
 
@@ -624,7 +695,7 @@ export async function analyzeGamingConnection(gameProfile, providers, options = 
       const provider = list[idx];
       let result;
       try {
-        result = await prober(provider, gameProfile, timeoutMs);
+        result = await prober(provider, gameProfile, timeoutMs, { ipv6Supported });
       } catch (err) {
         result = {
           provider,
@@ -833,4 +904,172 @@ export async function submitGamingDnsTelemetry({ ispName, gameId, dnsId, pingMs 
   }
   return false;
 }
+
+/**
+ * Detects whether the active client network supports IPv6 / AAAA resolution
+ * (common on Irancell and MCI dual-stack cellular bearers).
+ * @param {{ timeoutMs?: number; fetchImpl?: typeof fetch }} [options]
+ * @returns {Promise<{ supported: boolean; latencyMs: number | null; source: string; checkedAt: string }>}
+ */
+export async function detectIpv6Support(options = {}) {
+  const timeoutMs = Number(options.timeoutMs || 2200);
+  const fetchFn = options.fetchImpl || fetch;
+  const probes = [
+    {
+      source: 'ipv6_edge',
+      url: 'https://[2606:4700:4700::1111]/cdn-cgi/trace',
+      init: { method: 'GET', mode: /** @type {RequestMode} */ ('no-cors'), cache: /** @type {RequestCache} */ ('no-store') },
+    },
+    {
+      source: 'doh_aaaa',
+      url: 'https://cloudflare-dns.com/dns-query?name=one.one.one.one&type=AAAA',
+      init: { method: 'GET', headers: { Accept: 'application/dns-json' }, cache: /** @type {RequestCache} */ ('no-store') },
+    },
+  ];
+
+  for (const probe of probes) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const started = performance.now();
+    try {
+      const resp = await fetchFn(probe.url, { ...probe.init, signal: controller.signal });
+      const latencyMs = Math.max(1, Math.round(performance.now() - started));
+      if (probe.source === 'ipv6_edge') {
+        if (resp.type === 'opaque' || resp.ok) {
+          return {
+            supported: true,
+            latencyMs,
+            source: probe.source,
+            checkedAt: new Date().toISOString(),
+          };
+        }
+      } else if (resp.ok) {
+        const data = await resp.json().catch(() => null);
+        const hasAaaa =
+          Array.isArray(data?.Answer) &&
+          data.Answer.some((ans) => ans && ans.type === 28 && typeof ans.data === 'string');
+        if (hasAaaa) {
+          return {
+            supported: true,
+            latencyMs,
+            source: probe.source,
+            checkedAt: new Date().toISOString(),
+          };
+        }
+      }
+    } catch {
+      // try next probe
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return {
+    supported: false,
+    latencyMs: null,
+    source: 'none',
+    checkedAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * Dual-Hop Live Ping Probe: simultaneously measures
+ *  1) Local ISP Gateway / Edge latency (Worker health or Cloudflare 1.1.1.1 edge)
+ *  2) Target Game Server endpoint latency
+ * so players can immediately distinguish local Wi-Fi/ISP jitter from remote game-server lag.
+ *
+ * @param {any} gameProfile
+ * @param {{
+ *   timeoutMs?: number;
+ *   probeUrlFn?: (url: string, timeoutMs: number) => Promise<number | null>;
+ * }} [options]
+ * @returns {Promise<{
+ *   localEdgeMs: number | null;
+ *   localEdgeOk: boolean;
+ *   gameEndpointMs: number | null;
+ *   gameEndpointOk: boolean;
+ *   deltaMs: number | null;
+ *   bottleneck: 'healthy' | 'local' | 'game' | 'offline';
+ *   measuredAt: string;
+ * }>}
+ */
+export async function probeDualHopLatency(gameProfile, options = {}) {
+  const timeoutMs = Number(options.timeoutMs || 2500);
+
+  const defaultProbeUrl = async (url, limitMs) => {
+    const started = performance.now();
+    try {
+      await fetchWithTimeout(
+        url,
+        {
+          method: 'HEAD',
+          mode: 'no-cors',
+          cache: 'no-store',
+        },
+        limitMs
+      );
+      return Math.max(1, Math.round(performance.now() - started));
+    } catch {
+      return null;
+    }
+  };
+
+  const probeUrl = options.probeUrlFn || defaultProbeUrl;
+  const backendBase = String(getActiveBackendUrls()[0] || '').replace(/\/+$/, '');
+  const localEdgeCandidates = [
+    ...(backendBase ? [`${backendBase}/api/v1/health`] : []),
+    'https://1.1.1.1/cdn-cgi/trace',
+  ];
+  const gameTargets =
+    Array.isArray(gameProfile?.webProbeUrls) && gameProfile.webProbeUrls.length > 0
+      ? gameProfile.webProbeUrls
+      : ['https://auth.riotgames.com'];
+
+  const probeLocal = async () => {
+    for (const url of localEdgeCandidates) {
+      const ms = await probeUrl(url, timeoutMs);
+      if (typeof ms === 'number' && Number.isFinite(ms)) {
+        return ms;
+      }
+    }
+    return null;
+  };
+
+  const probeGame = async () => {
+    for (const url of gameTargets.slice(0, 2)) {
+      const ms = await probeUrl(url, timeoutMs);
+      if (typeof ms === 'number' && Number.isFinite(ms)) {
+        return ms;
+      }
+    }
+    return null;
+  };
+
+  const [localEdgeMs, gameEndpointMs] = await Promise.all([probeLocal(), probeGame()]);
+  const localEdgeOk = typeof localEdgeMs === 'number';
+  const gameEndpointOk = typeof gameEndpointMs === 'number';
+  const deltaMs =
+    localEdgeOk && gameEndpointOk ? Math.max(0, gameEndpointMs - localEdgeMs) : null;
+
+  /** @type {'healthy' | 'local' | 'game' | 'offline'} */
+  let bottleneck = 'healthy';
+  if (!localEdgeOk && !gameEndpointOk) {
+    bottleneck = 'offline';
+  } else if (!localEdgeOk || (localEdgeMs !== null && localEdgeMs >= 130)) {
+    bottleneck = 'local';
+  } else if (!gameEndpointOk || (gameEndpointMs !== null && gameEndpointMs >= 180)) {
+    bottleneck = 'game';
+  }
+
+  return {
+    localEdgeMs,
+    localEdgeOk,
+    gameEndpointMs,
+    gameEndpointOk,
+    deltaMs,
+    bottleneck,
+    measuredAt: new Date().toISOString(),
+  };
+}
+
 

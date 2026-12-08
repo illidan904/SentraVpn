@@ -309,4 +309,156 @@ test('Stage 3 sync-to-worker.js ranks top nodes, pushes authenticated payload to
   assert.ok(md.includes('Sentra Zero-Cost Node Harvester Report'));
   assert.ok(md.includes('VLESS-Reality'));
   assert.ok(md.includes('HTTP 200'));
+  assert.equal(syncResult.low_yield_alert_sent, false);
 });
+
+test('Stage 3 sync-to-worker.js dispatches Sentry warning when fewer than 5 nodes pass and stays silent when >= 5 pass', async () => {
+  const makeNode = (idx) => ({
+    fingerprint_sha256: `fp-low-${idx}`,
+    country_code: 'DE',
+    avg_latency_ms: 95 + idx * 5,
+    jitter_ms: 6,
+    speed_mbps: 18,
+    outbound: {
+      type: 'vless',
+      server: `93.184.216.${10 + idx}`,
+      server_port: 443,
+      uuid: VALID_UUID,
+      tls: {
+        enabled: true,
+        server_name: 'www.microsoft.com',
+        reality: { enabled: true, public_key: REALITY_PBK, short_id: '1a' },
+      },
+    },
+  });
+
+  const sentryRequests = [];
+  const sampleSentryDsn = 'https://publickey123@o123456.ingest.sentry.io/789012';
+  const sampleRunUrl = 'https://github.com/illidan904/SentraVpn/actions/runs/999888777';
+  const sampleSourceStats = [
+    { id: 'barry-far-vless', ok: true, count: 40 },
+    { id: 'broken-mirror', ok: false, count: 0, error: 'HTTP 404' },
+  ];
+
+  // Case A: 3 passing nodes (< 5) -> pushes to Worker AND sends Sentry warning with source breakdown
+  const lowYieldRes = await syncHarvestedNodesToWorker({
+    verifiedData: {
+      harvested_summary: {
+        sources_total: 2,
+        sources_succeeded: 1,
+        source_stats: sampleSourceStats,
+        raw_parsed_count: 40,
+        duplicate_count: 5,
+        unique_count: 35,
+      },
+      tested_count: 35,
+      passed_count: 3,
+      failed_count: 32,
+      gate_failures: { gate1_stability: 20, gate3_antisanction: 12 },
+      passed_nodes: [makeNode(1), makeNode(2), makeNode(3)],
+    },
+    workerBaseUrl: 'https://pol.cyberservice.sbs',
+    harvesterSecret: 'secret-token',
+    sentryDsn: sampleSentryDsn,
+    runUrl: sampleRunUrl,
+    fetchImpl: async (url, init) => {
+      const target = String(url);
+      if (target.includes('/api/789012/store/')) {
+        sentryRequests.push({
+          url: target,
+          headers: init.headers,
+          body: JSON.parse(String(init.body)),
+        });
+        return new Response(JSON.stringify({ id: 'evt-1' }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ success: true, synced_count: 3 }), { status: 200 });
+    },
+  });
+
+  assert.equal(lowYieldRes.ok, true);
+  assert.equal(lowYieldRes.synced_count, 3);
+  assert.equal(lowYieldRes.low_yield_alert_sent, true);
+  assert.equal(sentryRequests.length, 1);
+  assert.equal(sentryRequests[0].body.level, 'warning');
+  assert.equal(sentryRequests[0].body.tags.alert_type, 'low_yield');
+  assert.equal(sentryRequests[0].body.tags.passed_count, '3');
+  assert.equal(sentryRequests[0].body.extra.run_url, sampleRunUrl);
+  assert.equal(sentryRequests[0].body.extra.source_stats.length, 2);
+  assert.equal(sentryRequests[0].body.extra.failed_sources.length, 1);
+  assert.equal(sentryRequests[0].body.extra.gate_failures.gate1_stability, 20);
+  assert.match(sentryRequests[0].headers['X-Sentry-Auth'], /sentry_key=publickey123/);
+
+  // Case B: 0 passing nodes -> skips Worker push, still dispatches Sentry warning
+  const zeroRes = await syncHarvestedNodesToWorker({
+    verifiedData: {
+      harvested_summary: {
+        sources_total: 2,
+        sources_succeeded: 0,
+        source_stats: [{ id: 'broken-mirror', ok: false, count: 0, error: 'timeout' }],
+        raw_parsed_count: 0,
+        duplicate_count: 0,
+        unique_count: 0,
+      },
+      tested_count: 0,
+      passed_count: 0,
+      failed_count: 0,
+      gate_failures: {},
+      passed_nodes: [],
+    },
+    workerBaseUrl: 'https://pol.cyberservice.sbs',
+    harvesterSecret: 'secret-token',
+    sentryDsn: sampleSentryDsn,
+    runUrl: sampleRunUrl,
+    fetchImpl: async (url, init) => {
+      const target = String(url);
+      if (target.includes('/api/789012/store/')) {
+        sentryRequests.push({
+          url: target,
+          headers: init.headers,
+          body: JSON.parse(String(init.body)),
+        });
+        return new Response(JSON.stringify({ id: 'evt-2' }), { status: 200 });
+      }
+      throw new Error('Should not push to Worker when 0 nodes pass');
+    },
+  });
+
+  assert.equal(zeroRes.worker_status, 'skipped_empty');
+  assert.equal(zeroRes.low_yield_alert_sent, true);
+  assert.equal(sentryRequests.length, 2);
+  assert.equal(sentryRequests[1].body.extra.passed_count, 0);
+
+  // Case C: 5 passing nodes (>= threshold) -> does NOT trigger Sentry warning
+  const healthyRes = await syncHarvestedNodesToWorker({
+    verifiedData: {
+      harvested_summary: {
+        sources_total: 2,
+        sources_succeeded: 2,
+        source_stats: sampleSourceStats,
+        raw_parsed_count: 60,
+        duplicate_count: 0,
+        unique_count: 60,
+      },
+      tested_count: 60,
+      passed_count: 5,
+      failed_count: 55,
+      gate_failures: {},
+      passed_nodes: [makeNode(1), makeNode(2), makeNode(3), makeNode(4), makeNode(5)],
+    },
+    workerBaseUrl: 'https://pol.cyberservice.sbs',
+    harvesterSecret: 'secret-token',
+    sentryDsn: sampleSentryDsn,
+    runUrl: sampleRunUrl,
+    fetchImpl: async (url) => {
+      const target = String(url);
+      if (target.includes('/api/789012/store/')) {
+        throw new Error('Should not dispatch Sentry low-yield alert when >= 5 nodes pass');
+      }
+      return new Response(JSON.stringify({ success: true, synced_count: 5 }), { status: 200 });
+    },
+  });
+
+  assert.equal(healthyRes.ok, true);
+  assert.equal(healthyRes.low_yield_alert_sent, false);
+});
+

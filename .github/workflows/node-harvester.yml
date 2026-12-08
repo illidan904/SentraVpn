@@ -77,6 +77,10 @@ jobs:
         env:
           WORKER_BASE_URL: ${{ secrets.WORKER_BASE_URL || secrets.SENTRA_WORKER_URL || 'https://pol.cyberservice.sbs' }}
           HARVESTER_SECRET: ${{ secrets.HARVESTER_SECRET || secrets.QUALITY_SECRET || secrets.QUALITY_ENGINE_SECRET }}
+          SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
           SINGBOX_BIN: /usr/local/bin/sing-box
           HARVESTER_TOP_LIMIT: '25'
         run: npm --prefix node-harvester run pipeline

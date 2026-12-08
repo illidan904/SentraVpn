@@ -17,6 +17,132 @@ import { computeCompositeScore } from './tester.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_WORKER_BASE_URL = 'https://pol.cyberservice.sbs';
 const DEFAULT_TOP_LIMIT = 25;
+export const LOW_YIELD_THRESHOLD = 5;
+
+export function parseSentryDsn(dsn) {
+  const raw = String(dsn || '').trim();
+  if (!raw) return null;
+  const parsed = new URL(raw);
+  const publicKey = parsed.username;
+  const projectId = parsed.pathname.replace(/^\/+/, '').split('/')[0];
+  if (!publicKey || !projectId || !parsed.host) {
+    throw new Error('Invalid SENTRY_DSN format');
+  }
+  return {
+    endpoint: `${parsed.protocol}//${parsed.host}/api/${projectId}/store/`,
+    publicKey,
+  };
+}
+
+export function buildGithubRunUrl(env = process.env) {
+  const serverUrl = env.GITHUB_SERVER_URL || 'https://github.com';
+  const repo = env.GITHUB_REPOSITORY || '';
+  const runId = env.GITHUB_RUN_ID || '';
+  if (repo && runId) {
+    return `${serverUrl}/${repo}/actions/runs/${runId}`;
+  }
+  return undefined;
+}
+
+export async function sendHarvesterLowYieldAlert({
+  report,
+  sentryDsn = process.env.SENTRY_DSN || '',
+  runUrl = buildGithubRunUrl(),
+  lowYieldThreshold = LOW_YIELD_THRESHOLD,
+  fetchImpl = fetch,
+} = {}) {
+  const rawDsn = String(sentryDsn || '').trim();
+  if (!rawDsn) {
+    return { sent: false, reason: 'missing_dsn' };
+  }
+
+  let storeInfo;
+  try {
+    storeInfo = parseSentryDsn(rawDsn);
+  } catch (err) {
+    console.warn(
+      `[Harvester Stage 3] Skipping low-yield Sentry alert: ${err instanceof Error ? err.message : 'invalid DSN'}`
+    );
+    return { sent: false, reason: 'invalid_dsn' };
+  }
+
+  const passedCount = Number(report?.passed_count ?? 0);
+  const sourcesSucceeded = Number(report?.sources_succeeded ?? 0);
+  const sourcesTotal = Number(report?.sources_total ?? 0);
+  const sourceStats = Array.isArray(report?.source_stats) ? report.source_stats : [];
+  const failedSources = sourceStats
+    .filter((s) => s && s.ok === false)
+    .map((s) => ({
+      id: s.id || s.url || 'unknown',
+      error: s.error || 'fetch_failed',
+    }));
+
+  const eventId =
+    typeof globalThis.crypto?.randomUUID === 'function'
+      ? globalThis.crypto.randomUUID().replace(/-/g, '')
+      : `${Date.now().toString(16)}${Math.random().toString(16).slice(2)}`.padEnd(32, '0').slice(0, 32);
+
+  const payload = {
+    event_id: eventId,
+    timestamp: new Date().toISOString(),
+    level: 'warning',
+    platform: 'node',
+    environment: 'production',
+    logger: 'sentra.node-harvester',
+    tags: {
+      component: 'node-harvester',
+      alert_type: 'low_yield',
+      passed_count: String(passedCount),
+      low_yield_threshold: String(lowYieldThreshold),
+      sources_succeeded: `${sourcesSucceeded}/${sourcesTotal}`,
+    },
+    message: {
+      formatted: `Node Harvester low yield: only ${passedCount} node(s) passed all 4 strict gates (threshold: ${lowYieldThreshold})`,
+    },
+    extra: {
+      passed_count: passedCount,
+      threshold: lowYieldThreshold,
+      raw_parsed_count: Number(report?.raw_parsed_count ?? 0),
+      unique_count: Number(report?.unique_count ?? 0),
+      tested_count: Number(report?.tested_count ?? 0),
+      failed_count: Number(report?.failed_count ?? 0),
+      sources_total: sourcesTotal,
+      sources_succeeded: sourcesSucceeded,
+      failed_sources: failedSources.slice(0, 20),
+      source_stats: sourceStats.slice(0, 30),
+      gate_failures: report?.gate_failures || {},
+      worker_status: report?.worker_status || 'pending',
+      run_url: runUrl,
+    },
+  };
+
+  try {
+    const res = await fetchImpl(storeInfo.endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Sentry-Auth': `Sentry sentry_version=7, sentry_key=${storeInfo.publicKey}, sentry_client=sentra-node-harvester/1.0.0`,
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(12_000),
+    });
+
+    if (!res.ok) {
+      console.warn(`[Harvester Stage 3] Sentry low-yield alert returned HTTP ${res.status}`);
+      return { sent: false, reason: `http_${res.status}` };
+    }
+
+    console.warn(
+      `[Harvester Stage 3] Sent low-yield warning to Sentry (${passedCount} < ${lowYieldThreshold} passing nodes).`
+    );
+    return { sent: true, reason: 'ok' };
+  } catch (err) {
+    console.warn(
+      `[Harvester Stage 3] Failed to send low-yield Sentry alert: ${err instanceof Error ? err.message : 'network error'}`
+    );
+    return { sent: false, reason: 'network_error' };
+  }
+}
 
 export function rankTopHarvestedNodes(passedNodes, topLimit = DEFAULT_TOP_LIMIT) {
   const scored = (Array.isArray(passedNodes) ? passedNodes : [])
@@ -73,6 +199,13 @@ export function buildPipelineSummaryMarkdown(report) {
     '',
   ];
 
+  if ((report.passed_count ?? 0) < LOW_YIELD_THRESHOLD) {
+    lines.push(
+      `> Warning: Low harvester yield (${report.passed_count ?? 0} < ${LOW_YIELD_THRESHOLD} passing nodes). Sentry warning dispatched: ${report.low_yield_alert_sent ? 'yes' : 'no'}.`,
+      ''
+    );
+  }
+
   if (Array.isArray(report.top_nodes) && report.top_nodes.length > 0) {
     lines.push('#### Top Verified Nodes');
     lines.push('');
@@ -96,6 +229,9 @@ export async function syncHarvestedNodesToWorker({
   verifiedData,
   workerBaseUrl = process.env.WORKER_BASE_URL || process.env.SENTRA_WORKER_URL || DEFAULT_WORKER_BASE_URL,
   harvesterSecret = process.env.HARVESTER_SECRET || process.env.QUALITY_SECRET || '',
+  sentryDsn = process.env.SENTRY_DSN || '',
+  runUrl = buildGithubRunUrl(),
+  lowYieldThreshold = LOW_YIELD_THRESHOLD,
   topLimit = Number(process.env.HARVESTER_TOP_LIMIT || DEFAULT_TOP_LIMIT),
   dryRun = process.env.HARVESTER_DRY_RUN === '1',
   fetchImpl = fetch,
@@ -107,6 +243,9 @@ export async function syncHarvestedNodesToWorker({
     synced_at: new Date().toISOString(),
     sources_total: verifiedData?.harvested_summary?.sources_total ?? 0,
     sources_succeeded: verifiedData?.harvested_summary?.sources_succeeded ?? 0,
+    source_stats: Array.isArray(verifiedData?.harvested_summary?.source_stats)
+      ? verifiedData.harvested_summary.source_stats
+      : [],
     raw_parsed_count: verifiedData?.harvested_summary?.raw_parsed_count ?? 0,
     duplicate_count: verifiedData?.harvested_summary?.duplicate_count ?? 0,
     unique_count: verifiedData?.harvested_summary?.unique_count ?? verifiedData?.tested_count ?? 0,
@@ -124,21 +263,36 @@ export async function syncHarvestedNodesToWorker({
       ok: true,
       worker_status: 'dry-run',
       worker_response: null,
+      low_yield_alert_sent: false,
     };
   }
 
-  if (!harvesterSecret) {
-    throw new Error('HARVESTER_SECRET is required to push verified nodes to Cloudflare Worker.');
-  }
+  const isLowYield = passedNodes.length < lowYieldThreshold;
 
   if (topNodes.length === 0) {
     console.warn('[Harvester Stage 3] Zero passing nodes to sync; skipping Worker push to preserve active pool.');
+    let lowYieldAlertSent = false;
+    if (isLowYield) {
+      const alertResult = await sendHarvesterLowYieldAlert({
+        report: { ...reportBase, worker_status: 'skipped_empty' },
+        sentryDsn,
+        runUrl,
+        lowYieldThreshold,
+        fetchImpl,
+      });
+      lowYieldAlertSent = alertResult.sent;
+    }
     return {
       ...reportBase,
       ok: true,
       worker_status: 'skipped_empty',
       worker_response: null,
+      low_yield_alert_sent: lowYieldAlertSent,
     };
+  }
+
+  if (!harvesterSecret) {
+    throw new Error('HARVESTER_SECRET is required to push verified nodes to Cloudflare Worker.');
   }
 
   const endpoint = `${workerBaseUrl.replace(/\/+$/, '')}/api/admin/sync-harvested-nodes`;
@@ -169,11 +323,24 @@ export async function syncHarvestedNodesToWorker({
     throw new Error(`Worker sync failed (${res.status}): ${bodyText.slice(0, 400)}`);
   }
 
+  let lowYieldAlertSent = false;
+  if (isLowYield) {
+    const alertResult = await sendHarvesterLowYieldAlert({
+      report: { ...reportBase, worker_status: `HTTP ${res.status}` },
+      sentryDsn,
+      runUrl,
+      lowYieldThreshold,
+      fetchImpl,
+    });
+    lowYieldAlertSent = alertResult.sent;
+  }
+
   return {
     ...reportBase,
     ok: true,
     worker_status: `HTTP ${res.status}`,
     worker_response: parsedBody,
+    low_yield_alert_sent: lowYieldAlertSent,
   };
 }
 

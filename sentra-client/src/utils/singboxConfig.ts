@@ -14,6 +14,167 @@ export interface SingboxConfigValidationResult {
 export interface SingboxNormalizeOptions {
   platform?: 'desktop' | 'android';
   ispProfile?: IranIspProfile | null;
+  applyHysteresis?: boolean;
+  bypassIranSites?: boolean;
+}
+
+export const URLTEST_HYSTERESIS_DEFAULTS = {
+  interval: '3m',
+  tolerance: 80,
+  interrupt_exist_connections: false,
+} as const;
+
+export const IRAN_BYPASS_DOMAINS = [
+  '.ir',
+  '.gov.ir',
+  '.co.ir',
+  '.shaparak.ir',
+  '.bmi.ir',
+  '.bankmellat.ir',
+  '.mellatbank.ir',
+  '.tejaratbank.ir',
+  '.banksepah.ir',
+  '.saderatbank.ir',
+  '.bankmelli.ir',
+  '.parsian-bank.ir',
+  '.pasargadbank.ir',
+  '.samanbank.ir',
+  '.digikala.com',
+  '.snapp.ir',
+  '.divar.ir',
+  '.aparat.com',
+  '.torob.com',
+  '.bazar.ir',
+] as const;
+
+export const IRAN_BYPASS_KEYWORDS = ['shaparak', 'bankmellat', 'tejaratbank'] as const;
+
+export const IRAN_GEOIP_RULE_SET = {
+  tag: 'geoip-ir',
+  type: 'remote',
+  format: 'binary',
+  url: 'https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-ir.srs',
+} as const;
+
+/**
+ * Enforces hysteresis failover on `urltest` selectors (`interval: "3m"`, `tolerance: 80`,
+ * `interrupt_exist_connections: false`) so active voice calls, streams, and gaming sessions
+ * never flap between similar-latency nodes.
+ */
+export function applyUrltestHysteresis(
+  rawConfig: Record<string, unknown>
+): Record<string, unknown> {
+  const config = structuredClone(rawConfig);
+  if (!Array.isArray(config.outbounds)) return config;
+  config.outbounds = config.outbounds.map((ob) => {
+    if (!ob || typeof ob !== 'object' || Array.isArray(ob)) return ob;
+    const rec = { ...(ob as Record<string, unknown>) };
+    if (String(rec.type || '').toLowerCase() === 'urltest') {
+      rec.interval = URLTEST_HYSTERESIS_DEFAULTS.interval;
+      rec.tolerance = URLTEST_HYSTERESIS_DEFAULTS.tolerance;
+      rec.interrupt_exist_connections = URLTEST_HYSTERESIS_DEFAULTS.interrupt_exist_connections;
+    }
+    return rec;
+  });
+  return config;
+}
+
+function isIranBypassRouteRule(rule: unknown): boolean {
+  if (!rule || typeof rule !== 'object' || Array.isArray(rule)) return false;
+  const r = rule as Record<string, unknown>;
+  if (r.rule_set === 'geoip-ir') return true;
+  if (Array.isArray(r.rule_set) && r.rule_set.includes('geoip-ir')) return true;
+  if (Array.isArray(r.domain_suffix) && r.domain_suffix.includes('.ir')) return true;
+  if (
+    Array.isArray(r.domain_keyword) &&
+    (r.domain_keyword.includes('shaparak') || r.domain_keyword.includes('bank'))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Enables or disables direct bypass for Iranian domestic sites, banks, and `geoip-ir`
+ * using strict sing-box 1.14+ `rule_set` (remote binary `.srs`) without deprecated inline `geoip:`.
+ */
+export function applyIranBypassRules(
+  rawConfig: Record<string, unknown>,
+  enabled: boolean
+): Record<string, unknown> {
+  const config = structuredClone(rawConfig);
+  const route =
+    config.route && typeof config.route === 'object' && !Array.isArray(config.route)
+      ? (config.route as Record<string, unknown>)
+      : null;
+
+  if (!route) return config;
+
+  const existingRuleSets = Array.isArray(route.rule_set)
+    ? (route.rule_set as Array<Record<string, unknown>>)
+    : [];
+  const existingRules = Array.isArray(route.rules)
+    ? (route.rules as Array<Record<string, unknown>>)
+    : [];
+
+  if (!enabled) {
+    route.rule_set = existingRuleSets.filter((rs) => rs?.tag !== 'geoip-ir');
+    if ((route.rule_set as unknown[]).length === 0) {
+      delete route.rule_set;
+    }
+    route.rules = existingRules.filter((r) => !(r?.outbound === 'direct' && isIranBypassRouteRule(r)));
+
+    if (config.dns && typeof config.dns === 'object' && !Array.isArray(config.dns)) {
+      const dns = config.dns as Record<string, unknown>;
+      if (Array.isArray(dns.rules)) {
+        dns.rules = dns.rules.filter((r) => !isIranBypassRouteRule(r));
+      }
+    }
+    return config;
+  }
+
+  // Ensure remote binary geoip-ir rule_set is registered
+  const hasGeoipIrSet = existingRuleSets.some((rs) => rs?.tag === 'geoip-ir');
+  const nextRuleSets = hasGeoipIrSet
+    ? existingRuleSets
+    : [
+        ...existingRuleSets,
+        {
+          ...IRAN_GEOIP_RULE_SET,
+          ...(typeof route.final === 'string' && route.final !== 'direct'
+            ? { download_detour: route.final }
+            : {}),
+        },
+      ];
+  route.rule_set = nextRuleSets;
+
+  const hasIrDomainRule = existingRules.some(
+    (r) => r?.outbound === 'direct' && Array.isArray(r.domain_suffix) && r.domain_suffix.includes('.ir')
+  );
+  const hasGeoipRule = existingRules.some(
+    (r) =>
+      r?.outbound === 'direct' &&
+      (r.rule_set === 'geoip-ir' || (Array.isArray(r.rule_set) && r.rule_set.includes('geoip-ir')))
+  );
+
+  const appended: Array<Record<string, unknown>> = [];
+  if (!hasIrDomainRule) {
+    appended.push({
+      domain_suffix: [...IRAN_BYPASS_DOMAINS],
+      outbound: 'direct',
+    });
+  }
+  if (!hasGeoipRule) {
+    appended.push({
+      rule_set: 'geoip-ir',
+      outbound: 'direct',
+    });
+  }
+  if (appended.length > 0) {
+    route.rules = [...existingRules, ...appended];
+  }
+
+  return config;
 }
 
 /**
@@ -290,9 +451,17 @@ export function normalizeToSingbox114(
     }
   }
 
-  const tuned = options?.ispProfile
+  let tuned = options?.ispProfile
     ? applyIspTuningToSingboxConfig(config, options.ispProfile)
     : config;
+
+  if (options?.applyHysteresis !== false) {
+    tuned = applyUrltestHysteresis(tuned);
+  }
+
+  if (typeof options?.bypassIranSites === 'boolean') {
+    tuned = applyIranBypassRules(tuned, options.bypassIranSites);
+  }
 
   if (options?.platform === 'android') {
     return stripAndroidNetlinkFields(tuned);

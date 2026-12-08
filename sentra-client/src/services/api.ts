@@ -73,7 +73,9 @@ import {
 import {
   clearOfflineConfigCache,
   loadCachedBootstrapSnapshot,
+  loadCachedProfileV1,
   loadCachedSingboxConfig,
+  saveCachedProfileV1,
   saveCachedSingboxConfig,
 } from '../utils/offlineCache';
 import {
@@ -786,9 +788,11 @@ export async function fetchSingboxClientConfig(
   token: string,
   mode: ConnectionModeId = 'web_browsing',
   locationCode?: string,
-  connectCode?: string | null
+  connectCode?: string | null,
+  options?: { bypassIranSites?: boolean }
 ): Promise<Record<string, unknown>> {
   const cached = loadCachedSingboxConfig(token, mode, locationCode);
+  const cachedProfile = loadCachedProfileV1();
   const persisted = loadLocalSession();
   const rawEffectiveCode = connectCode ?? persisted?.connect_code ?? null;
   const normalizedCode = normalizeSubscriptionCode(rawEffectiveCode);
@@ -834,8 +838,12 @@ export async function fetchSingboxClientConfig(
       (res.data as Record<string, unknown>).isp_profile &&
       typeof (res.data as Record<string, unknown>).isp_profile === 'object'
         ? ((res.data as Record<string, unknown>).isp_profile as import('../../../shared/iranIsps.js').IranIspProfile)
-        : null;
-    const validated = validateSingbox114Config(extracted, { ispProfile: serverIspProfile });
+        : cachedProfile?.ispProfile ?? null;
+    const validated = validateSingbox114Config(extracted, {
+      ispProfile: serverIspProfile,
+      applyHysteresis: true,
+      bypassIranSites: options?.bypassIranSites ?? true,
+    });
     if (!validated.valid) {
       const err = new Error(validated.errors[0] || 'پیکربندی دریافتی با sing-box 1.14+ سازگار نیست.');
       void reportClientError({
@@ -848,11 +856,21 @@ export async function fetchSingboxClientConfig(
       throw err;
     }
     saveCachedSingboxConfig(token, mode, locationCode, validated.config, res.etag);
+    saveCachedProfileV1({
+      singboxConfig: validated.config,
+      ...(serverIspProfile ? { ispProfile: serverIspProfile } : {}),
+      lastWorkingEndpoint: resolveActiveApiBaseUrl(),
+    });
     return validated.config;
   } catch (primaryErr) {
     const msg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
-    if (!msg.startsWith('AUTH_EXPIRED:') && cached?.config) {
-      return cached.config;
+    if (!msg.startsWith('AUTH_EXPIRED:')) {
+      if (cached?.config) {
+        return cached.config;
+      }
+      if (cachedProfile?.singboxConfig) {
+        return cachedProfile.singboxConfig;
+      }
     }
     throw primaryErr;
   }
@@ -1679,12 +1697,21 @@ export async function fetchBootstrap(token: string): Promise<BootstrapResponse> 
     }
   }
 
-  return {
+  const normalizedBootstrap: BootstrapResponse = {
     ...raw,
     modes: raw.modes || [],
     outbounds: raw.outbounds || [],
     devices: raw.devices || [],
   };
+
+  if (normalizedBootstrap.outbounds.length > 0) {
+    saveCachedProfileV1({
+      outbounds: normalizedBootstrap.outbounds,
+      lastWorkingEndpoint: resolveActiveApiBaseUrl(),
+    });
+  }
+
+  return normalizedBootstrap;
 }
 
 export async function fetchClientSyncState(token: string): Promise<SyncedClientState> {
