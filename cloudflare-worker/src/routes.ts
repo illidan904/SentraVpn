@@ -66,6 +66,12 @@ import {
   handleNetworkIspRequest,
   serializeIspProfileSummary,
 } from './gamingIsp.ts';
+import {
+  evaluateGamingDnsAccess,
+  handleGamingActivateSession,
+  handleGamingWgNodesRequest,
+  isWgGamingEnabled,
+} from './gamingAccess.ts';
 import { handleSyncHarvestedNodes } from './harvestedNodesSync.ts';
 import { invalidateActiveNodesKvCache } from './kvCache.ts';
 import { handleTelegramWebhook } from './telegramWebhook.ts';
@@ -583,7 +589,7 @@ function errorResponse(status: number, message: string, code?: string): Response
 }
 
 const SUB_SELECT_COLS =
-  'id, user_id, tier, plan_tier, connect_code, token, status, upload_bytes, download_bytes, used_bytes, quota_bytes, traffic_limit_bytes, speed_limit_bps, max_concurrent_devices, web_browsing_used_mb, download_used_mb, static_ip_used_mb, web_used_bytes, download_used_bytes, special_quota_bytes, special_used_bytes, has_used_special_trial, account_rev, quota_exceeded_warned_at, last_devices_reset_at, expires_at';
+  'id, user_id, tier, plan_tier, plan_type, gaming_trial_started_at, gaming_dns_expires_at, connect_code, token, status, upload_bytes, download_bytes, used_bytes, quota_bytes, traffic_limit_bytes, speed_limit_bps, max_concurrent_devices, web_browsing_used_mb, download_used_mb, static_ip_used_mb, web_used_bytes, download_used_bytes, special_quota_bytes, special_used_bytes, has_used_special_trial, account_rev, quota_exceeded_warned_at, last_devices_reset_at, expires_at';
 const SUB_SELECT_COLS_LEGACY =
   'id, user_id, tier, plan_tier, connect_code, token, status, upload_bytes, download_bytes, traffic_limit_bytes, speed_limit_bps, max_concurrent_devices, web_browsing_used_mb, download_used_mb, static_ip_used_mb, web_used_bytes, download_used_bytes, special_quota_bytes, special_used_bytes, has_used_special_trial, expires_at';
 const USER_SELECT_COLS =
@@ -974,6 +980,40 @@ export async function routeRequest(
   }
   if (method === 'POST' && (path === '/api/gaming/telemetry' || path === '/api/v1/gaming/telemetry')) {
     return await handleGamingTelemetryPost(request, env);
+  }
+  if (
+    method === 'POST' &&
+    (path === '/api/gaming/activate-session' || path === '/api/v1/gaming/activate-session')
+  ) {
+    let body: Record<string, unknown> = {};
+    try {
+      const raw = await request.text();
+      if (raw.trim().length > 0 && raw.length <= 4096) {
+        const parsed = JSON.parse(raw) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          body = parsed as Record<string, unknown>;
+        }
+      }
+    } catch {
+      // Ignore malformed optional body; auth headers/query still apply
+    }
+    const auth = await resolveClientDeviceSubscription(request, url, env.DB, body);
+    if (!auth.ok) {
+      return errorResponse(auth.status, auth.error, auth.code);
+    }
+    return await handleGamingActivateSession(env, auth.found.sub);
+  }
+  if (
+    method === 'GET' &&
+    (path === '/api/gaming/wg-nodes' || path === '/api/v1/gaming/wg-nodes')
+  ) {
+    const auth = await resolveClientDeviceSubscription(request, url, env.DB);
+    return await handleGamingWgNodesRequest(
+      request,
+      url,
+      env,
+      auth.ok ? auth.found.sub : null
+    );
   }
 
   // 1. Health Check (with D1 connectivity probe)
@@ -4333,10 +4373,15 @@ export async function routeRequest(
       specialQuotaBytes > 0 ? Math.round(specialQuotaBytes / MIB_BYTES) : STATIC_IP_MONTHLY_QUOTA_MB;
     const specialUsedMb = Math.round(specialUsedBytes / MIB_BYTES);
 
+    const wgGamingEnabled = await isWgGamingEnabled(env.DB, env.SENTRA_KV);
+    const gamingEntitlement = evaluateGamingDnsAccess(found.sub);
+
     return jsonResponse({
       success: true,
       server_time: new Date().toISOString(),
       bot_username: (env.BOT_USERNAME || 'sentraconnect_bot').replace(/^@/, ''),
+      wg_gaming_enabled: wgGamingEnabled,
+      gaming_access: gamingEntitlement,
       user: {
         id: found.user.id,
         user_uuid: found.user.user_uuid,
@@ -4349,6 +4394,9 @@ export async function routeRequest(
       subscription: {
         tier: found.sub.tier,
         plan_tier: planTier,
+        plan_type: gamingEntitlement.plan_type,
+        gaming_trial_started_at: gamingEntitlement.gaming_trial_started_at,
+        gaming_dns_expires_at: gamingEntitlement.gaming_dns_expires_at,
         connect_code: found.sub.connect_code || null,
         token: found.sub.token,
         status: found.sub.status,
@@ -5250,11 +5298,14 @@ export async function routeRequest(
       windows_portable_zip: windowsPortableZip,
     };
 
+    const wgGamingEnabled = await isWgGamingEnabled(env.DB, env.SENTRA_KV);
+
     if (!user || !sub) {
       return jsonResponse(
         {
           success: true,
           auth_source: 'guest',
+          wg_gaming_enabled: wgGamingEnabled,
           nodes_rev: snapshot.nodes_rev,
           healthy_count: snapshot.healthy_count,
           latest_app: latestApp,
@@ -5345,10 +5396,14 @@ export async function routeRequest(
         unlimited: false,
       },
     };
+    const gamingEntitlement = evaluateGamingDnsAccess(sub);
     const accountPayload = {
       account_rev: accountRev,
       tier: sub.tier,
       plan_tier: planTier,
+      plan_type: gamingEntitlement.plan_type,
+      gaming_trial_started_at: gamingEntitlement.gaming_trial_started_at,
+      gaming_dns_expires_at: gamingEntitlement.gaming_dns_expires_at,
       plan_label: planLabel,
       status: sub.status,
       is_active: sub.status === 'active' && user.status === 'active',
@@ -5371,6 +5426,8 @@ export async function routeRequest(
         success: true,
         auth_source: authSource,
         is_new_user: isNewUser,
+        wg_gaming_enabled: wgGamingEnabled,
+        gaming_access: gamingEntitlement,
         nodes_rev: snapshot.nodes_rev,
         healthy_count: snapshot.healthy_count,
         latest_app: latestApp,
@@ -5389,6 +5446,9 @@ export async function routeRequest(
         subscription: {
           tier: sub.tier,
           plan_tier: planTier,
+          plan_type: gamingEntitlement.plan_type,
+          gaming_trial_started_at: gamingEntitlement.gaming_trial_started_at,
+          gaming_dns_expires_at: gamingEntitlement.gaming_dns_expires_at,
           plan_label: planLabel,
           status: sub.status,
           connect_code: sub.connect_code,

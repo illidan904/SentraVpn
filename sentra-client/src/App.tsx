@@ -2315,11 +2315,32 @@ export const App: React.FC = () => {
           {activeTab === 'gaming' && (
             <GamingView
               lang={lang}
+              session={session}
+              subscription={bootstrap?.subscription || null}
+              gamingAccess={bootstrap?.gaming_access || null}
+              wgGamingEnabled={Boolean(bootstrap?.wg_gaming_enabled)}
+              botUsername={bootstrap?.bot_username || DEFAULT_TELEGRAM_BOT_USERNAME}
               outbounds={outbounds}
               personalConfigs={personalConfigs}
               activeGamingDns={activeGamingDns}
               bypassIranSites={splitTunneling}
               onChangeActiveGamingDns={setActiveGamingDns}
+              onGamingAccessUpdated={(nextAccess) => {
+                setBootstrap((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        gaming_access: nextAccess,
+                        subscription: {
+                          ...prev.subscription,
+                          plan_type: nextAccess.plan_type,
+                          gaming_trial_started_at: nextAccess.gaming_trial_started_at,
+                          gaming_dns_expires_at: nextAccess.gaming_dns_expires_at,
+                        },
+                      }
+                    : prev
+                );
+              }}
               onShowToast={showToast}
               onPushLog={pushLog}
             />

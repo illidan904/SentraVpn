@@ -3,17 +3,25 @@ import {
   Activity,
   AlertTriangle,
   Check,
+  Clock,
   Copy,
+  Cpu,
+  ExternalLink,
   Gamepad2,
   Globe,
+  Lock,
+  MapPin,
   Play,
   Plus,
   Power,
+  QrCode,
   Search,
+  Shield,
   ShieldCheck,
   Square,
   Trash2,
   Wifi,
+  X,
   Zap,
 } from 'lucide-react';
 import {
@@ -21,8 +29,12 @@ import {
   addCustomGamingDns,
   loadCustomGamingDns,
   removeCustomGamingDns,
-} from '../data/gamingDns.js';
-import { GAME_PROFILES, getGameProfileById } from '../data/gameProfiles.js';
+} from '../data/gamingDns';
+import {
+  GAME_PROFILES,
+  GAME_SERVER_REGIONS,
+  getGameProfileById,
+} from '../data/gameProfiles.js';
 import {
   IRAN_ISP_PROFILES,
   getIranIspById,
@@ -30,20 +42,37 @@ import {
 } from '../../../shared/iranIsps.js';
 import {
   analyzeGamingConnection,
+  benchmarkWireguardGamingNodes,
   connectGamingDns,
+  connectWireguardGamingNode,
   detectIpv6Support,
   disconnectGamingDns,
+  disconnectWireguardGamingNode,
   probeDualHopLatency,
+  probeGameServerRegions,
   resolveEffectiveSecondaryDns,
   submitGamingDnsTelemetry,
 } from '../services/gamingAnalyzer.js';
 import { useNetworkRoaming } from '../hooks/useNetworkRoaming';
 import { buildHybridGamingSingboxConfig } from '../utils/hybridGamingConfig.js';
-import { isTauriRuntime } from '../services/api';
+import {
+  buildWireguardConfText,
+  computePingSparklineStats,
+  evaluateClientGamingAccess,
+  formatTrialCountdown,
+  resolveCarrierWgMtu,
+} from '../utils/wireguardGamingConfig';
+import { buildQrSvgPath, generateQrMatrix } from '../utils/qrSvg';
+import {
+  activateGamingSession,
+  fetchWireguardGamingNodes,
+  isTauriRuntime,
+} from '../services/api';
 import { t } from '../i18n/translations';
 
 const HYBRID_MODE_STORAGE_KEY = 'sentra_gaming_hybrid_mode_v1';
 const ISP_OVERRIDE_STORAGE_KEY = 'sentra_gaming_isp_override_v1';
+const TARGET_REGION_STORAGE_KEY = 'sentra_gaming_target_region_v1';
 
 function getInitialHybridMode() {
   if (typeof localStorage === 'undefined') return false;
@@ -61,6 +90,24 @@ function getInitialIspOverride() {
   } catch {
     return 'auto';
   }
+}
+
+function getInitialTargetRegion() {
+  if (typeof localStorage === 'undefined') return 'auto';
+  try {
+    const val = localStorage.getItem(TARGET_REGION_STORAGE_KEY) || 'auto';
+    return GAME_SERVER_REGIONS.some((r) => r.id === val) ? val : 'auto';
+  } catch {
+    return 'auto';
+  }
+}
+
+function sanitizeTelegramBotUsername(raw) {
+  const clean = String(raw || 'sentraconnect_bot')
+    .replace(/^@+/, '')
+    .replace(/[^a-zA-Z0-9_]/g, '')
+    .slice(0, 64);
+  return clean || 'sentraconnect_bot';
 }
 
 function getLatencyColorClass(ms) {
@@ -103,38 +150,62 @@ function statusBadgeStyle(status) {
 /**
  * @param {{
  *   lang: import('../i18n/translations').Language;
+ *   session?: import('../types/sentra').PersistedSession | null;
+ *   subscription?: import('../types/sentra').BootstrapResponse['subscription'] | null;
+ *   gamingAccess?: import('../types/sentra').GamingAccessInfo | null;
+ *   wgGamingEnabled?: boolean;
+ *   botUsername?: string;
  *   outbounds?: import('../types/sentra').LiveOutboundNode[];
  *   personalConfigs?: import('../types/sentra').PersonalConfigItem[];
  *   activeGamingDns?: import('../types/sentra').ActiveGamingDnsState | null;
  *   bypassIranSites?: boolean;
  *   onChangeActiveGamingDns?: (next: import('../types/sentra').ActiveGamingDnsState | null) => void;
+ *   onGamingAccessUpdated?: (next: import('../types/sentra').GamingAccessInfo) => void;
  *   onShowToast?: (kind: 'success' | 'error' | 'info', text: string) => void;
  *   onPushLog?: (level: 'INFO' | 'WARN' | 'ERROR' | 'SYNC', message: string) => void;
  * }} props
  */
 export const GamingView = ({
   lang,
+  session = null,
+  subscription = null,
+  gamingAccess = null,
+  wgGamingEnabled = false,
+  botUsername = 'sentraconnect_bot',
   outbounds = [],
   personalConfigs = [],
   activeGamingDns = null,
   bypassIranSites = true,
   onChangeActiveGamingDns,
+  onGamingAccessUpdated,
   onShowToast,
   onPushLog,
 }) => {
   const [selectedGameId, setSelectedGameId] = useState('valorant');
   const [selectedIspOverride, setSelectedIspOverride] = useState(getInitialIspOverride);
+  const [selectedRegion, setSelectedRegion] = useState(getInitialTargetRegion);
   const [customProviders, setCustomProviders] = useState(() => loadCustomGamingDns());
   const [filterTab, setFilterTab] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [hybridMode, setHybridMode] = useState(getInitialHybridMode);
 
+  // Access & 24h Trial Live Clock
+  const [localGamingAccess, setLocalGamingAccess] = useState(gamingAccess);
+  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
+
+  // DNS Scan state
   const [scanning, setScanning] = useState(false);
   const [scanProgress, setScanProgress] = useState({ completed: 0, total: 0 });
   const [scanResults, setScanResults] = useState([]);
   const [bestResult, setBestResult] = useState(null);
   const [fallbackResult, setFallbackResult] = useState(null);
 
+  // Region RTT probe state
+  const [regionPings, setRegionPings] = useState({});
+  const [fastestRegionCode, setFastestRegionCode] = useState(null);
+  const [probingRegions, setProbingRegions] = useState(false);
+
+  // IPv6 & Live Sparkline / Dual-Hop Session Monitor
   const [ipv6Status, setIpv6Status] = useState({
     checked: false,
     supported: false,
@@ -142,18 +213,63 @@ export const GamingView = ({
   });
   const [dualHopLive, setDualHopLive] = useState(true);
   const [dualHopSample, setDualHopSample] = useState(null);
+  const [pingHistory, setPingHistory] = useState([]);
 
+  // WireGuard Gaming Tunnel state
+  const [wgLockedByServer, setWgLockedByServer] = useState(!wgGamingEnabled);
+  const [wgBenchmarking, setWgBenchmarking] = useState(false);
+  const [wgBenchmarks, setWgBenchmarks] = useState([]);
+  const [wgApplyingNodeId, setWgApplyingNodeId] = useState(null);
+  const [activeWgTunnel, setActiveWgTunnel] = useState(null);
+  const [qrModalData, setQrModalData] = useState(null);
+
+  // Apply / Copy / Custom DNS
   const [applyingId, setApplyingId] = useState(null);
   const [disconnectingDns, setDisconnectingDns] = useState(false);
   const [copiedId, setCopiedId] = useState(null);
-
   const [customName, setCustomName] = useState('');
   const [customPrimary, setCustomPrimary] = useState('');
   const [customSecondary, setCustomSecondary] = useState('');
   const [customError, setCustomError] = useState('');
 
   const abortRef = useRef(null);
+  const wgAbortRef = useRef(null);
   const isTauri = isTauriRuntime();
+
+  useEffect(() => {
+    setLocalGamingAccess(gamingAccess);
+  }, [gamingAccess]);
+
+  useEffect(() => {
+    setWgLockedByServer(!wgGamingEnabled);
+  }, [wgGamingEnabled]);
+
+  const entitlement = useMemo(
+    () =>
+      evaluateClientGamingAccess(
+        {
+          plan_tier: subscription?.plan_tier,
+          plan_type: subscription?.plan_type,
+          tier: subscription?.tier,
+          status: subscription?.status,
+          expires_at: subscription?.expires_at,
+          gaming_trial_started_at: subscription?.gaming_trial_started_at,
+          gaming_dns_expires_at: subscription?.gaming_dns_expires_at,
+          gaming_access: localGamingAccess,
+        },
+        nowSec
+      ),
+    [subscription, localGamingAccess, nowSec]
+  );
+
+  // Tick every second while Free Trial is active so countdown stays live & locks automatically at 0
+  useEffect(() => {
+    if (!entitlement.isTrialActive) return;
+    const timer = window.setInterval(() => {
+      setNowSec(Math.floor(Date.now() / 1000));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [entitlement.isTrialActive]);
 
   const allProviders = useMemo(
     () => [...customProviders, ...GAMING_DNS_PROVIDERS],
@@ -173,7 +289,6 @@ export const GamingView = ({
       const nextLabel = nextIsp?.isp_name || nextIsp?.id || t(lang, 'gamingIspUnknown');
       onPushLog?.('INFO', `[Roaming:${reason}] ISP switched -> ${nextLabel}`);
       onShowToast?.('info', t(lang, 'gamingRoamingUpdated', { isp: nextLabel }));
-      // Re-check IPv6 capability on the new network bearer
       void detectIpv6Support().then((v6) => {
         setIpv6Status({
           checked: true,
@@ -201,9 +316,35 @@ export const GamingView = ({
     };
   }, []);
 
-  // Dual-Hop Live Ping Ticker (every 5s while Gaming Mode DNS is active or live monitor enabled)
+  // Probe regional game server endpoints when game changes
+  const runRegionProbes = useCallback(async (gameObj) => {
+    setProbingRegions(true);
+    try {
+      const res = await probeGameServerRegions(gameObj);
+      setRegionPings(res.pings || {});
+      setFastestRegionCode(res.bestRegion || null);
+    } finally {
+      setProbingRegions(false);
+    }
+  }, []);
+
   useEffect(() => {
-    if (!activeGamingDns || !dualHopLive) {
+    void runRegionProbes(selectedGame);
+  }, [selectedGame, runRegionProbes]);
+
+  const hasActiveGamingSession = Boolean(activeGamingDns || activeWgTunnel);
+
+  // Reset sparkline history when session ends
+  useEffect(() => {
+    if (!hasActiveGamingSession) {
+      setPingHistory([]);
+      setDualHopSample(null);
+    }
+  }, [hasActiveGamingSession]);
+
+  // Live 15-Sample Ping & Packet Loss Sparkline + Dual-Hop Ticker (every 4s while Gaming session active)
+  useEffect(() => {
+    if (!hasActiveGamingSession || !dualHopLive) {
       return;
     }
     let cancelled = false;
@@ -212,23 +353,41 @@ export const GamingView = ({
       const sample = await probeDualHopLatency(selectedGame);
       if (!cancelled) {
         setDualHopSample(sample);
+        setPingHistory((prev) => [
+          ...prev.slice(-14),
+          typeof sample.gameEndpointMs === 'number' ? sample.gameEndpointMs : null,
+        ]);
       }
     };
     void runProbe();
     const timer = window.setInterval(() => {
       void runProbe();
-    }, 5000);
+    }, 4000);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [activeGamingDns, dualHopLive, selectedGame]);
+  }, [hasActiveGamingSession, dualHopLive, selectedGame]);
+
+  // Cleanly restore Desktop OS DNS if window unloads while Gaming DNS TUN is active
+  useEffect(() => {
+    if (!isTauri || !activeGamingDns) return;
+    const handleUnload = () => {
+      void disconnectGamingDns();
+    };
+    window.addEventListener('beforeunload', handleUnload);
+    return () => window.removeEventListener('beforeunload', handleUnload);
+  }, [isTauri, activeGamingDns]);
 
   useEffect(() => {
     return () => {
       if (abortRef.current) {
         abortRef.current.abort();
         abortRef.current = null;
+      }
+      if (wgAbortRef.current) {
+        wgAbortRef.current.abort();
+        wgAbortRef.current = null;
       }
     };
   }, []);
@@ -243,6 +402,11 @@ export const GamingView = ({
     return null;
   }, [selectedIspOverride, ispInfo]);
 
+  const effectiveCarrierMtu = useMemo(
+    () => resolveCarrierWgMtu(1320, activeIspProfile),
+    [activeIspProfile]
+  );
+
   const ispPresetDnsIdSet = useMemo(() => {
     const rawIds =
       activeIspProfile?.recommendedDns ||
@@ -255,11 +419,39 @@ export const GamingView = ({
     return mapped;
   }, [activeIspProfile, ispInfo]);
 
+  const sparklineStats = useMemo(
+    () => computePingSparklineStats(pingHistory, { maxSamples: 15, width: 260, height: 52, padding: 6 }),
+    [pingHistory]
+  );
+
+  const qrSvgData = useMemo(() => {
+    if (!qrModalData?.confText) return null;
+    const matrix = generateQrMatrix(qrModalData.confText);
+    return buildQrSvgPath(matrix, 2);
+  }, [qrModalData]);
+
+  const safeBotUsername = useMemo(
+    () => sanitizeTelegramBotUsername(botUsername),
+    [botUsername]
+  );
+  const telegramBuyGamingDnsUrl = `https://t.me/${safeBotUsername}?start=buy_gaming_dns`;
+
   const handleChangeIspOverride = useCallback((nextId) => {
     setSelectedIspOverride(nextId);
     if (typeof localStorage !== 'undefined') {
       try {
         localStorage.setItem(ISP_OVERRIDE_STORAGE_KEY, nextId);
+      } catch {
+        // ignore storage errors
+      }
+    }
+  }, []);
+
+  const handleSelectRegion = useCallback((nextRegion) => {
+    setSelectedRegion(nextRegion);
+    if (typeof localStorage !== 'undefined') {
+      try {
+        localStorage.setItem(TARGET_REGION_STORAGE_KEY, nextRegion);
       } catch {
         // ignore storage errors
       }
@@ -341,10 +533,47 @@ export const GamingView = ({
     }
   }, [scanning, allProviders, selectedGame, ipv6Status.supported, activeIspProfile, ispInfo, onPushLog]);
 
+  /**
+   * Server-verified entitlement gate (`POST /api/gaming/activate-session`) before activating Gaming DNS.
+   */
+  const verifyGamingSessionEntitlement = useCallback(async () => {
+    if (entitlement.isTrialExpired) {
+      onShowToast?.('error', t(lang, 'gamingTrialExpiredTitle'));
+      return false;
+    }
+    if (!session?.token) {
+      return true;
+    }
+    const res = await activateGamingSession(session);
+    if (res.gaming_access) {
+      setLocalGamingAccess(res.gaming_access);
+      onGamingAccessUpdated?.(res.gaming_access);
+      setNowSec(Math.floor(Date.now() / 1000));
+    }
+    if (!res.ok) {
+      if (res.error === 'GAMING_TRIAL_EXPIRED') {
+        onShowToast?.('error', t(lang, 'gamingTrialExpiredTitle'));
+        return false;
+      }
+      if (res.message) {
+        onShowToast?.('error', res.message);
+      }
+      return false;
+    }
+    return true;
+  }, [entitlement.isTrialExpired, session, lang, onGamingAccessUpdated, onShowToast]);
+
   const handleConnectProvider = useCallback(
     async (provider) => {
+      if (entitlement.isTrialExpired) {
+        onShowToast?.('error', t(lang, 'gamingTrialExpiredTitle'));
+        return;
+      }
       setApplyingId(provider.id);
       try {
+        const permitted = await verifyGamingSessionEntitlement();
+        if (!permitted) return;
+
         const resolvedSecondary = resolveEffectiveSecondaryDns(provider, scanResults);
         const activeState = await connectGamingDns({
           provider,
@@ -366,7 +595,16 @@ export const GamingView = ({
         setApplyingId(null);
       }
     },
-    [scanResults, selectedGame, lang, onChangeActiveGamingDns, onPushLog, onShowToast]
+    [
+      entitlement.isTrialExpired,
+      verifyGamingSessionEntitlement,
+      scanResults,
+      selectedGame,
+      lang,
+      onChangeActiveGamingDns,
+      onPushLog,
+      onShowToast,
+    ]
   );
 
   const handleDisconnectGamingDns = useCallback(async () => {
@@ -374,7 +612,7 @@ export const GamingView = ({
     try {
       await disconnectGamingDns();
       onChangeActiveGamingDns?.(null);
-      onPushLog?.('INFO', '[Gaming] Default ISP DNS restored.');
+      onPushLog?.('INFO', '[Gaming] Default ISP DNS restored & cache flushed.');
       onShowToast?.('info', t(lang, 'gamingDisconnectedToast'));
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -383,6 +621,198 @@ export const GamingView = ({
       setDisconnectingDns(false);
     }
   }, [lang, onChangeActiveGamingDns, onPushLog, onShowToast]);
+
+  // WireGuard Gaming Node Benchmark (strictly respects wg_gaming_enabled server lock)
+  const handleBenchmarkWireguard = useCallback(async () => {
+    if (wgLockedByServer) return;
+    if (entitlement.isTrialExpired) {
+      onShowToast?.('error', t(lang, 'gamingTrialExpiredTitle'));
+      return;
+    }
+    if (wgAbortRef.current) {
+      wgAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    wgAbortRef.current = controller;
+
+    setWgBenchmarking(true);
+    try {
+      const apiRes = await fetchWireguardGamingNodes(session, {
+        gameId: selectedGameId,
+        ispId: activeIspProfile?.id || undefined,
+      });
+
+      if (!apiRes.wg_gaming_enabled || apiRes.error === 'WG_GAMING_LOCKED') {
+        setWgLockedByServer(true);
+        setWgBenchmarks([]);
+        return;
+      }
+      if (!apiRes.ok) {
+        if (apiRes.error === 'GAMING_TRIAL_EXPIRED') {
+          onShowToast?.('error', t(lang, 'gamingTrialExpiredTitle'));
+        } else if (apiRes.message) {
+          onShowToast?.('error', apiRes.message);
+        }
+        return;
+      }
+
+      if (!apiRes.nodes || apiRes.nodes.length === 0) {
+        setWgBenchmarks([]);
+        onShowToast?.('info', t(lang, 'gamingWgNoNodes'));
+        return;
+      }
+
+      const effectiveRegion =
+        selectedRegion === 'auto' ? fastestRegionCode || 'auto' : selectedRegion;
+      const bench = await benchmarkWireguardGamingNodes(apiRes.nodes, {
+        gameId: selectedGameId,
+        targetRegion: effectiveRegion,
+        ispProfile: activeIspProfile,
+        signal: controller.signal,
+      });
+      if (!controller.signal.aborted) {
+        setWgBenchmarks(bench.ranked);
+        if (bench.bestNode) {
+          onPushLog?.(
+            'INFO',
+            `[Gaming:WG] Best WireGuard node: ${bench.bestNode.node.name} (${bench.bestNode.node.region}, MTU ${bench.bestNode.recommendedMtu}).`
+          );
+        }
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      onShowToast?.('error', msg);
+    } finally {
+      if (wgAbortRef.current === controller) {
+        wgAbortRef.current = null;
+      }
+      setWgBenchmarking(false);
+    }
+  }, [
+    wgLockedByServer,
+    entitlement.isTrialExpired,
+    session,
+    selectedGameId,
+    selectedRegion,
+    fastestRegionCode,
+    activeIspProfile,
+    lang,
+    onPushLog,
+    onShowToast,
+  ]);
+
+  const handleConnectWireguardNode = useCallback(
+    async (node) => {
+      if (wgLockedByServer) return;
+      if (entitlement.isTrialExpired) {
+        onShowToast?.('error', t(lang, 'gamingTrialExpiredTitle'));
+        return;
+      }
+      setWgApplyingNodeId(node.id);
+      try {
+        const permitted = await verifyGamingSessionEntitlement();
+        if (!permitted) return;
+
+        const chosenPrimary =
+          activeGamingDns?.primary_dns ||
+          bestResult?.provider?.primary ||
+          GAMING_DNS_PROVIDERS[0].primary;
+        const chosenSecondary =
+          activeGamingDns?.secondary_dns ||
+          fallbackResult?.provider?.primary ||
+          bestResult?.provider?.secondary ||
+          GAMING_DNS_PROVIDERS[0].secondary;
+
+        const res = await connectWireguardGamingNode({
+          node,
+          gameProfile: selectedGame,
+          ispProfile: activeIspProfile,
+          primaryDns: chosenPrimary,
+          secondaryDns: chosenSecondary,
+          bypassIranSites,
+          platform: 'desktop',
+        });
+        setActiveWgTunnel(res.activeState);
+        onPushLog?.(
+          'INFO',
+          `[Gaming:WG] Connected ${node.name} (${node.region}) MTU=${res.activeState.mtu}`
+        );
+        onShowToast?.(
+          'success',
+          t(lang, 'gamingWgConnectedToast', { name: node.name, mtu: res.activeState.mtu })
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        onShowToast?.('error', msg);
+      } finally {
+        setWgApplyingNodeId(null);
+      }
+    },
+    [
+      wgLockedByServer,
+      entitlement.isTrialExpired,
+      verifyGamingSessionEntitlement,
+      activeGamingDns,
+      bestResult,
+      fallbackResult,
+      selectedGame,
+      activeIspProfile,
+      bypassIranSites,
+      lang,
+      onPushLog,
+      onShowToast,
+    ]
+  );
+
+  const handleDisconnectWireguard = useCallback(async () => {
+    try {
+      await disconnectWireguardGamingNode();
+      setActiveWgTunnel(null);
+      onPushLog?.('INFO', '[Gaming:WG] WireGuard gaming tunnel disconnected.');
+      onShowToast?.('info', t(lang, 'gamingWgDisconnectedToast'));
+    } catch (err) {
+      onShowToast?.('error', err instanceof Error ? err.message : String(err));
+    }
+  }, [lang, onPushLog, onShowToast]);
+
+  const handleCopyWgConf = useCallback(
+    async (node) => {
+      const chosenPrimary =
+        activeGamingDns?.primary_dns ||
+        bestResult?.provider?.primary ||
+        GAMING_DNS_PROVIDERS[0].primary;
+      const confText = buildWireguardConfText(node, {
+        ispProfile: activeIspProfile,
+        primaryDns: chosenPrimary,
+      });
+      try {
+        await navigator.clipboard.writeText(confText);
+        onShowToast?.('success', t(lang, 'gamingWgConfCopiedToast'));
+      } catch {
+        onShowToast?.('error', 'Clipboard unavailable');
+      }
+    },
+    [activeGamingDns, bestResult, activeIspProfile, lang, onShowToast]
+  );
+
+  const handleOpenWgQrModal = useCallback(
+    (node) => {
+      const chosenPrimary =
+        activeGamingDns?.primary_dns ||
+        bestResult?.provider?.primary ||
+        GAMING_DNS_PROVIDERS[0].primary;
+      const confText = buildWireguardConfText(node, {
+        ispProfile: activeIspProfile,
+        primaryDns: chosenPrimary,
+      });
+      setQrModalData({
+        node,
+        confText,
+        mtu: resolveCarrierWgMtu(node.recommended_mtu ?? node.mtu, activeIspProfile),
+      });
+    },
+    [activeGamingDns, bestResult, activeIspProfile]
+  );
 
   const handleCopyIps = useCallback(
     async (provider, secondaryOverride) => {
@@ -425,6 +855,7 @@ export const GamingView = ({
         outbounds,
         personalConfigs,
         ispProfile: activeIspProfile,
+        platform: 'desktop',
       });
       await navigator.clipboard.writeText(JSON.stringify(compiled.config, null, 2));
       onShowToast?.('success', t(lang, 'gamingHybridCopiedToast'));
@@ -600,13 +1031,31 @@ export const GamingView = ({
       ? Math.min(100, Math.round((scanProgress.completed / scanProgress.total) * 100))
       : 0;
 
+  const bestWgNode = wgBenchmarks.find((b) => b.reachable) || wgBenchmarks[0] || null;
+  const trialExpired = entitlement.isTrialExpired;
+
+  const accessBadgeText = useMemo(() => {
+    if (entitlement.isProOrFlow) return t(lang, 'gamingPlanProBadge');
+    if (entitlement.isPaidGamingDns) {
+      const daysLeft = Math.max(1, Math.ceil(entitlement.gamingDnsRemainingSeconds / 86400));
+      return t(lang, 'gamingPlanDnsBadge', { days: daysLeft });
+    }
+    if (entitlement.isTrialActive) {
+      return t(lang, 'gamingTrialBadge', {
+        time: formatTrialCountdown(entitlement.trialRemainingSeconds, lang),
+      });
+    }
+    if (entitlement.isTrialExpired) return t(lang, 'gamingTrialExpiredTitle');
+    return t(lang, 'gamingTrialReadyBadge');
+  }, [entitlement, lang]);
+
   return (
     <div
       data-testid="gaming-view"
       className="flex-1 overflow-y-auto px-4 py-5 pb-24 md:px-6 md:py-6 md:pb-8"
     >
       <div className="mx-auto max-w-6xl space-y-4">
-        {/* Header Row + Detected ISP Badge */}
+        {/* Header Row + Access Tier / Trial Countdown + IPv6 + Detected ISP */}
         <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-200 dark:border-slate-800 pb-4">
           <div className="min-w-0">
             <div className="flex items-center gap-2.5">
@@ -621,6 +1070,28 @@ export const GamingView = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <div
+              data-testid="gaming-access-badge"
+              className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-2 text-[11px] font-semibold tabular-nums ${
+                entitlement.isProOrFlow || entitlement.isPaidGamingDns
+                  ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                  : entitlement.isTrialExpired
+                  ? 'border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                  : entitlement.isTrialActive
+                  ? 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                  : 'border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-300'
+              }`}
+            >
+              {entitlement.isTrialActive || entitlement.isTrialUnstarted ? (
+                <Clock size={13} className="shrink-0" />
+              ) : entitlement.isTrialExpired ? (
+                <Lock size={13} className="shrink-0" />
+              ) : (
+                <ShieldCheck size={13} className="shrink-0" />
+              )}
+              <span>{accessBadgeText}</span>
+            </div>
+
             <div
               data-testid="gaming-ipv6-badge"
               className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-2 text-[11px] font-semibold ${
@@ -663,127 +1134,304 @@ export const GamingView = ({
           </div>
         </div>
 
-        {/* Active Gaming DNS Session Banner */}
-        {activeGamingDns && (
+        {/* 24h Free Trial Expired Paywall Banner (80,000 Toman Gaming DNS Plan) */}
+        {trialExpired && (
+          <div
+            data-testid="gaming-trial-expired-card"
+            className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-amber-500/45 bg-amber-500/[0.08] px-4 py-3.5"
+          >
+            <div className="min-w-0 flex-1 space-y-1">
+              <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-amber-800 dark:text-amber-300">
+                <Lock size={15} className="shrink-0" />
+                <span>{t(lang, 'gamingTrialExpiredTitle')}</span>
+                <span className="rounded border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 font-mono text-[11px] tabular-nums">
+                  {t(lang, 'gamingUpgradePriceLabel')}
+                </span>
+              </div>
+              <p className="text-xs leading-relaxed text-slate-700 dark:text-slate-300">
+                {t(lang, 'gamingTrialExpiredDesc')}
+              </p>
+            </div>
+            <a
+              href={telegramBuyGamingDnsUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              data-testid="gaming-upgrade-telegram-link"
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-500 transition-colors duration-75"
+            >
+              <span>{t(lang, 'gamingUpgradeCta')}</span>
+              <ExternalLink size={13} />
+            </a>
+          </div>
+        )}
+
+        {/* Active Gaming Session Banner + Real-Time 15-Sample Ping & Packet Loss Sparkline Graph */}
+        {hasActiveGamingSession && (
           <div
             data-testid="gaming-active-banner"
-            className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-500/40 bg-emerald-500/[0.08] px-4 py-3"
+            className="rounded-xl border border-emerald-500/40 bg-emerald-500/[0.07] px-4 py-3.5 space-y-3"
           >
-            <div className="min-w-0 space-y-1">
-              <div className="flex items-center gap-2 text-xs font-bold text-emerald-700 dark:text-emerald-300">
-                <ShieldCheck size={16} className="shrink-0" />
-                <span>
-                  {t(lang, 'gamingActiveBannerTitle')}: {activeGamingDns.provider_name}
-                </span>
-                <span className="rounded border border-emerald-500/35 px-1.5 py-0.5 font-mono text-[10px] uppercase">
-                  {activeGamingDns.apply_mode === 'web_guide' ? 'WEB' : 'TUN'}
-                </span>
-              </div>
-              <div
-                className="flex flex-wrap items-center gap-3 font-mono text-xs tabular-nums text-slate-700 dark:text-slate-200"
-                dir="ltr"
-              >
-                <span>Primary: {activeGamingDns.primary_dns}</span>
-                {activeGamingDns.secondary_dns ? (
-                  <span>Secondary: {activeGamingDns.secondary_dns}</span>
-                ) : null}
-                <span className="font-sans text-[11px] text-slate-500 dark:text-slate-400">
-                  ({activeGamingDns.game_name})
-                </span>
-              </div>
-              {!isTauri && (
-                <div className="text-[11px] text-slate-600 dark:text-slate-300">
-                  <span className="font-semibold">{t(lang, 'gamingWebOsGuideTitle')}: </span>
-                  {t(lang, 'gamingWebOsGuideSteps')}
-                </div>
-              )}
-            </div>
-
-            <button
-              type="button"
-              data-testid="gaming-disconnect-btn"
-              disabled={disconnectingDns}
-              onClick={() => void handleDisconnectGamingDns()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs font-semibold text-rose-700 dark:text-rose-300 hover:bg-rose-500/20 transition-colors duration-75 disabled:opacity-50"
-            >
-              <Power size={14} />
-              <span>{t(lang, 'gamingDisconnectBtn')}</span>
-            </button>
-
-            {/* Dual-Hop Live Ping Ticker (Local ISP Edge vs Target Game Server every 5s) */}
-            <div
-              data-testid="gaming-dual-hop-ticker"
-              className="w-full flex flex-wrap items-center justify-between gap-2 border-t border-emerald-500/25 pt-2.5 text-[11px]"
-            >
-              <div className="flex flex-wrap items-center gap-3">
-                <span className="inline-flex items-center gap-1.5 font-semibold text-slate-700 dark:text-slate-200">
-                  <Activity size={13} className="text-emerald-500" />
-                  <span>{t(lang, 'gamingDualHopTitle')}</span>
-                </span>
-                <span className="flex items-center gap-1 text-slate-600 dark:text-slate-300">
-                  <span>{t(lang, 'gamingDualHopLocalEdge')}:</span>
-                  <strong
-                    data-testid="dual-hop-local-ms"
-                    className={`font-mono tabular-nums ${getLatencyColorClass(
-                      dualHopSample?.localEdgeMs ?? null
-                    )}`}
-                    dir="ltr"
-                  >
-                    {typeof dualHopSample?.localEdgeMs === 'number'
-                      ? `${dualHopSample.localEdgeMs} ms`
-                      : '—'}
-                  </strong>
-                </span>
-                <span className="flex items-center gap-1 text-slate-600 dark:text-slate-300">
-                  <span>{t(lang, 'gamingDualHopGameTarget')}:</span>
-                  <strong
-                    data-testid="dual-hop-game-ms"
-                    className={`font-mono tabular-nums ${getLatencyColorClass(
-                      dualHopSample?.gameEndpointMs ?? null
-                    )}`}
-                    dir="ltr"
-                  >
-                    {typeof dualHopSample?.gameEndpointMs === 'number'
-                      ? `${dualHopSample.gameEndpointMs} ms`
-                      : '—'}
-                  </strong>
-                </span>
-                {dualHopSample && (
-                  <span
-                    className={`rounded border px-1.5 py-0.5 font-medium ${
-                      dualHopSample.bottleneck === 'healthy'
-                        ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-                        : dualHopSample.bottleneck === 'local'
-                        ? 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300'
-                        : 'border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-300'
-                    }`}
-                  >
-                    {dualHopSample.bottleneck === 'healthy'
-                      ? t(lang, 'gamingDualHopHealthy')
-                      : dualHopSample.bottleneck === 'local'
-                      ? t(lang, 'gamingDualHopLocalJitter')
-                      : dualHopSample.bottleneck === 'game'
-                      ? t(lang, 'gamingDualHopGameLag')
-                      : t(lang, 'gamingDualHopOffline')}
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="min-w-0 space-y-1">
+                <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-emerald-700 dark:text-emerald-300">
+                  <ShieldCheck size={16} className="shrink-0" />
+                  <span>
+                    {activeWgTunnel
+                      ? `${t(lang, 'gamingWgActiveLabel')}: ${activeWgTunnel.node_name} (${activeWgTunnel.region})`
+                      : `${t(lang, 'gamingActiveBannerTitle')}: ${activeGamingDns.provider_name}`}
                   </span>
+                  <span className="rounded border border-emerald-500/35 px-1.5 py-0.5 font-mono text-[10px] uppercase">
+                    {activeWgTunnel
+                      ? `WG · MTU ${activeWgTunnel.mtu}`
+                      : activeGamingDns?.apply_mode === 'web_guide'
+                      ? 'WEB'
+                      : 'TUN'}
+                  </span>
+                </div>
+
+                {activeGamingDns && (
+                  <div
+                    className="flex flex-wrap items-center gap-3 font-mono text-xs tabular-nums text-slate-700 dark:text-slate-200"
+                    dir="ltr"
+                  >
+                    <span>Primary: {activeGamingDns.primary_dns}</span>
+                    {activeGamingDns.secondary_dns ? (
+                      <span>Secondary: {activeGamingDns.secondary_dns}</span>
+                    ) : null}
+                    <span className="font-sans text-[11px] text-slate-500 dark:text-slate-400">
+                      ({activeGamingDns.game_name})
+                    </span>
+                  </div>
+                )}
+
+                {activeWgTunnel && (
+                  <div
+                    className="flex flex-wrap items-center gap-3 font-mono text-xs tabular-nums text-slate-700 dark:text-slate-200"
+                    dir="ltr"
+                  >
+                    <span>Endpoint: {activeWgTunnel.endpoint}</span>
+                    <span>MTU: {activeWgTunnel.mtu}</span>
+                  </div>
+                )}
+
+                <div className="text-[11px] text-slate-600 dark:text-slate-300">
+                  {isTauri ? (
+                    <span>{t(lang, 'gamingDnsFlushNote')}</span>
+                  ) : (
+                    <>
+                      <span className="font-semibold">{t(lang, 'gamingWebOsGuideTitle')}: </span>
+                      {t(lang, 'gamingWebOsGuideSteps')}
+                    </>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {activeWgTunnel && (
+                  <button
+                    type="button"
+                    data-testid="gaming-wg-disconnect-btn"
+                    onClick={() => void handleDisconnectWireguard()}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs font-semibold text-rose-700 dark:text-rose-300 hover:bg-rose-500/20 transition-colors duration-75"
+                  >
+                    <Power size={14} />
+                    <span>{t(lang, 'gamingWgDisconnectBtn')}</span>
+                  </button>
+                )}
+                {activeGamingDns && (
+                  <button
+                    type="button"
+                    data-testid="gaming-disconnect-btn"
+                    disabled={disconnectingDns}
+                    onClick={() => void handleDisconnectGamingDns()}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs font-semibold text-rose-700 dark:text-rose-300 hover:bg-rose-500/20 transition-colors duration-75 disabled:opacity-50"
+                  >
+                    <Power size={14} />
+                    <span>{t(lang, 'gamingDisconnectBtn')}</span>
+                  </button>
                 )}
               </div>
+            </div>
 
-              <button
-                type="button"
-                data-testid="dual-hop-toggle-btn"
-                onClick={() => setDualHopLive((prev) => !prev)}
-                className="rounded border border-slate-300 dark:border-slate-700 bg-white/80 dark:bg-slate-900/80 px-2 py-0.5 text-[10px] font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+            {/* Live 15-Sample Ping & Packet Loss Sparkline + Dual-Hop Diagnostic */}
+            <div
+              data-testid="gaming-sparkline-card"
+              className="grid grid-cols-1 gap-3 border-t border-emerald-500/25 pt-3 md:grid-cols-12 md:items-center"
+            >
+              <div className="md:col-span-5 flex items-center gap-3">
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center justify-between text-[11px] font-semibold text-slate-700 dark:text-slate-200">
+                    <span className="inline-flex items-center gap-1.5">
+                      <Activity size={13} className="text-emerald-500" />
+                      <span>{t(lang, 'gamingSparklineTitle')}</span>
+                    </span>
+                    <span className="font-mono text-[10px] tabular-nums text-slate-500 dark:text-slate-400">
+                      {t(lang, 'gamingSparklineSamples', { count: sparklineStats.samples.length })}
+                    </span>
+                  </div>
+                  <svg
+                    data-testid="gaming-ping-sparkline"
+                    viewBox="0 0 260 52"
+                    className="mt-1.5 h-13 w-full rounded border border-slate-200/80 dark:border-slate-700/80 bg-white/80 dark:bg-[#09101E]/85"
+                    role="img"
+                    aria-label={t(lang, 'gamingSparklineTitle')}
+                  >
+                    <line
+                      x1="6"
+                      y1="26"
+                      x2="254"
+                      y2="26"
+                      stroke="currentColor"
+                      strokeDasharray="3 3"
+                      className="text-slate-200 dark:text-slate-800"
+                      strokeWidth="1"
+                    />
+                    {sparklineStats.polyline && (
+                      <polyline
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        className="text-emerald-500"
+                        points={sparklineStats.polyline}
+                      />
+                    )}
+                    {sparklineStats.points.map((pt) => (
+                      <circle
+                        key={pt.index}
+                        cx={pt.x}
+                        cy={pt.y}
+                        r={pt.dropped ? 2.6 : 2.1}
+                        className={
+                          pt.dropped
+                            ? 'fill-rose-500'
+                            : typeof pt.ms === 'number' && pt.ms > 165
+                            ? 'fill-amber-500'
+                            : 'fill-emerald-500'
+                        }
+                      />
+                    ))}
+                  </svg>
+                </div>
+              </div>
+
+              <div className="md:col-span-4 grid grid-cols-3 gap-2 text-center">
+                <div className="rounded-lg border border-slate-200/80 dark:border-slate-700/80 bg-white/80 dark:bg-[#09101E]/80 px-2 py-1.5">
+                  <div className="text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                    {t(lang, 'gamingSparklineAvg')}
+                  </div>
+                  <div
+                    data-testid="sparkline-avg-ms"
+                    className={`mt-0.5 font-mono text-xs font-bold tabular-nums ${getLatencyColorClass(
+                      sparklineStats.avgMs
+                    )}`}
+                    dir="ltr"
+                  >
+                    {sparklineStats.avgMs !== null ? `${sparklineStats.avgMs} ms` : '—'}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-slate-200/80 dark:border-slate-700/80 bg-white/80 dark:bg-[#09101E]/80 px-2 py-1.5">
+                  <div className="text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                    {t(lang, 'gamingSparklineJitter')}
+                  </div>
+                  <div
+                    data-testid="sparkline-jitter-ms"
+                    className="mt-0.5 font-mono text-xs font-bold tabular-nums text-slate-800 dark:text-slate-100"
+                    dir="ltr"
+                  >
+                    {sparklineStats.jitterMs !== null ? `${sparklineStats.jitterMs} ms` : '—'}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-slate-200/80 dark:border-slate-700/80 bg-white/80 dark:bg-[#09101E]/80 px-2 py-1.5">
+                  <div className="text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                    {t(lang, 'gamingSparklineLoss')}
+                  </div>
+                  <div
+                    data-testid="sparkline-loss-pct"
+                    className={`mt-0.5 font-mono text-xs font-bold tabular-nums ${
+                      sparklineStats.packetLossPct > 0
+                        ? 'text-rose-600 dark:text-rose-400'
+                        : 'text-emerald-600 dark:text-emerald-400'
+                    }`}
+                    dir="ltr"
+                  >
+                    {sparklineStats.packetLossPct}%
+                  </div>
+                </div>
+              </div>
+
+              <div
+                data-testid="gaming-dual-hop-ticker"
+                className="md:col-span-3 flex flex-col items-end justify-between gap-1.5 text-[11px]"
               >
-                {dualHopLive ? t(lang, 'gamingDualHopPause') : t(lang, 'gamingDualHopResume')}
-              </button>
+                <div className="flex flex-wrap items-center justify-end gap-2">
+                  <span className="text-slate-500 dark:text-slate-400">
+                    {t(lang, 'gamingDualHopLocalEdge')}:{' '}
+                    <strong
+                      data-testid="dual-hop-local-ms"
+                      className={`font-mono tabular-nums ${getLatencyColorClass(
+                        dualHopSample?.localEdgeMs ?? null
+                      )}`}
+                      dir="ltr"
+                    >
+                      {typeof dualHopSample?.localEdgeMs === 'number'
+                        ? `${dualHopSample.localEdgeMs} ms`
+                        : '—'}
+                    </strong>
+                  </span>
+                  <span className="text-slate-500 dark:text-slate-400">
+                    {t(lang, 'gamingDualHopGameTarget')}:{' '}
+                    <strong
+                      data-testid="dual-hop-game-ms"
+                      className={`font-mono tabular-nums ${getLatencyColorClass(
+                        dualHopSample?.gameEndpointMs ?? null
+                      )}`}
+                      dir="ltr"
+                    >
+                      {typeof dualHopSample?.gameEndpointMs === 'number'
+                        ? `${dualHopSample.gameEndpointMs} ms`
+                        : '—'}
+                    </strong>
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  {dualHopSample && (
+                    <span
+                      className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${
+                        dualHopSample.bottleneck === 'healthy'
+                          ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                          : dualHopSample.bottleneck === 'local'
+                          ? 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                          : 'border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                      }`}
+                    >
+                      {dualHopSample.bottleneck === 'healthy'
+                        ? t(lang, 'gamingDualHopHealthy')
+                        : dualHopSample.bottleneck === 'local'
+                        ? t(lang, 'gamingDualHopLocalJitter')
+                        : dualHopSample.bottleneck === 'game'
+                        ? t(lang, 'gamingDualHopGameLag')
+                        : t(lang, 'gamingDualHopOffline')}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    data-testid="dual-hop-toggle-btn"
+                    onClick={() => setDualHopLive((prev) => !prev)}
+                    className="rounded border border-slate-300 dark:border-slate-700 bg-white/80 dark:bg-slate-900/80 px-2 py-0.5 text-[10px] font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  >
+                    {dualHopLive ? t(lang, 'gamingDualHopPause') : t(lang, 'gamingDualHopResume')}
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
         )}
 
-        {/* Control Bar: Game & Operator Selectors + Scan Launcher + ISP Recommendation + Hybrid Mode */}
+        {/* Control Bar: Game, Operator, Target Region, Process Split-Tunneling + ISP Rec + Hybrid */}
         <div className="grid grid-cols-1 gap-3 lg:grid-cols-12">
-          {/* Left: Game + ISP Selector & Scan Launcher */}
+          {/* Left: Game + ISP Selector + Target Region + Scan Launcher */}
           <div className="lg:col-span-7 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1628] p-4 space-y-3">
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-12 sm:items-end">
               <div className="sm:col-span-5">
@@ -865,9 +1513,88 @@ export const GamingView = ({
               </div>
             </div>
 
-            {/* Game Route Metadata + Progress Bar */}
-            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
-              <span>{selectedGame.publisher[lang] || selectedGame.publisher.en}</span>
+            {/* Target Server Region Selector with live RTT */}
+            <div className="space-y-1.5 border-t border-slate-200/80 dark:border-slate-800 pt-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  <MapPin size={12} className="text-emerald-500" />
+                  <span>{t(lang, 'gamingRegionLabel')}</span>
+                </span>
+                <button
+                  type="button"
+                  data-testid="gaming-region-ping-btn"
+                  disabled={probingRegions}
+                  onClick={() => void runRegionProbes(selectedGame)}
+                  className="text-[11px] font-semibold text-emerald-600 dark:text-emerald-400 hover:underline disabled:opacity-50"
+                >
+                  {probingRegions ? '...' : t(lang, 'gamingRegionPingBtn')}
+                </button>
+              </div>
+
+              <div
+                data-testid="gaming-region-selector"
+                className="grid grid-cols-2 gap-1.5 sm:grid-cols-5"
+              >
+                {GAME_SERVER_REGIONS.map((reg) => {
+                  const active = selectedRegion === reg.id;
+                  const rtt = reg.id === 'auto'
+                    ? fastestRegionCode
+                      ? regionPings[fastestRegionCode]
+                      : null
+                    : regionPings[reg.id];
+                  const isFastest = reg.id !== 'auto' && fastestRegionCode === reg.id;
+
+                  return (
+                    <button
+                      key={reg.id}
+                      type="button"
+                      data-testid={`gaming-region-${reg.id}`}
+                      onClick={() => handleSelectRegion(reg.id)}
+                      className={`flex flex-col items-start rounded-lg border px-2.5 py-1.5 text-start transition-colors duration-75 ${
+                        active
+                          ? 'border-emerald-500/50 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                          : 'border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-[#09101E] text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      <div className="flex w-full items-center justify-between gap-1 text-[11px] font-semibold">
+                        <span className="truncate">{reg.shortLabel[lang] || reg.shortLabel.en}</span>
+                        {isFastest && (
+                          <span className="text-[9px] font-bold text-emerald-600 dark:text-emerald-400">
+                            ★
+                          </span>
+                        )}
+                      </div>
+                      <span
+                        className={`mt-0.5 font-mono text-[10px] tabular-nums ${getLatencyColorClass(
+                          rtt
+                        )}`}
+                        dir="ltr"
+                      >
+                        {typeof rtt === 'number' ? `${rtt} ms` : reg.id === 'auto' ? 'AUTO' : '—'}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Process-Name Split Tunneling & Scan Metadata */}
+            <div
+              data-testid="gaming-process-split-info"
+              className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200/80 dark:border-slate-800 pt-2 text-[11px] text-slate-500 dark:text-slate-400"
+            >
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Cpu size={13} className="shrink-0 text-emerald-500" />
+                <span className="font-semibold text-slate-700 dark:text-slate-300">
+                  {t(lang, 'gamingProcessSplitLabel')}:
+                </span>
+                <span className="font-mono text-[10px] text-slate-600 dark:text-slate-400" dir="ltr">
+                  {(selectedGame.processNames || []).slice(0, 3).join(', ')}
+                  {(selectedGame.processNames || []).length > 3
+                    ? ` +${selectedGame.processNames.length - 3}`
+                    : ''}
+                </span>
+              </div>
               <span className="font-mono tabular-nums">
                 {scanProgress.total > 0
                   ? `${scanProgress.completed}/${scanProgress.total} (${progressPct}%)`
@@ -925,11 +1652,13 @@ export const GamingView = ({
 
                 <button
                   type="button"
-                  disabled={applyingId === bestResult.provider.id}
+                  disabled={trialExpired || applyingId === bestResult.provider.id}
                   onClick={() => void handleConnectProvider(bestResult.provider)}
                   className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 transition-colors duration-75 disabled:opacity-50"
                 >
-                  {applyingId === bestResult.provider.id
+                  {trialExpired
+                    ? t(lang, 'gamingLockedConnectBtn')
+                    : applyingId === bestResult.provider.id
                     ? t(lang, 'gamingConnectingBtn')
                     : t(lang, 'gamingConnectBtn')}
                 </button>
@@ -980,11 +1709,11 @@ export const GamingView = ({
                 </div>
                 <button
                   type="button"
-                  disabled={applyingId === recommendedIspEntry.provider.id}
+                  disabled={trialExpired || applyingId === recommendedIspEntry.provider.id}
                   onClick={() => void handleConnectProvider(recommendedIspEntry.provider)}
                   className="shrink-0 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 transition-colors duration-75 disabled:opacity-50"
                 >
-                  {t(lang, 'gamingConnectBtn')}
+                  {trialExpired ? <Lock size={13} /> : t(lang, 'gamingConnectBtn')}
                 </button>
               </div>
             </div>
@@ -1048,6 +1777,161 @@ export const GamingView = ({
               )}
             </div>
           </div>
+        </div>
+
+        {/* Dedicated WireGuard Gaming Tunnel Section (Admin-Controlled Lock/Unlock) */}
+        <div
+          data-testid="gaming-wg-section"
+          className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1628] p-4 space-y-3"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                {wgLockedByServer ? (
+                  <Lock size={15} className="shrink-0 text-slate-400" />
+                ) : (
+                  <Shield size={15} className="shrink-0 text-emerald-500" />
+                )}
+                <h2 className="text-xs font-bold text-slate-900 dark:text-white">
+                  {t(lang, 'gamingWgTabTitle')}
+                </h2>
+                <span
+                  data-testid="gaming-wg-lock-status"
+                  className={`rounded border px-2 py-0.5 font-mono text-[10px] font-semibold ${
+                    wgLockedByServer
+                      ? 'border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                      : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                  }`}
+                >
+                  {wgLockedByServer
+                    ? t(lang, 'gamingWgLockedTitle')
+                    : `MTU ${effectiveCarrierMtu}`}
+                </span>
+              </div>
+              <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                {wgLockedByServer
+                  ? t(lang, 'gamingWgLockedDesc')
+                  : t(lang, 'gamingWgUnlockedDesc')}
+              </p>
+            </div>
+
+            {!wgLockedByServer && (
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  data-testid="gaming-wg-benchmark-btn"
+                  disabled={wgBenchmarking || trialExpired}
+                  onClick={() => void handleBenchmarkWireguard()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#09101E] px-3 py-1.5 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors duration-75 disabled:opacity-50"
+                >
+                  <Zap size={13} className="text-emerald-500" />
+                  <span>
+                    {wgBenchmarking
+                      ? t(lang, 'gamingWgBenchmarkingBtn')
+                      : t(lang, 'gamingWgBenchmarkBtn')}
+                  </span>
+                </button>
+
+                {bestWgNode && (
+                  <button
+                    type="button"
+                    data-testid="gaming-wg-connect-best-btn"
+                    disabled={trialExpired || wgApplyingNodeId === bestWgNode.node.id}
+                    onClick={() => void handleConnectWireguardNode(bestWgNode.node)}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 transition-colors duration-75 disabled:opacity-50"
+                  >
+                    <Play size={13} />
+                    <span>{t(lang, 'gamingWgConnectBestBtn')}</span>
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+
+          {!wgLockedByServer && wgBenchmarks.length > 0 && (
+            <div className="divide-y divide-slate-100 dark:divide-slate-800/80 border-t border-slate-200 dark:border-slate-800 pt-2">
+              {wgBenchmarks.map((item, idx) => {
+                const isBest = idx === 0 && item.reachable;
+                const isActive = activeWgTunnel?.node_id === item.node.id;
+                return (
+                  <div
+                    key={item.node.id}
+                    data-testid={`gaming-wg-node-${item.node.id}`}
+                    className="flex flex-wrap items-center justify-between gap-2 py-2 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center gap-2 min-w-0">
+                      <span className="font-mono text-[11px] text-slate-400">#{idx + 1}</span>
+                      <span className="font-semibold text-slate-900 dark:text-slate-100">
+                        {item.node.name}
+                      </span>
+                      <span className="rounded border border-slate-200 dark:border-slate-700 px-1.5 py-0.5 font-mono text-[10px] text-slate-600 dark:text-slate-300">
+                        {item.node.region}
+                      </span>
+                      <span className="font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400" dir="ltr">
+                        MTU {item.recommendedMtu}
+                      </span>
+                      {isBest && (
+                        <span className="rounded border border-emerald-500/40 bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-bold text-emerald-700 dark:text-emerald-300">
+                          #1
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        className={`font-mono text-xs font-semibold tabular-nums ${getLatencyColorClass(
+                          item.latencyMs
+                        )}`}
+                        dir="ltr"
+                      >
+                        {typeof item.latencyMs === 'number' ? `${item.latencyMs} ms` : '—'}
+                      </span>
+                      <span className="font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400" dir="ltr">
+                        {typeof item.jitterMs === 'number'
+                          ? `±${item.jitterMs}ms · ${item.packetLossPct}%`
+                          : ''}
+                      </span>
+
+                      <button
+                        type="button"
+                        data-testid={`gaming-wg-copy-conf-${item.node.id}`}
+                        onClick={() => void handleCopyWgConf(item.node)}
+                        className="inline-flex items-center gap-1 rounded border border-slate-200 dark:border-slate-700 px-2 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                      >
+                        <Copy size={12} />
+                        <span>{t(lang, 'gamingWgCopyConfBtn')}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        data-testid={`gaming-wg-qr-${item.node.id}`}
+                        onClick={() => handleOpenWgQrModal(item.node)}
+                        className="inline-flex items-center gap-1 rounded border border-slate-200 dark:border-slate-700 px-2 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                      >
+                        <QrCode size={12} />
+                        <span>{t(lang, 'gamingWgShowQrBtn')}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={trialExpired || wgApplyingNodeId === item.node.id}
+                        onClick={() => void handleConnectWireguardNode(item.node)}
+                        className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors duration-75 disabled:opacity-50 ${
+                          isActive
+                            ? 'border border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                            : 'bg-slate-900 dark:bg-emerald-600 text-white hover:bg-slate-700 dark:hover:bg-emerald-500'
+                        }`}
+                      >
+                        {wgApplyingNodeId === item.node.id
+                          ? t(lang, 'gamingConnectingBtn')
+                          : t(lang, 'gamingConnectBtn')}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         {/* Category Filter Tabs + Search + Compact Custom DNS Form */}
@@ -1312,17 +2196,21 @@ export const GamingView = ({
                             <button
                               type="button"
                               data-testid={`gaming-connect-btn-${provider.id}`}
-                              disabled={applyingId === provider.id}
+                              disabled={trialExpired || applyingId === provider.id}
                               onClick={() => void handleConnectProvider(provider)}
-                              className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors duration-75 ${
+                              className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors duration-75 disabled:opacity-50 ${
                                 isActive
                                   ? 'border border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
                                   : 'bg-slate-900 dark:bg-emerald-600 text-white hover:bg-slate-700 dark:hover:bg-emerald-500'
                               }`}
                             >
-                              {applyingId === provider.id
-                                ? t(lang, 'gamingConnectingBtn')
-                                : t(lang, 'gamingConnectBtn')}
+                              {trialExpired ? (
+                                <Lock size={11} />
+                              ) : applyingId === provider.id ? (
+                                t(lang, 'gamingConnectingBtn')
+                              ) : (
+                                t(lang, 'gamingConnectBtn')
+                              )}
                             </button>
                           </div>
                         </td>
@@ -1335,6 +2223,72 @@ export const GamingView = ({
           </div>
         </div>
       </div>
+
+      {/* WireGuard Local SVG QR Code & .conf Modal */}
+      {qrModalData && qrSvgData && (
+        <div
+          data-testid="gaming-wg-qr-modal"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label={t(lang, 'gamingWgQrModalTitle')}
+        >
+          <div className="w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0D1628] p-5 space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <h3 className="truncate text-sm font-bold text-slate-900 dark:text-white">
+                  {t(lang, 'gamingWgQrModalTitle')}
+                </h3>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  {qrModalData.node.name} · {qrModalData.node.region} · MTU {qrModalData.mtu}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setQrModalData(null)}
+                className="rounded-lg border border-slate-200 dark:border-slate-700 p-1.5 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X size={15} />
+              </button>
+            </div>
+
+            <div className="flex justify-center rounded-lg border border-slate-200 dark:border-slate-700 bg-white p-4">
+              <svg
+                viewBox={`0 0 ${qrSvgData.viewBoxSize} ${qrSvgData.viewBoxSize}`}
+                className="h-52 w-52"
+                shapeRendering="crispEdges"
+                role="img"
+                aria-label="WireGuard Configuration QR Code"
+              >
+                <rect
+                  width={qrSvgData.viewBoxSize}
+                  height={qrSvgData.viewBoxSize}
+                  fill="#ffffff"
+                />
+                <path d={qrSvgData.pathD} fill="#0f172a" />
+              </svg>
+            </div>
+
+            <pre
+              dir="ltr"
+              className="max-h-40 overflow-auto rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#09101E] p-3 font-mono text-[11px] text-slate-800 dark:text-slate-200"
+            >
+              {qrModalData.confText}
+            </pre>
+
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => void handleCopyWgConf(qrModalData.node)}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-500"
+              >
+                <Copy size={13} />
+                <span>{t(lang, 'gamingWgCopyConfBtn')}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

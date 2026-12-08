@@ -6,8 +6,15 @@
  * - Honest reporting: UDP-only servers in browser sandbox report `udp_only` (zero fake pings)
  */
 
-import { isValidDnsIpv4 } from '../data/gamingDns.js';
+import { isValidDnsIpv4 } from '../data/gamingDns';
 import { getActiveBackendUrls, isTauriRuntime } from './api';
+import {
+  buildWireguardConfText,
+  buildWireguardGamingSingboxConfig,
+  parseWgEndpoint,
+  rankWireguardGamingNodes,
+  resolveCarrierWgMtu,
+} from '../utils/wireguardGamingConfig';
 
 export const BENCHMARK_CONCURRENCY = 15;
 export const PROBE_TIMEOUT_MS = 1400;
@@ -1071,5 +1078,292 @@ export async function probeDualHopLatency(gameProfile, options = {}) {
     measuredAt: new Date().toISOString(),
   };
 }
+
+const WEB_WG_GAMING_STORAGE_KEY = 'sentra_web_active_wg_gaming_v1';
+
+/**
+ * Probes a single WireGuard gaming endpoint (4 RTT samples) to measure real latency, jitter, and loss.
+ * Uses native Tauri TCP/UDP probe when available, or real fetch/no-cors timing in web preview.
+ */
+async function probeSingleWgEndpoint(node, timeoutMs = 1500, signal) {
+  const { server, serverPort } = parseWgEndpoint(node.endpoint || `${node.server}:${node.server_port}`);
+  const tauriInvoker =
+    typeof window !== 'undefined'
+      ? window.__TAURI__?.core?.invoke || window.__TAURI_INTERNALS__?.invoke
+      : null;
+
+  const samples = [];
+  const sampleCount = 4;
+
+  for (let i = 0; i < sampleCount; i++) {
+    if (signal?.aborted) break;
+    if (tauriInvoker) {
+      try {
+        const ms = await tauriInvoker('ping_server', {
+          host: server,
+          port: serverPort,
+          timeoutMs,
+        });
+        if (typeof ms === 'number' && Number.isFinite(ms) && ms > 0 && ms < timeoutMs) {
+          samples.push(Math.round(ms));
+          continue;
+        }
+      } catch {
+        // Fall through to HTTP RTT check
+      }
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const onAbort = () => controller.abort();
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+
+    const started = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    try {
+      await fetch(`https://${server}`, {
+        method: 'HEAD',
+        mode: 'no-cors',
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      const elapsed = Math.max(
+        1,
+        Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - started)
+      );
+      if (elapsed < timeoutMs) {
+        samples.push(elapsed);
+      }
+    } catch (err) {
+      const elapsed = Math.max(
+        1,
+        Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - started)
+      );
+      // Fast TCP RST/TLS rejection on a valid reachable server still reflects real RTT when < 75% timeout
+      const isAbort = err instanceof Error && err.name === 'AbortError';
+      if (!isAbort && elapsed > 2 && elapsed < timeoutMs * 0.75) {
+        samples.push(elapsed);
+      }
+    } finally {
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
+    }
+  }
+
+  if (samples.length === 0) {
+    return {
+      latencyMs: null,
+      jitterMs: null,
+      packetLossPct: 100,
+      reachable: false,
+    };
+  }
+
+  const avg = Math.round(samples.reduce((a, b) => a + b, 0) / samples.length);
+  let jitter = 0;
+  if (samples.length >= 2) {
+    let diffSum = 0;
+    for (let i = 1; i < samples.length; i++) {
+      diffSum += Math.abs(samples[i] - samples[i - 1]);
+    }
+    jitter = Math.round(diffSum / (samples.length - 1));
+  }
+  const packetLossPct = Math.round(((sampleCount - samples.length) / sampleCount) * 100);
+
+  return {
+    latencyMs: avg,
+    jitterMs: jitter,
+    packetLossPct,
+    reachable: true,
+  };
+}
+
+/**
+ * Probes regional competitive game server gateways (BH, AE, DE, TR) concurrently
+ * and returns live RTT measurements plus the lowest-ping recommended region.
+ * @param {any} gameProfile
+ * @param {{ timeoutMs?: number; probeUrlFn?: (url: string, timeoutMs: number) => Promise<number | null> }} [options]
+ */
+export async function probeGameServerRegions(gameProfile, options = {}) {
+  const timeoutMs = Number(options.timeoutMs || 2200);
+  const endpoints = gameProfile?.regionEndpoints || {
+    BH: 'https://dynamodb.me-south-1.amazonaws.com/ping',
+    AE: 'https://dynamodb.me-central-1.amazonaws.com/ping',
+    DE: 'https://dynamodb.eu-central-1.amazonaws.com/ping',
+    TR: 'https://www.turktelekom.com.tr',
+  };
+
+  const defaultProbeUrl = async (url, limitMs) => {
+    const started = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    try {
+      await fetchWithTimeout(
+        url,
+        {
+          method: 'HEAD',
+          mode: 'no-cors',
+          cache: 'no-store',
+        },
+        limitMs
+      );
+      return Math.max(
+        1,
+        Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - started)
+      );
+    } catch {
+      return null;
+    }
+  };
+
+  const probeUrl = options.probeUrlFn || defaultProbeUrl;
+  const entries = Object.entries(endpoints);
+  /** @type {Record<string, number | null>} */
+  const pings = {};
+
+  await Promise.all(
+    entries.map(async ([regionCode, url]) => {
+      if (!url) {
+        pings[regionCode] = null;
+        return;
+      }
+      pings[regionCode] = await probeUrl(String(url), timeoutMs);
+    })
+  );
+
+  let bestRegion = null;
+  let bestPingMs = Number.POSITIVE_INFINITY;
+  for (const [code, ms] of Object.entries(pings)) {
+    if (typeof ms === 'number' && Number.isFinite(ms) && ms < bestPingMs) {
+      bestPingMs = ms;
+      bestRegion = code;
+    }
+  }
+
+  return {
+    pings,
+    bestRegion,
+    bestPingMs: Number.isFinite(bestPingMs) ? bestPingMs : null,
+    measuredAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * Benchmarks all active WireGuard gaming nodes from the user's real connection and ranks them
+ * combining real endpoint latency + jitter + packet loss + selected game + target region + Iranian ISP profile.
+ */
+export async function benchmarkWireguardGamingNodes(
+  nodes,
+  options = {}
+) {
+  const list = Array.isArray(nodes) ? nodes : [];
+  const { gameId = 'all', targetRegion = 'auto', ispProfile = null, signal, prober } = options;
+  const probeFn = typeof prober === 'function' ? prober : probeSingleWgEndpoint;
+  const probeById = new Map();
+
+  await Promise.all(
+    list.map(async (node) => {
+      if (signal?.aborted) return;
+      const metrics = await probeFn(node, 1500, signal);
+      probeById.set(node.id, metrics);
+    })
+  );
+
+  const ranked = rankWireguardGamingNodes(list, probeById, { gameId, targetRegion, ispProfile });
+  return {
+    ranked,
+    bestNode: ranked.find((r) => r.reachable) || ranked[0] || null,
+  };
+}
+
+/**
+ * Compiles and connects the selected WireGuard gaming node via sing-box (Tauri native)
+ * or saves active tunnel preview state + copyable `.conf` in Web Preview.
+ */
+export async function connectWireguardGamingNode({
+  node,
+  gameProfile,
+  ispProfile = null,
+  primaryDns = '10.202.10.10',
+  secondaryDns = null,
+  bypassIranSites = true,
+  platform = 'desktop',
+}) {
+  const mtu = resolveCarrierWgMtu(node.recommended_mtu ?? node.mtu, ispProfile);
+  const compiled = buildWireguardGamingSingboxConfig({
+    node,
+    gameProfile,
+    ispProfile,
+    primaryDns,
+    secondaryDns,
+    bypassIranSites,
+    platform,
+  });
+
+  if (!compiled.valid) {
+    throw new Error(compiled.errors.join(' | ') || 'Invalid WireGuard sing-box configuration.');
+  }
+
+  const confText = buildWireguardConfText(node, { ispProfile, primaryDns });
+  let applyMode = 'web_preview';
+
+  if (isTauriRuntime()) {
+    const tauriInvoker =
+      window.__TAURI__?.core?.invoke || window.__TAURI_INTERNALS__?.invoke;
+    if (tauriInvoker) {
+      await tauriInvoker('start_vpn_with_config', {
+        configJson: JSON.stringify(compiled.config),
+      }).catch(async () => {
+        await tauriInvoker('connect_vpn', {
+          config: compiled.config,
+        });
+      });
+      applyMode = 'singbox_wireguard_tun';
+    }
+  }
+
+  const activeState = {
+    node_id: node.id,
+    node_name: node.name,
+    region: node.region,
+    endpoint: node.endpoint,
+    mtu,
+    game_id: gameProfile?.id || 'all',
+    applied_at: new Date().toISOString(),
+    apply_mode: applyMode,
+    conf_text: confText,
+  };
+
+  if (typeof localStorage !== 'undefined') {
+    try {
+      localStorage.setItem(WEB_WG_GAMING_STORAGE_KEY, JSON.stringify(activeState));
+    } catch {
+      // ignore storage quota
+    }
+  }
+
+  return {
+    activeState,
+    singboxConfig: compiled.config,
+    confText,
+  };
+}
+
+export async function disconnectWireguardGamingNode() {
+  if (isTauriRuntime()) {
+    const tauriInvoker =
+      window.__TAURI__?.core?.invoke || window.__TAURI_INTERNALS__?.invoke;
+    if (tauriInvoker) {
+      await tauriInvoker('disconnect_vpn').catch(() => {
+        // non-fatal
+      });
+    }
+  }
+  if (typeof localStorage !== 'undefined') {
+    try {
+      localStorage.removeItem(WEB_WG_GAMING_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+  }
+}
+
 
 

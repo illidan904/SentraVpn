@@ -58,7 +58,9 @@ secrets.json
 cloudflare-worker/wrangler.local.toml
 
 # Local runtime databases & data
-data/
+/data/
+!sentra-client/src/data/
+!sentra-client/src/data/**
 *.db
 *.db*
 *.sqlite

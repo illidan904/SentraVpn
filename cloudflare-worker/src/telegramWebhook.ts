@@ -51,6 +51,17 @@ import {
 import { invalidateEdgeVersionCache } from './edgeCache.ts';
 import { rebuildNodesSnapshot } from './snapshot.ts';
 import {
+  GAMING_DNS_PLAN_DURATION_DAYS,
+  GAMING_DNS_PLAN_PRICE_TOMAN,
+  addWgGamingNode,
+  isWgGamingEnabled,
+  listWgGamingNodes,
+  parseWgNodeAdminInput,
+  removeWgGamingNode,
+  setWgGamingEnabled,
+  toggleWgGamingNodeActive,
+} from './gamingAccess.ts';
+import {
   ADMIN_PERMISSION_LABELS,
   ADMIN_PERMISSIONS,
   applyDiscountToman,
@@ -1684,7 +1695,8 @@ const ADMIN_TIER_CONFIG: Record<
 };
 
 function buildAdminPanelHomeView(
-  access: AdminAccess = { isAdmin: true, isSuperAdmin: true, permissions: ['*'] }
+  access: AdminAccess = { isAdmin: true, isSuperAdmin: true, permissions: ['*'] },
+  wgGamingEnabled = false
 ): { text: string; replyMarkup: Record<string, unknown> } {
   const rows: Array<Array<{ text: string; callback_data: string }>> = [];
 
@@ -1699,6 +1711,9 @@ function buildAdminPanelHomeView(
     ]);
     rows.push([
       { text: '📥 اوتباندهای اهدایی (در انتظار)', callback_data: 'adm_pending_nodes' },
+    ]);
+    rows.push([
+      { text: '🛰 نودهای وایرگارد گیمینگ', callback_data: 'adm_wg_nodes_menu' },
     ]);
   }
 
@@ -1721,6 +1736,14 @@ function buildAdminPanelHomeView(
   }
 
   if (access.isSuperAdmin) {
+    rows.push([
+      {
+        text: wgGamingEnabled
+          ? '🎮 وایرگارد گیمینگ: 🟢 فعال'
+          : '🎮 وایرگارد گیمینگ: 🔴 غیرفعال (قفل)',
+        callback_data: 'admin_toggle_wg_gaming',
+      },
+    ]);
     rows.push([{ text: '🛡 مدیریت ادمین‌ها', callback_data: 'adm_admins' }]);
     rows.push([
       { text: '📦 بروزرسانی فایل نصبی ربات', callback_data: 'adm_update_release_file' },
@@ -1738,11 +1761,73 @@ function buildAdminPanelHomeView(
   return {
     text:
       `🛠 <b>پنل مدیریت Sentra Platform (Cloudflare D1)</b>\n` +
-      `🛡 نقش شما: <b>${escapeHtml(roleDesc)}</b>\n\n` +
+      `🛡 نقش شما: <b>${escapeHtml(roleDesc)}</b>\n` +
+      `🎮 تونل وایرگارد گیمینگ: <b>${wgGamingEnabled ? '🟢 فعال' : '🔴 غیرفعال (قفل)'}</b>\n\n` +
       `از منوی زیر بخش مورد نظر خود را انتخاب کنید:`,
     replyMarkup: {
       inline_keyboard: rows,
     },
+  };
+}
+
+async function buildAdminPanelHomeViewWithFlags(
+  env: Env,
+  access: AdminAccess = { isAdmin: true, isSuperAdmin: true, permissions: ['*'] }
+): Promise<{ text: string; replyMarkup: Record<string, unknown> }> {
+  const wgEnabled = await isWgGamingEnabled(env.DB, env.SENTRA_KV);
+  return buildAdminPanelHomeView(access, wgEnabled);
+}
+
+async function buildAdminWgNodesView(
+  env: Env,
+  access: AdminAccess
+): Promise<{ text: string; replyMarkup: Record<string, unknown> }> {
+  const wgEnabled = await isWgGamingEnabled(env.DB, env.SENTRA_KV);
+  const nodes = await listWgGamingNodes(env.DB, false);
+  const lines = nodes.map((n) => {
+    const statusIcon = n.is_active === 1 ? '🟢' : '🔴';
+    return (
+      `${statusIcon} <b>#${n.id} ${escapeHtml(n.name)}</b> [${escapeHtml(n.region)}]\n` +
+      `   🌐 <code>${escapeHtml(n.endpoint)}</code> | MTU: <code>${n.mtu}</code> | 🎮 <code>${escapeHtml(n.supported_games)}</code>`
+    );
+  });
+
+  const rows: Array<Array<{ text: string; callback_data: string }>> = [];
+  if (access.isSuperAdmin) {
+    rows.push([
+      {
+        text: wgEnabled
+          ? '🎮 وایرگارد گیمینگ: 🟢 فعال (کلیک برای قفل)'
+          : '🎮 وایرگارد گیمینگ: 🔴 غیرفعال (کلیک برای فعال‌سازی)',
+        callback_data: 'admin_toggle_wg_gaming',
+      },
+    ]);
+  }
+  rows.push([{ text: '➕ افزودن نود وایرگارد گیمینگ', callback_data: 'adm_wg_node_add' }]);
+
+  for (const n of nodes.slice(0, 12)) {
+    rows.push([
+      {
+        text: `${n.is_active === 1 ? '⏸ غیرفعال‌سازی' : '▶️ فعال‌سازی'} #${n.id} ${n.name.slice(0, 14)}`,
+        callback_data: `adm_wg_node_toggle:${n.id}`,
+      },
+      {
+        text: `🗑 حذف #${n.id}`,
+        callback_data: `adm_wg_node_del:${n.id}`,
+      },
+    ]);
+  }
+  rows.push([{ text: '🔙 بازگشت به پنل مدیریت', callback_data: 'adm_panel_home' }]);
+
+  return {
+    text:
+      `🛰 <b>مدیریت نودهای وایرگارد گیمینگ (wg_gaming_nodes)</b>\n` +
+      `🔐 وضعیت سراسری: <b>${wgEnabled ? '🟢 فعال' : '🔴 غیرفعال (قفل توسط ادمین)'}</b>\n` +
+      `📊 تعداد نودها: <b>${nodes.length}</b> (${nodes.filter((n) => n.is_active === 1).length} فعال)\n\n` +
+      (lines.length > 0
+        ? lines.join('\n')
+        : '<i>هنوز نود وایرگارد گیمینگی ثبت نشده است.</i>'),
+    replyMarkup: { inline_keyboard: rows },
   };
 }
 
@@ -2902,13 +2987,21 @@ function buildUserUpgradeView(
   appliedPromo?: PromoCodeRow | null
 ): { text: string; replyMarkup: Record<string, unknown> } {
   const planTier = sub ? resolvePlanTier(sub) : 'free';
+  const nowSec = Math.floor(Date.now() / 1000);
+  const hasActiveGamingDns =
+    sub?.gaming_dns_expires_at != null && Number(sub.gaming_dns_expires_at) > nowSec;
   const currentLabel =
     planTier === 'flow_plus'
       ? 'Sentra Flow+'
       : planTier === 'pro'
       ? 'Sentra Pro'
+      : hasActiveGamingDns
+      ? 'DNS گیمینگ (Gaming DNS)'
       : 'رایگان (Free)';
 
+  const gamingDnsPrice = appliedPromo
+    ? applyDiscountToman(GAMING_DNS_PLAN_PRICE_TOMAN, appliedPromo.discount_percent)
+    : GAMING_DNS_PLAN_PRICE_TOMAN;
   const proPrice = appliedPromo
     ? applyDiscountToman(PRO_PLAN_PRICE_TOMAN, appliedPromo.discount_percent)
     : PRO_PLAN_PRICE_TOMAN;
@@ -2921,6 +3014,9 @@ function buildUserUpgradeView(
     ? `🏷 <b>کد تخفیف فعال:</b> <code>${escapeHtml(appliedPromo.code)}</code> (<b>${appliedPromo.discount_percent}% تخفیف</b>)\n\n`
     : '';
 
+  const gamingDnsDisplayText = appliedPromo
+    ? `${gamingDnsPrice.toLocaleString('en-US')} تومان (ماهانه) <s>${GAMING_DNS_PLAN_PRICE_TOMAN.toLocaleString('en-US')}</s>`
+    : '۸۰,۰۰۰ تومان (ماهانه)';
   const proDisplayText = appliedPromo
     ? `${proPrice.toLocaleString('en-US')} تومان (ماهانه) <s>${PRO_PLAN_PRICE_TOMAN.toLocaleString('en-US')}</s>`
     : '۱۲۰,۰۰۰ تومان (ماهانه)';
@@ -2933,15 +3029,25 @@ function buildUserUpgradeView(
       `💎 <b>ارتقای اشتراک SentraVPN</b>\n\n` +
       `پلن فعلی شما: <b>${escapeHtml(currentLabel)}</b>\n` +
       `${promoBanner}` +
+      `🎮 <b>اشتراک DNS گیمینگ — ${gamingDnsDisplayText}</b>\n` +
+      `• ⚡ دسترسی ۳۰ روزه نامحدود به بهینه‌ساز هوشمند DNS گیمینگ و کاهش پینگ (مخصوص بازی‌ها و رفع تحریم بدون تغییر اشتراک VPN)\n\n` +
       `🚀 <b>پلن Sentra Pro — ${proDisplayText}</b>\n` +
-      `• 🌐 وبگردی و 📥 دانلود: <b>♾️ نامحدود</b>\n` +
+      `• 🌐 وبگردی و 📥 دانلود: <b>♾️ نامحدود</b> + 🎮 دسترسی کامل DNS گیمینگ\n` +
       `• 🛡 بخش ویژه: <b>۳۰ گیگابایت آیپی ثابت اختصاصی</b> (مناسب ترید، هوش مصنوعی و حساب‌های حساس)\n\n` +
       `🔥 <b>پلن Sentra Flow+ — ${flowDisplayText}</b>\n` +
-      `• 🌐 وبگردی و 📥 دانلود: <b>♾️ نامحدود</b>\n` +
+      `• 🌐 وبگردی و 📥 دانلود: <b>♾️ نامحدود</b> + 🎮 دسترسی کامل DNS گیمینگ\n` +
       `• 🛡 بخش ویژه: <b>۵۰ گیگابایت آیپی ثابت + 🎮 گیمینگ کم‌تاخیر</b>\n\n` +
       `💡 پلن مورد نظر را انتخاب کنید، فیش واریزی ارسال نمایید یا اگر کد لایسنس دارید آن را فعال کنید:`,
     replyMarkup: {
       inline_keyboard: [
+        [
+          {
+            text: appliedPromo
+              ? `🎮 اشتراک DNS گیمینگ (${gamingDnsPrice.toLocaleString('en-US')} تومان)`
+              : '🎮 اشتراک DNS گیمینگ (۸۰,۰۰۰ تومان)',
+            callback_data: `user_submit_receipt_gaming_dns${promoSuffix}`,
+          },
+        ],
         [
           {
             text: `🚀 ارتقا به Sentra Pro (${proPrice.toLocaleString('en-US')} تومان)`,
@@ -3397,7 +3503,11 @@ function resolveAdminCallbackScope(
     data === 'adm_pending_nodes' ||
     data.startsWith('adm_node_') ||
     data.startsWith('adm_ob_alloc_') ||
-    data.startsWith('adm_ob_bypass_alloc_')
+    data.startsWith('adm_ob_bypass_alloc_') ||
+    data === 'adm_wg_nodes_menu' ||
+    data === 'adm_wg_node_add' ||
+    data.startsWith('adm_wg_node_del:') ||
+    data.startsWith('adm_wg_node_toggle:')
   ) {
     return 'outbounds';
   }
@@ -4201,13 +4311,24 @@ async function handleCallbackQuery(
     if (
       data === 'user_submit_receipt_pro' ||
       data === 'user_submit_receipt_flow' ||
+      data === 'user_submit_receipt_gaming_dns' ||
       data.startsWith('user_submit_receipt_pro:') ||
-      data.startsWith('user_submit_receipt_flow:')
+      data.startsWith('user_submit_receipt_flow:') ||
+      data.startsWith('user_submit_receipt_gaming_dns:')
     ) {
       await ensureTelegramUserAndSubscription(env.DB, q.from, isEnvAdmin(env, telegramId));
+      const isGamingDns = data.startsWith('user_submit_receipt_gaming_dns');
       const isFlow = data.startsWith('user_submit_receipt_flow');
-      const plan = isFlow ? 'Sentra Flow+' : 'Sentra Pro';
-      const baseAmount = isFlow ? FLOW_PLUS_PLAN_PRICE_TOMAN : PRO_PLAN_PRICE_TOMAN;
+      const plan = isGamingDns
+        ? 'اشتراک DNS گیمینگ'
+        : isFlow
+          ? 'Sentra Flow+'
+          : 'Sentra Pro';
+      const baseAmount = isGamingDns
+        ? GAMING_DNS_PLAN_PRICE_TOMAN
+        : isFlow
+          ? FLOW_PLUS_PLAN_PRICE_TOMAN
+          : PRO_PLAN_PRICE_TOMAN;
       let amount = baseAmount;
       let promoNote = '';
       let appliedPromoCode: string | null = null;
@@ -4231,7 +4352,11 @@ async function handleCallbackQuery(
         }
       }
 
-      const planCode: 'pro' | 'flow_plus' = isFlow ? 'flow_plus' : 'pro';
+      const planCode: 'pro' | 'flow_plus' | 'gaming_dns' = isGamingDns
+        ? 'gaming_dns'
+        : isFlow
+          ? 'flow_plus'
+          : 'pro';
       await setBotState(env.DB, telegramId, 'awaiting_donation_receipt', {
         plan,
         planCode,
@@ -4393,7 +4518,7 @@ async function handleCallbackQuery(
           .first<{
             id: number;
             user_id: number;
-            plan: 'pro' | 'flow_plus';
+            plan: 'pro' | 'flow_plus' | 'gaming_dns';
             amount: number;
             receipt_file_id: string;
             file_unique_id: string | null;
@@ -4438,8 +4563,13 @@ async function handleCallbackQuery(
           return;
         }
 
+        const isGamingDns = payRow.plan === 'gaming_dns';
         const isFlow = payRow.plan === 'flow_plus';
-        const targetTier = isFlow ? 'Sentra Flow+' : 'Sentra Pro';
+        const targetTier = isGamingDns
+          ? '🎮 اشتراک DNS گیمینگ'
+          : isFlow
+            ? 'Sentra Flow+'
+            : 'Sentra Pro';
         const targetPlanTier: 'pro' | 'flow_plus' = isFlow ? 'flow_plus' : 'pro';
         const targetSpecialQuota = isFlow
           ? FLOW_PLUS_SPECIAL_QUOTA_BYTES
@@ -4448,36 +4578,67 @@ async function handleCallbackQuery(
 
         if (isApprove) {
           const userSub = await env.DB.prepare(
-            'SELECT id, expires_at FROM subscriptions WHERE user_id = ? ORDER BY id DESC LIMIT 1'
+            'SELECT id, plan_tier, expires_at, gaming_dns_expires_at FROM subscriptions WHERE user_id = ? ORDER BY id DESC LIMIT 1'
           )
             .bind(payRow.user_id)
-            .first<{ id: number; expires_at: string }>();
+            .first<{
+              id: number;
+              plan_tier?: string | null;
+              expires_at: string;
+              gaming_dns_expires_at?: number | null;
+            }>();
 
           const approveBatch: D1PreparedStatement[] = [];
           let nextExpiresIso = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
 
           if (userSub) {
-            const baseMs = Math.max(Date.now(), Date.parse(userSub.expires_at) || Date.now());
-            nextExpiresIso = new Date(baseMs + 30 * 24 * 60 * 60 * 1000).toISOString();
-            approveBatch.push(
-              env.DB.prepare(
-                `UPDATE subscriptions
-                 SET tier = ?, plan_tier = ?, traffic_limit_bytes = ?, quota_bytes = 0,
-                     special_quota_bytes = ?, special_used_bytes = 0,
-                     quota_warned_at = NULL, quota_exceeded_warned_at = NULL,
-                     status = 'active', expires_at = ?,
-                     account_rev = COALESCE(account_rev, 1) + 1,
-                     updated_at = CURRENT_TIMESTAMP
-                 WHERE id = ?`
-              ).bind(
-                targetTier,
-                targetPlanTier,
-                targetLimit,
-                targetSpecialQuota,
-                nextExpiresIso,
-                userSub.id
-              )
-            );
+            if (isGamingDns) {
+              // Standalone 80,000 Toman Gaming DNS plan: extend ONLY gaming_dns_expires_at by 30 days
+              // without unlocking full VPN Pro/Flow+ nodes.
+              const nowSec = Math.floor(Date.now() / 1000);
+              const existingGamingExp = Number(userSub.gaming_dns_expires_at || 0);
+              const baseSec = Math.max(nowSec, Number.isFinite(existingGamingExp) ? existingGamingExp : 0);
+              const nextGamingExpSec = baseSec + GAMING_DNS_PLAN_DURATION_DAYS * 86400;
+              nextExpiresIso = new Date(nextGamingExpSec * 1000).toISOString();
+              const nextPlanType =
+                userSub.plan_tier === 'pro' || userSub.plan_tier === 'flow_plus'
+                  ? userSub.plan_tier
+                  : 'gaming_dns';
+
+              approveBatch.push(
+                env.DB.prepare(
+                  `UPDATE subscriptions
+                   SET gaming_dns_expires_at = ?,
+                       plan_type = ?,
+                       account_rev = COALESCE(account_rev, 1) + 1,
+                       updated_at = CURRENT_TIMESTAMP
+                   WHERE id = ?`
+                ).bind(nextGamingExpSec, nextPlanType, userSub.id)
+              );
+            } else {
+              const baseMs = Math.max(Date.now(), Date.parse(userSub.expires_at) || Date.now());
+              nextExpiresIso = new Date(baseMs + 30 * 24 * 60 * 60 * 1000).toISOString();
+              approveBatch.push(
+                env.DB.prepare(
+                  `UPDATE subscriptions
+                   SET tier = ?, plan_tier = ?, plan_type = ?, traffic_limit_bytes = ?, quota_bytes = 0,
+                       special_quota_bytes = ?, special_used_bytes = 0,
+                       quota_warned_at = NULL, quota_exceeded_warned_at = NULL,
+                       status = 'active', expires_at = ?,
+                       account_rev = COALESCE(account_rev, 1) + 1,
+                       updated_at = CURRENT_TIMESTAMP
+                   WHERE id = ?`
+                ).bind(
+                  targetTier,
+                  targetPlanTier,
+                  targetPlanTier,
+                  targetLimit,
+                  targetSpecialQuota,
+                  nextExpiresIso,
+                  userSub.id
+                )
+              );
+            }
           }
 
           if (payRow.file_unique_id) {
@@ -4495,9 +4656,11 @@ async function handleCallbackQuery(
           }
 
           if (payRow.telegram_id) {
-            const quotaLine = isFlow
-              ? '♾️ حجم پایه نامحدود + ۵۰ گیگابایت سرور ویژه'
-              : '♾️ حجم پایه نامحدود + ۲۰ گیگابایت سرور ویژه';
+            const quotaLine = isGamingDns
+              ? '🎮 دسترسی نامحدود ۳۰ روزه به بهینه‌ساز هوشمند DNS گیمینگ'
+              : isFlow
+                ? '♾️ حجم پایه نامحدود + ۵۰ گیگابایت سرور ویژه'
+                : '♾️ حجم پایه نامحدود + ۲۰ گیگابایت سرور ویژه';
             const expiresDateShort = nextExpiresIso.slice(0, 10);
             await tgSendMessage(
               env,
@@ -4519,7 +4682,11 @@ async function handleCallbackQuery(
           }
 
           if (payRow.telegram_id) {
-            const retryCallback = isFlow ? 'user_submit_receipt_flow' : 'user_submit_receipt_pro';
+            const retryCallback = isGamingDns
+              ? 'user_submit_receipt_gaming_dns'
+              : isFlow
+                ? 'user_submit_receipt_flow'
+                : 'user_submit_receipt_pro';
             await tgSendMessage(
               env,
               payRow.telegram_id,
@@ -4561,7 +4728,62 @@ async function handleCallbackQuery(
 
       if (data === 'adm_panel_home' || data === 'admin_panel_home') {
         await clearBotState(env.DB, telegramId);
-        await sendOrEditView(env, chatId, messageId, buildAdminPanelHomeView(adminAccess));
+        const panel = await buildAdminPanelHomeViewWithFlags(env, adminAccess);
+        await sendOrEditView(env, chatId, messageId, panel);
+        return;
+      }
+
+      // --- Super Admin: Global WireGuard Gaming Feature Toggle (`admin_toggle_wg_gaming`) ---
+      if (data === 'admin_toggle_wg_gaming') {
+        await clearBotState(env.DB, telegramId);
+        const current = await isWgGamingEnabled(env.DB, env.SENTRA_KV);
+        const nextVal = !current;
+        await setWgGamingEnabled(env.DB, nextVal, env.SENTRA_KV);
+        const panel = buildAdminPanelHomeView(adminAccess, nextVal);
+        await sendOrEditView(env, chatId, messageId, panel);
+        return;
+      }
+
+      // --- Outbounds/Admin: WireGuard Gaming Nodes Management (`wg_gaming_nodes`) ---
+      if (data === 'adm_wg_nodes_menu') {
+        await clearBotState(env.DB, telegramId);
+        const view = await buildAdminWgNodesView(env, adminAccess);
+        await sendOrEditView(env, chatId, messageId, view);
+        return;
+      }
+
+      if (data === 'adm_wg_node_add') {
+        await setBotState(env.DB, telegramId, 'admin_awaiting_wg_node');
+        await tgSendMessage(
+          env,
+          chatId,
+          `🛰 <b>افزودن نود وایرگارد گیمینگ جدید</b>\n\n` +
+            `اطلاعات نود را در یک خط و با جداکننده <code>|</code> ارسال کنید:\n` +
+            `<code>Name | Region | endpoint:port | PublicKey | PrivateKeyOrTemplate | MTU | SupportedGames | AllowedIPs</code>\n\n` +
+            `مثال:\n` +
+            `<code>Frankfurt Gaming #1 | DE | 185.10.20.30:51820 | BASE64_PUBKEY= | BASE64_PRIVKEY= | 1320 | valorant,cs2,warzone | 0.0.0.0/0</code>`,
+          buildCancelStateInlineMarkup()
+        );
+        return;
+      }
+
+      if (data.startsWith('adm_wg_node_toggle:')) {
+        const nodeId = Number(data.slice('adm_wg_node_toggle:'.length));
+        if (Number.isSafeInteger(nodeId) && nodeId > 0) {
+          await toggleWgGamingNodeActive(env.DB, nodeId);
+        }
+        const view = await buildAdminWgNodesView(env, adminAccess);
+        await sendOrEditView(env, chatId, messageId, view);
+        return;
+      }
+
+      if (data.startsWith('adm_wg_node_del:')) {
+        const nodeId = Number(data.slice('adm_wg_node_del:'.length));
+        if (Number.isSafeInteger(nodeId) && nodeId > 0) {
+          await removeWgGamingNode(env.DB, nodeId);
+        }
+        const view = await buildAdminWgNodesView(env, adminAccess);
+        await sendOrEditView(env, chatId, messageId, view);
         return;
       }
 
@@ -6138,6 +6360,10 @@ async function handleTextMessage(
             `حساب شما متصل و آماده استفاده است.\n` +
             `🔑 <b>کد اتصال ۸ رقمی:</b> <code>${escapeHtml(connectCode)}</code>`;
         await tgSendMessage(env, chatId, welcome, buildMainKeyboard(true, isAdmin, env));
+        if (startPayload === 'buy_gaming_dns' || startPayload === 'upgrade') {
+          const upgradeView = buildUserUpgradeView(sub);
+          await tgSendMessage(env, chatId, upgradeView.text, upgradeView.replyMarkup);
+        }
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err);
         console.error('[Sentra D1 Error] /start failed:', errMsg, err);
@@ -6842,7 +7068,7 @@ async function handleTextMessage(
         await ensureSchemaColumns(env.DB);
         const payload = JSON.parse(state.payload_json || '{}') as {
           plan?: string;
-          planCode?: 'pro' | 'flow_plus';
+          planCode?: 'pro' | 'flow_plus' | 'gaming_dns';
           amount?: number;
         };
         const ensured = existing?.user
@@ -6894,13 +7120,29 @@ async function handleTextMessage(
           return;
         }
 
-        const amount = Math.max(0, Math.round(Number(payload.amount) || PRO_PLAN_PRICE_TOMAN));
-        const normalizedPlan: 'pro' | 'flow_plus' =
-          payload.planCode === 'flow_plus' ||
-          String(payload.plan || '').toLowerCase().includes('flow')
-            ? 'flow_plus'
-            : 'pro';
-        const planDisplay = normalizedPlan === 'flow_plus' ? 'Sentra Flow+' : 'Sentra Pro';
+        const amount = Math.max(
+          0,
+          Math.round(
+            Number(payload.amount) ||
+              (payload.planCode === 'gaming_dns'
+                ? GAMING_DNS_PLAN_PRICE_TOMAN
+                : PRO_PLAN_PRICE_TOMAN)
+          )
+        );
+        const normalizedPlan: 'pro' | 'flow_plus' | 'gaming_dns' =
+          payload.planCode === 'gaming_dns' ||
+          String(payload.plan || '').toLowerCase().includes('gaming')
+            ? 'gaming_dns'
+            : payload.planCode === 'flow_plus' ||
+                String(payload.plan || '').toLowerCase().includes('flow')
+              ? 'flow_plus'
+              : 'pro';
+        const planDisplay =
+          normalizedPlan === 'gaming_dns'
+            ? '🎮 اشتراک DNS گیمینگ'
+            : normalizedPlan === 'flow_plus'
+              ? 'Sentra Flow+'
+              : 'Sentra Pro';
 
         const insertDonation = await env.DB.prepare(
           `INSERT INTO donations (user_id, amount, receipt_file_id, file_unique_id, image_sha256, status, subscription_granted)
@@ -7546,7 +7788,37 @@ async function handleTextMessage(
               `🔹 نسخه: <code>${escapeHtml(saved.version)}</code>\n` +
               `📄 فایل: <code>${escapeHtml(saved.fileName)}</code>\n` +
               `🆔 Telegram file_id: <code>${escapeHtml(doc.file_id.slice(0, 32))}...</code>`,
-            buildAdminPanelHomeView(adminAccess).replyMarkup
+            (await buildAdminPanelHomeViewWithFlags(env, adminAccess)).replyMarkup
+          );
+          return;
+        }
+
+        if (state.state_type === 'admin_awaiting_wg_node') {
+          if (!hasAdminPermission(adminAccess, 'outbounds')) {
+            await clearBotState(env.DB, telegramId);
+            await tgSendMessage(env, chatId, '⛔ دسترسی غیرمجاز');
+            return;
+          }
+          const parsed = parseWgNodeAdminInput(text);
+          if (!parsed.ok) {
+            await tgSendMessage(env, chatId, `❌ ${escapeHtml(parsed.error)}`, buildCancelStateInlineMarkup());
+            return;
+          }
+          const savedNode = await addWgGamingNode(env.DB, parsed.value);
+          if (!savedNode.ok) {
+            await tgSendMessage(env, chatId, `❌ ${escapeHtml(savedNode.error)}`, buildCancelStateInlineMarkup());
+            return;
+          }
+          await clearBotState(env.DB, telegramId);
+          const view = await buildAdminWgNodesView(env, adminAccess);
+          await tgSendMessage(
+            env,
+            chatId,
+            `✅ <b>نود وایرگارد گیمینگ جدید ثبت شد!</b>\n` +
+              `🛰 <b>#${savedNode.node.id} ${escapeHtml(savedNode.node.name)}</b> [${escapeHtml(savedNode.node.region)}]\n` +
+              `🌐 <code>${escapeHtml(savedNode.node.endpoint)}</code> | MTU: <code>${savedNode.node.mtu}</code>\n\n` +
+              view.text,
+            view.replyMarkup
           );
           return;
         }
@@ -7700,7 +7972,7 @@ async function handleTextMessage(
           await tgSendMessage(env, chatId, '⛔ دسترسی غیرمجاز');
           return;
         }
-        const panel = buildAdminPanelHomeView(adminAccess);
+        const panel = await buildAdminPanelHomeViewWithFlags(env, adminAccess);
         await tgSendMessage(env, chatId, panel.text, panel.replyMarkup);
         return;
       }

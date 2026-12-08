@@ -41,7 +41,7 @@ export interface ClientRuntimeParams {
 export interface PaymentRow {
   id: number;
   user_id: number;
-  plan: 'pro' | 'flow_plus';
+  plan: 'pro' | 'flow_plus' | 'gaming_dns';
   amount: number;
   receipt_file_id: string;
   file_unique_id?: string | null;
@@ -55,6 +55,22 @@ export interface PaymentRow {
 
 export type ConnectionMode = 'web_browsing' | 'download' | 'gaming' | 'static_ip';
 export type PlanTier = 'free' | 'pro' | 'flow_plus';
+export type PlanType = 'free' | 'gaming_dns' | 'pro' | 'flow_plus';
+
+export interface WgGamingNodeRow {
+  id: number;
+  name: string;
+  region: string;
+  endpoint: string;
+  public_key: string;
+  private_key_or_template: string;
+  allowed_ips: string;
+  mtu: number;
+  supported_games: string;
+  is_active: number;
+  created_at?: string;
+  updated_at?: string;
+}
 
 export interface UserRow {
   id: number;
@@ -84,6 +100,9 @@ export interface SubscriptionRow {
   user_id: number;
   tier: string;
   plan_tier?: PlanTier | null;
+  plan_type?: PlanType | null;
+  gaming_trial_started_at?: number | null;
+  gaming_dns_expires_at?: number | null;
   connect_code?: string | null;
   token: string;
   status: 'active' | 'expired' | 'depleted' | 'disabled';

@@ -9,16 +9,28 @@ import gamingDnsDefault, {
   loadCustomGamingDns,
   removeCustomGamingDns,
 } from '../data/gamingDns';
-import { getGameProfileById } from '../data/gameProfiles';
+import { GAME_PROFILES, GAME_SERVER_REGIONS, getGameProfileById } from '../data/gameProfiles';
 import {
   analyzeGamingConnection,
   classifySinkholeIpv4,
   detectIpv6Support,
   probeDualHopLatency,
+  probeGameServerRegions,
   resolveEffectiveSecondaryDns,
 } from '../services/gamingAnalyzer';
 import { buildHybridGamingSingboxConfig } from './hybridGamingConfig';
 import { validateSingbox114Config } from './singboxConfig';
+import {
+  GAMING_DNS_PLAN_PRICE_TOMAN,
+  GAMING_TRIAL_DURATION_SECONDS,
+  buildWireguardConfText,
+  computePingSparklineStats,
+  evaluateClientGamingAccess,
+  formatTrialCountdown,
+  rankWireguardGamingNodes,
+  resolveCarrierWgMtu,
+} from './wireguardGamingConfig';
+import { buildQrSvgPath, generateQrMatrix } from './qrSvg';
 import {
   IRAN_ISP_PROFILES,
   applyIspTuningToSingboxConfig,
@@ -356,4 +368,204 @@ test('IPv6 Gaming DNS pairs, detectIpv6Support, probeDualHopLatency, and Hybrid 
   assert.equal(iranRuleSet.type, 'remote');
   assert.equal(iranRuleSet.format, 'binary');
 });
+
+test('Gaming access tiers enforce 24h Free Trial, 80,000 Toman Gaming DNS plan, and Pro unlimited access', () => {
+  const now = 1_750_000_000;
+
+  // 1. Free user before starting trial
+  const unstarted = evaluateClientGamingAccess(
+    { plan_tier: 'free', gaming_trial_started_at: null, gaming_dns_expires_at: null },
+    now
+  );
+  assert.equal(unstarted.allowed, true);
+  assert.equal(unstarted.accessSource, 'free_trial_unstarted');
+  assert.equal(unstarted.trialRemainingSeconds, GAMING_TRIAL_DURATION_SECONDS);
+
+  // 2. Free user 2h into 24h trial -> 22h remaining
+  const activeTrial = evaluateClientGamingAccess(
+    { plan_tier: 'free', gaming_trial_started_at: now - 7200, gaming_dns_expires_at: null },
+    now
+  );
+  assert.equal(activeTrial.allowed, true);
+  assert.equal(activeTrial.isTrialActive, true);
+  assert.equal(activeTrial.trialRemainingSeconds, GAMING_TRIAL_DURATION_SECONDS - 7200);
+  assert.equal(formatTrialCountdown(activeTrial.trialRemainingSeconds, 'en'), '22h 00m');
+  assert.ok(formatTrialCountdown(activeTrial.trialRemainingSeconds, 'fa').includes('22 ساعت'));
+
+  // 3. Free user past 24h -> locked with 80,000 Toman upgrade prompt
+  const expired = evaluateClientGamingAccess(
+    { plan_tier: 'free', gaming_trial_started_at: now - 90000, gaming_dns_expires_at: null },
+    now
+  );
+  assert.equal(expired.allowed, false);
+  assert.equal(expired.isTrialExpired, true);
+  assert.equal(expired.priceToman, GAMING_DNS_PLAN_PRICE_TOMAN);
+  assert.equal(expired.priceToman, 80000);
+
+  // 4. Standalone 80,000 Toman Gaming DNS plan active even after trial expired
+  const paidGamingDns = evaluateClientGamingAccess(
+    {
+      plan_tier: 'free',
+      plan_type: 'gaming_dns',
+      gaming_trial_started_at: now - 200000,
+      gaming_dns_expires_at: now + 30 * 86400,
+    },
+    now
+  );
+  assert.equal(paidGamingDns.allowed, true);
+  assert.equal(paidGamingDns.accessSource, 'gaming_dns');
+  assert.equal(paidGamingDns.isPaidGamingDns, true);
+  assert.equal(paidGamingDns.isProOrFlow, false);
+
+  // 5. Pro plan always unlimited
+  const pro = evaluateClientGamingAccess(
+    { plan_tier: 'pro', status: 'active', expires_at: new Date((now + 86400) * 1000).toISOString() },
+    now
+  );
+  assert.equal(pro.allowed, true);
+  assert.equal(pro.isProOrFlow, true);
+});
+
+test('Game profiles include exact processNames, region endpoints, Desktop process_name routing, and carrier WG MTU (1280/1380)', async () => {
+  // Verify exact requested executables exist across profiles
+  const allProcessNames = new Set(GAME_PROFILES.flatMap((g) => g.processNames || []));
+  for (const exe of [
+    'VALORANT-Win64-Shipping.exe',
+    'cs2.exe',
+    'cod.exe',
+    'FortniteClient-Win64-Shipping.exe',
+    'FC24.exe',
+    'FC25.exe',
+    'dota2.exe',
+    'TslGame.exe',
+  ]) {
+    assert.ok(allProcessNames.has(exe), `Expected process name ${exe} in GAME_PROFILES`);
+  }
+
+  assert.deepEqual(
+    GAME_SERVER_REGIONS.map((r) => r.id),
+    ['auto', 'BH', 'AE', 'DE', 'TR']
+  );
+
+  // Desktop hybrid gaming config emits process_name rules; Android omits them
+  const valorant = getGameProfileById('valorant');
+  const desktopHybrid = buildHybridGamingSingboxConfig({
+    primaryDns: '10.202.10.10',
+    gameProfile: valorant,
+    outbounds: [{ id: 'n1', tag: 'DE1', server_address: '95.1.2.3', server_port: 443, is_online: true }],
+    platform: 'desktop',
+  });
+  assert.equal(desktopHybrid.valid, true, desktopHybrid.errors.join('; '));
+  const desktopRules = (desktopHybrid.config.route as Record<string, any>).rules as Array<Record<string, any>>;
+  const gameProcRule = desktopRules.find(
+    (r) => Array.isArray(r.process_name) && r.process_name.includes('VALORANT-Win64-Shipping.exe')
+  );
+  assert.ok(gameProcRule, 'Expected Desktop process_name rule for Valorant executable');
+  assert.equal(gameProcRule.outbound, 'direct');
+
+  const launcherProcRule = desktopRules.find(
+    (r) => Array.isArray(r.process_name) && r.process_name.includes('Discord.exe')
+  );
+  assert.ok(launcherProcRule, 'Expected Desktop process_name rule for Discord.exe');
+  assert.equal(launcherProcRule.outbound, 'proxy-auto');
+
+  const androidHybrid = buildHybridGamingSingboxConfig({
+    primaryDns: '10.202.10.10',
+    gameProfile: valorant,
+    outbounds: [{ id: 'n1', tag: 'DE1', server_address: '95.1.2.3', server_port: 443, is_online: true }],
+    platform: 'android',
+  });
+  assert.equal(androidHybrid.valid, true, androidHybrid.errors.join('; '));
+  const androidRules = (androidHybrid.config.route as Record<string, any>).rules as Array<Record<string, any>>;
+  assert.equal(
+    androidRules.some((r) => 'process_name' in r),
+    false,
+    'Android sing-box config must omit process_name rules'
+  );
+
+  // Carrier WireGuard MTU tuning: 1280 for Iranian mobile/wireless, 1380 for fixed broadband
+  const mci = matchIranIsp({ asn: 197207 }).profile;
+  const irancell = matchIranIsp({ asn: 44244 }).profile;
+  const mobinnet = matchIranIsp({ asn: 50810 }).profile;
+  const shatel = matchIranIsp({ asn: 31549 }).profile;
+  const tci = matchIranIsp({ asn: 58224 }).profile;
+
+  assert.equal(resolveCarrierWgMtu(1360, mci), 1280);
+  assert.equal(resolveCarrierWgMtu(1360, irancell), 1280);
+  assert.equal(resolveCarrierWgMtu(1360, mobinnet), 1280);
+  assert.equal(resolveCarrierWgMtu(1320, shatel), 1380);
+  assert.equal(resolveCarrierWgMtu(1280, tci), 1380);
+
+  // Regional RTT probe + WireGuard targetRegion prioritization
+  const regionProbe = await probeGameServerRegions(valorant, {
+    probeUrlFn: async (url) => {
+      if (url.includes('me-south-1')) return 44; // BH
+      if (url.includes('me-central-1')) return 38; // AE
+      if (url.includes('eu-central-1')) return 92; // DE
+      return 64; // TR
+    },
+  });
+  assert.equal(regionProbe.bestRegion, 'AE');
+  assert.equal(regionProbe.bestPingMs, 38);
+
+  const sampleNodes = [
+    {
+      id: 1,
+      name: 'WG Dubai Gaming',
+      region: 'AE',
+      endpoint: '185.10.20.30:51820',
+      public_key: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+      private_key_or_template: 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=',
+      allowed_ips: '0.0.0.0/0, ::/0',
+      mtu: 1320,
+      supported_games: ['valorant', 'cs2'],
+    },
+    {
+      id: 2,
+      name: 'WG Frankfurt Gaming',
+      region: 'DE',
+      endpoint: '185.10.20.31:51820',
+      public_key: 'CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=',
+      private_key_or_template: 'DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD=',
+      allowed_ips: '0.0.0.0/0, ::/0',
+      mtu: 1320,
+      supported_games: ['valorant', 'cs2'],
+    },
+  ];
+  const probeMap = new Map([
+    [1, { latencyMs: 55, jitterMs: 4, packetLossPct: 0, reachable: true }],
+    [2, { latencyMs: 78, jitterMs: 3, packetLossPct: 0, reachable: true }],
+  ]);
+
+  const rankedDe = rankWireguardGamingNodes(sampleNodes, probeMap, {
+    gameId: 'valorant',
+    targetRegion: 'DE',
+    ispProfile: shatel,
+  });
+  assert.equal(rankedDe[0].node.region, 'DE');
+  assert.equal(rankedDe[0].recommendedMtu, 1380);
+
+  // .conf export + pure local QR SVG generation
+  const confText = buildWireguardConfText(sampleNodes[0], {
+    ispProfile: mci,
+    primaryDns: '10.202.10.10',
+  });
+  assert.ok(confText.includes('MTU = 1280'));
+  assert.ok(confText.includes('DNS = 10.202.10.10'));
+  const qr = generateQrMatrix(confText);
+  assert.ok(qr.size >= 21);
+  const svg = buildQrSvgPath(qr, 2);
+  assert.ok(svg.pathD.length > 100);
+
+  // 15-sample ping & packet loss sparkline statistics
+  const spark = computePingSparklineStats([
+    42, 46, 44, null, 50, 48, 44, 46, 52, 48, 44, 46, 48, 50, 46, 44, 48,
+  ]);
+  assert.equal(spark.samples.length, 15);
+  assert.equal(spark.packetLossPct, Math.round((1 / 15) * 100));
+  assert.ok(typeof spark.avgMs === 'number' && spark.avgMs >= 44 && spark.avgMs <= 50);
+  assert.ok(typeof spark.jitterMs === 'number' && spark.jitterMs >= 0);
+  assert.ok(spark.polyline.split(' ').length === 14);
+});
+
 

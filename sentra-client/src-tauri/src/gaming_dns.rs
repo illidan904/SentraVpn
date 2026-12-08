@@ -528,7 +528,56 @@ impl GamingDnsManager {
         crate::auth::AuthManager::app_data_dir().join("gaming_dns_config.json")
     }
 
+    /// Safely flushes the OS DNS resolver cache without shell interpolation so
+    /// stale/poisoned ISP DNS records are immediately cleared when activating or restoring Gaming DNS.
+    #[cfg(not(target_os = "android"))]
+    pub async fn flush_os_dns_cache() -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            let mut cmd = Command::new("ipconfig");
+            cmd.arg("/flushdns")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .hide_console_window();
+            return tokio::time::timeout(Duration::from_secs(3), cmd.status())
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .map(|s| s.success())
+                .unwrap_or(false);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let mut cmd = Command::new("dscacheutil");
+            cmd.arg("-flushcache")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            return tokio::time::timeout(Duration::from_secs(3), cmd.status())
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .map(|s| s.success())
+                .unwrap_or(false);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let mut cmd = Command::new("resolvectl");
+            cmd.arg("flush-caches")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            return tokio::time::timeout(Duration::from_secs(3), cmd.status())
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .map(|s| s.success())
+                .unwrap_or(false);
+        }
+    }
+
     pub async fn stop_gaming_dns(&self, app_state: &AppState) -> Result<(), String> {
+        #[cfg(not(target_os = "android"))]
+        let mut flushed = false;
+
         #[cfg(not(target_os = "android"))]
         {
             let mut guard = self.child_process.lock().await;
@@ -541,10 +590,18 @@ impl GamingDnsManager {
             if cfg_path.exists() {
                 let _ = std::fs::remove_file(&cfg_path);
             }
+            flushed = Self::flush_os_dns_cache().await;
         }
 
         let mut s = app_state.lock().await;
         if let Some(prev) = s.active_gaming_dns.take() {
+            #[cfg(not(target_os = "android"))]
+            s.logs.push(format!(
+                "[DNS] Restored default DNS (disconnected {}){}.",
+                prev.provider_name,
+                if flushed { " & flushed OS DNS cache" } else { "" }
+            ));
+            #[cfg(target_os = "android")]
             s.logs.push(format!(
                 "[DNS] Restored default DNS (disconnected {}).",
                 prev.provider_name
@@ -661,6 +718,9 @@ impl GamingDnsManager {
                 *guard = Some(child);
             }
 
+            // Immediately flush OS DNS cache so games pick up the newly applied anti-sanction DNS
+            let flushed = Self::flush_os_dns_cache().await;
+
             let sec_display = secondary_opt
                 .map(|ip| ip.to_string())
                 .unwrap_or_default();
@@ -677,8 +737,8 @@ impl GamingDnsManager {
             };
 
             info!(
-                "Gaming DNS applied via sing-box direct DNS hijack: {} ({} / {})",
-                active.provider_name, active.primary_dns, active.secondary_dns
+                "Gaming DNS applied via sing-box direct DNS hijack: {} ({} / {}), dns_flushed={}",
+                active.provider_name, active.primary_dns, active.secondary_dns, flushed
             );
 
             {
@@ -686,7 +746,7 @@ impl GamingDnsManager {
                 s.dns_config.selected_dns_address = primary_v4.to_string();
                 s.active_gaming_dns = Some(active.clone());
                 s.logs.push(format!(
-                    "[DNS] [Gaming] Applied {} ({} / {}) for {}.",
+                    "[DNS] [Gaming] Applied {} ({} / {}) for {}{}.",
                     active.provider_name,
                     active.primary_dns,
                     if active.secondary_dns.is_empty() {
@@ -694,7 +754,8 @@ impl GamingDnsManager {
                     } else {
                         &active.secondary_dns
                     },
-                    active.game_name
+                    active.game_name,
+                    if flushed { " (OS DNS cache flushed)" } else { "" }
                 ));
             }
 

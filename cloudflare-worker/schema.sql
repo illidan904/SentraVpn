@@ -44,6 +44,10 @@ CREATE TABLE IF NOT EXISTS subscriptions (
                             CHECK(tier IN ('Sentra Lite', 'Sentra Gaming', 'Sentra Static IP', 'Sentra Pro', 'Sentra Flow+')),
     plan_tier               TEXT NOT NULL DEFAULT 'free'
                             CHECK(plan_tier IN ('free', 'pro', 'flow_plus')),
+    plan_type               TEXT NOT NULL DEFAULT 'free'
+                            CHECK(plan_type IN ('free', 'gaming_dns', 'pro', 'flow_plus')),
+    gaming_trial_started_at INTEGER DEFAULT NULL,
+    gaming_dns_expires_at   INTEGER DEFAULT NULL,
     connect_code            TEXT UNIQUE,
     token                   TEXT NOT NULL UNIQUE,
     status                  TEXT NOT NULL DEFAULT 'active'
@@ -82,6 +86,8 @@ CREATE INDEX IF NOT EXISTS idx_subscriptions_user_id ON subscriptions(user_id);
 CREATE INDEX IF NOT EXISTS idx_subscriptions_user_status ON subscriptions(user_id, status);
 CREATE INDEX IF NOT EXISTS idx_subscriptions_tier ON subscriptions(tier);
 CREATE INDEX IF NOT EXISTS idx_subscriptions_plan_tier ON subscriptions(plan_tier);
+CREATE INDEX IF NOT EXISTS idx_subscriptions_plan_type ON subscriptions(plan_type);
+CREATE INDEX IF NOT EXISTS idx_subscriptions_gaming_dns_exp ON subscriptions(gaming_dns_expires_at);
 
 -- 3. DEVICE_SESSIONS
 CREATE TABLE IF NOT EXISTS device_sessions (
@@ -376,6 +382,7 @@ CREATE TABLE IF NOT EXISTS system_settings (
 INSERT OR IGNORE INTO system_settings (key, value) VALUES ('free_web_quota_gb', '2');
 INSERT OR IGNORE INTO system_settings (key, value) VALUES ('free_download_quota_gb', '3');
 INSERT OR IGNORE INTO system_settings (key, value) VALUES ('external_sub_policy', 'all');
+INSERT OR IGNORE INTO system_settings (key, value) VALUES ('wg_gaming_enabled', '0');
 
 -- 11. APP_RELEASE_FILES (Automated GitHub Release + Telegram file_id Sync)
 CREATE TABLE IF NOT EXISTS app_release_files (
@@ -469,7 +476,7 @@ CREATE INDEX IF NOT EXISTS idx_usage_sync_receipts_created ON usage_sync_receipt
 CREATE TABLE IF NOT EXISTS payments (
     id                      INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id                 INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    plan                    TEXT NOT NULL CHECK(plan IN ('pro', 'flow_plus')),
+    plan                    TEXT NOT NULL CHECK(plan IN ('pro', 'flow_plus', 'gaming_dns')),
     amount                  INTEGER NOT NULL,
     receipt_file_id         TEXT NOT NULL,
     file_unique_id          TEXT,
@@ -538,5 +545,24 @@ CREATE TABLE IF NOT EXISTS gaming_isp_telemetry (
 );
 
 CREATE INDEX IF NOT EXISTS idx_gaming_isp_telemetry_lookup ON gaming_isp_telemetry(isp_name, game_id);
+
+-- 22. WG_GAMING_NODES (Admin-Controlled Dedicated WireGuard Gaming Nodes)
+CREATE TABLE IF NOT EXISTS wg_gaming_nodes (
+    id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+    name                    TEXT NOT NULL,
+    region                  TEXT NOT NULL DEFAULT 'DE',
+    endpoint                TEXT NOT NULL,
+    public_key              TEXT NOT NULL,
+    private_key_or_template TEXT NOT NULL,
+    allowed_ips             TEXT NOT NULL DEFAULT '0.0.0.0/0, ::/0',
+    mtu                     INTEGER NOT NULL DEFAULT 1320 CHECK(mtu >= 1280 AND mtu <= 1420),
+    supported_games         TEXT NOT NULL DEFAULT 'all',
+    is_active               INTEGER NOT NULL DEFAULT 1,
+    created_at              TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at              TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_wg_gaming_nodes_active ON wg_gaming_nodes(is_active, region);
+
 
 

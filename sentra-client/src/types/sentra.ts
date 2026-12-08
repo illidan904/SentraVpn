@@ -27,6 +27,9 @@ export interface BootstrapUser {
 export interface BootstrapSubscription {
   tier: string;
   plan_tier?: 'free' | 'pro' | 'flow_plus' | string;
+  plan_type?: 'free' | 'gaming_dns' | 'pro' | 'flow_plus' | string;
+  gaming_trial_started_at?: number | null;
+  gaming_dns_expires_at?: number | null;
   connect_code?: string | null;
   account_rev?: number;
   token: string;
@@ -143,6 +146,8 @@ export interface BootstrapResponse {
   success: boolean;
   server_time: string;
   bot_username: string;
+  wg_gaming_enabled?: boolean;
+  gaming_access?: GamingAccessInfo;
   latest_app?: LatestAppInfo;
   user: BootstrapUser;
   subscription: BootstrapSubscription;
@@ -223,4 +228,63 @@ export interface ActiveGamingDnsState {
   applied_at: string;
   apply_mode: string;
 }
+
+export interface GamingAccessInfo {
+  allowed: boolean;
+  access_source:
+    | 'pro'
+    | 'flow_plus'
+    | 'gaming_dns'
+    | 'free_trial_active'
+    | 'free_trial_unstarted'
+    | 'trial_expired';
+  plan_type: 'free' | 'gaming_dns' | 'pro' | 'flow_plus';
+  plan_tier: 'free' | 'pro' | 'flow_plus';
+  gaming_trial_started_at: number | null;
+  gaming_trial_expires_at: number | null;
+  trial_remaining_seconds: number;
+  gaming_dns_expires_at: number | null;
+  gaming_dns_remaining_seconds?: number;
+  price_toman: number;
+}
+
+export interface WgGamingNode {
+  id: number;
+  name: string;
+  region: string;
+  endpoint: string;
+  server?: string;
+  server_port?: number;
+  public_key: string;
+  private_key_or_template: string;
+  allowed_ips: string;
+  mtu: number;
+  recommended_mtu?: number;
+  supported_games: string[] | string;
+  game_specific_match?: boolean;
+}
+
+export interface WgGamingNodeBenchmark {
+  node: WgGamingNode;
+  latencyMs: number | null;
+  jitterMs: number | null;
+  packetLossPct: number;
+  reachable: boolean;
+  gameMatch: boolean;
+  recommendedMtu: number;
+  score: number;
+}
+
+export interface ActiveWgGamingState {
+  node_id: number;
+  node_name: string;
+  region: string;
+  endpoint: string;
+  mtu: number;
+  game_id: string;
+  applied_at: string;
+  apply_mode: string;
+  conf_text: string;
+}
+
 

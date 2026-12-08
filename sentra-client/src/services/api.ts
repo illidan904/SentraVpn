@@ -3000,3 +3000,187 @@ export async function checkSitePing(rawUrl: string): Promise<SitePingResult> {
   }
 }
 
+export interface GamingSessionActivationResult {
+  ok: boolean;
+  expired?: boolean;
+  priceToman: number;
+  trialJustStarted?: boolean;
+  wgGamingEnabled?: boolean;
+  gamingAccess?: import('../types/sentra').GamingAccessInfo | null;
+  error?: string;
+}
+
+/**
+ * Calls POST /api/gaming/activate-session to start/verify the 24h Free Trial or paid Gaming DNS/Pro access.
+ */
+export async function activateGamingSession(
+  session: PersistedSession | null
+): Promise<GamingSessionActivationResult> {
+  const token = session?.subscription_token || session?.auth_token || '';
+  const connectCode = session?.connect_code || '';
+  if (!token && !connectCode) {
+    return { ok: true, priceToman: 80000, gamingAccess: null };
+  }
+
+  const urls = getActiveBackendUrls();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'X-Sentra-Client': SENTRA_CLIENT_HEADER_VALUE,
+  };
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+    headers['X-Subscription-Token'] = token;
+  }
+  if (connectCode) {
+    headers['X-Connect-Code'] = connectCode;
+  }
+
+  for (const base of urls) {
+    const endpoint = `${base.replace(/\/+$/, '')}/api/gaming/activate-session`;
+    try {
+      const resp = await fetch(endpoint, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({}),
+        cache: 'no-store',
+      });
+      const data = (await resp.json().catch(() => ({}))) as {
+        success?: boolean;
+        error?: string;
+        price_toman?: number;
+        trial_just_started?: boolean;
+        wg_gaming_enabled?: boolean;
+        gaming_access?: import('../types/sentra').GamingAccessInfo;
+      };
+
+      if (resp.status === 403 && data.error === 'GAMING_TRIAL_EXPIRED') {
+        return {
+          ok: false,
+          expired: true,
+          priceToman: Number(data.price_toman || 80000),
+          gamingAccess: data.gaming_access ?? null,
+          error: 'GAMING_TRIAL_EXPIRED',
+        };
+      }
+      if (resp.ok && data.success) {
+        if (base) markBackendUrlWorking(base);
+        return {
+          ok: true,
+          expired: false,
+          priceToman: Number(data.price_toman || 80000),
+          trialJustStarted: Boolean(data.trial_just_started),
+          wgGamingEnabled: Boolean(data.wg_gaming_enabled),
+          gamingAccess: data.gaming_access ?? null,
+        };
+      }
+    } catch {
+      // Try next backend URL
+    }
+  }
+
+  return {
+    ok: false,
+    expired: false,
+    priceToman: 80000,
+    error: 'NETWORK_UNREACHABLE',
+  };
+}
+
+export interface FetchWgGamingNodesResult {
+  ok: boolean;
+  locked: boolean;
+  expired: boolean;
+  priceToman: number;
+  nodes: import('../types/sentra').WgGamingNode[];
+  error?: string;
+}
+
+/**
+ * Fetches admin-managed WireGuard gaming nodes from GET /api/gaming/wg-nodes.
+ * Strictly returns `{ locked: true, nodes: [] }` when `wg_gaming_enabled == false`.
+ */
+export async function fetchWireguardGamingNodes(
+  session: PersistedSession | null,
+  options: { gameId?: string; ispId?: string | null } = {}
+): Promise<FetchWgGamingNodesResult> {
+  const token = session?.subscription_token || session?.auth_token || '';
+  const connectCode = session?.connect_code || '';
+  const params = new URLSearchParams();
+  if (options.gameId) params.set('game_id', options.gameId);
+  if (options.ispId && options.ispId !== 'auto') params.set('isp_id', options.ispId);
+
+  const headers: Record<string, string> = {
+    'X-Sentra-Client': SENTRA_CLIENT_HEADER_VALUE,
+  };
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+    headers['X-Subscription-Token'] = token;
+  }
+  if (connectCode) {
+    headers['X-Connect-Code'] = connectCode;
+  }
+
+  const urls = getActiveBackendUrls();
+  for (const base of urls) {
+    const queryStr = params.toString();
+    const endpoint = `${base.replace(/\/+$/, '')}/api/gaming/wg-nodes${queryStr ? `?${queryStr}` : ''}`;
+    try {
+      const resp = await fetch(endpoint, {
+        method: 'GET',
+        headers,
+        cache: 'no-store',
+      });
+      const data = (await resp.json().catch(() => ({}))) as {
+        success?: boolean;
+        error?: string;
+        wg_gaming_enabled?: boolean;
+        price_toman?: number;
+        nodes?: import('../types/sentra').WgGamingNode[];
+      };
+
+      if (resp.status === 403 && data.error === 'WG_GAMING_LOCKED') {
+        return {
+          ok: false,
+          locked: true,
+          expired: false,
+          priceToman: 80000,
+          nodes: [],
+          error: 'WG_GAMING_LOCKED',
+        };
+      }
+      if (resp.status === 403 && data.error === 'GAMING_TRIAL_EXPIRED') {
+        return {
+          ok: false,
+          locked: false,
+          expired: true,
+          priceToman: Number(data.price_toman || 80000),
+          nodes: [],
+          error: 'GAMING_TRIAL_EXPIRED',
+        };
+      }
+      if (resp.ok && data.success) {
+        if (base) markBackendUrlWorking(base);
+        return {
+          ok: true,
+          locked: data.wg_gaming_enabled === false,
+          expired: false,
+          priceToman: Number(data.price_toman || 80000),
+          nodes: Array.isArray(data.nodes) ? data.nodes : [],
+        };
+      }
+    } catch {
+      // Try next fallback endpoint
+    }
+  }
+
+  return {
+    ok: false,
+    locked: false,
+    expired: false,
+    priceToman: 80000,
+    nodes: [],
+    error: 'NETWORK_UNREACHABLE',
+  };
+}
+
+

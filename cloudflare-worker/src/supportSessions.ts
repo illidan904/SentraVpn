@@ -828,6 +828,59 @@ export async function ensureSchemaColumns(db: D1Database): Promise<void> {
           `CREATE INDEX IF NOT EXISTS idx_gaming_isp_telemetry_lookup ON gaming_isp_telemetry(isp_name, game_id)`
         );
       }
+
+      // 12. Ensure migration 015 columns & tables (`gaming_trial_started_at`, `gaming_dns_expires_at`, `plan_type`, `wg_gaming_nodes`, `wg_gaming_enabled`)
+      const sub015Info = await db
+        .prepare(`SELECT name FROM pragma_table_info('subscriptions')`)
+        .all<{ name: string }>();
+      const sCols = new Set((sub015Info.results || []).map((r) => String(r.name)));
+      if (sCols.size > 0) {
+        if (!sCols.has('gaming_trial_started_at')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE subscriptions ADD COLUMN gaming_trial_started_at INTEGER DEFAULT NULL`
+          );
+        }
+        if (!sCols.has('gaming_dns_expires_at')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE subscriptions ADD COLUMN gaming_dns_expires_at INTEGER DEFAULT NULL`
+          );
+        }
+        if (!sCols.has('plan_type')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE subscriptions ADD COLUMN plan_type TEXT NOT NULL DEFAULT 'free'`
+          );
+        }
+      }
+
+      const wgNodesInfo = await db
+        .prepare(`SELECT name FROM pragma_table_info('wg_gaming_nodes')`)
+        .all<{ name: string }>();
+      if ((wgNodesInfo.results || []).length === 0) {
+        await runIdempotentSchemaStatement(
+          db,
+          `CREATE TABLE IF NOT EXISTS wg_gaming_nodes (
+            id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+            name                    TEXT NOT NULL,
+            region                  TEXT NOT NULL DEFAULT 'DE',
+            endpoint                TEXT NOT NULL,
+            public_key              TEXT NOT NULL,
+            private_key_or_template TEXT NOT NULL,
+            allowed_ips             TEXT NOT NULL DEFAULT '0.0.0.0/0, ::/0',
+            mtu                     INTEGER NOT NULL DEFAULT 1320,
+            supported_games         TEXT NOT NULL DEFAULT 'all',
+            is_active               INTEGER NOT NULL DEFAULT 1,
+            created_at              TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at              TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+          )`
+        );
+        await runIdempotentSchemaStatement(
+          db,
+          `CREATE INDEX IF NOT EXISTS idx_wg_gaming_nodes_active ON wg_gaming_nodes(is_active, region)`
+        );
+      }
     } catch (err) {
       if (isIgnorableSchemaSyncError(err)) {
         return;

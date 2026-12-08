@@ -9,6 +9,8 @@ import {
   validateSingbox114Config,
 } from './singboxConfig';
 import { matchIranIsp } from '../../../shared/iranIsps';
+import { buildWireguardGamingSingboxConfig } from './wireguardGamingConfig';
+import { getGameProfileById } from '../data/gameProfiles';
 
 test('extractSingboxConfig supports both /api/v1/client/config wrapper and raw /sub/{token} JSON', () => {
   const sampleSingbox114 = {
@@ -304,6 +306,66 @@ test('validateSingbox114Config enforces urltest hysteresis and toggleable Iran D
   );
   assert.equal('fragment' in (shatelVless?.tls || {}), false);
 });
+
+test('buildWireguardGamingSingboxConfig emits valid sing-box 1.14+ WireGuard config with carrier MTU and Desktop process_name isolation', () => {
+  const node = {
+    id: 7,
+    name: 'WG Bahrain Pro',
+    region: 'BH',
+    endpoint: '185.20.30.40:51820',
+    public_key: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+    private_key_or_template: 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=',
+    allowed_ips: '0.0.0.0/0, ::/0',
+    mtu: 1320,
+    supported_games: ['valorant', 'cs2'],
+  };
+  const cs2 = getGameProfileById('cs2');
+  const mci = matchIranIsp({ asn: 197207 }).profile;
+  const shatel = matchIranIsp({ asn: 31549 }).profile;
+
+  // Desktop + MCI mobile -> MTU 1280 + cs2.exe process_name rule + route.final === 'direct'
+  const desktopMci = buildWireguardGamingSingboxConfig({
+    node,
+    gameProfile: cs2,
+    ispProfile: mci,
+    primaryDns: '10.202.10.10',
+    platform: 'desktop',
+  });
+  assert.equal(desktopMci.valid, true, desktopMci.errors.join('; '));
+  const wgOutbound = (desktopMci.config.outbounds as Array<Record<string, any>>).find(
+    (o) => o.type === 'wireguard'
+  );
+  assert.ok(wgOutbound);
+  assert.equal(wgOutbound.mtu, 1280);
+  const desktopRoute = desktopMci.config.route as Record<string, any>;
+  assert.equal(desktopRoute.final, 'direct');
+  assert.ok(
+    desktopRoute.rules.some(
+      (r: any) => Array.isArray(r.process_name) && r.process_name.includes('cs2.exe') && r.outbound === 'wg-gaming-out'
+    )
+  );
+
+  // Android + Shatel fixed -> MTU 1380 + zero process_name rules + Netlink fields stripped
+  const androidShatel = buildWireguardGamingSingboxConfig({
+    node,
+    gameProfile: cs2,
+    ispProfile: shatel,
+    primaryDns: '10.202.10.10',
+    platform: 'android',
+  });
+  assert.equal(androidShatel.valid, true, androidShatel.errors.join('; '));
+  const androidWg = (androidShatel.config.outbounds as Array<Record<string, any>>).find(
+    (o) => o.type === 'wireguard'
+  );
+  assert.equal(androidWg?.mtu, 1380);
+  const androidRoute = androidShatel.config.route as Record<string, any>;
+  assert.equal('auto_detect_interface' in androidRoute, false);
+  assert.equal(
+    androidRoute.rules.some((r: any) => 'process_name' in r),
+    false
+  );
+});
+
 
 
 

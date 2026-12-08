@@ -6,7 +6,7 @@
  *  - Ads blocked via modern sing-box 1.14+ remote rule_set + `action: "reject"`
  */
 
-import { isValidDnsIpv4, isValidDnsIpv6 } from '../data/gamingDns.js';
+import { isValidDnsIpv4, isValidDnsIpv6 } from '../data/gamingDns';
 import { applyIspTuningToSingboxConfig } from '../../../shared/iranIsps.js';
 import { validateSingbox114Config } from './singboxConfig';
 
@@ -101,6 +101,7 @@ function buildHybridProxyOutbounds(outbounds, personalConfigs) {
  *   outbounds?: any[];
  *   personalConfigs?: any[];
  *   ispProfile?: import('../../../shared/iranIsps.js').IranIspProfile | null;
+ *   platform?: 'desktop' | 'android';
  * }} params
  */
 export function buildHybridGamingSingboxConfig({
@@ -112,6 +113,7 @@ export function buildHybridGamingSingboxConfig({
   outbounds = [],
   personalConfigs = [],
   ispProfile = null,
+  platform = 'desktop',
 }) {
   const safePrimary = isValidDnsIpv4(primaryDns) ? String(primaryDns).trim() : '10.202.10.10';
   const safeSecondary =
@@ -126,6 +128,28 @@ export function buildHybridGamingSingboxConfig({
         .map((d) => String(d || '').trim().toLowerCase())
         .filter((d) => d.includes('.'))
     : ['auth.riotgames.com'];
+
+  const isDesktop = platform !== 'android';
+  const gameProcessNames =
+    isDesktop && Array.isArray(gameProfile?.processNames)
+      ? Array.from(
+          new Set(
+            gameProfile.processNames
+              .map((p) => String(p || '').trim())
+              .filter((p) => p.length > 0 && p.length <= 128)
+          )
+        )
+      : [];
+  const launcherProcessNames =
+    isDesktop && Array.isArray(gameProfile?.launcherProcesses)
+      ? Array.from(
+          new Set(
+            gameProfile.launcherProcesses
+              .map((p) => String(p || '').trim())
+              .filter((p) => p.length > 0 && p.length <= 128)
+          )
+        )
+      : [];
 
   const { outbounds: proxyNodes, tags: proxyTags } = buildHybridProxyOutbounds(
     outbounds,
@@ -207,6 +231,45 @@ export function buildHybridGamingSingboxConfig({
     tag: 'direct',
   });
 
+  /** @type {Record<string, unknown>[]} */
+  const routeRules = [
+    { action: 'sniff', timeout: '300ms' },
+    { protocol: 'dns', action: 'hijack-dns' },
+    { ip_is_private: true, outbound: 'direct' },
+    { rule_set: 'geosite-category-ads-all', action: 'reject' },
+  ];
+
+  // Desktop process-name split tunneling: game executables stay direct on #1 Smart DNS
+  // while voice/store/launcher processes tunnel cleanly without affecting game latency.
+  if (gameProcessNames.length > 0) {
+    routeRules.push({
+      process_name: gameProcessNames,
+      outbound: 'direct',
+    });
+  }
+  if (launcherProcessNames.length > 0) {
+    routeRules.push({
+      process_name: launcherProcessNames,
+      outbound: proxyTargetTag,
+    });
+  }
+
+  routeRules.push(
+    {
+      domain_suffix: HYBRID_TUNNELED_DOMAINS,
+      outbound: proxyTargetTag,
+    },
+    {
+      domain_suffix: gameDomains,
+      outbound: 'direct',
+    },
+    {
+      network: 'udp',
+      port_range: HYBRID_GAME_UDP_PORT_RANGES,
+      outbound: 'direct',
+    }
+  );
+
   const rawConfig = {
     log: {
       level: 'warn',
@@ -244,30 +307,13 @@ export function buildHybridGamingSingboxConfig({
           download_detour: proxyTargetTag,
         },
       ],
-      rules: [
-        { action: 'sniff', timeout: '300ms' },
-        { protocol: 'dns', action: 'hijack-dns' },
-        { ip_is_private: true, outbound: 'direct' },
-        { rule_set: 'geosite-category-ads-all', action: 'reject' },
-        {
-          domain_suffix: HYBRID_TUNNELED_DOMAINS,
-          outbound: proxyTargetTag,
-        },
-        {
-          domain_suffix: gameDomains,
-          outbound: 'direct',
-        },
-        {
-          network: 'udp',
-          port_range: HYBRID_GAME_UDP_PORT_RANGES,
-          outbound: 'direct',
-        },
-      ],
+      rules: routeRules,
     },
   };
 
   const adapted = ispProfile ? applyIspTuningToSingboxConfig(rawConfig, ispProfile) : rawConfig;
   return validateSingbox114Config(adapted, {
+    platform,
     ispProfile,
     applyHysteresis: true,
     bypassIranSites,
