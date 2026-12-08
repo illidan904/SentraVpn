@@ -80,6 +80,7 @@ export interface CompiledPlanConfigSnapshot {
 
 export const DEFAULT_FREE_WEB_QUOTA_GB = 2;
 export const DEFAULT_FREE_DOWNLOAD_QUOTA_GB = 3;
+export const DEFAULT_WG_GAMING_ENABLED = '0';
 
 export interface CachedTopicRoutingConfig {
   logGroupId: string | null;
@@ -90,6 +91,7 @@ export interface CachedTopicRoutingConfig {
   topicDonatedId?: string | null;
   freeWebQuotaGb?: number;
   freeDownloadQuotaGb?: number;
+  wgGamingEnabled?: string;
 }
 
 interface ActiveNodesKvPayload {
@@ -122,6 +124,7 @@ interface SystemSettingsKvPayload {
   topicDonatedId?: string | null;
   freeWebQuotaGb?: number;
   freeDownloadQuotaGb?: number;
+  wgGamingEnabled?: string;
 }
 
 interface L1KvStore {
@@ -479,6 +482,7 @@ export async function getOrLoadSystemSettingsCache(
         Number.isFinite(kvPayload.freeDownloadQuotaGb)
           ? kvPayload.freeDownloadQuotaGb
           : DEFAULT_FREE_DOWNLOAD_QUOTA_GB,
+      wgGamingEnabled: kvPayload.wgGamingEnabled === '1' ? '1' : DEFAULT_WG_GAMING_ENABLED,
     };
     l1.systemSettings = { fetchedAtMs: nowMs, config };
     return { config, source: 'l2' };
@@ -498,6 +502,7 @@ export async function getOrLoadSystemSettingsCache(
       typeof config.freeDownloadQuotaGb === 'number' && Number.isFinite(config.freeDownloadQuotaGb)
         ? config.freeDownloadQuotaGb
         : DEFAULT_FREE_DOWNLOAD_QUOTA_GB,
+    wgGamingEnabled: config.wgGamingEnabled === '1' ? '1' : DEFAULT_WG_GAMING_ENABLED,
   };
   l1.systemSettings = { fetchedAtMs: nowMs, config: normalizedConfig };
 
@@ -512,6 +517,7 @@ export async function getOrLoadSystemSettingsCache(
     topicDonatedId: normalizedConfig.topicDonatedId ?? null,
     freeWebQuotaGb: normalizedConfig.freeWebQuotaGb,
     freeDownloadQuotaGb: normalizedConfig.freeDownloadQuotaGb,
+    wgGamingEnabled: normalizedConfig.wgGamingEnabled,
   };
   await safeKvPutJson(kv, KV_KEY_SYSTEM_SETTINGS, toStore, L2_SYSTEM_SETTINGS_TTL_SEC);
 
@@ -540,6 +546,7 @@ export async function updateSystemSettingsKvCache(
       typeof config.freeDownloadQuotaGb === 'number' && Number.isFinite(config.freeDownloadQuotaGb)
         ? config.freeDownloadQuotaGb
         : DEFAULT_FREE_DOWNLOAD_QUOTA_GB,
+    wgGamingEnabled: config.wgGamingEnabled === '1' ? '1' : DEFAULT_WG_GAMING_ENABLED,
   };
   const l1 = getL1Store(db);
   l1.systemSettings = { fetchedAtMs: nowMs, config: normalizedConfig };
@@ -555,6 +562,7 @@ export async function updateSystemSettingsKvCache(
     topicDonatedId: normalizedConfig.topicDonatedId ?? null,
     freeWebQuotaGb: normalizedConfig.freeWebQuotaGb,
     freeDownloadQuotaGb: normalizedConfig.freeDownloadQuotaGb,
+    wgGamingEnabled: normalizedConfig.wgGamingEnabled,
   };
   await safeKvPutJson(kv, KV_KEY_SYSTEM_SETTINGS, toStore, L2_SYSTEM_SETTINGS_TTL_SEC);
 }

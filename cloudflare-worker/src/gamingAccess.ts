@@ -1,13 +1,17 @@
 import { resolvePlanTier } from './singboxCompiler.ts';
 import { ensureSchemaColumns } from './supportSessions.ts';
-import { getSystemSetting, setSystemSetting } from './telegramTopics.ts';
+import {
+  SYSTEM_SETTING_KEYS,
+  getSystemSetting,
+  setSystemSetting,
+} from './telegramTopics.ts';
 import { detectRequestIsp, serializeIspProfileSummary } from './gamingIsp.ts';
 import type { Env, PlanType, SubscriptionRow, WgGamingNodeRow } from './types.ts';
 
 export const GAMING_TRIAL_DURATION_SECONDS = 86400; // 24 hours
 export const GAMING_DNS_PLAN_PRICE_TOMAN = 80000;
 export const GAMING_DNS_PLAN_DURATION_DAYS = 30;
-export const WG_GAMING_SETTING_KEY = 'wg_gaming_enabled';
+export const WG_GAMING_SETTING_KEY = SYSTEM_SETTING_KEYS.WG_GAMING_ENABLED;
 
 export type GamingAccessSource =
   | 'pro'

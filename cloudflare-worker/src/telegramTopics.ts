@@ -5,6 +5,7 @@ import {
 import {
   DEFAULT_FREE_DOWNLOAD_QUOTA_GB,
   DEFAULT_FREE_WEB_QUOTA_GB,
+  DEFAULT_WG_GAMING_ENABLED,
   getOrLoadSystemSettingsCache,
   updateSystemSettingsKvCache,
 } from './kvCache.ts';
@@ -28,6 +29,7 @@ export const SYSTEM_SETTING_KEYS = {
   TOPIC_DONATED_ID: 'topic_donated_id',
   FREE_WEB_QUOTA_GB: 'free_web_quota_gb',
   FREE_DOWNLOAD_QUOTA_GB: 'free_download_quota_gb',
+  WG_GAMING_ENABLED: 'wg_gaming_enabled',
 } as const;
 
 export type SystemSettingKey =
@@ -42,6 +44,7 @@ export interface TopicRoutingConfig {
   topicDonatedId?: string | null;
   freeWebQuotaGb?: number;
   freeDownloadQuotaGb?: number;
+  wgGamingEnabled?: string;
 }
 
 export interface FreeQuotaSettings {
@@ -150,7 +153,7 @@ async function fetchTopicRoutingFromD1(db: D1Database): Promise<TopicRoutingConf
   const rows = await db
     .prepare(
       `SELECT key, value FROM system_settings
-       WHERE key IN (?, ?, ?, ?, ?, ?, ?, ?)`
+       WHERE key IN (?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .bind(
       SYSTEM_SETTING_KEYS.LOG_GROUP_ID,
@@ -160,7 +163,8 @@ async function fetchTopicRoutingFromD1(db: D1Database): Promise<TopicRoutingConf
       SYSTEM_SETTING_KEYS.DONATED_GROUP_ID,
       SYSTEM_SETTING_KEYS.TOPIC_DONATED_ID,
       SYSTEM_SETTING_KEYS.FREE_WEB_QUOTA_GB,
-      SYSTEM_SETTING_KEYS.FREE_DOWNLOAD_QUOTA_GB
+      SYSTEM_SETTING_KEYS.FREE_DOWNLOAD_QUOTA_GB,
+      SYSTEM_SETTING_KEYS.WG_GAMING_ENABLED
     )
     .all<{ key: string; value: string }>();
 
@@ -184,6 +188,10 @@ async function fetchTopicRoutingFromD1(db: D1Database): Promise<TopicRoutingConf
       map.get(SYSTEM_SETTING_KEYS.FREE_DOWNLOAD_QUOTA_GB),
       DEFAULT_FREE_DOWNLOAD_QUOTA_GB
     ),
+    wgGamingEnabled:
+      map.get(SYSTEM_SETTING_KEYS.WG_GAMING_ENABLED) === '1'
+        ? '1'
+        : DEFAULT_WG_GAMING_ENABLED,
   };
 }
 
@@ -227,6 +235,9 @@ export async function getSystemSetting(
   }
   if (key === SYSTEM_SETTING_KEYS.FREE_DOWNLOAD_QUOTA_GB) {
     return String(cached.freeDownloadQuotaGb ?? DEFAULT_FREE_DOWNLOAD_QUOTA_GB);
+  }
+  if (key === SYSTEM_SETTING_KEYS.WG_GAMING_ENABLED) {
+    return cached.wgGamingEnabled === '1' ? '1' : DEFAULT_WG_GAMING_ENABLED;
   }
   const row = await db
     .prepare('SELECT value FROM system_settings WHERE key = ? LIMIT 1')
