@@ -76,11 +76,24 @@ export async function sendHarvesterLowYieldAlert({
       id: s.id || s.url || 'unknown',
       error: s.error || 'fetch_failed',
     }));
+  const zeroYieldSources = sourceStats
+    .filter((s) => s && (s.ok === false || Number(s.parsed ?? s.count ?? 0) === 0))
+    .map((s) => ({
+      id: s.id || s.url || 'unknown',
+      name: s.name || s.id || 'unknown',
+      priority: s.priority ?? null,
+      error: s.error || (Number(s.parsed ?? s.count ?? 0) === 0 ? 'zero_valid_nodes' : 'fetch_failed'),
+    }));
 
   const eventId =
     typeof globalThis.crypto?.randomUUID === 'function'
       ? globalThis.crypto.randomUUID().replace(/-/g, '')
       : `${Date.now().toString(16)}${Math.random().toString(16).slice(2)}`.padEnd(32, '0').slice(0, 32);
+
+  const zeroYieldSuffix =
+    zeroYieldSources.length > 0
+      ? ` | 0-yield repos: ${zeroYieldSources.map((z) => z.id).join(', ')}`
+      : '';
 
   const payload = {
     event_id: eventId,
@@ -95,20 +108,23 @@ export async function sendHarvesterLowYieldAlert({
       passed_count: String(passedCount),
       low_yield_threshold: String(lowYieldThreshold),
       sources_succeeded: `${sourcesSucceeded}/${sourcesTotal}`,
+      zero_yield_sources_count: String(zeroYieldSources.length),
     },
     message: {
-      formatted: `Node Harvester low yield: only ${passedCount} node(s) passed all 4 strict gates (threshold: ${lowYieldThreshold})`,
+      formatted: `Node Harvester low yield: only ${passedCount} node(s) passed all 4 strict gates (threshold: ${lowYieldThreshold})${zeroYieldSuffix}`,
     },
     extra: {
       passed_count: passedCount,
       threshold: lowYieldThreshold,
       raw_parsed_count: Number(report?.raw_parsed_count ?? 0),
       unique_count: Number(report?.unique_count ?? 0),
+      capped_count: Number(report?.capped_count ?? 0),
       tested_count: Number(report?.tested_count ?? 0),
       failed_count: Number(report?.failed_count ?? 0),
       sources_total: sourcesTotal,
       sources_succeeded: sourcesSucceeded,
       failed_sources: failedSources.slice(0, 20),
+      zero_yield_sources: zeroYieldSources.slice(0, 20),
       source_stats: sourceStats.slice(0, 30),
       gate_failures: report?.gate_failures || {},
       worker_status: report?.worker_status || 'pending',
@@ -206,6 +222,33 @@ export function buildPipelineSummaryMarkdown(report) {
     );
   }
 
+  if (Array.isArray(report.source_stats) && report.source_stats.length > 0) {
+    const topBySource = new Map();
+    if (Array.isArray(report.top_nodes)) {
+      for (const node of report.top_nodes) {
+        if (node?.source_id) {
+          topBySource.set(node.source_id, (topBySource.get(node.source_id) || 0) + 1);
+        }
+      }
+    }
+
+    lines.push('#### Per-Source Yield');
+    lines.push('');
+    lines.push('| Source | Priority | Status | Valid Parsed | Unique Kept | Synced Top |');
+    lines.push('| --- | :---: | --- | ---: | ---: | ---: |');
+    for (const src of report.source_stats) {
+      if (!src) continue;
+      const srcLabel = src.name ? `${src.name} (\`${src.id}\`)` : `\`${src.id || 'unknown'}\``;
+      const priority = src.priority ?? '-';
+      const parsed = Number(src.parsed ?? src.count ?? 0);
+      const uniqueKept = Number(src.unique_contributed ?? parsed);
+      const syncedTop = topBySource.get(src.id) || 0;
+      const status = src.ok === false ? `Failed (${src.error || 'error'})` : parsed === 0 ? 'Empty (0)' : 'OK';
+      lines.push(`| ${srcLabel} | ${priority} | ${status} | ${parsed} | ${uniqueKept} | ${syncedTop} |`);
+    }
+    lines.push('');
+  }
+
   if (Array.isArray(report.top_nodes) && report.top_nodes.length > 0) {
     lines.push('#### Top Verified Nodes');
     lines.push('');
@@ -249,6 +292,10 @@ export async function syncHarvestedNodesToWorker({
     raw_parsed_count: verifiedData?.harvested_summary?.raw_parsed_count ?? 0,
     duplicate_count: verifiedData?.harvested_summary?.duplicate_count ?? 0,
     unique_count: verifiedData?.harvested_summary?.unique_count ?? verifiedData?.tested_count ?? 0,
+    capped_count: verifiedData?.harvested_summary?.capped_count ?? 0,
+    zero_yield_sources: Array.isArray(verifiedData?.harvested_summary?.zero_yield_sources)
+      ? verifiedData.harvested_summary.zero_yield_sources
+      : [],
     tested_count: verifiedData?.tested_count ?? 0,
     passed_count: passedNodes.length,
     failed_count: verifiedData?.failed_count ?? 0,

@@ -1,9 +1,17 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
+  DEFAULT_MAX_CANDIDATES,
   deduplicateNodes,
+  harvestNodes,
   isPrivateOrBogonHost,
   parseFeedPayload,
+  prioritizeAndCapCandidates,
+  scoreCandidatePriority,
   validateAndNormalizeOutbound,
 } from './harvest.js';
 import { computeCompositeScore, probeNodeWithGates } from './tester.js';
@@ -12,6 +20,8 @@ import {
   rankTopHarvestedNodes,
   syncHarvestedNodesToWorker,
 } from './sync-to-worker.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const VALID_UUID = '11111111-2222-4333-8444-555555555555';
 const REALITY_PBK = 'abcdefghijklmnopqrstuvwxyz0123456789ABCD';
@@ -461,4 +471,266 @@ test('Stage 3 sync-to-worker.js dispatches Sentry warning when fewer than 5 node
   assert.equal(healthyRes.ok, true);
   assert.equal(healthyRes.low_yield_alert_sent, false);
 });
+
+test('Stage 1 sources.json defines the 8 curated priority-tagged feeds with 10s timeout and 350 candidate cap', async () => {
+  const raw = await fs.readFile(path.join(__dirname, 'sources.json'), 'utf8');
+  const cfg = JSON.parse(raw);
+
+  assert.equal(cfg.defaults.timeoutMs, 10000);
+  assert.equal(cfg.defaults.maxCandidates, 350);
+  assert.equal(cfg.sources.length, 8);
+
+  const expectedUrls = [
+    'https://raw.githubusercontent.com/soroushmirzaei/telegram-configs-collector/main/protocols/reality',
+    'https://raw.githubusercontent.com/soroushmirzaei/telegram-configs-collector/main/protocols/hysteria',
+    'https://raw.githubusercontent.com/yebekhe/TVC/main/subscriptions/xray/normal/vless',
+    'https://raw.githubusercontent.com/yebekhe/TVC/main/subscriptions/singbox/normal/hysteria2.json',
+    'https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Splitted-By-Protocol/vless.txt',
+    'https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Splitted-By-Protocol/trojan.txt',
+    'https://raw.githubusercontent.com/Epodonios/v2ray-configs/main/Splitted-By-Protocol/vless.txt',
+    'https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/main/subscriptions/filtered/subs/vless.txt',
+  ];
+
+  assert.deepEqual(
+    cfg.sources.map((s) => s.url),
+    expectedUrls
+  );
+  for (const src of cfg.sources) {
+    assert.ok(src.id && src.name && src.format);
+    assert.equal(src.enabled, true);
+    assert.ok(src.priority === 1 || src.priority === 2);
+  }
+  assert.equal(cfg.sources.filter((s) => s.priority === 1).length, 4);
+  assert.equal(cfg.sources.filter((s) => s.priority === 2).length, 4);
+});
+
+test('Stage 1 harvest.js enforces strict pre-filter (unencrypted legacy, invalid WS host, sing-box JSON array) & 350 priority capping', () => {
+  // 1. Plain + sing-box JSON array (hysteria2 with server_ports + direct outbound)
+  const jsonArrayFeed = JSON.stringify([
+    {
+      type: 'hysteria2',
+      tag: 'tvc-hy2-1',
+      server: '93.184.216.50',
+      server_ports: ['20000:30000'],
+      password: 'hy2-secret-password',
+      tls: { enabled: true, server_name: 'cdn.example.org' },
+    },
+    {
+      type: 'vless',
+      tag: 'bad-host-ws',
+      server: '93.184.216.51',
+      server_port: 443,
+      uuid: VALID_UUID,
+      tls: { enabled: true, server_name: 'cdn.example.org' },
+      transport: { type: 'ws', path: '/ws', headers: { Host: 'localhost' } },
+    },
+    { type: 'direct', tag: 'direct' },
+  ]);
+  const arrRes = parseFeedPayload(jsonArrayFeed);
+  assert.equal(arrRes.detectedFormat, 'singbox_json');
+  assert.equal(arrRes.items.length, 1);
+  assert.equal(arrRes.items[0].outbound.type, 'hysteria2');
+  assert.equal(arrRes.items[0].outbound.server_port, 20000);
+  assert.equal(arrRes.dropped.invalid_transport_host_header, 1);
+
+  // 2. Discard unencrypted VMess & malformed URIs, allow VLESS WS+TLS host-to-SNI fallback
+  const filterFeed = [
+    `vmess://${Buffer.from(JSON.stringify({ add: '93.184.216.52', port: 80, id: VALID_UUID, scy: 'auto', tls: '' })).toString('base64')}`,
+    `vless://${VALID_UUID}@93.184.216.53:443?type=ws&security=tls&host=ws.cdn.example.org&path=%2Fchat#WS-HostOnly`,
+    `vless://${VALID_UUID}@127.0.0.1:443?security=reality&sni=www.microsoft.com&pbk=${REALITY_PBK}#Loopback`,
+    'not-a-valid-proxy-uri',
+  ].join('\n');
+  const filterRes = parseFeedPayload(filterFeed);
+  assert.equal(filterRes.items.length, 1);
+  assert.equal(filterRes.items[0].outbound.tls.server_name, 'ws.cdn.example.org');
+  assert.equal(filterRes.dropped.missing_tls_transport_security, 1);
+  assert.equal(filterRes.dropped.private_or_bogon_host, 1);
+  assert.equal(filterRes.dropped.unsupported_scheme, 1);
+
+  // 3. Priority ranking & 350-node cap
+  const p2Reality = {
+    source_id: 'barry-far-vless',
+    source_priority: 2,
+    outbound: {
+      type: 'vless',
+      server: '93.184.216.60',
+      server_port: 443,
+      uuid: VALID_UUID,
+      tls: { enabled: true, server_name: 'www.microsoft.com', reality: { enabled: true, public_key: REALITY_PBK } },
+    },
+  };
+  const p1Reality = {
+    ...p2Reality,
+    source_id: 'soroush-reality',
+    source_priority: 1,
+    outbound: { ...p2Reality.outbound, server: '93.184.216.61' },
+  };
+  const p1Hysteria2 = {
+    source_id: 'soroush-hysteria',
+    source_priority: 1,
+    outbound: {
+      type: 'hysteria2',
+      server: '93.184.216.62',
+      server_port: 443,
+      password: 'pw',
+      tls: { enabled: true, server_name: 'cdn.example.org' },
+    },
+  };
+  assert.ok(scoreCandidatePriority(p1Reality) > scoreCandidatePriority(p1Hysteria2));
+  assert.ok(scoreCandidatePriority(p1Hysteria2) > scoreCandidatePriority(p2Reality));
+
+  const manyCandidates = Array.from({ length: 400 }, (_, i) => ({
+    source_id: i < 200 ? 'barry-far-trojan' : 'soroush-reality',
+    source_priority: i < 200 ? 2 : 1,
+    outbound: {
+      type: i < 200 ? 'trojan' : 'vless',
+      server: `93.184.${Math.floor(i / 250) + 1}.${(i % 250) + 1}`,
+      server_port: 443,
+      uuid: VALID_UUID,
+      password: 'pw',
+      tls: {
+        enabled: true,
+        server_name: 'www.microsoft.com',
+        ...(i >= 200 ? { reality: { enabled: true, public_key: REALITY_PBK } } : {}),
+      },
+    },
+  }));
+  const capped = prioritizeAndCapCandidates(manyCandidates, DEFAULT_MAX_CANDIDATES);
+  assert.equal(capped.length, 350);
+  assert.equal(capped[0].source_priority, 1);
+  assert.equal(capped[199].source_priority, 1);
+  assert.equal(capped[200].source_priority, 2);
+});
+
+test('Stage 1 harvestNodes handles failing sources gracefully and records per-source yield & zero-yield alerts', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sentra-harvest-test-'));
+  const tmpSources = path.join(tmpDir, 'sources.json');
+  try {
+    await fs.writeFile(
+      tmpSources,
+      JSON.stringify({
+        defaults: { timeoutMs: 10000, maxCandidates: 350 },
+        sources: [
+          {
+            id: 'soroush-reality',
+            name: 'SoroushMirzaei Reality',
+            url: 'https://example.org/reality.txt',
+            format: 'auto',
+            priority: 1,
+            enabled: true,
+          },
+          {
+            id: 'broken-repo',
+            name: 'Broken Feed',
+            url: 'https://example.org/down.txt',
+            format: 'text',
+            priority: 1,
+            enabled: true,
+          },
+          {
+            id: 'empty-repo',
+            name: 'Empty Filtered Feed',
+            url: 'https://example.org/empty.txt',
+            format: 'text',
+            priority: 2,
+            enabled: true,
+          },
+          {
+            id: 'barry-far-trojan',
+            name: 'Barry-Far Trojan',
+            url: 'https://example.org/trojan.txt',
+            format: 'text',
+            priority: 2,
+            enabled: true,
+          },
+        ],
+      }),
+      'utf8'
+    );
+
+    const res = await harvestNodes({
+      sourcesPath: tmpSources,
+      fetchImpl: async (url) => {
+        const target = String(url);
+        if (target.endsWith('/reality.txt')) {
+          return new Response(
+            `vless://${VALID_UUID}@93.184.216.70:443?security=reality&sni=www.microsoft.com&pbk=${REALITY_PBK}#R1\n`,
+            { status: 200 }
+          );
+        }
+        if (target.endsWith('/down.txt')) {
+          return new Response('Service Unavailable', { status: 503 });
+        }
+        if (target.endsWith('/empty.txt')) {
+          return new Response('# only comments, 0 valid nodes\nss://broken@127.0.0.1:80#legacy\n', { status: 200 });
+        }
+        return new Response(
+          `trojan://secret@93.184.216.71:443?sni=tr.example.org#T1\n` +
+            `vless://${VALID_UUID}@93.184.216.70:443?security=reality&sni=www.microsoft.com&pbk=${REALITY_PBK}#DupLowerPriority\n`,
+          { status: 200 }
+        );
+      },
+    });
+
+    assert.equal(res.sources_total, 4);
+    assert.equal(res.sources_succeeded, 3);
+    assert.equal(res.unique_count, 2);
+    assert.equal(res.zero_yield_sources.length, 2);
+    assert.deepEqual(
+      res.zero_yield_sources.map((z) => z.id),
+      ['broken-repo', 'empty-repo']
+    );
+
+    const realityStat = res.source_stats.find((s) => s.id === 'soroush-reality');
+    const trojanStat = res.source_stats.find((s) => s.id === 'barry-far-trojan');
+    assert.equal(realityStat.unique_contributed, 1);
+    assert.equal(trojanStat.unique_contributed, 1);
+
+    // Ensure Sentry low-yield alert & markdown summary expose zero_yield_sources & Per-Source Yield table
+    const sentryEvents = [];
+    const syncRes = await syncHarvestedNodesToWorker({
+      verifiedData: {
+        harvested_summary: res,
+        tested_count: 2,
+        passed_count: 2,
+        failed_count: 0,
+        passed_nodes: [
+          {
+            fingerprint_sha256: res.candidates[0].fingerprint_sha256,
+            source_id: 'soroush-reality',
+            country_code: 'DE',
+            avg_latency_ms: 90,
+            jitter_ms: 5,
+            speed_mbps: 25,
+            outbound: res.candidates[0].outbound,
+          },
+        ],
+      },
+      workerBaseUrl: 'https://pol.cyberservice.sbs',
+      harvesterSecret: 'secret-token',
+      sentryDsn: 'https://publickey123@o123456.ingest.sentry.io/789012',
+      fetchImpl: async (url, init) => {
+        if (String(url).includes('/store/')) {
+          sentryEvents.push(JSON.parse(String(init.body)));
+          return new Response(JSON.stringify({ id: 'evt-zero' }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ success: true, synced_count: 1 }), { status: 200 });
+      },
+    });
+
+    assert.equal(syncRes.low_yield_alert_sent, true);
+    assert.equal(sentryEvents.length, 1);
+    assert.equal(sentryEvents[0].tags.zero_yield_sources_count, '2');
+    assert.ok(sentryEvents[0].message.formatted.includes('broken-repo, empty-repo'));
+    assert.equal(sentryEvents[0].extra.zero_yield_sources.length, 2);
+
+    const md = buildPipelineSummaryMarkdown(syncRes);
+    assert.ok(md.includes('#### Per-Source Yield'));
+    assert.ok(md.includes('`soroush-reality`'));
+    assert.ok(md.includes('Empty (0)'));
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
 

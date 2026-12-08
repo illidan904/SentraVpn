@@ -48,9 +48,11 @@ const WEAK_CIPHERS = new Set([
   'bf-cfb',
 ]);
 
-const DEFAULT_TIMEOUT_MS = 15_000;
+const DEFAULT_TIMEOUT_MS = 10_000;
 const DEFAULT_MAX_BODY_BYTES = 2 * 1024 * 1024;
-const DEFAULT_MAX_NODES_PER_SOURCE = 200;
+const DEFAULT_MAX_NODES_PER_SOURCE = 150;
+export const DEFAULT_MAX_CANDIDATES = 350;
+const DEFAULT_FETCH_CONCURRENCY = 4;
 
 const VALID_DOMAIN_REGEX =
   /^(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$/;
@@ -158,9 +160,10 @@ export function normalizeProtocol(raw) {
 }
 
 function isValidSniValue(rawSni) {
-  const clean = String(rawSni || '').trim().replace(/^\[|\]$/g, '');
+  const clean = String(rawSni || '').trim().replace(/^\[|\]$/g, '').replace(/\.$/, '');
   if (!clean || clean.length > 253) return false;
   if (IPV4_REGEX.test(clean) || clean.includes(':')) return false;
+  if (isPrivateOrBogonHost(clean)) return false;
   return VALID_DOMAIN_REGEX.test(clean);
 }
 
@@ -242,7 +245,19 @@ export function validateAndNormalizeOutbound(rawObj, options = {}) {
   const server = String(rawObj.server || '')
     .trim()
     .replace(/^\[|\]$/g, '');
-  const port = Number(rawObj.server_port);
+  let port = Number(rawObj.server_port);
+  if (
+    (!rawObj.server_port || !Number.isInteger(port)) &&
+    proto === 'hysteria2' &&
+    Array.isArray(rawObj.server_ports) &&
+    rawObj.server_ports.length > 0
+  ) {
+    const firstRange = String(rawObj.server_ports[0] || '').trim();
+    const portMatch = /^(\d{1,5})(?:[:-]\d{1,5})?$/.exec(firstRange);
+    if (portMatch) {
+      port = Number(portMatch[1]);
+    }
+  }
   if (!server || !Number.isInteger(port) || port < 1 || port > 65535) {
     return { ok: false, reason: 'invalid_server_or_port' };
   }
@@ -257,11 +272,16 @@ export function validateAndNormalizeOutbound(rawObj, options = {}) {
     server,
     server_port: port,
   };
+  if (outbound.server_ports !== undefined) {
+    delete outbound.server_ports;
+  }
 
   // Credentials & protocol-level encryption validation
   if (proto === 'vless') {
     const uuid = String(rawObj.uuid || '').trim();
-    if (!uuid || uuid.length < 8) return { ok: false, reason: 'missing_uuid' };
+    if (!uuid || uuid.length < 8 || /[\s\r\n\x00-\x1f]/.test(uuid)) {
+      return { ok: false, reason: 'missing_uuid' };
+    }
     outbound.uuid = uuid;
     if (rawObj.encryption && String(rawObj.encryption).trim().toLowerCase() !== 'none') {
       const enc = String(rawObj.encryption).trim().toLowerCase();
@@ -270,7 +290,9 @@ export function validateAndNormalizeOutbound(rawObj, options = {}) {
     delete outbound.encryption;
   } else if (proto === 'vmess') {
     const uuid = String(rawObj.uuid || '').trim();
-    if (!uuid || uuid.length < 8) return { ok: false, reason: 'missing_uuid' };
+    if (!uuid || uuid.length < 8 || /[\s\r\n\x00-\x1f]/.test(uuid)) {
+      return { ok: false, reason: 'missing_uuid' };
+    }
     outbound.uuid = uuid;
     const scy = String(rawObj.security || 'auto').trim().toLowerCase();
     if (WEAK_CIPHERS.has(scy) || !ALLOWED_VMESS_CIPHERS.has(scy)) {
@@ -280,45 +302,50 @@ export function validateAndNormalizeOutbound(rawObj, options = {}) {
     outbound.alter_id = Number.isInteger(Number(rawObj.alter_id)) ? Number(rawObj.alter_id) : 0;
   } else if (proto === 'trojan') {
     const pw = String(rawObj.password || '').trim();
-    if (!pw) return { ok: false, reason: 'missing_password' };
+    if (!pw || /[\r\n\x00-\x1f]/.test(pw)) return { ok: false, reason: 'missing_password' };
     outbound.password = pw;
   } else if (proto === 'hysteria2') {
     const pw = String(rawObj.password || '').trim();
-    if (!pw) return { ok: false, reason: 'missing_password' };
+    if (!pw || /[\r\n\x00-\x1f]/.test(pw)) return { ok: false, reason: 'missing_password' };
     outbound.password = pw;
   } else if (proto === 'tuic') {
     const uuid = String(rawObj.uuid || '').trim();
     const pw = String(rawObj.password || '').trim();
-    if (!uuid || !pw) return { ok: false, reason: 'missing_tuic_credentials' };
+    if (
+      !uuid ||
+      !pw ||
+      /[\s\r\n\x00-\x1f]/.test(uuid) ||
+      /[\r\n\x00-\x1f]/.test(pw)
+    ) {
+      return { ok: false, reason: 'missing_tuic_credentials' };
+    }
     outbound.uuid = uuid;
     outbound.password = pw;
   }
 
-  // TLS & Reality verification (require valid SNI on TLS/Reality; reject unencrypted VLESS/Trojan/Hy2/TUIC)
+  // TLS & Reality verification (require TLS/Reality & valid SNI on all protocols; discard legacy unencrypted configs)
   const tlsRaw = rawObj.tls && typeof rawObj.tls === 'object' && !Array.isArray(rawObj.tls) ? rawObj.tls : null;
   const tlsEnabled = Boolean(tlsRaw?.enabled);
 
-  if ((proto === 'vless' || proto === 'trojan' || proto === 'hysteria2' || proto === 'tuic') && !tlsEnabled) {
+  if (!tlsEnabled) {
     return { ok: false, reason: 'missing_tls_transport_security' };
   }
 
-  if (tlsEnabled) {
-    const sni = String(tlsRaw.server_name || '').trim();
-    if (!sni || !isValidSniValue(sni)) {
-      return { ok: false, reason: 'missing_or_invalid_sni' };
-    }
+  const sni = String(tlsRaw.server_name || '').trim();
+  if (!sni || !isValidSniValue(sni)) {
+    return { ok: false, reason: 'missing_or_invalid_sni' };
+  }
 
-    if (tlsRaw.reality && typeof tlsRaw.reality === 'object' && tlsRaw.reality.enabled) {
-      const pbk = String(tlsRaw.reality.public_key || '').trim();
-      if (!pbk || !REALITY_PBK_REGEX.test(pbk)) {
-        return { ok: false, reason: 'missing_or_invalid_reality_pbk' };
-      }
-      if (!tlsRaw.utls || !tlsRaw.utls.enabled) {
-        outbound.tls = {
-          ...tlsRaw,
-          utls: { enabled: true, fingerprint: 'chrome' },
-        };
-      }
+  if (tlsRaw.reality && typeof tlsRaw.reality === 'object' && tlsRaw.reality.enabled) {
+    const pbk = String(tlsRaw.reality.public_key || '').trim();
+    if (!pbk || !REALITY_PBK_REGEX.test(pbk)) {
+      return { ok: false, reason: 'missing_or_invalid_reality_pbk' };
+    }
+    if (!tlsRaw.utls || !tlsRaw.utls.enabled) {
+      outbound.tls = {
+        ...tlsRaw,
+        utls: { enabled: true, fingerprint: 'chrome' },
+      };
     }
   }
 
@@ -327,6 +354,23 @@ export function validateAndNormalizeOutbound(rawObj, options = {}) {
     const trType = String(rawObj.transport.type || '').trim().toLowerCase();
     if (trType && trType !== 'tcp' && !HARVEST_ALLOWED_TRANSPORTS.has(trType)) {
       return { ok: false, reason: `unsupported_transport:${trType}` };
+    }
+    if (trType === 'ws' || trType === 'httpupgrade') {
+      const hostHdr = rawObj.transport.headers?.Host ?? rawObj.transport.headers?.host;
+      if (hostHdr !== undefined && String(hostHdr).trim() !== '' && !isValidSniValue(hostHdr)) {
+        return { ok: false, reason: 'invalid_transport_host_header' };
+      }
+    } else if (trType === 'http') {
+      const hosts = Array.isArray(rawObj.transport.host)
+        ? rawObj.transport.host
+        : rawObj.transport.host
+          ? [rawObj.transport.host]
+          : [];
+      for (const h of hosts) {
+        if (!isValidSniValue(h)) {
+          return { ok: false, reason: 'invalid_transport_host_header' };
+        }
+      }
     }
   }
 
@@ -473,7 +517,13 @@ export function parseProxyUri(rawUri, options = {}) {
     ob.udp_relay_mode = (params.get('udp_relay_mode') || 'native').trim();
   }
 
-  // Strict TLS / Reality handling: require explicit SNI (or domain fallback ONLY for non-Reality trojan/hy2/tuic when server is a domain)
+  // Transport resolution (needed before TLS SNI fallback check)
+  const rawType = (params.get('type') || params.get('net') || 'tcp').trim().toLowerCase();
+  const normalizedType =
+    rawType === 'h2' || rawType === 'http2' ? 'http' : rawType === 'raw' ? 'tcp' : rawType;
+  const hostHdr = (params.get('host') || '').trim();
+
+  // Strict TLS / Reality handling: require explicit SNI (allow valid host header fallback on WS/HTTPUpgrade/HTTP TLS, or valid domain fallback for non-Reality trojan/hy2/tuic)
   const usesTls =
     proto === 'hysteria2' ||
     proto === 'tuic' ||
@@ -482,8 +532,13 @@ export function parseProxyUri(rawUri, options = {}) {
     (proto === 'trojan' && security !== 'none');
 
   if (usesTls) {
+    const firstHttpHost = hostHdr.split(',')[0]?.trim() || '';
+    const canUseHostAsSni =
+      (normalizedType === 'ws' || normalizedType === 'httpupgrade' || normalizedType === 'http') &&
+      isValidSniValue(firstHttpHost);
     const resolvedSni =
       sni ||
+      (security !== 'reality' && canUseHostAsSni ? firstHttpHost : '') ||
       (security !== 'reality' && proto !== 'vless' && isValidSniValue(server) ? server : '');
     const tlsCfg = {
       enabled: true,
@@ -513,15 +568,11 @@ export function parseProxyUri(rawUri, options = {}) {
   }
 
   // Transport
-  const rawType = (params.get('type') || params.get('net') || 'tcp').trim().toLowerCase();
-  const normalizedType =
-    rawType === 'h2' || rawType === 'http2' ? 'http' : rawType === 'raw' ? 'tcp' : rawType;
   if (normalizedType !== 'tcp') {
     if (!HARVEST_ALLOWED_TRANSPORTS.has(normalizedType)) {
       return { ok: false, reason: `unsupported_transport:${normalizedType}` };
     }
     if (normalizedType === 'ws' || normalizedType === 'httpupgrade') {
-      const hostHdr = (params.get('host') || '').trim();
       ob.transport = {
         type: normalizedType,
         path: safeDecodeURIComponent(params.get('path') || '/'),
@@ -889,7 +940,7 @@ function buildCanonicalUriFromOutbound(outbound) {
  * Clash YAML `proxies:`, and sing-box JSON configs.
  */
 export function parseFeedPayload(rawBody, options = {}) {
-  const trimmed = String(rawBody || '').trim();
+  const trimmed = String(rawBody || '').replace(/^\uFEFF/, '').trim();
   const dropped = {};
   const recordDrop = (reason) => {
     dropped[reason] = (dropped[reason] || 0) + 1;
@@ -1042,7 +1093,75 @@ export function parseFeedPayload(rawBody, options = {}) {
 }
 
 /**
+ * Computes deterministic pre-filter priority score so high-priority feeds (`priority: 1`)
+ * and modern anti-censorship transports (VLESS-Reality, Hysteria2, TUIC, VLESS WS/gRPC/TLS, Trojan)
+ * enter the deep sing-box stress test before fallback entries.
+ */
+export function scoreCandidatePriority(entry) {
+  const ob = entry?.outbound;
+  if (!ob) return 0;
+  const sourcePriorityRaw = Number(entry.source_priority);
+  const sourcePriority =
+    Number.isFinite(sourcePriorityRaw) && sourcePriorityRaw >= 1 ? Math.floor(sourcePriorityRaw) : 2;
+  const sourceTierBonus =
+    sourcePriority === 1 ? 10_000 : Math.max(0, 6_000 - (sourcePriority - 1) * 1_000);
+
+  const proto = String(ob.type || '').trim().toLowerCase();
+  const transport = String(ob.transport?.type || 'tcp').trim().toLowerCase();
+  const hasReality = Boolean(ob.tls?.reality?.enabled);
+
+  let protocolScore = 100;
+  if (proto === 'vless' && hasReality) {
+    protocolScore = 600;
+  } else if (proto === 'hysteria2') {
+    protocolScore = 500;
+  } else if (proto === 'tuic') {
+    protocolScore = 450;
+  } else if (proto === 'vless' && (transport === 'grpc' || transport === 'ws' || transport === 'httpupgrade' || transport === 'http')) {
+    protocolScore = 400;
+  } else if (proto === 'vless') {
+    protocolScore = 350;
+  } else if (proto === 'trojan') {
+    protocolScore = 300;
+  } else if (proto === 'vmess') {
+    protocolScore = 200;
+  }
+
+  return sourceTierBonus + protocolScore;
+}
+
+/**
+ * Sorts unique candidates by priority score (preserving feed order on ties)
+ * and caps the pool to `maxCandidates` (default 350).
+ */
+export function prioritizeAndCapCandidates(entries, maxCandidates = DEFAULT_MAX_CANDIDATES) {
+  const limit = Number.isFinite(Number(maxCandidates)) && Number(maxCandidates) > 0
+    ? Math.floor(Number(maxCandidates))
+    : DEFAULT_MAX_CANDIDATES;
+
+  const indexed = (Array.isArray(entries) ? entries : [])
+    .filter((entry) => entry && entry.outbound)
+    .map((entry, idx) => ({
+      entry: {
+        ...entry,
+        priority_score: scoreCandidatePriority(entry),
+      },
+      idx,
+    }));
+
+  indexed.sort((a, b) => {
+    if (b.entry.priority_score !== a.entry.priority_score) {
+      return b.entry.priority_score - a.entry.priority_score;
+    }
+    return a.idx - b.idx;
+  });
+
+  return indexed.slice(0, limit).map((item) => item.entry);
+}
+
+/**
  * Strictly deduplicates candidate nodes by `(protocol, server, port, uuid/password, sni, path)`.
+ * Retains the highest-priority source attribution if duplicates appear across feeds.
  */
 export function deduplicateNodes(entries) {
   const seen = new Map();
@@ -1051,8 +1170,18 @@ export function deduplicateNodes(entries) {
   for (const entry of entries) {
     if (!entry || !entry.outbound) continue;
     const key = buildDedupKey(entry.outbound);
-    if (seen.has(key)) {
+    const existing = seen.get(key);
+    if (existing) {
       duplicateCount += 1;
+      const incomingPriority = Number(entry.source_priority ?? 99);
+      const existingPriority = Number(existing.source_priority ?? 99);
+      if (incomingPriority < existingPriority) {
+        seen.set(key, {
+          ...existing,
+          source_id: entry.source_id || existing.source_id,
+          source_priority: entry.source_priority,
+        });
+      }
       continue;
     }
     const fp = computeStrictFingerprint(entry.outbound);
@@ -1106,6 +1235,24 @@ async function fetchFeedText(url, timeoutMs, maxBodyBytes, fetchImpl = fetch) {
   }
 }
 
+async function mapWithConcurrency(items, concurrency, workerFn) {
+  const results = new Array(items.length);
+  let nextIdx = 0;
+  const workerCount = Math.max(1, Math.min(concurrency, items.length));
+
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIdx < items.length) {
+        const currentIdx = nextIdx;
+        nextIdx += 1;
+        results[currentIdx] = await workerFn(items[currentIdx], currentIdx);
+      }
+    })
+  );
+
+  return results;
+}
+
 export async function harvestNodes(options = {}) {
   const sourcesPath =
     options.sourcesPath ||
@@ -1117,47 +1264,152 @@ export async function harvestNodes(options = {}) {
   const defaults = rawCfg.defaults || {};
   const timeoutMs = Number(options.timeoutMs || defaults.timeoutMs || DEFAULT_TIMEOUT_MS);
   const maxBodyBytes = Number(options.maxBodyBytes || defaults.maxBodyBytes || DEFAULT_MAX_BODY_BYTES);
-  const sources = Array.isArray(rawCfg.sources)
-    ? rawCfg.sources.filter((s) => s && s.enabled !== false)
-    : [];
+  const maxCandidates = Number(
+    options.maxCandidates ??
+      process.env.HARVESTER_MAX_CANDIDATES ??
+      defaults.maxCandidates ??
+      DEFAULT_MAX_CANDIDATES
+  );
+  const concurrency = Number(options.concurrency ?? DEFAULT_FETCH_CONCURRENCY);
+
+  const sources = (Array.isArray(rawCfg.sources) ? rawCfg.sources : [])
+    .filter((s) => s && s.enabled !== false)
+    .map((s, idx) => ({
+      ...s,
+      priority: Number.isFinite(Number(s.priority)) && Number(s.priority) >= 1 ? Math.floor(Number(s.priority)) : 2,
+      _order: idx,
+    }))
+    .sort((a, b) => (a.priority !== b.priority ? a.priority - b.priority : a._order - b._order));
+
+  const perSourceResults = await mapWithConcurrency(sources, concurrency, async (src) => {
+    const sourceId = src.id || src.name || src.url;
+    const sourceName = src.name || sourceId;
+    const limit = Number(src.max_nodes || defaults.maxNodesPerSource || DEFAULT_MAX_NODES_PER_SOURCE);
+
+    try {
+      const fetched = await fetchFeedText(src.url, timeoutMs, maxBodyBytes, fetchImpl);
+      if (!fetched.ok) {
+        console.warn(
+          `[Harvester Stage 1] Warning: source "${sourceId}" fetch failed (${fetched.error}); continuing with remaining sources.`
+        );
+        return {
+          items: [],
+          dropped: {},
+          stat: {
+            id: sourceId,
+            name: sourceName,
+            priority: src.priority,
+            url: src.url,
+            ok: false,
+            error: fetched.error,
+            parsed: 0,
+            total_in_feed: 0,
+            unique_contributed: 0,
+          },
+        };
+      }
+
+      const parsed = parseFeedPayload(fetched.body, {
+        allowTestNet: options.allowTestNet,
+        formatHint: src.format,
+      });
+
+      const sliced = parsed.items.slice(0, limit).map((item) => ({
+        ...item,
+        source_id: sourceId,
+        source_priority: src.priority,
+      }));
+
+      if (sliced.length === 0) {
+        console.warn(
+          `[Harvester Stage 1] Warning: source "${sourceId}" returned 0 valid nodes (format: ${parsed.detectedFormat}).`
+        );
+      }
+
+      return {
+        items: sliced,
+        dropped: parsed.dropped,
+        stat: {
+          id: sourceId,
+          name: sourceName,
+          priority: src.priority,
+          url: src.url,
+          ok: true,
+          format: parsed.detectedFormat,
+          parsed: sliced.length,
+          total_in_feed: parsed.items.length,
+          unique_contributed: 0,
+        },
+      };
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      console.warn(
+        `[Harvester Stage 1] Warning: source "${sourceId}" threw unexpected error (${errMsg}); continuing with remaining sources.`
+      );
+      return {
+        items: [],
+        dropped: {},
+        stat: {
+          id: sourceId,
+          name: sourceName,
+          priority: src.priority,
+          url: src.url,
+          ok: false,
+          error: errMsg,
+          parsed: 0,
+          total_in_feed: 0,
+          unique_contributed: 0,
+        },
+      };
+    }
+  });
 
   const allParsed = [];
   const sourceStats = [];
   const dropReasons = {};
 
-  for (const src of sources) {
-    const limit = Number(src.max_nodes || defaults.maxNodesPerSource || DEFAULT_MAX_NODES_PER_SOURCE);
-    const fetched = await fetchFeedText(src.url, timeoutMs, maxBodyBytes, fetchImpl);
-    if (!fetched.ok) {
-      sourceStats.push({
-        id: src.id || src.name || src.url,
-        ok: false,
-        error: fetched.error,
-        parsed: 0,
-      });
-      continue;
-    }
-
-    const parsed = parseFeedPayload(fetched.body, { allowTestNet: options.allowTestNet });
-    for (const [reason, count] of Object.entries(parsed.dropped)) {
+  for (const res of perSourceResults) {
+    allParsed.push(...res.items);
+    sourceStats.push(res.stat);
+    for (const [reason, count] of Object.entries(res.dropped)) {
       dropReasons[reason] = (dropReasons[reason] || 0) + count;
     }
-
-    const sliced = parsed.items.slice(0, limit).map((item) => ({
-      ...item,
-      source_id: src.id || src.name || 'unknown',
-    }));
-    allParsed.push(...sliced);
-    sourceStats.push({
-      id: src.id || src.name || src.url,
-      ok: true,
-      format: parsed.detectedFormat,
-      parsed: sliced.length,
-      total_in_feed: parsed.items.length,
-    });
   }
 
   const { unique, duplicateCount } = deduplicateNodes(allParsed);
+  const selectedCandidates = prioritizeAndCapCandidates(unique, maxCandidates);
+  const cappedCount = Math.max(0, unique.length - selectedCandidates.length);
+
+  const selectedPerSource = new Map();
+  const dedupPerSource = new Map();
+  const protocolBreakdown = {};
+
+  for (const item of unique) {
+    dedupPerSource.set(item.source_id, (dedupPerSource.get(item.source_id) || 0) + 1);
+  }
+  for (const item of selectedCandidates) {
+    selectedPerSource.set(item.source_id, (selectedPerSource.get(item.source_id) || 0) + 1);
+    const hasReality = Boolean(item.outbound?.tls?.reality?.enabled);
+    const label = item.outbound?.type === 'vless' && hasReality
+      ? 'vless-reality'
+      : String(item.outbound?.type || 'unknown');
+    protocolBreakdown[label] = (protocolBreakdown[label] || 0) + 1;
+  }
+
+  for (const stat of sourceStats) {
+    stat.unique_contributed = selectedPerSource.get(stat.id) || 0;
+    stat.dedup_contributed = dedupPerSource.get(stat.id) || 0;
+  }
+
+  const zeroYieldSources = sourceStats
+    .filter((s) => !s.ok || Number(s.parsed || 0) === 0)
+    .map((s) => ({
+      id: s.id,
+      name: s.name,
+      priority: s.priority,
+      ok: s.ok,
+      error: s.error || (s.parsed === 0 ? 'zero_valid_nodes' : undefined),
+    }));
 
   return {
     harvested_at: new Date().toISOString(),
@@ -1166,9 +1418,13 @@ export async function harvestNodes(options = {}) {
     raw_parsed_count: allParsed.length,
     duplicate_count: duplicateCount,
     unique_count: unique.length,
+    candidate_limit: maxCandidates,
+    capped_count: cappedCount,
+    protocol_breakdown: protocolBreakdown,
     drop_reasons: dropReasons,
     source_stats: sourceStats,
-    candidates: unique,
+    zero_yield_sources: zeroYieldSources,
+    candidates: selectedCandidates,
   };
 }
 
@@ -1191,8 +1447,13 @@ async function main() {
   console.log(
     `[Harvester Stage 1] Sources: ${result.sources_succeeded}/${result.sources_total} | ` +
       `Parsed: ${result.raw_parsed_count} | Duplicates removed: ${result.duplicate_count} | ` +
-      `Unique valid candidates: ${result.unique_count}`
+      `Selected top ${result.candidates.length}/${result.unique_count} candidates (cap: ${result.candidate_limit})`
   );
+  if (result.zero_yield_sources.length > 0) {
+    console.warn(
+      `[Harvester Stage 1] Zero-yield repositories (${result.zero_yield_sources.length}): ${result.zero_yield_sources.map((z) => z.id).join(', ')}`
+    );
+  }
   console.log(`[Harvester Stage 1] Output written to ${outPath}`);
 }
 

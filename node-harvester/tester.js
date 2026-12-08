@@ -670,7 +670,7 @@ async function testCandidateBatch(singboxBin, batchItems, options = {}) {
 
 export async function runStressTests(candidates, options = {}) {
   const maxCandidates = Number(
-    options.maxCandidates ?? process.env.HARVESTER_MAX_TEST_CANDIDATES ?? 300
+    options.maxCandidates ?? process.env.HARVESTER_MAX_TEST_CANDIDATES ?? 350
   );
   const batchSize = Math.max(
     1,
@@ -737,7 +737,9 @@ async function main() {
           raw_parsed_count: raw.raw_parsed_count,
           duplicate_count: raw.duplicate_count,
           unique_count: raw.unique_count,
+          capped_count: raw.capped_count ?? 0,
           source_stats: Array.isArray(raw.source_stats) ? raw.source_stats : [],
+          zero_yield_sources: Array.isArray(raw.zero_yield_sources) ? raw.zero_yield_sources : [],
         },
     ...summary,
   };
