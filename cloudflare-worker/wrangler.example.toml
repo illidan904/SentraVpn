@@ -26,5 +26,9 @@ PUBLIC_BASE_URL = "https://pol.cyberservice.sbs"
 ALLOWED_ORIGINS = ""
 WIREGUARD_PORT = "51820"
 
+# Optional secrets (configure via `wrangler secret put` or `.dev.vars`):
+# - UPSTASH_REDIS_REST_URL
+# - UPSTASH_REDIS_REST_TOKEN
+
 [triggers]
 crons = ["0 3 * * *"]

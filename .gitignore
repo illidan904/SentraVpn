@@ -5,6 +5,7 @@ node_modules/
 dist/
 dev-dist/
 build/
+coverage/
 target/
 .wrangler/
 .vite/
@@ -15,6 +16,7 @@ target/
 release-dist/
 release-android/
 release-windows/
+release-desktop/
 
 # Sidecar binaries & native cores (fetched during CI/build)
 **/binaries/*.exe

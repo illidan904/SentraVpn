@@ -210,9 +210,10 @@ export async function isWgGamingEnabled(
 export async function setWgGamingEnabled(
   db: D1Database,
   enabled: boolean,
-  kv?: KVNamespace
+  kv?: KVNamespace,
+  upstashEnv?: Pick<Env, 'UPSTASH_REDIS_REST_URL' | 'UPSTASH_REDIS_REST_TOKEN'> | null
 ): Promise<boolean> {
-  await setSystemSetting(db, WG_GAMING_SETTING_KEY, enabled ? '1' : '0', kv);
+  await setSystemSetting(db, WG_GAMING_SETTING_KEY, enabled ? '1' : '0', kv, upstashEnv);
   return enabled;
 }
 

@@ -263,6 +263,47 @@ export async function ensureSchemaColumns(db: D1Database): Promise<void> {
             `ALTER TABLE device_sessions ADD COLUMN revoked_at TEXT DEFAULT NULL`
           );
         }
+        if (!devCols.has('is_trusted')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE device_sessions ADD COLUMN is_trusted INTEGER NOT NULL DEFAULT 0`
+          );
+        }
+        if (!devCols.has('subscription_code')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE device_sessions ADD COLUMN subscription_code TEXT DEFAULT NULL`
+          );
+        }
+        if (!devCols.has('platform')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE device_sessions ADD COLUMN platform TEXT DEFAULT NULL`
+          );
+        }
+        if (!devCols.has('user_agent')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE device_sessions ADD COLUMN user_agent TEXT DEFAULT NULL`
+          );
+        }
+        let hasTrustedIdx = false;
+        try {
+          const idxRow = await db
+            .prepare(
+              `SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_device_sessions_sub_device_trusted'`
+            )
+            .first<{ name: string }>();
+          hasTrustedIdx = Boolean(idxRow?.name);
+        } catch {
+          hasTrustedIdx = false;
+        }
+        if (!hasTrustedIdx) {
+          await runIdempotentSchemaStatement(
+            db,
+            `CREATE INDEX IF NOT EXISTS idx_device_sessions_sub_device_trusted ON device_sessions(subscription_id, device_identifier, is_trusted, is_active, revoked_at)`
+          );
+        }
       }
       const receiptInfo = await db
         .prepare(`SELECT name FROM pragma_table_info('usage_sync_receipts')`)

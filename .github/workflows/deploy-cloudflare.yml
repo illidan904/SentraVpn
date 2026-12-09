@@ -140,6 +140,8 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.RELEASE_GITHUB_TOKEN }}
           QA_BYPASS_SECRET: ${{ secrets.QA_BYPASS_SECRET }}
           SENTRA_TEST_CODE: ${{ secrets.SENTRA_TEST_CODE }}
+          UPSTASH_REDIS_REST_URL: ${{ secrets.UPSTASH_REDIS_REST_URL }}
+          UPSTASH_REDIS_REST_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
         run: |
           set -euo pipefail
           SECRETS_JSON="$(node -e '
@@ -161,6 +163,8 @@ jobs:
               "GITHUB_TOKEN",
               "QA_BYPASS_SECRET",
               "SENTRA_TEST_CODE",
+              "UPSTASH_REDIS_REST_URL",
+              "UPSTASH_REDIS_REST_TOKEN",
             ];
             const payload = {};
             const synced = [];

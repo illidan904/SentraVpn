@@ -7,7 +7,12 @@ import {
 } from '../../shared/iranIsps.js';
 import { ensureSchemaColumns } from './supportSessions.ts';
 import type { Env } from './types.ts';
-import { checkPublicIpRateLimit, extractClientIp } from './workerCache.ts';
+import { checkUpstashRateLimit, upstashDel, upstashGetJson, upstashSetJson } from './upstash.ts';
+import { extractClientIp } from './workerCache.ts';
+
+const ISP_TELEMETRY_CACHE_TTL_SEC = 180;
+const GAMING_TELEMETRY_RATE_LIMIT_MAX = 30;
+const GAMING_TELEMETRY_RATE_LIMIT_WINDOW_SEC = 3600;
 
 interface CfNetworkMetadata {
   asn?: number | string;
@@ -140,9 +145,25 @@ export async function handleNetworkIspRequest(
   const profile = detected.profile;
   const ispName = profile?.nameEn || detected.rawOrg || 'Unknown ISP';
   const defaultDnsIds = profile?.recommendedDns || ['radar-game', 'electro', 'shecan', 'cloudflare'];
+  const ispCacheId =
+    profile?.id ||
+    (detected.rawOrg
+      ? detected.rawOrg.toLowerCase().replace(/[^a-z0-9_-]+/g, '_').slice(0, 48)
+      : 'unknown') ||
+    'unknown';
+  const ispRedisKey = `cache:isp:${ispCacheId}`;
 
   let telemetryRows: TelemetryRecommendationRow[] = [];
-  if (env.DB) {
+  let cachedBucket: Record<string, TelemetryRecommendationRow[]> | null = null;
+  let loadedFromUpstash = false;
+
+  cachedBucket = await upstashGetJson<Record<string, TelemetryRecommendationRow[]>>(env, ispRedisKey);
+  if (cachedBucket && Array.isArray(cachedBucket[gameId])) {
+    telemetryRows = cachedBucket[gameId]!;
+    loadedFromUpstash = true;
+  }
+
+  if (!loadedFromUpstash && env.DB) {
     try {
       const candidateNames = Array.from(
         new Set([profile?.nameEn, profile?.id, detected.rawOrg, ispName].filter(Boolean) as string[])
@@ -161,6 +182,12 @@ export async function handleNetworkIspRequest(
           .bind(...candidateNames.map((n) => n.toLowerCase()), gameId)
           .all<TelemetryRecommendationRow>();
         telemetryRows = res?.results || [];
+        await upstashSetJson(
+          env,
+          ispRedisKey,
+          { ...(cachedBucket || {}), [gameId]: telemetryRows },
+          ISP_TELEMETRY_CACHE_TTL_SEC
+        );
       }
     } catch (err) {
       if (!isMissingTelemetryTableError(err)) {
@@ -238,13 +265,19 @@ export async function handleGamingTelemetryPost(
   request: Request,
   env: Env
 ): Promise<Response> {
-  const rate = checkPublicIpRateLimit('usage_sync', extractClientIp(request));
+  const clientIp = extractClientIp(request);
+  const rate = await checkUpstashRateLimit(env, {
+    key: `rl:gaming:telemetry:${clientIp}`,
+    maxRequests: GAMING_TELEMETRY_RATE_LIMIT_MAX,
+    windowSeconds: GAMING_TELEMETRY_RATE_LIMIT_WINDOW_SEC,
+  });
   if (!rate.allowed) {
     return ispJsonResponse(
       {
         success: false,
         code: 'RATE_LIMITED',
         error: 'Too many gaming telemetry submissions. Please wait before retrying.',
+        retry_after_seconds: rate.retryAfterSec,
       },
       429,
       { 'Retry-After': String(rate.retryAfterSec) }
@@ -316,6 +349,15 @@ export async function handleGamingTelemetryPost(
       throw err;
     }
   }
+
+  const ispCacheKeys = Array.from(
+    new Set([
+      matchedPreset?.id ? `cache:isp:${matchedPreset.id}` : '',
+      `cache:isp:${canonicalIspName.toLowerCase().replace(/[^a-z0-9_-]+/g, '_').slice(0, 48) || 'unknown'}`,
+      `cache:isp:${rawIspName.toLowerCase().replace(/[^a-z0-9_-]+/g, '_').slice(0, 48) || 'unknown'}`,
+    ].filter(Boolean))
+  );
+  await upstashDel(env, ...ispCacheKeys);
 
   return ispJsonResponse({
     success: true,

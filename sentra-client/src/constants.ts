@@ -19,7 +19,7 @@ export const DEFAULT_CUSTOM_DNS = '1.1.1.1';
 export const THEME_STORAGE_KEY = 'sentra_theme_v2';
 export const SESSION_STORAGE_KEY = 'sentra_session_v2';
 export const PERSONAL_CONFIGS_KEY = 'sentra_personal_configs_v2';
-export const DEVICE_ID_KEY = 'sentra_device_id_v2';
+export const DEVICE_ID_KEY = 'sentra_device_id';
 export const ENDPOINTS_CACHE_STORAGE_KEY = 'sentra_endpoints_cache_v1';
 
 export function normalizeBaseUrl(url: string | undefined): string {

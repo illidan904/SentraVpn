@@ -1861,6 +1861,36 @@ pub async fn get_active_gaming_dns(
     Ok(s.active_gaming_dns.clone())
 }
 
+#[tauri::command]
+pub async fn probe_dns_udp(
+    dns_ip: String,
+    domains: Vec<String>,
+    probe_port: u16,
+    timeout_ms: Option<u64>,
+) -> Result<crate::gaming_dns::GamingDnsProbeResult, String> {
+    probe_gaming_dns(dns_ip, domains, probe_port, timeout_ms).await
+}
+
+#[tauri::command]
+pub async fn start_singbox_profile(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    vpn: State<'_, Arc<VpnManager>>,
+    gaming: State<'_, Arc<crate::gaming_dns::GamingDnsManager>>,
+    connect_code: Option<String>,
+) -> Result<ClientState, String> {
+    connect_vpn(app, state, vpn, gaming, connect_code).await
+}
+
+#[tauri::command]
+pub async fn stop_singbox_profile(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    vpn: State<'_, Arc<VpnManager>>,
+) -> Result<ClientState, String> {
+    disconnect_vpn(app, state, vpn).await
+}
+
 #[cfg(test)]
 mod site_ping_tests {
     use super::*;

@@ -1126,5 +1126,212 @@ test('POST /api/v1/auth/code-login bypasses Telegram 2FA only when valid X-QA-By
   }
 });
 
+test('POST /api/auth/login requires Telegram 2FA only once per web device_id and resets if revoked', async () => {
+  resetAllWorkerCachesForTests();
+  const { db, sqlite } = createSqliteD1();
+  const originalFetch = globalThis.fetch;
+  let telegramMessagesSent = 0;
 
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (urlStr.startsWith('https://api.telegram.org/')) {
+      telegramMessagesSent += 1;
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 800 + telegramMessagesSent } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return originalFetch(input);
+  }) as typeof fetch;
 
+  try {
+    seedActiveNodeAndUser(sqlite, {
+      userId: 501,
+      telegramId: 77665544,
+      role: 'user',
+      subId: 501,
+      connectCode: '31415926',
+      token: 'sentra_tok_web_trusted_501',
+      maxDevices: 3,
+    });
+
+    const env = createEnv(db);
+    const webDevice1 = '550e8400-e29b-41d4-a716-446655440001';
+    const webDevice2 = '550e8400-e29b-41d4-a716-446655440002';
+
+    // 1. First login from untrusted webDevice1 must trigger Telegram 2FA
+    const firstLoginRes = await worker.fetch(
+      new Request('https://pol.cyberservice.sbs/api/auth/login', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'CF-Connecting-IP': '198.51.100.41',
+        },
+        body: JSON.stringify({
+          code: '31415926',
+          device_id: webDevice1,
+          platform: 'web',
+          user_agent: 'Mozilla/5.0 Chrome/126',
+        }),
+      }),
+      env,
+      dummyCtx
+    );
+    assert.equal(firstLoginRes.status, 200);
+    const firstLoginJson = (await firstLoginRes.json()) as {
+      requires_2fa?: boolean;
+      status?: string;
+      pending_login_id?: string;
+    };
+    assert.equal(firstLoginJson.requires_2fa, true);
+    assert.equal(firstLoginJson.status, 'pending');
+    assert.ok(firstLoginJson.pending_login_id);
+    assert.equal(telegramMessagesSent, 1);
+
+    // 2. Owner approves login request in Telegram webhook -> marks webDevice1 trusted
+    const approveRes = await worker.fetch(
+      new Request('https://pol.cyberservice.sbs/api/v1/telegram/webhook', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          update_id: 901,
+          callback_query: {
+            id: 'cb-approve-web-1',
+            from: { id: 77665544, first_name: 'Owner' },
+            message: { message_id: 801, chat: { id: 77665544, type: 'private' } },
+            data: `approve_login:${firstLoginJson.pending_login_id}`,
+          },
+        }),
+      }),
+      env,
+      dummyCtx
+    );
+    assert.equal(approveRes.status, 200);
+
+    // 3. Client polls login-status -> gets approved session
+    const statusRes = await worker.fetch(
+      new Request(
+        `https://pol.cyberservice.sbs/api/v1/auth/login-status?id=${encodeURIComponent(firstLoginJson.pending_login_id!)}`,
+        {
+          method: 'GET',
+          headers: { 'X-Device-Id': webDevice1 },
+        }
+      ),
+      env,
+      dummyCtx
+    );
+    assert.equal(statusRes.status, 200);
+    const statusJson = (await statusRes.json()) as {
+      status?: string;
+      requires_2fa?: boolean;
+      access_token?: string;
+    };
+    assert.equal(statusJson.status, 'approved');
+    assert.equal(statusJson.access_token, 'jwt_sentra_sentra_tok_web_trusted_501');
+
+    // Verify DB persisted is_trusted=1, platform='web', and subscription_code
+    const trustedRow = sqlite
+      .prepare('SELECT is_trusted, platform, subscription_code FROM device_sessions WHERE subscription_id = 501 AND device_identifier = ?')
+      .get(webDevice1) as { is_trusted: number; platform: string; subscription_code: string } | undefined;
+    assert.equal(trustedRow?.is_trusted, 1);
+    assert.equal(trustedRow?.platform, 'web');
+    assert.equal(trustedRow?.subscription_code, '31415926');
+
+    // 4. Subsequent login from same webDevice1 (after Sign Out) signs in immediately with zero Telegram prompt
+    const messagesBeforeSecond = telegramMessagesSent;
+    const repeatLoginRes = await worker.fetch(
+      new Request('https://pol.cyberservice.sbs/api/auth/login', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'CF-Connecting-IP': '198.51.100.41',
+        },
+        body: JSON.stringify({
+          code: '31415926',
+          device_id: webDevice1,
+          platform: 'web',
+        }),
+      }),
+      env,
+      dummyCtx
+    );
+    assert.equal(repeatLoginRes.status, 200);
+    const repeatJson = (await repeatLoginRes.json()) as {
+      success?: boolean;
+      requires_2fa?: boolean;
+      trusted_device?: boolean;
+      access_token?: string;
+    };
+    assert.equal(repeatJson.success, true);
+    assert.equal(repeatJson.requires_2fa, false);
+    assert.equal(repeatJson.trusted_device, true);
+    assert.equal(repeatJson.access_token, 'jwt_sentra_sentra_tok_web_trusted_501');
+    assert.equal(telegramMessagesSent, messagesBeforeSecond, 'Trusted web device must not re-send Telegram 2FA');
+
+    // 5. Different device (webDevice2) MUST still trigger Telegram 2FA
+    const secondDeviceRes = await worker.fetch(
+      new Request('https://pol.cyberservice.sbs/api/auth/login', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'CF-Connecting-IP': '198.51.100.42',
+        },
+        body: JSON.stringify({
+          code: '31415926',
+          device_id: webDevice2,
+          platform: 'web',
+        }),
+      }),
+      env,
+      dummyCtx
+    );
+    assert.equal(secondDeviceRes.status, 200);
+    const secondDeviceJson = (await secondDeviceRes.json()) as { requires_2fa?: boolean };
+    assert.equal(secondDeviceJson.requires_2fa, true);
+
+    // 6. Revoking webDevice1 clears trust so future login prompts Telegram 2FA again
+    const revokeRes = await worker.fetch(
+      new Request('https://pol.cyberservice.sbs/api/v1/client/devices/remove', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer sentra_tok_web_trusted_501',
+        },
+        body: JSON.stringify({
+          subscription_code: '31415926',
+          device_id: webDevice1,
+        }),
+      }),
+      env,
+      dummyCtx
+    );
+    assert.equal(revokeRes.status, 200);
+
+    const postRevokeLoginRes = await worker.fetch(
+      new Request('https://pol.cyberservice.sbs/api/auth/login', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'CF-Connecting-IP': '198.51.100.43',
+        },
+        body: JSON.stringify({
+          code: '31415926',
+          device_id: webDevice1,
+          platform: 'web',
+        }),
+      }),
+      env,
+      dummyCtx
+    );
+    assert.equal(postRevokeLoginRes.status, 200);
+    const postRevokeJson = (await postRevokeLoginRes.json()) as {
+      requires_2fa?: boolean;
+      trusted_device?: boolean;
+    };
+    assert.equal(postRevokeJson.requires_2fa, true);
+    assert.notEqual(postRevokeJson.trusted_device, true);
+  } finally {
+    globalThis.fetch = originalFetch;
+    sqlite.close();
+  }
+});

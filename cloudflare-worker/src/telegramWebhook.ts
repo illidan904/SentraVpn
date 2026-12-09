@@ -44,6 +44,7 @@ import {
 import {
   formatCooldownRemainingPersian,
   listSubscriptionDevices,
+  registerOrUpdateDeviceSession,
   resetSubscriptionDevices,
   revokeDeviceSessionById,
   type DeviceSessionSummary,
@@ -3773,8 +3774,9 @@ async function handleCallbackQuery(
       if (!/^[a-zA-Z0-9_-]{8,64}$/.test(pendingId)) return;
 
       const row = await env.DB.prepare(
-        `SELECT p.id, p.user_id, p.subscription_id, p.subscription_code, p.device_name, p.device_os,
-                p.ip, p.country, p.status, p.expires_at, u.telegram_id AS owner_telegram_id
+        `SELECT p.id, p.user_id, p.subscription_id, p.subscription_code, p.device_id, p.device_name,
+                p.device_os, p.app_version, p.ip, p.country, p.status, p.expires_at,
+                u.telegram_id AS owner_telegram_id
          FROM pending_logins p
          JOIN users u ON u.id = p.user_id
          WHERE p.id = ?
@@ -3786,8 +3788,10 @@ async function handleCallbackQuery(
           user_id: number;
           subscription_id: number;
           subscription_code: string;
+          device_id: string;
           device_name: string;
           device_os: string;
+          app_version: string;
           ip: string;
           country: string;
           status: string;
@@ -3852,6 +3856,36 @@ async function handleCallbackQuery(
         )
           .bind(pendingId)
           .run();
+
+        if (row.device_id && row.device_id !== 'unknown' && row.device_id.length >= 4) {
+          const targetSub = await env.DB.prepare(
+            `SELECT id, max_concurrent_devices, connect_code FROM subscriptions WHERE id = ? LIMIT 1`
+          )
+            .bind(row.subscription_id)
+            .first<{ id: number; max_concurrent_devices: number; connect_code: string | null }>();
+          if (targetSub) {
+            await registerOrUpdateDeviceSession(
+              env.DB,
+              targetSub,
+              {
+                deviceId: row.device_id,
+                deviceName: row.device_name,
+                os: row.device_os,
+                appVersion: row.app_version || '1.0.0',
+                ipAddress: row.ip,
+                platform: row.device_os,
+                subscriptionCode: row.subscription_code,
+              },
+              {
+                enforceLimit: false,
+                issueSessionToken: true,
+                clearRevoked: true,
+                isTrusted: true,
+                subscriptionCode: row.subscription_code,
+              }
+            ).catch(() => undefined);
+          }
+        }
 
         const approvedMsg =
           `✅ <b>ورود دستگاه با موفقیت تایید شد</b>\n\n` +
@@ -4738,7 +4772,7 @@ async function handleCallbackQuery(
         await clearBotState(env.DB, telegramId);
         const current = await isWgGamingEnabled(env.DB, env.SENTRA_KV);
         const nextVal = !current;
-        await setWgGamingEnabled(env.DB, nextVal, env.SENTRA_KV);
+        await setWgGamingEnabled(env.DB, nextVal, env.SENTRA_KV, env);
         const panel = buildAdminPanelHomeView(adminAccess, nextVal);
         await sendOrEditView(env, chatId, messageId, panel);
         return;

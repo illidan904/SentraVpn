@@ -28,6 +28,8 @@ export interface Env {
   ADMIN_CARD_HOLDER?: string;
   QA_BYPASS_SECRET?: string;
   SENTRA_TEST_CODE?: string;
+  UPSTASH_REDIS_REST_URL?: string;
+  UPSTASH_REDIS_REST_TOKEN?: string;
 }
 
 export type ClientPlatform = 'windows' | 'android' | 'ios';

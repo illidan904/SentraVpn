@@ -1,0 +1,353 @@
+name: Release Sentra Desktop (Windows, Linux & macOS)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag (e.g. v1.0.16; leave empty to use v<sentra-client/package.json>)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-desktop-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  VITE_API_BASE_URL: https://pol.cyberservice.sbs
+  SINGBOX_FALLBACK_VERSION: 1.12.12
+
+jobs:
+  prepare:
+    name: Resolve Release Tag & Quality Gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      app_version: ${{ steps.meta.outputs.app_version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: |
+            package.json
+            sentra-client/package.json
+            cloudflare-worker/package.json
+
+      - name: Resolve desktop release tag & semantic version
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          RAW_VER=""
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ -n "${INPUT_TAG}" ]; then
+            RAW_VER="${INPUT_TAG}"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            RAW_VER="${REF_NAME}"
+          else
+            RAW_VER=$(node -e '
+              const fs = require("fs");
+              const pkg = JSON.parse(fs.readFileSync("sentra-client/package.json", "utf8"));
+              process.stdout.write(String(pkg.version || "1.0.15").trim());
+            ')
+          fi
+
+          RAW_TAG="${RAW_VER#refs/tags/}"
+          if [[ "$RAW_TAG" != v* ]]; then
+            RAW_TAG="v${RAW_TAG}"
+          fi
+          APP_VER="${RAW_TAG#v}"
+          if ! [[ "$APP_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid semantic version '${APP_VER}' (expected vMAJOR.MINOR.PATCH)"
+            exit 1
+          fi
+
+          echo "release_tag=${RAW_TAG}" >> "$GITHUB_OUTPUT"
+          echo "app_version=${APP_VER}" >> "$GITHUB_OUTPUT"
+          echo "Resolved desktop release: tag=${RAW_TAG}, app_version=${APP_VER}"
+
+      - name: Install workspace & worker dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install --prefer-offline --no-audit --no-fund --legacy-peer-deps
+          npm --prefix cloudflare-worker install --prefer-offline --no-audit --no-fund
+
+      - name: Run client & worker typechecks and unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm --prefix sentra-client run typecheck
+          npm --prefix sentra-client test
+          npm --prefix sentra-client run test:coverage
+          npm --prefix cloudflare-worker run typecheck
+          npm --prefix cloudflare-worker test
+          npm --prefix sentra-client run build
+
+  build-desktop:
+    name: Build Desktop (${{ matrix.platform }})
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundles: nsis,msi
+            sb_os: windows
+            sb_arch: amd64
+            sb_ext: zip
+            bin_suffix: .exe
+          - platform: linux-x64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            bundles: appimage,deb
+            sb_os: linux
+            sb_arch: amd64
+            sb_ext: tar.gz
+            bin_suffix: ''
+          - platform: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            bundles: dmg
+            sb_os: darwin
+            sb_arch: arm64
+            sb_ext: tar.gz
+            bin_suffix: ''
+    env:
+      SENTRY_DSN_CLIENT: ${{ secrets.SENTRY_DSN_CLIENT }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux Tauri system dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libfuse2
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: |
+            package.json
+            sentra-client/package.json
+
+      - name: Setup Rust (${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust dependencies (${{ matrix.platform }})
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: sentra-client/src-tauri
+          shared-key: desktop-${{ matrix.platform }}
+
+      - name: Install npm dependencies & Tauri CLI v2
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install --prefer-offline --no-audit --no-fund --legacy-peer-deps
+          npm install --prefer-offline --no-save --no-audit --no-fund --legacy-peer-deps @tauri-apps/cli@2
+
+      - name: Sync version into client manifests
+        shell: bash
+        env:
+          APP_VER: ${{ needs.prepare.outputs.app_version }}
+        run: |
+          set -euo pipefail
+          node -e '
+            const fs = require("fs");
+            const ver = process.env.APP_VER;
+            for (const p of ["sentra-client/package.json", "sentra-client/src-tauri/tauri.conf.json"]) {
+              const data = JSON.parse(fs.readFileSync(p, "utf8"));
+              data.version = ver;
+              fs.writeFileSync(p, JSON.stringify(data, null, 2) + "\n");
+            }
+            const cargoPath = "sentra-client/src-tauri/Cargo.toml";
+            const cargo = fs.readFileSync(cargoPath, "utf8").replace(/^version = ".*"$/m, `version = "${ver}"`);
+            fs.writeFileSync(cargoPath, cargo);
+          '
+
+      - name: Download sing-box sidecar (${{ matrix.target }})
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_TRIPLE: ${{ matrix.target }}
+          SB_OS: ${{ matrix.sb_os }}
+          SB_ARCH: ${{ matrix.sb_arch }}
+          SB_EXT: ${{ matrix.sb_ext }}
+          BIN_SUFFIX: ${{ matrix.bin_suffix }}
+        run: |
+          set -euo pipefail
+          BIN_DIR="sentra-client/src-tauri/binaries"
+          mkdir -p "$BIN_DIR"
+
+          LATEST_TAG=$(curl -fsSL --retry 3 --retry-delay 2 \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "User-Agent: SentraVPN-Desktop-Release" \
+            "https://api.github.com/repos/SagerNet/sing-box/releases/latest" \
+            | node -e 'try { const d = JSON.parse(require("fs").readFileSync(0, "utf8")); console.log((d.tag_name || "").replace(/^v/, "")); } catch {}' || true)
+          SB_VER="${LATEST_TAG:-$SINGBOX_FALLBACK_VERSION}"
+
+          TMP_DIR=$(mktemp -d 2>/dev/null || mktemp -d -t singbox)
+          ARCHIVE="$TMP_DIR/singbox.${SB_EXT}"
+          DOWNLOADED="false"
+          for ver in "$SB_VER" "$SINGBOX_FALLBACK_VERSION"; do
+            URL="https://github.com/SagerNet/sing-box/releases/download/v${ver}/sing-box-${ver}-${SB_OS}-${SB_ARCH}.${SB_EXT}"
+            if curl -fsSL --retry 3 --retry-delay 2 "$URL" -o "$ARCHIVE"; then
+              echo "Downloaded ${URL}"
+              DOWNLOADED="true"
+              break
+            fi
+          done
+          if [ "$DOWNLOADED" != "true" ]; then
+            echo "::error::Failed to download sing-box for ${SB_OS}-${SB_ARCH}"
+            exit 1
+          fi
+
+          if [ "${SB_EXT}" = "zip" ]; then
+            unzip -q "$ARCHIVE" -d "$TMP_DIR"
+          else
+            tar -xzf "$ARCHIVE" -C "$TMP_DIR"
+          fi
+
+          BIN_SRC=$(find "$TMP_DIR" -type f -name "sing-box${BIN_SUFFIX}" | head -n 1)
+          if [ -z "$BIN_SRC" ] || [ ! -s "$BIN_SRC" ]; then
+            echo "::error::sing-box${BIN_SUFFIX} missing from archive"
+            exit 1
+          fi
+
+          TARGET_BIN="${BIN_DIR}/sing-box-${TARGET_TRIPLE}${BIN_SUFFIX}"
+          cp "$BIN_SRC" "$TARGET_BIN"
+          chmod +x "$TARGET_BIN" || true
+          rm -rf "$TMP_DIR"
+          ls -lh "$TARGET_BIN"
+
+      - name: Build Tauri v2 desktop installers (${{ matrix.bundles }})
+        working-directory: sentra-client
+        shell: bash
+        env:
+          NO_STRIP: true
+        run: |
+          set -euo pipefail
+          npx tauri build --bundles "${{ matrix.bundles }}" --target "${{ matrix.target }}"
+
+      - name: Collect desktop installer bundles
+        shell: bash
+        env:
+          TARGET_TRIPLE: ${{ matrix.target }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="${GITHUB_WORKSPACE}/release-desktop"
+          BUNDLE_DIR="sentra-client/src-tauri/target/${TARGET_TRIPLE}/release/bundle"
+          mkdir -p "$OUT_DIR"
+
+          copy_first_match() {
+            local subdir="$1"
+            local pattern="$2"
+            local dest_name="$3"
+            if [ -d "${BUNDLE_DIR}/${subdir}" ]; then
+              local found
+              found=$(find "${BUNDLE_DIR}/${subdir}" -maxdepth 2 -type f -name "${pattern}" | head -n 1 || true)
+              if [ -n "$found" ] && [ -s "$found" ]; then
+                cp "$found" "${OUT_DIR}/${dest_name}"
+                echo "Collected ${dest_name} from ${found}"
+              fi
+            fi
+          }
+
+          copy_first_match "nsis" "*.exe" "SentraConnect-${RELEASE_TAG}-windows-x64-setup.exe"
+          copy_first_match "msi" "*.msi" "SentraConnect-${RELEASE_TAG}-windows-x64.msi"
+          copy_first_match "appimage" "*.AppImage" "SentraConnect-${RELEASE_TAG}-linux-x64.AppImage"
+          copy_first_match "deb" "*.deb" "SentraConnect-${RELEASE_TAG}-linux-x64.deb"
+          copy_first_match "dmg" "*.dmg" "SentraConnect-${RELEASE_TAG}-macos-arm64.dmg"
+
+          ls -lh "$OUT_DIR"
+
+      - name: Upload desktop bundle artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sentravpn-desktop-${{ matrix.platform }}
+          path: release-desktop/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish Desktop GitHub Release
+    needs: [prepare, build-desktop]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all desktop bundles
+        uses: actions/download-artifact@v4
+        with:
+          pattern: sentravpn-desktop-*
+          path: release-dist
+          merge-multiple: true
+
+      - name: Verify desktop bundles & generate SHA256SUMS.txt
+        working-directory: release-dist
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -lh
+          count=$(find . -maxdepth 1 -type f \( -name "*.exe" -o -name "*.msi" -o -name "*.AppImage" -o -name "*.deb" -o -name "*.dmg" \) | wc -l)
+          if [ "$count" -lt 5 ]; then
+            echo "::error::Expected at least 5 desktop installers (.exe, .msi, .AppImage, .deb, .dmg), found $count"
+            exit 1
+          fi
+          sha256sum *.exe *.msi *.AppImage *.deb *.dmg > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.release_tag }}
+          target_commitish: ${{ github.sha }}
+          name: Sentra Connect Desktop ${{ needs.prepare.outputs.release_tag }}
+          generate_release_notes: true
+          files: |
+            release-dist/*.exe
+            release-dist/*.msi
+            release-dist/*.AppImage
+            release-dist/*.deb
+            release-dist/*.dmg
+            release-dist/SHA256SUMS.txt

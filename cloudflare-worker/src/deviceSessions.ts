@@ -14,6 +14,9 @@ export interface IncomingDeviceMetadata {
   os: string;
   appVersion: string;
   ipAddress: string;
+  platform?: string;
+  userAgent?: string;
+  subscriptionCode?: string;
 }
 
 export interface DeviceSessionSummary {
@@ -24,6 +27,7 @@ export interface DeviceSessionSummary {
   os: string;
   platform: string;
   app_version: string;
+  is_trusted?: boolean;
   last_seen_at: string;
   last_active_at: string;
   created_at: string;
@@ -68,6 +72,10 @@ interface RawDeviceSessionRow {
   client_version?: string | null;
   app_version?: string | null;
   is_active: number;
+  is_trusted?: number | null;
+  subscription_code?: string | null;
+  platform?: string | null;
+  user_agent?: string | null;
   session_token?: string | null;
   revoked_at?: string | null;
   last_seen_at: string;
@@ -247,12 +255,47 @@ export function extractDeviceMetadataFromRequest(
     .trim()
     .slice(0, 64);
 
+  const rawPlatform =
+    (typeof body?.platform === 'string' && body.platform) ||
+    (typeof body?.os === 'string' && body.os) ||
+    os;
+  const platform =
+    rawPlatform
+      .replace(/[\r\n\t\x00-\x1F\x7F]+/g, ' ')
+      .trim()
+      .toLowerCase()
+      .slice(0, 32) || os;
+
+  const rawUa =
+    (typeof body?.user_agent === 'string' && body.user_agent) ||
+    request.headers.get('User-Agent') ||
+    '';
+  const userAgent = rawUa
+    .replace(/[\r\n\t\x00-\x1F\x7F]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 256);
+
+  const rawSubCode =
+    (typeof body?.subscription_code === 'string' && body.subscription_code) ||
+    (typeof body?.connect_code === 'string' && body.connect_code) ||
+    (typeof body?.code === 'string' && body.code) ||
+    request.headers.get('X-Connect-Code') ||
+    '';
+  const subscriptionCode = rawSubCode
+    .replace(/[\r\n\t\x00-\x1F\x7F\s-]+/g, '')
+    .trim()
+    .slice(0, 32);
+
   return {
     deviceId,
     deviceName,
     os,
     appVersion,
     ipAddress: ipAddress || '0.0.0.0',
+    platform,
+    userAgent: userAgent || undefined,
+    subscriptionCode: subscriptionCode || undefined,
   };
 }
 
@@ -276,12 +319,36 @@ function mapDeviceRowToSummary(row: RawDeviceSessionRow): DeviceSessionSummary {
     device_identifier: row.device_identifier,
     device_name: row.device_name || 'Sentra Client',
     os: row.os || 'desktop',
-    platform: row.os || 'desktop',
+    platform: row.platform || row.os || 'desktop',
     app_version: effectiveVersion,
+    is_trusted: Number(row.is_trusted || 0) === 1,
     last_seen_at: row.last_seen_at,
     last_active_at: row.last_seen_at,
     created_at: row.created_at,
   };
+}
+
+export async function isDeviceTrustedForSubscription(
+  db: D1Database,
+  subscriptionId: number,
+  deviceIdentifier: string | null | undefined
+): Promise<boolean> {
+  const cleanId = sanitizeDeviceId(deviceIdentifier);
+  if (!cleanId || cleanId.length < 4 || cleanId === 'unknown') {
+    return false;
+  }
+  await ensureSchemaColumns(db);
+  const row = await db
+    .prepare(
+      `SELECT is_trusted, is_active, revoked_at
+       FROM device_sessions
+       WHERE subscription_id = ? AND device_identifier = ?
+       LIMIT 1`
+    )
+    .bind(subscriptionId, cleanId)
+    .first<{ is_trusted?: number | null; is_active?: number | null; revoked_at?: string | null }>();
+  if (!row) return false;
+  return Number(row.is_trusted || 0) === 1 && Number(row.is_active || 0) === 1 && !row.revoked_at;
 }
 
 export async function listSubscriptionDevices(
@@ -291,7 +358,8 @@ export async function listSubscriptionDevices(
   await ensureSchemaColumns(db);
   const res = await db
     .prepare(
-      `SELECT id, subscription_id, device_identifier, device_name, os, client_version, app_version, is_active, session_token, revoked_at, last_seen_at, created_at
+      `SELECT id, subscription_id, device_identifier, device_name, os, client_version, app_version,
+              is_active, is_trusted, subscription_code, platform, user_agent, session_token, revoked_at, last_seen_at, created_at
        FROM device_sessions
        WHERE subscription_id = ? AND is_active = 1 AND revoked_at IS NULL
        ORDER BY last_seen_at DESC, id DESC`
@@ -303,13 +371,15 @@ export async function listSubscriptionDevices(
 
 export async function registerOrUpdateDeviceSession(
   db: D1Database,
-  sub: Pick<SubscriptionRow, 'id' | 'max_concurrent_devices'>,
+  sub: Pick<SubscriptionRow, 'id' | 'max_concurrent_devices' | 'connect_code'>,
   meta: IncomingDeviceMetadata,
   options?: {
     enforceLimit?: boolean;
     minTouchIntervalMs?: number;
     issueSessionToken?: boolean;
     clearRevoked?: boolean;
+    isTrusted?: boolean;
+    subscriptionCode?: string | null;
   }
 ): Promise<RegisterDeviceResult> {
   const maxDevices = Math.max(1, Number(sub.max_concurrent_devices || 3));
@@ -327,9 +397,15 @@ export async function registerOrUpdateDeviceSession(
 
   await ensureSchemaColumns(db);
 
+  const effectiveSubCode =
+    (options?.subscriptionCode ?? meta.subscriptionCode ?? sub.connect_code ?? null) || null;
+  const effectivePlatform = (meta.platform || meta.os || 'desktop').slice(0, 32);
+  const effectiveUa = meta.userAgent ? meta.userAgent.slice(0, 256) : null;
+
   const existing = await db
     .prepare(
-      `SELECT id, subscription_id, device_identifier, device_name, os, client_version, app_version, is_active, session_token, revoked_at, last_seen_at, created_at
+      `SELECT id, subscription_id, device_identifier, device_name, os, client_version, app_version,
+              is_active, is_trusted, subscription_code, platform, user_agent, session_token, revoked_at, last_seen_at, created_at
        FROM device_sessions
        WHERE subscription_id = ? AND device_identifier = ?
        LIMIT 1`
@@ -352,10 +428,22 @@ export async function registerOrUpdateDeviceSession(
     const nextSessionToken = options?.issueSessionToken
       ? generateDeviceSessionToken()
       : existing.session_token ?? null;
+    const prevTrusted = Number(existing.is_trusted || 0) === 1;
+    const nextTrustedInt =
+      options?.isTrusted === true
+        ? 1
+        : options?.isTrusted === false
+        ? 0
+        : options?.clearRevoked && existing.revoked_at
+        ? 0
+        : prevTrusted
+        ? 1
+        : 0;
     const prevVersion = existing.app_version || existing.client_version || '1.0.0';
     const metadataChanged =
       Boolean(options?.issueSessionToken) ||
       Boolean(options?.clearRevoked && existing.revoked_at) ||
+      (options?.isTrusted !== undefined && nextTrustedInt !== Number(existing.is_trusted || 0)) ||
       existing.is_active !== 1 ||
       existing.device_name !== meta.deviceName ||
       existing.os !== meta.os ||
@@ -379,6 +467,10 @@ export async function registerOrUpdateDeviceSession(
                app_version = ?,
                ip_address = ?,
                is_active = 1,
+               is_trusted = ?,
+               subscription_code = COALESCE(?, subscription_code),
+               platform = COALESCE(?, platform),
+               user_agent = COALESCE(?, user_agent),
                session_token = ?,
                revoked_at = NULL,
                last_seen_at = CURRENT_TIMESTAMP
@@ -390,6 +482,10 @@ export async function registerOrUpdateDeviceSession(
           meta.appVersion,
           meta.appVersion,
           meta.ipAddress,
+          nextTrustedInt,
+          effectiveSubCode,
+          effectivePlatform,
+          effectiveUa,
           nextSessionToken,
           existing.id
         )
@@ -417,7 +513,7 @@ export async function registerOrUpdateDeviceSession(
   // New device_id for this subscription: check slot limit and auto-prune stale legacy slots if needed
   const activeRes = await db
     .prepare(
-      `SELECT id, subscription_id, device_identifier, device_name, os, client_version, app_version, is_active, session_token, revoked_at, last_seen_at, created_at
+      `SELECT id, subscription_id, device_identifier, device_name, os, client_version, app_version, is_active, is_trusted, session_token, revoked_at, last_seen_at, created_at
        FROM device_sessions
        WHERE subscription_id = ? AND is_active = 1 AND revoked_at IS NULL
        ORDER BY last_seen_at ASC, id ASC`
@@ -428,10 +524,12 @@ export async function registerOrUpdateDeviceSession(
   let prunedLegacyCount = 0;
 
   if (activeRows.length >= maxDevices) {
-    // Identify stale legacy rows (old <= 1.0.15 clients or legacy random IDs), preferring same-OS oldest rows first
+    // Identify stale legacy rows (excluding explicitly trusted web/app devices), preferring same-OS oldest rows first
     const legacyCandidates = activeRows
-      .filter((row) =>
-        isLegacyVersionOrDeviceId(row.app_version || row.client_version, row.device_identifier)
+      .filter(
+        (row) =>
+          Number(row.is_trusted || 0) !== 1 &&
+          isLegacyVersionOrDeviceId(row.app_version || row.client_version, row.device_identifier)
       )
       .sort((a, b) => {
         const aSameOs = a.os === meta.os ? 0 : 1;
@@ -473,11 +571,13 @@ export async function registerOrUpdateDeviceSession(
   }
 
   const issuedToken = options?.issueSessionToken ? generateDeviceSessionToken() : null;
+  const insertTrustedInt = options?.isTrusted ? 1 : 0;
   await db
     .prepare(
       `INSERT INTO device_sessions
-         (subscription_id, device_identifier, device_name, os, client_version, app_version, ip_address, is_active, session_token, revoked_at, last_seen_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, NULL, CURRENT_TIMESTAMP)
+         (subscription_id, device_identifier, device_name, os, client_version, app_version, ip_address,
+          is_active, is_trusted, subscription_code, platform, user_agent, session_token, revoked_at, last_seen_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, NULL, CURRENT_TIMESTAMP)
        ON CONFLICT(subscription_id, device_identifier) DO UPDATE SET
          device_name = excluded.device_name,
          os = excluded.os,
@@ -485,6 +585,10 @@ export async function registerOrUpdateDeviceSession(
          app_version = excluded.app_version,
          ip_address = excluded.ip_address,
          is_active = 1,
+         is_trusted = CASE WHEN excluded.is_trusted = 1 THEN 1 ELSE device_sessions.is_trusted END,
+         subscription_code = COALESCE(excluded.subscription_code, device_sessions.subscription_code),
+         platform = COALESCE(excluded.platform, device_sessions.platform),
+         user_agent = COALESCE(excluded.user_agent, device_sessions.user_agent),
          session_token = COALESCE(excluded.session_token, device_sessions.session_token),
          revoked_at = NULL,
          last_seen_at = CURRENT_TIMESTAMP`
@@ -497,6 +601,10 @@ export async function registerOrUpdateDeviceSession(
       meta.appVersion,
       meta.appVersion,
       meta.ipAddress,
+      insertTrustedInt,
+      effectiveSubCode,
+      effectivePlatform,
+      effectiveUa,
       issuedToken
     )
     .run();
@@ -654,6 +762,7 @@ export async function revokeDeviceSessionById(
     .prepare(
       `UPDATE device_sessions
        SET is_active = 0,
+           is_trusted = 0,
            revoked_at = CURRENT_TIMESTAMP,
            session_token = NULL
        WHERE id = ? AND subscription_id = ?`
@@ -696,14 +805,14 @@ export async function cleanupStaleLegacyDevices(
   const query = subscriptionId
     ? db
         .prepare(
-          `SELECT id, subscription_id, device_identifier, device_name, os, client_version, app_version, is_active, last_seen_at, created_at
+          `SELECT id, subscription_id, device_identifier, device_name, os, client_version, app_version, is_active, is_trusted, last_seen_at, created_at
            FROM device_sessions
            WHERE subscription_id = ?
            ORDER BY subscription_id ASC, last_seen_at DESC, id DESC`
         )
         .bind(subscriptionId)
     : db.prepare(
-        `SELECT id, subscription_id, device_identifier, device_name, os, client_version, app_version, is_active, last_seen_at, created_at
+        `SELECT id, subscription_id, device_identifier, device_name, os, client_version, app_version, is_active, is_trusted, last_seen_at, created_at
          FROM device_sessions
          ORDER BY subscription_id ASC, last_seen_at DESC, id DESC`
       );
@@ -737,6 +846,7 @@ export async function cleanupStaleLegacyDevices(
 
     const keptLegacyByOs = new Set<string>();
     for (const row of subRows) {
+      if (Number(row.is_trusted || 0) === 1) continue;
       const isLegacy = isLegacyVersionOrDeviceId(
         row.app_version || row.client_version,
         row.device_identifier

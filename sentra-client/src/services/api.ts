@@ -221,107 +221,25 @@ export async function openExternalUrl(rawUrl: string): Promise<boolean> {
   return false;
 }
 
-const PERSISTENT_WEB_DEVICE_ID_RE = /^web-[0-9a-f]{32,64}$/i;
+const PERSISTENT_WEB_DEVICE_ID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
-function sha256HexSync(input: string): string {
-  const utf8 = unescape(encodeURIComponent(input));
-  const bytes: number[] = [];
-  for (let i = 0; i < utf8.length; i += 1) {
-    bytes.push(utf8.charCodeAt(i));
+function generateUuidV4(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
   }
-  const bitLen = bytes.length * 8;
-  bytes.push(0x80);
-  while ((bytes.length % 64) !== 56) {
-    bytes.push(0);
-  }
-  for (let i = 7; i >= 0; i -= 1) {
-    bytes.push((bitLen / Math.pow(2, i * 8)) & 0xff);
-  }
-  const K = [
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-  ];
-  const H = [
-    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-  ];
-  const rotr = (n: number, x: number) => (x >>> n) | (x << (32 - n));
-  for (let i = 0; i < bytes.length; i += 64) {
-    const W = new Array<number>(64);
-    for (let t = 0; t < 16; t += 1) {
-      const j = i + t * 4;
-      W[t] = (bytes[j] << 24) | (bytes[j + 1] << 16) | (bytes[j + 2] << 8) | bytes[j + 3];
-    }
-    for (let t = 16; t < 64; t += 1) {
-      const s0 = rotr(7, W[t - 15]) ^ rotr(18, W[t - 15]) ^ (W[t - 15] >>> 3);
-      const s1 = rotr(17, W[t - 2]) ^ rotr(19, W[t - 2]) ^ (W[t - 2] >>> 10);
-      W[t] = (W[t - 16] + s0 + W[t - 7] + s1) >>> 0;
-    }
-    let [a, b, c, d, e, f, g, h] = H;
-    for (let t = 0; t < 64; t += 1) {
-      const S1 = rotr(6, e) ^ rotr(11, e) ^ rotr(25, e);
-      const ch = (e & f) ^ (~e & g);
-      const temp1 = (h + S1 + ch + K[t] + W[t]) >>> 0;
-      const S0 = rotr(2, a) ^ rotr(13, a) ^ rotr(22, a);
-      const maj = (a & b) ^ (a & c) ^ (b & c);
-      const temp2 = (S0 + maj) >>> 0;
-      h = g;
-      g = f;
-      f = e;
-      e = (d + temp1) >>> 0;
-      d = c;
-      c = b;
-      b = a;
-      a = (temp1 + temp2) >>> 0;
-    }
-    H[0] = (H[0] + a) >>> 0;
-    H[1] = (H[1] + b) >>> 0;
-    H[2] = (H[2] + c) >>> 0;
-    H[3] = (H[3] + d) >>> 0;
-    H[4] = (H[4] + e) >>> 0;
-    H[5] = (H[5] + f) >>> 0;
-    H[6] = (H[6] + g) >>> 0;
-    H[7] = (H[7] + h) >>> 0;
-  }
-  return H.map((v) => v.toString(16).padStart(8, '0')).join('');
-}
-
-async function computeSha256Hex(input: string): Promise<string> {
-  if (typeof crypto !== 'undefined' && crypto.subtle && typeof TextEncoder !== 'undefined') {
-    try {
-      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(input));
-      return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
-    } catch {
-      // Fallback to synchronous SHA-256 below
+  const bytes = new Uint8Array(16);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < 16; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
     }
   }
-  return sha256HexSync(input);
-}
-
-function buildDeterministicWebSeed(): string {
-  const nav = typeof navigator !== 'undefined' ? navigator : undefined;
-  const scr = typeof screen !== 'undefined' ? screen : undefined;
-  let tz = 'UTC';
-  try {
-    tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
-  } catch {
-    tz = 'UTC';
-  }
-  return [
-    'sentra-web-v1',
-    nav?.userAgent || 'unknown-ua',
-    nav?.language || 'en',
-    nav?.platform || 'web',
-    String(nav?.hardwareConcurrency || 0),
-    `${scr?.width || 0}x${scr?.height || 0}x${scr?.colorDepth || 0}`,
-    tz,
-  ].join('|');
+  bytes[6] = (bytes[6]! & 0x0f) | 0x40;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
 export async function getOrCreateWebDeviceId(): Promise<string> {
@@ -334,8 +252,7 @@ export async function getOrCreateWebDeviceId(): Promise<string> {
     // Ignore storage read errors
   }
 
-  const digestHex = await computeSha256Hex(buildDeterministicWebSeed());
-  const generated = `web-${digestHex}`;
+  const generated = generateUuidV4();
   try {
     localStorage.setItem(DEVICE_ID_KEY, generated);
   } catch {
@@ -348,6 +265,8 @@ export interface ClientDeviceMetadata {
   device_id: string;
   device_name: string;
   os: string;
+  platform: string;
+  user_agent?: string;
   app_version: string;
 }
 
@@ -365,22 +284,30 @@ function getFallbackWebDeviceName(): string {
   return 'Web Browser';
 }
 
-export async function resolveClientDeviceMetadata(): Promise<ClientDeviceMetadata> {
-  if (cachedClientDeviceMetadata) {
-    return cachedClientDeviceMetadata;
-  }
+function getCurrentUserAgent(): string | undefined {
+  if (typeof navigator === 'undefined') return undefined;
+  const raw = (navigator.userAgent || '').replace(/[\r\n\t]+/g, ' ').trim();
+  return raw ? raw.slice(0, 256) : undefined;
+}
 
+export async function resolveClientDeviceMetadata(): Promise<ClientDeviceMetadata> {
   if (isTauriRuntime()) {
+    if (cachedClientDeviceMetadata) {
+      return cachedClientDeviceMetadata;
+    }
     try {
       const native = await invokeTauri<Partial<ClientDeviceMetadata>>('get_device_metadata');
       const nativeId = (native?.device_id || '').trim();
       if (nativeId.length >= 8) {
+        const nativeOs = (native?.os || detectClientPlatform() || 'desktop').toLowerCase();
         const resolved: ClientDeviceMetadata = {
           device_id: nativeId,
           device_name:
             sanitizeHeaderValue(native?.device_name || '', 64) ||
             (detectClientPlatform() === 'android' ? 'Android Device' : 'Windows PC'),
-          os: (native?.os || detectClientPlatform() || 'desktop').toLowerCase(),
+          os: nativeOs,
+          platform: nativeOs,
+          user_agent: getCurrentUserAgent(),
           app_version:
             sanitizeHeaderValue(native?.app_version || '', 32) || SENTRA_CLIENT_VERSION,
         };
@@ -392,10 +319,13 @@ export async function resolveClientDeviceMetadata(): Promise<ClientDeviceMetadat
     }
   }
 
+  const webDeviceId = await getOrCreateWebDeviceId();
   const fallback: ClientDeviceMetadata = {
-    device_id: await getOrCreateWebDeviceId(),
+    device_id: webDeviceId,
     device_name: getFallbackWebDeviceName(),
-    os: detectClientPlatform() || 'web',
+    os: 'web',
+    platform: 'web',
+    user_agent: getCurrentUserAgent(),
     app_version: SENTRA_CLIENT_VERSION,
   };
   cachedClientDeviceMetadata = fallback;
@@ -513,6 +443,7 @@ async function fetchBackendJson<T>(
   let lastError = 'امکان برقراری ارتباط با سرور مرکزی سنترا وجود ندارد.';
   const timeoutMs = options?.timeoutMs ?? 10000;
   const isCredentialAuthPath =
+    path.startsWith('/api/auth/') ||
     path.startsWith('/api/v1/auth/login') ||
     path.startsWith('/api/v1/auth/register') ||
     path.startsWith('/api/v1/auth/code-login') ||
@@ -960,6 +891,8 @@ export async function loginWithCredentials(
       device_identifier: deviceMeta.device_id,
       device_name: deviceMeta.device_name,
       os: deviceMeta.os,
+      platform: deviceMeta.platform,
+      ...(deviceMeta.user_agent ? { user_agent: deviceMeta.user_agent } : {}),
       app_version: deviceMeta.app_version,
       client_version: deviceMeta.app_version,
     }),
@@ -1039,7 +972,21 @@ export async function registerWithCredentials(
   return session;
 }
 
-export async function loginWithOtpCode(code: string): Promise<PersistedSession> {
+export interface LoginOtpCodeOptions {
+  onPending2fa?: (info: {
+    pendingLoginId: string;
+    expiresAt?: string;
+    expiresInSeconds?: number;
+    message?: string;
+  }) => void;
+  signal?: AbortSignal;
+  pollIntervalMs?: number;
+}
+
+export async function loginWithOtpCode(
+  code: string,
+  options?: LoginOtpCodeOptions
+): Promise<PersistedSession> {
   const normalizedCode = normalizeSubscriptionCode(code);
   if (!/^\d{8}$/.test(normalizedCode)) {
     throw new UserInputValidationError('کد اتصال باید دقیقاً ۸ رقم عددی باشد.');
@@ -1075,7 +1022,7 @@ export async function loginWithOtpCode(code: string): Promise<PersistedSession> 
   }
 
   const deviceMeta = await resolveClientDeviceMetadata();
-  const data = await fetchBackendJson<RawAuthApiResponse>('/api/v1/auth/code-login', {
+  let authData = await fetchBackendJson<RawAuthApiResponse>('/api/auth/login', {
     method: 'POST',
     headers: buildDeviceHeaders(deviceMeta),
     body: JSON.stringify({
@@ -1085,12 +1032,76 @@ export async function loginWithOtpCode(code: string): Promise<PersistedSession> 
       device_identifier: deviceMeta.device_id,
       device_name: deviceMeta.device_name,
       os: deviceMeta.os,
+      platform: deviceMeta.platform,
+      ...(deviceMeta.user_agent ? { user_agent: deviceMeta.user_agent } : {}),
       app_version: deviceMeta.app_version,
       client_version: deviceMeta.app_version,
     }),
   });
 
-  const session = parseAuthSessionResponse(data);
+  if (authData?.requires_2fa && authData.pending_login_id) {
+    const pendingId = authData.pending_login_id;
+    const expiresInSec = Number(authData.expires_in_seconds || 120);
+    const pollIntervalMs = Math.max(50, options?.pollIntervalMs ?? 2000);
+    const deadlineMs = Date.now() + Math.max(30, expiresInSec + 5) * 1000;
+
+    options?.onPending2fa?.({
+      pendingLoginId: pendingId,
+      expiresAt: authData.expires_at ?? undefined,
+      expiresInSeconds: expiresInSec,
+      message: authData.message,
+    });
+
+    while (Date.now() < deadlineMs) {
+      if (options?.signal?.aborted) {
+        throw new Error('ورود لغو شد.');
+      }
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          options?.signal?.removeEventListener('abort', onAbort);
+          resolve();
+        }, pollIntervalMs);
+        const onAbort = () => {
+          clearTimeout(timer);
+          reject(new Error('ورود لغو شد.'));
+        };
+        if (options?.signal) {
+          options.signal.addEventListener('abort', onAbort, { once: true });
+        }
+      });
+
+      const pollData = await fetchBackendJson<RawAuthApiResponse>(
+        `/api/v1/auth/login-status?id=${encodeURIComponent(pendingId)}`,
+        {
+          method: 'GET',
+          headers: buildDeviceHeaders(deviceMeta),
+        }
+      );
+
+      if (pollData.status === 'approved') {
+        authData = pollData;
+        break;
+      }
+      if (pollData.status === 'denied') {
+        throw new Error(
+          pollData.error || pollData.message || 'درخواست ورود توسط مالک اشتراک در تلگرام رد شد.'
+        );
+      }
+      if (pollData.status === 'expired') {
+        throw new Error(
+          pollData.error ||
+            pollData.message ||
+            'مهلت تأیید دو مرحله‌ای تلگرام به پایان رسید. لطفاً دوباره وارد شوید.'
+        );
+      }
+    }
+
+    if (authData?.requires_2fa && authData.status !== 'approved') {
+      throw new Error('مهلت تأیید دو مرحله‌ای تلگرام به پایان رسید. لطفاً دوباره وارد شوید.');
+    }
+  }
+
+  const session = parseAuthSessionResponse(authData);
   if (!session) {
     throw new Error('کد اتصال ۸ رقمی واردشده معتبر نیست.');
   }

@@ -526,7 +526,7 @@ export async function handleSyncHarvestedNodes(
   if (statements.length > 0) {
     await env.DB.batch(statements);
     await Promise.allSettled([
-      invalidateNodesCache(env.DB, env.SENTRA_KV, request),
+      invalidateNodesCache(env.DB, env.SENTRA_KV, request, env),
       invalidateActiveNodesKvCache(env.DB, env.SENTRA_KV),
       invalidateEdgeNodesCache(request),
     ]);

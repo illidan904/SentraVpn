@@ -286,9 +286,12 @@ pub fn run() {
             commands::download_and_install_android_apk,
             commands::refresh_api_endpoints,
             commands::probe_gaming_dns,
+            commands::probe_dns_udp,
             commands::apply_gaming_dns,
             commands::restore_default_dns,
-            commands::get_active_gaming_dns
+            commands::get_active_gaming_dns,
+            commands::start_singbox_profile,
+            commands::stop_singbox_profile
         ])
         .on_window_event(move |window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {

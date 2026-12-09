@@ -250,7 +250,8 @@ export async function setSystemSetting(
   db: D1Database,
   key: SystemSettingKey,
   value: string,
-  kv?: KVNamespace
+  kv?: KVNamespace,
+  upstashEnv?: Pick<Env, 'UPSTASH_REDIS_REST_URL' | 'UPSTASH_REDIS_REST_TOKEN'> | null
 ): Promise<void> {
   await db
     .prepare(
@@ -265,6 +266,9 @@ export async function setSystemSetting(
 
   const freshConfig = await fetchTopicRoutingFromD1(db);
   await updateSystemSettingsKvCache(db, kv, freshConfig);
+  if (upstashEnv) {
+    await invalidateNodesCache(db, kv, null, upstashEnv).catch(() => undefined);
+  }
 }
 
 export async function saveTopicRoute(

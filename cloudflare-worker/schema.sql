@@ -93,14 +93,18 @@ CREATE INDEX IF NOT EXISTS idx_subscriptions_gaming_dns_exp ON subscriptions(gam
 CREATE TABLE IF NOT EXISTS device_sessions (
     id                      INTEGER PRIMARY KEY AUTOINCREMENT,
     subscription_id         INTEGER NOT NULL,
+    subscription_code       TEXT DEFAULT NULL,
     device_identifier       TEXT NOT NULL,
     device_name             TEXT NOT NULL,
     os                      TEXT NOT NULL DEFAULT 'web',
+    platform                TEXT DEFAULT NULL,
+    user_agent              TEXT DEFAULT NULL,
     client_version          TEXT NOT NULL DEFAULT '1.0.0',
     app_version             TEXT NOT NULL DEFAULT '1.0.0',
     ip_address              TEXT NOT NULL DEFAULT '0.0.0.0',
     use_warp                INTEGER NOT NULL DEFAULT 0,
     is_active               INTEGER NOT NULL DEFAULT 1,
+    is_trusted              INTEGER NOT NULL DEFAULT 0,
     session_token           TEXT DEFAULT NULL,
     revoked_at              TEXT DEFAULT NULL,
     last_seen_at            TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -115,6 +119,7 @@ CREATE INDEX IF NOT EXISTS idx_device_sessions_last_seen ON device_sessions(last
 CREATE INDEX IF NOT EXISTS idx_device_sessions_sub_seen ON device_sessions(subscription_id, is_active, last_seen_at DESC);
 CREATE INDEX IF NOT EXISTS idx_device_sessions_token ON device_sessions(session_token);
 CREATE INDEX IF NOT EXISTS idx_device_sessions_sub_revoked ON device_sessions(subscription_id, device_identifier, revoked_at);
+CREATE INDEX IF NOT EXISTS idx_device_sessions_sub_device_trusted ON device_sessions(subscription_id, device_identifier, is_trusted, is_active, revoked_at);
 
 -- 4. OUTBOUNDS (Core Static Outbounds)
 CREATE TABLE IF NOT EXISTS outbounds (

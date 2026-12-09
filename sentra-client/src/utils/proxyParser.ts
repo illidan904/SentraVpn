@@ -680,6 +680,13 @@ export interface RawAuthApiResponse {
   username?: string;
   tier?: string;
   expires_at?: string | null;
+  requires_2fa?: boolean;
+  trusted_device?: boolean;
+  pending_login_id?: string;
+  status?: string;
+  expires_in_seconds?: number;
+  message?: string;
+  error?: string;
   user?: {
     username?: string | null;
     first_name?: string | null;

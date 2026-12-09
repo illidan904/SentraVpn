@@ -2,10 +2,14 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   isTauriRuntime,
+  loginWithOtpCode,
+  logoutSession,
   removeUserDevice,
   resolveClientDeviceMetadata,
   resolveWebSubscriptionLinks,
 } from '../services/api';
+
+const UUID_V4_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 function installMockLocalStorage() {
   const prevStorage = (globalThis as Record<string, unknown>).localStorage;
@@ -37,20 +41,148 @@ function installMockLocalStorage() {
   };
 }
 
-test('web fallback detects non-Tauri browser runtime and produces deterministic web-<sha256> & Web Browser metadata', async () => {
+test('web device identity persists UUID v4 under sentra_device_id across logouts', async () => {
   const { store, restore } = installMockLocalStorage();
   try {
     assert.equal(isTauriRuntime(), false);
 
     const meta1 = await resolveClientDeviceMetadata();
-    assert.match(meta1.device_id, /^web-[0-9a-f]{64}$/);
+    assert.match(meta1.device_id, UUID_V4_RE);
     assert.equal(meta1.device_name, 'Web Browser');
-    assert.equal(store.get('sentra_device_id_v2'), meta1.device_id);
+    assert.equal(meta1.platform, 'web');
+    assert.equal(meta1.os, 'web');
+    assert.equal(store.get('sentra_device_id'), meta1.device_id);
 
-    // Calling again stays 100% deterministic
+    // Calling again reuses exact same persisted UUID v4
     const meta2 = await resolveClientDeviceMetadata();
     assert.equal(meta2.device_id, meta1.device_id);
+
+    // Signing out clears session data while preserving sentra_device_id for trusted-device recognition
+    store.set('sentra_session_v2', JSON.stringify({ subscription_token: 'tok-123' }));
+    await logoutSession();
+    assert.equal(store.has('sentra_session_v2'), false);
+    assert.equal(store.get('sentra_device_id'), meta1.device_id);
+
+    const metaAfterLogout = await resolveClientDeviceMetadata();
+    assert.equal(metaAfterLogout.device_id, meta1.device_id);
   } finally {
+    restore();
+  }
+});
+
+test('loginWithOtpCode sends device_id + platform="web" to /api/auth/login and handles Telegram 2FA polling and trusted bypass', async () => {
+  const { store, restore } = installMockLocalStorage();
+  const originalFetch = globalThis.fetch;
+  const requests: Array<{ url: string; method: string; body: Record<string, unknown> | null }> = [];
+  let statusPolls = 0;
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const method = (init?.method || 'GET').toUpperCase();
+    const body =
+      typeof init?.body === 'string' && init.body.trim()
+        ? (JSON.parse(init.body) as Record<string, unknown>)
+        : null;
+    requests.push({ url, method, body });
+
+    if (url.endsWith('/api/auth/login')) {
+      const firstRun = requests.filter((r) => r.url.endsWith('/api/auth/login')).length === 1;
+      if (firstRun) {
+        return new Response(
+          JSON.stringify({
+            success: true,
+            requires_2fa: true,
+            status: 'pending',
+            pending_login_id: 'pend-2fa-uuid-1',
+            expires_in_seconds: 120,
+            message: 'در انتظار تایید تلگرام...',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          success: true,
+          requires_2fa: false,
+          trusted_device: true,
+          access_token: 'jwt_sentra_trusted_tok',
+          subscription: {
+            token: 'sentra_trusted_tok',
+            connect_code: '48291034',
+            tier: 'Sentra Pro',
+            plan_tier: 'pro',
+            expires_at: '2029-01-01T00:00:00.000Z',
+          },
+          user: {
+            username: 'trusted_gamer',
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    if (url.includes('/api/v1/auth/login-status?id=pend-2fa-uuid-1')) {
+      statusPolls += 1;
+      if (statusPolls === 1) {
+        return new Response(JSON.stringify({ status: 'pending', requires_2fa: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          success: true,
+          status: 'approved',
+          requires_2fa: false,
+          access_token: 'jwt_sentra_approved_tok',
+          subscription: {
+            token: 'sentra_approved_tok',
+            connect_code: '48291034',
+            tier: 'Sentra Pro',
+            plan_tier: 'pro',
+            expires_at: '2029-01-01T00:00:00.000Z',
+          },
+          user: {
+            username: 'approved_gamer',
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    return new Response(JSON.stringify({ success: false }), { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    let pendingNoticeReceived = '';
+    const firstSession = await loginWithOtpCode('۴۸۲۹-۱۰۳۴', {
+      pollIntervalMs: 50,
+      onPending2fa(info) {
+        pendingNoticeReceived = info.pendingLoginId;
+      },
+    });
+
+    assert.equal(pendingNoticeReceived, 'pend-2fa-uuid-1');
+    assert.equal(statusPolls, 2);
+    assert.equal(firstSession.subscription_token, 'sentra_approved_tok');
+    assert.equal(firstSession.connect_code, '48291034');
+
+    const persistedDeviceId = store.get('sentra_device_id');
+    assert.ok(persistedDeviceId && UUID_V4_RE.test(persistedDeviceId));
+    assert.equal(requests[0]?.body?.device_id, persistedDeviceId);
+    assert.equal(requests[0]?.body?.platform, 'web');
+    assert.equal(requests[0]?.body?.code, '48291034');
+
+    // Simulate logout & second login from the same browser -> immediate trusted-device sign-in
+    await logoutSession();
+    assert.equal(store.get('sentra_device_id'), persistedDeviceId);
+
+    const pollsBeforeSecond = statusPolls;
+    const secondSession = await loginWithOtpCode('48291034', { pollIntervalMs: 50 });
+    assert.equal(statusPolls, pollsBeforeSecond, 'Trusted device must NOT poll 2FA status');
+    assert.equal(secondSession.subscription_token, 'sentra_trusted_tok');
+  } finally {
+    globalThis.fetch = originalFetch;
     restore();
   }
 });

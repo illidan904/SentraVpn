@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
@@ -59,12 +59,23 @@ export const AuthView: React.FC<AuthViewProps> = ({
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [otpCode, setOtpCode] = useState('');
   const [loading, setLoading] = useState(false);
+  const [pending2fa, setPending2fa] = useState<{
+    pendingLoginId: string;
+    message?: string;
+  } | null>(null);
+  const pollAbortRef = useRef<AbortController | null>(null);
   const [errorState, setErrorState] = useState<{
     source: unknown;
     fallbackKey: TranslationKey;
   } | null>(() =>
     initialNotice ? { source: initialNotice, fallbackKey: 'sessionExpiredNotice' } : null
   );
+
+  useEffect(() => {
+    return () => {
+      pollAbortRef.current?.abort();
+    };
+  }, []);
 
   const error = errorState
     ? localizeAuthError(errorState.source, lang, errorState.fallbackKey)
@@ -73,6 +84,10 @@ export const AuthView: React.FC<AuthViewProps> = ({
   const isRtl = lang === 'fa';
 
   const switchTab = (next: AuthTab) => {
+    pollAbortRef.current?.abort();
+    pollAbortRef.current = null;
+    setPending2fa(null);
+    setLoading(false);
     setTab(next);
     setErrorState(null);
     setShowPassword(false);
@@ -92,13 +107,32 @@ export const AuthView: React.FC<AuthViewProps> = ({
         });
         return;
       }
+      pollAbortRef.current?.abort();
+      const abortCtrl = new AbortController();
+      pollAbortRef.current = abortCtrl;
+      setPending2fa(null);
       setLoading(true);
       try {
-        const session = await loginWithOtpCode(normalizeSubscriptionCode(otpCode));
+        const session = await loginWithOtpCode(normalizeSubscriptionCode(otpCode), {
+          signal: abortCtrl.signal,
+          onPending2fa: (info) => {
+            setPending2fa({
+              pendingLoginId: info.pendingLoginId,
+              message: info.message,
+            });
+          },
+        });
+        setPending2fa(null);
         onAuthenticated(session);
       } catch (err) {
-        setErrorState({ source: err, fallbackKey: 'otpFailed' });
+        setPending2fa(null);
+        if (!abortCtrl.signal.aborted) {
+          setErrorState({ source: err, fallbackKey: 'otpFailed' });
+        }
       } finally {
+        if (pollAbortRef.current === abortCtrl) {
+          pollAbortRef.current = null;
+        }
         setLoading(false);
       }
       return;
@@ -329,6 +363,36 @@ export const AuthView: React.FC<AuthViewProps> = ({
               <span>{t(lang, 'signUp')}</span>
             </button>
           </div>
+
+          {pending2fa && (
+            <div
+              role="status"
+              data-testid="telegram-2fa-pending"
+              className="mt-4 flex items-start justify-between gap-3 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-3 text-xs leading-5 text-emerald-800 dark:text-emerald-200"
+            >
+              <div className="flex items-start gap-2.5">
+                <Loader2 size={16} className="mt-0.5 shrink-0 animate-spin text-emerald-600 dark:text-emerald-400" />
+                <div className="space-y-0.5">
+                  <div className="font-semibold">{t(lang, 'awaitingTelegram2faTitle')}</div>
+                  <p className="text-emerald-700/90 dark:text-emerald-300/90">
+                    {t(lang, 'awaitingTelegram2faDesc')}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  pollAbortRef.current?.abort();
+                  pollAbortRef.current = null;
+                  setPending2fa(null);
+                  setLoading(false);
+                }}
+                className="shrink-0 rounded-lg border border-emerald-500/30 px-2 py-1 text-[11px] font-medium hover:bg-emerald-500/15 transition-colors"
+              >
+                {t(lang, 'cancelLoginBtn')}
+              </button>
+            </div>
+          )}
 
           {error && (
             <div

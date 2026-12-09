@@ -54,11 +54,13 @@ import {
   extractDeviceMetadataFromRequest,
   formatCooldownRemainingPersian,
   getDeviceResetCooldownStatus,
+  isDeviceTrustedForSubscription,
   listSubscriptionDevices,
   registerOrUpdateDeviceSession,
   resetSubscriptionDevices,
   type IncomingDeviceMetadata,
 } from './deviceSessions.ts';
+import { checkUpstashRateLimit } from './upstash.ts';
 import { applyIspTuningToSingboxConfig } from '../../shared/iranIsps.js';
 import {
   detectRequestIsp,
@@ -1322,7 +1324,7 @@ export async function routeRequest(
             .run();
 
           if ((updateRes.meta?.changes ?? 0) > 0) {
-            await invalidateNodesCache(env.DB, env.SENTRA_KV, request);
+            await invalidateNodesCache(env.DB, env.SENTRA_KV, request, env);
             await rebuildNodesSnapshot(env, request);
           }
         } else {
@@ -1336,7 +1338,7 @@ export async function routeRequest(
             .bind(nodeId)
             .run();
           if ((updateRes.meta?.changes ?? 0) > 0) {
-            await invalidateNodesCache(env.DB, env.SENTRA_KV, request);
+            await invalidateNodesCache(env.DB, env.SENTRA_KV, request, env);
             await rebuildNodesSnapshot(env, request);
           }
         }
@@ -2230,7 +2232,7 @@ export async function routeRequest(
     if (writeStatements.length > 0) {
       await executeD1Batch(env.DB, writeStatements);
       if (nodesChanged) {
-        await invalidateNodesCache(env.DB, env.SENTRA_KV, request);
+        await invalidateNodesCache(env.DB, env.SENTRA_KV, request, env);
         await rebuildNodesSnapshot(env, request);
       } else {
         await invalidateEdgeNodesCache(request);
@@ -2617,7 +2619,7 @@ export async function routeRequest(
       typeof body.location_code === 'string'
         ? body.location_code
         : url.searchParams.get('location_code') || url.searchParams.get('location') || undefined;
-    const pool = await getCachedActiveNodesPool(env.DB, env.SENTRA_KV);
+    const pool = await getCachedActiveNodesPool(env.DB, env.SENTRA_KV, undefined, env);
     const planTier = resolvePlanTier(found.sub);
 
     if (mode === 'gaming') {
@@ -2876,7 +2878,7 @@ export async function routeRequest(
       );
     }
 
-    const pool = await getCachedActiveNodesPool(env.DB, env.SENTRA_KV);
+    const pool = await getCachedActiveNodesPool(env.DB, env.SENTRA_KV, undefined, env);
     const planTier = resolvePlanTier(found.sub);
     const { config } = compileIosSingboxProfile(pool.core, pool.donated, {
       planTier,
@@ -2975,7 +2977,7 @@ export async function routeRequest(
       );
     }
 
-    const pool = await getCachedActiveNodesPool(env.DB, env.SENTRA_KV);
+    const pool = await getCachedActiveNodesPool(env.DB, env.SENTRA_KV, undefined, env);
     const { config, meta } = compileIosTierExportConfig(pool.core, pool.donated, {
       tier: exportTier,
       onError: (source, details) => {
@@ -3412,8 +3414,225 @@ export async function routeRequest(
   }
 
   // 11. Auth: Login (POST /api/v1/auth/login)
-  if (method === 'POST' && path === '/api/v1/auth/login') {
+  const AUTH_LOGIN_RATE_LIMIT_MAX = 10;
+  const AUTH_LOGIN_RATE_LIMIT_WINDOW_SEC = 300;
+
+  async function processCodeLoginBody(body: Record<string, unknown>): Promise<Response> {
+    const code = String(body.connect_code || body.code || '').trim();
+    if (!/^\d{6,8}$/.test(code)) {
+      return errorResponse(400, 'کد اتصال ۸ رقمی معتبر نیست.', 'INVALID_CONNECT_CODE');
+    }
+
+    // Permanent 8-digit subscriptions.connect_code
+    if (isValidEightDigitConnectCode(code)) {
+      const byCode = await getSubscriptionWithUserByConnectCode(env.DB, code);
+      if (byCode) {
+        if (byCode.user.status !== 'active' || byCode.sub.status !== 'active') {
+          return errorResponse(403, 'حساب کاربری یا اشتراک شما غیرفعال است.', 'ACCOUNT_SUSPENDED');
+        }
+        const codeDeviceMeta = extractDeviceMetadataFromRequest(request, body);
+        const ownerTelegramId = await resolveOwnerTelegramIdForUser(env.DB, byCode.user);
+
+        const qaSecretHeader = (request.headers.get('X-QA-Bypass-Secret') || '').trim();
+        const configuredQaSecret = (env.QA_BYPASS_SECRET || '').trim();
+        const configuredTestCode = (env.SENTRA_TEST_CODE || '').trim();
+        const hasValidQaHeader =
+          configuredQaSecret.length > 0 &&
+          qaSecretHeader.length > 0 &&
+          (await constantTimeEquals(qaSecretHeader, configuredQaSecret));
+        const matchesTestCodeGate = !configuredTestCode || code === configuredTestCode;
+        const isQaBypassApproved = hasValidQaHeader && matchesTestCodeGate;
+
+        const isTrustedDevice =
+          codeDeviceMeta.deviceId.length >= 4
+            ? await isDeviceTrustedForSubscription(env.DB, byCode.sub.id, codeDeviceMeta.deviceId)
+            : false;
+
+        if (ownerTelegramId && !isQaBypassApproved && !isTrustedDevice) {
+          await ensureSchemaColumns(env.DB);
+          const pendingId = generatePendingLoginId();
+          const expiresAt = new Date(Date.now() + 2 * 60 * 1000).toISOString();
+          const ip = extractClientIp(request);
+          const country =
+            String(request.headers.get('CF-IPCountry') || 'XX').trim().toUpperCase().slice(0, 8) || 'XX';
+          const deviceInfo = `${codeDeviceMeta.deviceName} (${codeDeviceMeta.os}, v${codeDeviceMeta.appVersion})`;
+
+          const tgMsgId = await sendTelegram2faPrompt({
+            env,
+            telegramId: ownerTelegramId,
+            pendingId,
+            connectCode: byCode.sub.connect_code || code,
+            deviceMeta: codeDeviceMeta,
+            country,
+          });
+
+          await env.DB.prepare(
+            `INSERT INTO pending_logins (
+               id, subscription_id, user_id, subscription_code, device_id, device_name,
+               device_os, app_version, device_info, ip, country, status, telegram_message_id, expires_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`
+          )
+            .bind(
+              pendingId,
+              byCode.sub.id,
+              byCode.user.id,
+              byCode.sub.connect_code || code,
+              codeDeviceMeta.deviceId || 'unknown',
+              codeDeviceMeta.deviceName,
+              codeDeviceMeta.os,
+              codeDeviceMeta.appVersion,
+              deviceInfo,
+              ip,
+              country,
+              tgMsgId,
+              expiresAt
+            )
+            .run();
+
+          return jsonResponse({
+            success: true,
+            requires_2fa: true,
+            trusted_device: false,
+            pending_login_id: pendingId,
+            status: 'pending',
+            expires_in_seconds: 120,
+            expires_at: expiresAt,
+            message: 'درخواست تایید دو مرحله‌ای به ربات تلگرام شما ارسال شد. لطفاً ظرف ۲ دقیقه تایید کنید.',
+          });
+        }
+
+        // Trusted device, QA-approved test run, or unlinked account without telegram_id: issue session directly
+        let codeSessionToken: string | null = null;
+        if (codeDeviceMeta.deviceId.length >= 4) {
+          const regRes = await registerOrUpdateDeviceSession(env.DB, byCode.sub, codeDeviceMeta, {
+            enforceLimit: false,
+            issueSessionToken: true,
+            clearRevoked: !isTrustedDevice,
+            isTrusted: isTrustedDevice || undefined,
+            subscriptionCode: byCode.sub.connect_code || code,
+          }).catch(() => null);
+          codeSessionToken = regRes?.sessionToken ?? null;
+        }
+        return jsonResponse({
+          success: true,
+          requires_2fa: false,
+          trusted_device: isTrustedDevice,
+          access_token: `jwt_sentra_${byCode.sub.token}`,
+          token_type: 'Bearer',
+          device_session_token: codeSessionToken,
+          user: {
+            id: byCode.user.id,
+            user_uuid: byCode.user.user_uuid,
+            telegram_id: byCode.user.telegram_id,
+            username: byCode.user.username,
+            first_name: byCode.user.first_name,
+            role: byCode.user.role,
+          },
+          subscription: {
+            tier: byCode.sub.tier,
+            plan_tier: resolvePlanTier(byCode.sub),
+            connect_code: byCode.sub.connect_code,
+            token: byCode.sub.token,
+            status: byCode.sub.status,
+            remaining_bytes: Math.max(
+              0,
+              byCode.sub.traffic_limit_bytes - (byCode.sub.upload_bytes + byCode.sub.download_bytes)
+            ),
+            max_concurrent_devices: byCode.sub.max_concurrent_devices,
+            expires_at: byCode.sub.expires_at,
+          },
+        });
+      }
+    }
+
+    // Fallback: legacy ephemeral auth_code
+    const user = await env.DB.prepare(
+      `SELECT ${USER_SELECT_COLS} FROM users
+       WHERE auth_code = ? AND auth_code_expires_at > datetime('now')
+       LIMIT 1`
+    )
+      .bind(code)
+      .first<UserRow>();
+
+    if (!user) {
+      return errorResponse(401, 'کد اتصال ۸ رقمی نامعتبر یا منقضی شده است.', 'EXPIRED_CONNECT_CODE');
+    }
+
+    const [, subBatchRes] = await executeD1Batch<Record<string, unknown>>(env.DB, [
+      env.DB.prepare(
+        'UPDATE users SET auth_code = NULL, auth_code_expires_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?'
+      ).bind(user.id),
+      env.DB.prepare(
+        `SELECT ${SUB_SELECT_COLS} FROM subscriptions WHERE user_id = ? ORDER BY id DESC LIMIT 1`
+      ).bind(user.id),
+    ]);
+
+    const sub = ((subBatchRes?.results || [])[0] as unknown as SubscriptionRow | undefined) ?? null;
+    if (!sub) {
+      return errorResponse(404, 'اشتراک فعالی یافت نشد.', 'SUBSCRIPTION_NOT_FOUND');
+    }
+
+    const legacyDeviceMeta = extractDeviceMetadataFromRequest(request, body);
+    let legacySessionToken: string | null = null;
+    if (legacyDeviceMeta.deviceId.length >= 4) {
+      const regRes = await registerOrUpdateDeviceSession(env.DB, sub, legacyDeviceMeta, {
+        enforceLimit: false,
+        issueSessionToken: true,
+        clearRevoked: true,
+        subscriptionCode: sub.connect_code || code,
+      }).catch(() => null);
+      legacySessionToken = regRes?.sessionToken ?? null;
+    }
+
+    return jsonResponse({
+      success: true,
+      requires_2fa: false,
+      trusted_device: false,
+      access_token: `jwt_sentra_${sub.token}`,
+      token_type: 'Bearer',
+      device_session_token: legacySessionToken,
+      user: {
+        id: user.id,
+        user_uuid: user.user_uuid,
+        telegram_id: user.telegram_id,
+        username: user.username,
+        first_name: user.first_name,
+        role: user.role,
+      },
+      subscription: {
+        tier: sub.tier,
+        plan_tier: resolvePlanTier(sub),
+        connect_code: sub.connect_code || null,
+        token: sub.token,
+        status: sub.status,
+        remaining_bytes: Math.max(0, sub.traffic_limit_bytes - (sub.upload_bytes + sub.download_bytes)),
+        max_concurrent_devices: sub.max_concurrent_devices,
+        expires_at: sub.expires_at,
+      },
+    });
+  }
+
+  if (method === 'POST' && (path === '/api/v1/auth/login' || path === '/api/auth/login')) {
     const clientIp = extractClientIp(request);
+    const upstashRate = await checkUpstashRateLimit(env, {
+      key: `rl:auth:login:${clientIp}`,
+      maxRequests: AUTH_LOGIN_RATE_LIMIT_MAX,
+      windowSeconds: AUTH_LOGIN_RATE_LIMIT_WINDOW_SEC,
+    });
+    if (!upstashRate.allowed) {
+      return jsonResponse(
+        {
+          success: false,
+          error: 'تعداد درخواست‌های ورود بیش از حد مجاز است. لطفاً چند دقیقه دیگر دوباره تلاش کنید.',
+          message: 'Too many login requests. Please retry later.',
+          code: 'RATE_LIMITED',
+          retry_after_seconds: upstashRate.retryAfterSec,
+        },
+        429,
+        { 'Retry-After': String(upstashRate.retryAfterSec) }
+      );
+    }
+
     const rate = checkAuthFailureRateLimit(clientIp);
     if (!rate.allowed) {
       return jsonResponse(
@@ -3435,6 +3654,13 @@ export async function routeRequest(
     } catch {
       recordAuthFailure(clientIp);
       return errorResponse(400, 'بدنه درخواست معتبر نیست.', 'INVALID_BODY');
+    }
+
+    if (
+      (typeof body.code === 'string' && body.code.trim().length > 0) ||
+      (typeof body.connect_code === 'string' && body.connect_code.trim().length > 0)
+    ) {
+      return await processCodeLoginBody(body);
     }
 
     const identifier = normalizeLoginIdentifier(body.username);
@@ -3515,6 +3741,8 @@ export async function routeRequest(
         enforceLimit: false,
         issueSessionToken: true,
         clearRevoked: true,
+        isTrusted: true,
+        subscriptionCode: sub.connect_code,
       }).catch(() => null);
       if (regRes) {
         loginSessionRowId = regRes.sessionRowId;
@@ -3587,11 +3815,31 @@ export async function routeRequest(
     });
   }
 
-  // 12. Auth: Login with Permanent 8-Digit Connect Code (requires Telegram 2FA when owner has telegram_id)
+  // 12. Auth: Login with Permanent 8-Digit Connect Code (requires Telegram 2FA once per untrusted device)
   if (
     method === 'POST' &&
     (path === '/api/v1/auth/exchange-code' || path === '/api/v1/auth/code-login')
   ) {
+    const clientIp = extractClientIp(request);
+    const upstashRate = await checkUpstashRateLimit(env, {
+      key: `rl:auth:login:${clientIp}`,
+      maxRequests: AUTH_LOGIN_RATE_LIMIT_MAX,
+      windowSeconds: AUTH_LOGIN_RATE_LIMIT_WINDOW_SEC,
+    });
+    if (!upstashRate.allowed) {
+      return jsonResponse(
+        {
+          success: false,
+          error: 'تعداد درخواست‌های ورود بیش از حد مجاز است. لطفاً چند دقیقه دیگر دوباره تلاش کنید.',
+          message: 'Too many login requests. Please retry later.',
+          code: 'RATE_LIMITED',
+          retry_after_seconds: upstashRate.retryAfterSec,
+        },
+        429,
+        { 'Retry-After': String(upstashRate.retryAfterSec) }
+      );
+    }
+
     let body: Record<string, unknown>;
     try {
       body = (await request.json()) as Record<string, unknown>;
@@ -3599,187 +3847,7 @@ export async function routeRequest(
       return errorResponse(400, 'بدنه درخواست معتبر نیست.', 'INVALID_BODY');
     }
 
-    const code = String(body.connect_code || body.code || '').trim();
-    if (!/^\d{6,8}$/.test(code)) {
-      return errorResponse(400, 'کد اتصال ۸ رقمی معتبر نیست.', 'INVALID_CONNECT_CODE');
-    }
-
-    // 12a. Permanent 8-digit subscriptions.connect_code
-    if (isValidEightDigitConnectCode(code)) {
-      const byCode = await getSubscriptionWithUserByConnectCode(env.DB, code);
-      if (byCode) {
-        if (byCode.user.status !== 'active' || byCode.sub.status !== 'active') {
-          return errorResponse(403, 'حساب کاربری یا اشتراک شما غیرفعال است.', 'ACCOUNT_SUSPENDED');
-        }
-        const codeDeviceMeta = extractDeviceMetadataFromRequest(request, body);
-        const ownerTelegramId = await resolveOwnerTelegramIdForUser(env.DB, byCode.user);
-
-        const qaSecretHeader = (request.headers.get('X-QA-Bypass-Secret') || '').trim();
-        const configuredQaSecret = (env.QA_BYPASS_SECRET || '').trim();
-        const configuredTestCode = (env.SENTRA_TEST_CODE || '').trim();
-        const hasValidQaHeader =
-          configuredQaSecret.length > 0 &&
-          qaSecretHeader.length > 0 &&
-          (await constantTimeEquals(qaSecretHeader, configuredQaSecret));
-        const matchesTestCodeGate = !configuredTestCode || code === configuredTestCode;
-        const isQaBypassApproved = hasValidQaHeader && matchesTestCodeGate;
-
-        if (ownerTelegramId && !isQaBypassApproved) {
-          await ensureSchemaColumns(env.DB);
-          const pendingId = generatePendingLoginId();
-          const expiresAt = new Date(Date.now() + 2 * 60 * 1000).toISOString();
-          const ip = extractClientIp(request);
-          const country =
-            String(request.headers.get('CF-IPCountry') || 'XX').trim().toUpperCase().slice(0, 8) || 'XX';
-          const deviceInfo = `${codeDeviceMeta.deviceName} (${codeDeviceMeta.os}, v${codeDeviceMeta.appVersion})`;
-
-          const tgMsgId = await sendTelegram2faPrompt({
-            env,
-            telegramId: ownerTelegramId,
-            pendingId,
-            connectCode: byCode.sub.connect_code || code,
-            deviceMeta: codeDeviceMeta,
-            country,
-          });
-
-          await env.DB.prepare(
-            `INSERT INTO pending_logins (
-               id, subscription_id, user_id, subscription_code, device_id, device_name,
-               device_os, app_version, device_info, ip, country, status, telegram_message_id, expires_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`
-          )
-            .bind(
-              pendingId,
-              byCode.sub.id,
-              byCode.user.id,
-              byCode.sub.connect_code || code,
-              codeDeviceMeta.deviceId || 'unknown',
-              codeDeviceMeta.deviceName,
-              codeDeviceMeta.os,
-              codeDeviceMeta.appVersion,
-              deviceInfo,
-              ip,
-              country,
-              tgMsgId,
-              expiresAt
-            )
-            .run();
-
-          return jsonResponse({
-            success: true,
-            requires_2fa: true,
-            pending_login_id: pendingId,
-            status: 'pending',
-            expires_in_seconds: 120,
-            expires_at: expiresAt,
-            message: 'درخواست تایید دو مرحله‌ای به ربات تلگرام شما ارسال شد. لطفاً ظرف ۲ دقیقه تایید کنید.',
-          });
-        }
-
-        // Unlinked credential account without telegram_id: issue session directly
-        let codeSessionToken: string | null = null;
-        if (codeDeviceMeta.deviceId.length >= 4) {
-          const regRes = await registerOrUpdateDeviceSession(env.DB, byCode.sub, codeDeviceMeta, {
-            enforceLimit: false,
-            issueSessionToken: true,
-            clearRevoked: true,
-          }).catch(() => null);
-          codeSessionToken = regRes?.sessionToken ?? null;
-        }
-        return jsonResponse({
-          success: true,
-          requires_2fa: false,
-          access_token: `jwt_sentra_${byCode.sub.token}`,
-          token_type: 'Bearer',
-          device_session_token: codeSessionToken,
-          user: {
-            id: byCode.user.id,
-            user_uuid: byCode.user.user_uuid,
-            telegram_id: byCode.user.telegram_id,
-            username: byCode.user.username,
-            first_name: byCode.user.first_name,
-            role: byCode.user.role,
-          },
-          subscription: {
-            tier: byCode.sub.tier,
-            plan_tier: resolvePlanTier(byCode.sub),
-            connect_code: byCode.sub.connect_code,
-            token: byCode.sub.token,
-            status: byCode.sub.status,
-            remaining_bytes: Math.max(
-              0,
-              byCode.sub.traffic_limit_bytes - (byCode.sub.upload_bytes + byCode.sub.download_bytes)
-            ),
-            max_concurrent_devices: byCode.sub.max_concurrent_devices,
-            expires_at: byCode.sub.expires_at,
-          },
-        });
-      }
-    }
-
-    // 12b. Fallback: legacy ephemeral auth_code
-    const user = await env.DB.prepare(
-      `SELECT ${USER_SELECT_COLS} FROM users
-       WHERE auth_code = ? AND auth_code_expires_at > datetime('now')
-       LIMIT 1`
-    )
-      .bind(code)
-      .first<UserRow>();
-
-    if (!user) {
-      return errorResponse(401, 'کد اتصال ۸ رقمی نامعتبر یا منقضی شده است.', 'EXPIRED_CONNECT_CODE');
-    }
-
-    const [, subBatchRes] = await executeD1Batch<Record<string, unknown>>(env.DB, [
-      env.DB.prepare(
-        'UPDATE users SET auth_code = NULL, auth_code_expires_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?'
-      ).bind(user.id),
-      env.DB.prepare(
-        `SELECT ${SUB_SELECT_COLS} FROM subscriptions WHERE user_id = ? ORDER BY id DESC LIMIT 1`
-      ).bind(user.id),
-    ]);
-
-    const sub = ((subBatchRes?.results || [])[0] as unknown as SubscriptionRow | undefined) ?? null;
-    if (!sub) {
-      return errorResponse(404, 'اشتراک فعالی یافت نشد.', 'SUBSCRIPTION_NOT_FOUND');
-    }
-
-    const legacyDeviceMeta = extractDeviceMetadataFromRequest(request, body);
-    let legacySessionToken: string | null = null;
-    if (legacyDeviceMeta.deviceId.length >= 4) {
-      const regRes = await registerOrUpdateDeviceSession(env.DB, sub, legacyDeviceMeta, {
-        enforceLimit: false,
-        issueSessionToken: true,
-        clearRevoked: true,
-      }).catch(() => null);
-      legacySessionToken = regRes?.sessionToken ?? null;
-    }
-
-    return jsonResponse({
-      success: true,
-      requires_2fa: false,
-      access_token: `jwt_sentra_${sub.token}`,
-      token_type: 'Bearer',
-      device_session_token: legacySessionToken,
-      user: {
-        id: user.id,
-        user_uuid: user.user_uuid,
-        telegram_id: user.telegram_id,
-        username: user.username,
-        first_name: user.first_name,
-        role: user.role,
-      },
-      subscription: {
-        tier: sub.tier,
-        plan_tier: resolvePlanTier(sub),
-        connect_code: sub.connect_code || null,
-        token: sub.token,
-        status: sub.status,
-        remaining_bytes: Math.max(0, sub.traffic_limit_bytes - (sub.upload_bytes + sub.download_bytes)),
-        max_concurrent_devices: sub.max_concurrent_devices,
-        expires_at: sub.expires_at,
-      },
-    });
+    return await processCodeLoginBody(body);
   }
 
   // 12c. Auth: Poll Telegram 2FA Pending Login Status (GET /api/auth/login-status & /api/v1/auth/login-status)
@@ -3861,7 +3929,7 @@ export async function routeRequest(
       });
     }
 
-    // Approved: lookup user & subscription and return active session tokens
+    // Approved: lookup user & subscription, mark device trusted, and return active session tokens
     const found = await getSubscriptionWithUserByConnectCode(env.DB, pending.subscription_code);
     if (!found) {
       return errorResponse(404, 'اشتراک مورد نظر یافت نشد.', 'SUBSCRIPTION_NOT_FOUND');
@@ -3873,13 +3941,16 @@ export async function routeRequest(
     let deviceSessionToken: string | null = null;
     if (pending.device_id && pending.device_id.length >= 4 && pending.device_id !== 'unknown') {
       const existingDev = await env.DB.prepare(
-        `SELECT session_token, is_active, revoked_at FROM device_sessions WHERE subscription_id = ? AND device_identifier = ? LIMIT 1`
+        `SELECT session_token, is_active, is_trusted, revoked_at FROM device_sessions WHERE subscription_id = ? AND device_identifier = ? LIMIT 1`
       )
         .bind(found.sub.id, pending.device_id)
-        .first<{ session_token: string | null; is_active: number; revoked_at: string | null }>();
+        .first<{ session_token: string | null; is_active: number; is_trusted?: number | null; revoked_at: string | null }>();
 
-      if (existingDev && existingDev.is_active === 1 && !existingDev.revoked_at && existingDev.session_token) {
-        deviceSessionToken = existingDev.session_token;
+      const hasValidToken = Boolean(
+        existingDev && existingDev.is_active === 1 && !existingDev.revoked_at && existingDev.session_token
+      );
+      if (hasValidToken && Number(existingDev?.is_trusted || 0) === 1) {
+        deviceSessionToken = existingDev!.session_token;
       } else {
         const regRes = await registerOrUpdateDeviceSession(
           env.DB,
@@ -3890,16 +3961,25 @@ export async function routeRequest(
             os: pending.device_os,
             appVersion: pending.app_version,
             ipAddress: pending.ip,
+            platform: pending.device_os,
+            subscriptionCode: pending.subscription_code,
           },
-          { enforceLimit: false, issueSessionToken: true, clearRevoked: true }
+          {
+            enforceLimit: false,
+            issueSessionToken: !hasValidToken,
+            clearRevoked: true,
+            isTrusted: true,
+            subscriptionCode: pending.subscription_code,
+          }
         ).catch(() => null);
-        deviceSessionToken = regRes?.sessionToken ?? null;
+        deviceSessionToken = regRes?.sessionToken ?? existingDev?.session_token ?? null;
       }
     }
 
     return jsonResponse({
       success: true,
       status: 'approved',
+      trusted_device: true,
       pending_login_id: pending.id,
       access_token: `jwt_sentra_${found.sub.token}`,
       token_type: 'Bearer',
@@ -4287,7 +4367,7 @@ export async function routeRequest(
     }));
 
     // Serve active outbounds + gaming status from L1 RAM / L2 KV cache (zero extra D1 reads)
-    const pool = await getCachedActiveNodesPool(env.DB, env.SENTRA_KV);
+    const pool = await getCachedActiveNodesPool(env.DB, env.SENTRA_KV, undefined, env);
     const sortedDonated = [...pool.donated].sort((a, b) => {
       const scoreA = computeEffectiveNodeScore(a.health_score, a.client_fail_reports);
       const scoreB = computeEffectiveNodeScore(b.health_score, b.client_fail_reports);
@@ -4810,7 +4890,7 @@ export async function routeRequest(
       .run();
 
     if (status === 'active') {
-      await invalidateNodesCache(env.DB, env.SENTRA_KV, request);
+      await invalidateNodesCache(env.DB, env.SENTRA_KV, request, env);
       await rebuildNodesSnapshot(env, request);
     }
 
@@ -5553,7 +5633,7 @@ export async function routeRequest(
     }
     const planTier = resolvePlanTier(sub);
     const freeQuotas = await getFreeQuotaSettings(env.DB, env.SENTRA_KV);
-    const activePool = await getCachedActiveNodesPool(env.DB, env.SENTRA_KV);
+    const activePool = await getCachedActiveNodesPool(env.DB, env.SENTRA_KV, undefined, env);
     const validPings = activePool.donated
       .map((d) => Number(d.latency_ms))
       .filter((ms) => Number.isFinite(ms) && ms > 0 && ms < 9999);
@@ -6118,7 +6198,7 @@ export async function routeRequest(
     }
 
     if (insertStmts.length > 0 || subscriptionSaved) {
-      await invalidateNodesCache(env.DB, env.SENTRA_KV, request);
+      await invalidateNodesCache(env.DB, env.SENTRA_KV, request, env);
       await invalidateEdgeNodesCache(request);
       await rebuildNodesSnapshot(env, request);
     }

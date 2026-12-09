@@ -20,14 +20,25 @@ import {
 } from './kvCache.ts';
 import { invalidateEdgeNodesCache } from './edgeCache.ts';
 import { filterEligibleActiveDonatedNodes } from './nodeFilters.ts';
+import { IRAN_ISP_PROFILES } from '../../shared/iranIsps.js';
+import {
+  resetUpstashFallbackForTests,
+  upstashDel,
+  upstashGetJson,
+  upstashSetJson,
+} from './upstash.ts';
 import type {
   ClientPlatform,
   ClientRuntimeParams,
   ConnectionMode,
   DonatedOutboundRow,
+  Env,
   OutboundRow,
   PlanTier,
 } from './types.ts';
+
+export const UPSTASH_CACHE_KEY_ACTIVE_NODES = 'cache:nodes:active';
+export const UPSTASH_ACTIVE_NODES_TTL_SEC = 300;
 
 export type {
   ActiveNodesPoolSnapshot,
@@ -93,6 +104,7 @@ export function resetAllWorkerCachesForTests(): void {
   globalIsolateStore = createEmptyStore();
   ipRateLimitStore.clear();
   resetKvL1CachesForTests();
+  resetUpstashFallbackForTests();
 }
 
 /**
@@ -172,14 +184,44 @@ function deriveLocations(donated: DonatedOutboundRow[]): CachedLocationSummary[]
  *   L2: Cloudflare KV `cache:active_nodes_v1` (1 hour, 0 D1 reads, 0 KV writes)
  *   L3: Single batched D1 read with narrow columns -> populates L1 & L2
  */
+export type UpstashEnvLike = Pick<Env, 'UPSTASH_REDIS_REST_URL' | 'UPSTASH_REDIS_REST_TOKEN'>;
+
+export async function invalidateAllUpstashIspCaches(upstashEnv?: UpstashEnvLike | null): Promise<void> {
+  if (!upstashEnv) return;
+  const keys = IRAN_ISP_PROFILES.map((p) => `cache:isp:${p.id}`);
+  keys.push('cache:isp:unknown');
+  await upstashDel(upstashEnv, ...keys).catch(() => false);
+}
+
 export async function getCachedActiveNodesPool(
   db: D1Database,
   kv?: KVNamespace,
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  upstashEnv?: UpstashEnvLike | null
 ): Promise<ActiveNodesPoolSnapshot> {
   const store = getStore(db);
 
-  const { snapshot } = await getOrLoadActiveNodesCache(
+  if (upstashEnv?.UPSTASH_REDIS_REST_URL && upstashEnv?.UPSTASH_REDIS_REST_TOKEN) {
+    const redisSnap = await upstashGetJson<ActiveNodesPoolSnapshot>(
+      upstashEnv,
+      UPSTASH_CACHE_KEY_ACTIVE_NODES
+    );
+    if (
+      redisSnap &&
+      typeof redisSnap.version === 'string' &&
+      Array.isArray(redisSnap.donated) &&
+      Array.isArray(redisSnap.core)
+    ) {
+      if (store.lastPoolVersion !== redisSnap.version) {
+        store.lastPoolVersion = redisSnap.version;
+        store.compiledSingbox.clear();
+        store.compiledV2Ray.clear();
+      }
+      return redisSnap;
+    }
+  }
+
+  const { snapshot, source } = await getOrLoadActiveNodesCache(
     db,
     kv,
     async () => {
@@ -260,13 +302,27 @@ export async function getCachedActiveNodesPool(
     store.compiledV2Ray.clear();
   }
 
+  if (
+    upstashEnv?.UPSTASH_REDIS_REST_URL &&
+    upstashEnv?.UPSTASH_REDIS_REST_TOKEN &&
+    source === 'l3'
+  ) {
+    await upstashSetJson(
+      upstashEnv,
+      UPSTASH_CACHE_KEY_ACTIVE_NODES,
+      snapshot,
+      UPSTASH_ACTIVE_NODES_TTL_SEC
+    ).catch(() => false);
+  }
+
   return snapshot;
 }
 
 export async function invalidateNodesCache(
   db?: D1Database,
   kv?: KVNamespace,
-  edgeOrigin?: string | Request | null
+  edgeOrigin?: string | Request | null,
+  upstashEnv?: UpstashEnvLike | null
 ): Promise<void> {
   if (db) {
     const store = getStore(db);
@@ -281,6 +337,14 @@ export async function invalidateNodesCache(
   await Promise.allSettled([
     invalidateActiveNodesKvCache(db, kv),
     invalidateEdgeNodesCache(edgeOrigin),
+    upstashEnv
+      ? upstashDel(
+          upstashEnv,
+          UPSTASH_CACHE_KEY_ACTIVE_NODES,
+          ...IRAN_ISP_PROFILES.map((p) => `cache:isp:${p.id}`),
+          'cache:isp:unknown'
+        )
+      : Promise.resolve(false),
   ]);
 }
 
