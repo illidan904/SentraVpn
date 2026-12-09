@@ -133,6 +133,21 @@ import {
   type AdminNodeSource,
   type ManagedAdminNode,
 } from './adminNodeManager.ts';
+import {
+  CORE_PANEL_TYPE_LABELS,
+  createCorePanelRecord,
+  deleteCorePanelRecord,
+  getCorePanelById,
+  isCorePanelType,
+  listCorePanels,
+  normalizeCorePanelBaseUrl,
+  parseCorePanelCredentialsInput,
+  provisionCoreUserForAccount,
+  testCorePanelConnection,
+  toggleCorePanelActive,
+  updateCorePanelHealth,
+  type CoreProvisionResult,
+} from './corePanel.ts';
 import { getLatestGithubRelease } from './githubReleases.ts';
 import type { AppReleaseFileRow, Env, SubscriptionRow, UserRow } from './types.ts';
 
@@ -1755,6 +1770,7 @@ function buildAdminPanelHomeView(
   }
 
   if (access.isSuperAdmin) {
+    rows.push([{ text: '🖥 مدیریت پنل‌های هسته', callback_data: 'admin_panels_menu' }]);
     rows.push([
       {
         text: wgGamingEnabled
@@ -1849,6 +1865,183 @@ async function buildAdminWgNodesView(
         : '<i>هنوز نود وایرگارد گیمینگی ثبت نشده است.</i>'),
     replyMarkup: { inline_keyboard: rows },
   };
+}
+
+function buildCorePanelCancelMarkup(): Record<string, unknown> {
+  return {
+    inline_keyboard: [[{ text: '❌ انصراف', callback_data: 'admin_add_panel_cancel' }]],
+  };
+}
+
+function buildAdminAddPanelTypeView(): { text: string; replyMarkup: Record<string, unknown> } {
+  return {
+    text:
+      `➕ <b>افزودن پنل هسته جدید (مرحله ۱ از ۴)</b>\n\n` +
+      `لطفاً نوع پنل بالادستی مورد نظر خود را انتخاب کنید:`,
+    replyMarkup: {
+      inline_keyboard: [
+        [{ text: '🛡 پاسارگارد (PasarGuard)', callback_data: 'admin_add_panel_type:pasarguard' }],
+        [{ text: '🌐 مرزبان (Marzban)', callback_data: 'admin_add_panel_type:marzban' }],
+        [{ text: '⚡ 3x-ui (X-UI)', callback_data: 'admin_add_panel_type:3xui' }],
+        [{ text: '🚀 هیدیفای (Hiddify)', callback_data: 'admin_add_panel_type:hiddify' }],
+        [{ text: '❌ انصراف', callback_data: 'admin_add_panel_cancel' }],
+      ],
+    },
+  };
+}
+
+function buildCorePanelCredentialsPrompt(panelType: 'pasarguard' | 'marzban' | '3xui' | 'hiddify'): string {
+  if (panelType === 'hiddify') {
+    return (
+      `🔑 <b>اطلاعات احراز هویت هیدیفای (مرحله ۴ از ۴)</b>\n\n` +
+      `لطفاً کلید <b>Hiddify-API-Key</b> پنل را ارسال کنید:`
+    );
+  }
+  if (panelType === '3xui') {
+    return (
+      `🔑 <b>اطلاعات ورود 3x-ui (مرحله ۴ از ۴)</b>\n\n` +
+      `اطلاعات را به فرمت زیر ارسال کنید (<code>inbound_id</code> اختیاری است و پیش‌فرض <code>1</code> است):\n` +
+      `<code>username:password:inbound_id</code>\n\n` +
+      `مثال:\n<code>admin:mySecretPass:1</code>`
+    );
+  }
+  return (
+    `🔑 <b>اطلاعات ورود ${escapeHtml(CORE_PANEL_TYPE_LABELS[panelType])} (مرحله ۴ از ۴)</b>\n\n` +
+    `نام کاربری و رمز عبور ادمین پنل را با دو نقطه ارسال کنید:\n` +
+    `<code>username:password</code>`
+  );
+}
+
+async function buildAdminPanelsMenuView(
+  env: Env,
+  noticeHtml?: string
+): Promise<{ text: string; replyMarkup: Record<string, unknown> }> {
+  const panels = await listCorePanels(env.DB);
+  const countsMap = new Map<number, number>();
+  try {
+    const countRows = await env.DB
+      .prepare('SELECT panel_id, COUNT(*) AS cnt FROM users WHERE panel_id IS NOT NULL GROUP BY panel_id')
+      .all<{ panel_id: number; cnt: number }>();
+    for (const r of countRows.results || []) {
+      countsMap.set(Number(r.panel_id), Number(r.cnt || 0));
+    }
+  } catch {
+    // non-fatal
+  }
+
+  const lines = panels.map((p) => {
+    const icon = p.is_active === 1 ? '🟢' : '🔴';
+    const safeName = sanitizeTelegramText(p.name, 32, 'Panel');
+    const healthLabel =
+      typeof p.last_health_ms === 'number' && p.last_health_ms > 0
+        ? `${p.last_health_ms}ms`
+        : 'تست‌نشده';
+    const assignedCount = countsMap.get(p.id) ?? 0;
+    return (
+      `${icon} <b>${escapeHtml(safeName)}</b> | <code>${escapeHtml(p.panel_type)}</code> | ` +
+      `<code>${escapeHtml(healthLabel)}</code> (👥 ${assignedCount})\n` +
+      `   🌐 <code>${escapeHtml(sanitizeTelegramText(p.base_url, 64))}</code>`
+    );
+  });
+
+  const rows: Array<Array<{ text: string; callback_data: string }>> = panels.map((p) => {
+    const icon = p.is_active === 1 ? '🟢' : '🔴';
+    const safeName = truncateTelegramText(p.name, 18, 'Panel');
+    const healthText =
+      typeof p.last_health_ms === 'number' && p.last_health_ms > 0
+        ? `${p.last_health_ms}ms`
+        : '-';
+    return [
+      {
+        text: sanitizeTelegramText(`${icon} ${safeName} | ${p.panel_type} | ${healthText}`, 58, 'Panel'),
+        callback_data: `admin_panel_view:${p.id}`,
+      },
+    ];
+  });
+
+  rows.push([{ text: '➕ افزودن پنل جدید', callback_data: 'admin_add_panel_start' }]);
+  rows.push([{ text: '🔙 بازگشت به پنل مدیریت', callback_data: 'adm_panel_home' }]);
+
+  const prefix = noticeHtml ? `${noticeHtml}\n\n` : '';
+  return {
+    text:
+      `${prefix}🖥 <b>مدیریت پنل‌های هسته (Multi-Panel Core Manager)</b>\n` +
+      `📊 تعداد پنل‌های ثبت‌شده: <b>${panels.length}</b> (${panels.filter((p) => p.is_active === 1).length} فعال)\n\n` +
+      (lines.length > 0
+        ? lines.join('\n')
+        : '<i>هنوز هیچ پنل بالادستی (PasarGuard / Marzban / 3x-ui / Hiddify) ثبت نشده است.</i>'),
+    replyMarkup: { inline_keyboard: rows },
+  };
+}
+
+async function buildAdminPanelDetailView(
+  env: Env,
+  panelId: number,
+  noticeHtml?: string
+): Promise<{ text: string; replyMarkup: Record<string, unknown> } | null> {
+  const panel = await getCorePanelById(env.DB, panelId);
+  if (!panel) return null;
+
+  let assignedUsers = 0;
+  try {
+    const cntRow = await env.DB
+      .prepare('SELECT COUNT(*) AS cnt FROM users WHERE panel_id = ?')
+      .bind(panel.id)
+      .first<{ cnt: number }>();
+    assignedUsers = Number(cntRow?.cnt || 0);
+  } catch {
+    assignedUsers = 0;
+  }
+
+  const safeName = sanitizeTelegramText(panel.name, 48, 'Panel');
+  const statusLabel = panel.is_active === 1 ? '🟢 فعال' : '🔴 غیرفعال';
+  const healthText =
+    typeof panel.last_health_ms === 'number' && panel.last_health_ms > 0
+      ? `${panel.last_health_ms}ms`
+      : 'نامشخص';
+  const prefix = noticeHtml ? `${noticeHtml}\n\n` : '';
+
+  return {
+    text:
+      `${prefix}🖥 <b>جزئیات پنل #${panel.id} — ${escapeHtml(safeName)}</b>\n\n` +
+      `🔸 نوع پنل: <code>${escapeHtml(panel.panel_type)}</code> (${escapeHtml(CORE_PANEL_TYPE_LABELS[panel.panel_type])})\n` +
+      `📌 وضعیت: <b>${statusLabel}</b>\n` +
+      `🌐 آدرس: <code>${escapeHtml(sanitizeTelegramText(panel.base_url, 128))}</code>\n` +
+      (panel.username
+        ? `👤 نام کاربری ادمین: <code>${escapeHtml(sanitizeTelegramText(panel.username, 64))}</code>\n`
+        : '') +
+      (panel.panel_type === '3xui' ? `🎯 Inbound ID: <code>${panel.inbound_id}</code>\n` : '') +
+      `⚡️ پینگ آخرین تست: <code>${escapeHtml(healthText)}</code>\n` +
+      `👥 کاربران متصل به این پنل: <b>${assignedUsers}</b>`,
+    replyMarkup: {
+      inline_keyboard: [
+        [
+          { text: '🔌 تست اتصال', callback_data: `admin_panel_test:${panel.id}` },
+          { text: '⏯ فعال/غیرفعال', callback_data: `admin_panel_toggle:${panel.id}` },
+        ],
+        [{ text: '🗑 حذف پنل', callback_data: `admin_panel_delete:${panel.id}` }],
+        [{ text: '🔙 بازگشت به لیست پنل‌ها', callback_data: 'admin_panels_menu' }],
+      ],
+    },
+  };
+}
+
+async function tryProvisionCoreAccount(
+  env: Env,
+  params: {
+    userId: number;
+    subscriptionId?: number | null;
+    connectCode?: string | null;
+    dataLimitBytes: number;
+    expiresAtIso: string;
+  }
+): Promise<CoreProvisionResult | null> {
+  try {
+    return await provisionCoreUserForAccount(env, params);
+  } catch (err) {
+    console.warn('[Sentra CorePanel Provision Warning]', err);
+    return null;
+  }
 }
 
 async function buildAdminAdminsView(
@@ -3119,6 +3312,9 @@ async function buildUserAccountView(
       `🆔 <b>آیدی عددی:</b> <code>${escapeHtml(numericUserId)}</code>\n` +
       `🔑 <b>کد اتصال ۸ رقمی اختصاصی (برای کپی ضربه بزنید):</b>\n` +
       `<code>${escapeHtml(connectCode)}</code>\n\n` +
+      (sub.core_sub_url
+        ? `🔗 <b>لینک سابسکریپشن مستقیم (Core):</b>\n<code>${escapeHtml(sanitizeTelegramText(sub.core_sub_url, 256))}</code>\n\n`
+        : '') +
       `${planHeader}\n` +
       `📌 <b>وضعیت:</b> ${statusLabel}\n` +
       `${validityLine}\n\n` +
@@ -4312,6 +4508,19 @@ async function handleCallbackQuery(
       sub.special_quota_bytes = Math.max(Number(sub.special_quota_bytes || 0), SPECIAL_TRIAL_BYTES);
       sub.account_rev = Number(sub.account_rev ?? 1) + 1;
 
+      const coreProv = await tryProvisionCoreAccount(env, {
+        userId: user.id,
+        subscriptionId: sub.id,
+        connectCode: sub.connect_code,
+        dataLimitBytes: SPECIAL_TRIAL_BYTES,
+        expiresAtIso: sub.expires_at,
+      });
+      if (coreProv?.provisioned && coreProv.coreSubUrl) {
+        sub.panel_id = coreProv.panelId ?? sub.panel_id;
+        sub.core_username = coreProv.coreUsername ?? sub.core_username;
+        sub.core_sub_url = coreProv.coreSubUrl;
+      }
+
       const notice = hasSpecialServers
         ? '🎁 <b>تست رایگان ۱ گیگابایتی بخش ویژه (آیپی ثابت + گیمینگ) با موفقیت برای حساب شما فعال شد!</b>\n\nهم‌اکنون می‌توانید با کد ۸ رقمی خود داخل اپلیکیشن SentraVPN از حالت‌های آیپی ثابت و گیمینگ استفاده کنید.'
         : '🎁 <b>تست رایگان ۱ گیگابایتی بخش ویژه برای حساب شما ثبت و ذخیره شد!</b>\n\nℹ️ سرورهای اختصاصی آیپی ثابت و گیمینگ هم‌اکنون در حال آماده‌سازی هستند؛ به محض فعال شدن سرورهای ویژه، ۱ گیگابایت هدیه شما به‌صورت خودکار در اپلیکیشن قابل استفاده خواهد بود.';
@@ -4842,6 +5051,15 @@ async function handleCallbackQuery(
             await executeD1Batch(env.DB, approveBatch);
           }
 
+          if (!isGamingDns && userSub) {
+            await tryProvisionCoreAccount(env, {
+              userId: payRow.user_id,
+              subscriptionId: userSub.id,
+              dataLimitBytes: targetLimit,
+              expiresAtIso: nextExpiresIso,
+            });
+          }
+
           if (payRow.telegram_id) {
             const quotaLine = isGamingDns
               ? '🎮 دسترسی نامحدود ۳۰ روزه به بهینه‌ساز هوشمند DNS گیمینگ'
@@ -4918,6 +5136,119 @@ async function handleCallbackQuery(
         const panel = await buildAdminPanelHomeViewWithFlags(env, adminAccess);
         await sendOrEditView(env, chatId, messageId, panel);
         return;
+      }
+
+      // --- Super Admin: Multi-Panel Core Management Wizard (`admin_panels_*`, `admin_add_panel_*`) ---
+      if (
+        data === 'admin_panels_menu' ||
+        data === 'admin_add_panel_start' ||
+        data === 'admin_add_panel_cancel' ||
+        data.startsWith('admin_add_panel_type:') ||
+        data.startsWith('admin_panel_view:') ||
+        data.startsWith('admin_panel_test:') ||
+        data.startsWith('admin_panel_toggle:') ||
+        data.startsWith('admin_panel_delete:')
+      ) {
+        if (!isEnvSuperAdmin(env, telegramId)) {
+          await clearBotState(env.DB, telegramId);
+          await tgSendMessage(env, chatId, '⛔ دسترسی محدود به مدیر اصلی سیستم (ADMIN_TELEGRAM_ID) است.');
+          return;
+        }
+
+        if (data === 'admin_panels_menu') {
+          await clearBotState(env.DB, telegramId);
+          const view = await buildAdminPanelsMenuView(env);
+          await sendOrEditView(env, chatId, messageId, view);
+          return;
+        }
+
+        if (data === 'admin_add_panel_cancel') {
+          await clearBotState(env.DB, telegramId);
+          const view = await buildAdminPanelsMenuView(env, '❌ عملیات افزودن پنل لغو شد.');
+          await sendOrEditView(env, chatId, messageId, view);
+          return;
+        }
+
+        if (data === 'admin_add_panel_start') {
+          await clearBotState(env.DB, telegramId);
+          await sendOrEditView(env, chatId, messageId, buildAdminAddPanelTypeView());
+          return;
+        }
+
+        if (data.startsWith('admin_add_panel_type:')) {
+          const panelType = data.slice('admin_add_panel_type:'.length);
+          if (!isCorePanelType(panelType)) return;
+          await setBotState(env.DB, telegramId, 'admin_panel_wizard_name', { panelType });
+          await sendOrEditView(env, chatId, messageId, {
+            text:
+              `🏷 <b>نام نمایشی پنل (مرحله ۲ از ۴)</b>\n\n` +
+              `نوع انتخاب‌شده: <b>${escapeHtml(CORE_PANEL_TYPE_LABELS[panelType])}</b>\n` +
+              `یک نام کوتاه برای این پنل ارسال کنید (مثال: <code>پاسارگارد آلمان</code>):`,
+            replyMarkup: buildCorePanelCancelMarkup(),
+          });
+          return;
+        }
+
+        if (data.startsWith('admin_panel_view:')) {
+          const panelId = Number(data.slice('admin_panel_view:'.length));
+          const view = await buildAdminPanelDetailView(env, panelId);
+          if (!view) {
+            const listView = await buildAdminPanelsMenuView(env, '❌ پنل مورد نظر یافت نشد.');
+            await sendOrEditView(env, chatId, messageId, listView);
+            return;
+          }
+          await sendOrEditView(env, chatId, messageId, view);
+          return;
+        }
+
+        if (data.startsWith('admin_panel_test:')) {
+          const panelId = Number(data.slice('admin_panel_test:'.length));
+          const panel = await getCorePanelById(env.DB, panelId);
+          if (!panel) {
+            const listView = await buildAdminPanelsMenuView(env, '❌ پنل مورد نظر یافت نشد.');
+            await sendOrEditView(env, chatId, messageId, listView);
+            return;
+          }
+          const testRes = await testCorePanelConnection(env, panel);
+          if (testRes.ok) {
+            await updateCorePanelHealth(env.DB, panel.id, testRes.latencyMs);
+          }
+          const notice = testRes.ok
+            ? `✅ <b>اتصال به پنل با موفقیت برقرار شد</b> (<code>${testRes.latencyMs}ms</code>)`
+            : `❌ <b>تست اتصال ناموفق بود:</b> <code>${escapeHtml(sanitizeTelegramText(testRes.error || 'Error', 200))}</code>`;
+          const detailView = await buildAdminPanelDetailView(env, panel.id, notice);
+          if (detailView) {
+            await sendOrEditView(env, chatId, messageId, detailView);
+          }
+          return;
+        }
+
+        if (data.startsWith('admin_panel_toggle:')) {
+          const panelId = Number(data.slice('admin_panel_toggle:'.length));
+          const updated = await toggleCorePanelActive(env.DB, panelId);
+          if (!updated) {
+            const listView = await buildAdminPanelsMenuView(env, '❌ پنل مورد نظر یافت نشد.');
+            await sendOrEditView(env, chatId, messageId, listView);
+            return;
+          }
+          const notice =
+            updated.is_active === 1
+              ? '🟢 پنل با موفقیت <b>فعال</b> شد.'
+              : '🔴 پنل با موفقیت <b>غیرفعال</b> شد.';
+          const detailView = await buildAdminPanelDetailView(env, updated.id, notice);
+          if (detailView) {
+            await sendOrEditView(env, chatId, messageId, detailView);
+          }
+          return;
+        }
+
+        if (data.startsWith('admin_panel_delete:')) {
+          const panelId = Number(data.slice('admin_panel_delete:'.length));
+          await deleteCorePanelRecord(env, panelId);
+          const listView = await buildAdminPanelsMenuView(env, '🗑 پنل با موفقیت حذف شد.');
+          await sendOrEditView(env, chatId, messageId, listView);
+          return;
+        }
       }
 
       // --- Super Admin: Global WireGuard Gaming Feature Toggle (`admin_toggle_wg_gaming`) ---
@@ -5686,6 +6017,20 @@ async function handleCallbackQuery(
             .bind(cfg.tier, cfg.planTier, cfg.limitBytes, cfg.specialQuotaBytes, nextExpires, subId)
             .run();
 
+          const ownerRow = await env.DB
+            .prepare('SELECT user_id, connect_code FROM subscriptions WHERE id = ? LIMIT 1')
+            .bind(subId)
+            .first<{ user_id: number; connect_code: string | null }>();
+          if (ownerRow) {
+            await tryProvisionCoreAccount(env, {
+              userId: ownerRow.user_id,
+              subscriptionId: subId,
+              connectCode: ownerRow.connect_code,
+              dataLimitBytes: cfg.limitBytes,
+              expiresAtIso: nextExpires,
+            });
+          }
+
           await notifyUserAboutSubChange(
             env,
             subId,
@@ -5815,6 +6160,19 @@ async function handleCallbackQuery(
         )
           .bind(cfg.tier, cfg.planTier, cfg.limitBytes, cfg.specialQuotaBytes, subId)
           .run();
+        const ownerRow = await env.DB
+          .prepare('SELECT user_id, connect_code, expires_at FROM subscriptions WHERE id = ? LIMIT 1')
+          .bind(subId)
+          .first<{ user_id: number; connect_code: string | null; expires_at: string }>();
+        if (ownerRow) {
+          await tryProvisionCoreAccount(env, {
+            userId: ownerRow.user_id,
+            subscriptionId: subId,
+            connectCode: ownerRow.connect_code,
+            dataLimitBytes: cfg.limitBytes,
+            expiresAtIso: ownerRow.expires_at,
+          });
+        }
         await notifyUserAboutSubChange(
           env,
           subId,
@@ -5845,6 +6203,19 @@ async function handleCallbackQuery(
           )
             .bind(nextExpires, subId)
             .run();
+          const ownerRow = await env.DB
+            .prepare('SELECT user_id, connect_code, traffic_limit_bytes FROM subscriptions WHERE id = ? LIMIT 1')
+            .bind(subId)
+            .first<{ user_id: number; connect_code: string | null; traffic_limit_bytes: number }>();
+          if (ownerRow) {
+            await tryProvisionCoreAccount(env, {
+              userId: ownerRow.user_id,
+              subscriptionId: subId,
+              connectCode: ownerRow.connect_code,
+              dataLimitBytes: Number(ownerRow.traffic_limit_bytes || 200 * GIB_BYTES),
+              expiresAtIso: nextExpires,
+            });
+          }
           await notifyUserAboutSubChange(
             env,
             subId,
@@ -7196,6 +7567,13 @@ async function handleTextMessage(
           );
           return;
         }
+        await tryProvisionCoreAccount(env, {
+          userId: ensured.user.id,
+          subscriptionId: ensured.sub?.id ?? null,
+          connectCode: ensured.sub?.connect_code ?? null,
+          dataLimitBytes: 500 * GIB_BYTES,
+          expiresAtIso: redeemed.expiresAt,
+        });
         await tgSendMessage(
           env,
           chatId,
@@ -7890,6 +8268,20 @@ async function handleTextMessage(
             .bind(nextExpires, nextLimit, addBytes, nextSpecial, subId)
             .run();
 
+          const ownerRow = await env.DB
+            .prepare('SELECT user_id, connect_code FROM subscriptions WHERE id = ? LIMIT 1')
+            .bind(subId)
+            .first<{ user_id: number; connect_code: string | null }>();
+          if (ownerRow) {
+            await tryProvisionCoreAccount(env, {
+              userId: ownerRow.user_id,
+              subscriptionId: subId,
+              connectCode: ownerRow.connect_code,
+              dataLimitBytes: nextLimit,
+              expiresAtIso: nextExpires,
+            });
+          }
+
           await notifyUserAboutSubChange(
             env,
             subId,
@@ -8087,6 +8479,161 @@ async function handleTextMessage(
           );
           return;
         }
+
+        if (state.state_type === 'admin_panel_wizard_name') {
+          if (!isEnvSuperAdmin(env, telegramId)) {
+            await clearBotState(env.DB, telegramId);
+            await tgSendMessage(env, chatId, '⛔ دسترسی غیرمجاز');
+            return;
+          }
+          const draft = JSON.parse(state.payload_json || '{}') as { panelType?: string };
+          if (!isCorePanelType(draft.panelType)) {
+            await clearBotState(env.DB, telegramId);
+            await tgSendMessage(env, chatId, '❌ نوع پنل نامعتبر است.');
+            return;
+          }
+          const cleanName = sanitizeTelegramText(text, 64).trim();
+          if (Array.from(cleanName).length < 2) {
+            await tgSendMessage(
+              env,
+              chatId,
+              '❌ نام پنل باید حداقل ۲ کاراکتر باشد. لطفاً نام نمایشی کوتاه ارسال کنید:',
+              buildCorePanelCancelMarkup()
+            );
+            return;
+          }
+          await setBotState(env.DB, telegramId, 'admin_panel_wizard_url', {
+            panelType: draft.panelType,
+            name: cleanName,
+          });
+          await tgSendMessage(
+            env,
+            chatId,
+            `🌐 <b>آدرس پایه پنل (مرحله ۳ از ۴)</b>\n\n` +
+              `نام پنل: <b>${escapeHtml(cleanName)}</b>\n` +
+              `لطفاً آدرس کامل پنل را ارسال کنید (بدون مسیر اضافه یا با پورت، مثال: <code>https://panel.example.com:2053</code>):`,
+            buildCorePanelCancelMarkup()
+          );
+          return;
+        }
+
+        if (state.state_type === 'admin_panel_wizard_url') {
+          if (!isEnvSuperAdmin(env, telegramId)) {
+            await clearBotState(env.DB, telegramId);
+            await tgSendMessage(env, chatId, '⛔ دسترسی غیرمجاز');
+            return;
+          }
+          const draft = JSON.parse(state.payload_json || '{}') as {
+            panelType?: string;
+            name?: string;
+          };
+          if (!isCorePanelType(draft.panelType) || !draft.name) {
+            await clearBotState(env.DB, telegramId);
+            await tgSendMessage(env, chatId, '❌ وضعیت گفتگو منقضی شد. لطفاً دوباره شروع کنید.');
+            return;
+          }
+          const normalized = normalizeCorePanelBaseUrl(text);
+          if (!normalized.ok) {
+            await tgSendMessage(
+              env,
+              chatId,
+              `❌ ${escapeHtml(normalized.error)}\nلطفاً آدرس معتبر با <code>http://</code> یا <code>https://</code> ارسال کنید:`,
+              buildCorePanelCancelMarkup()
+            );
+            return;
+          }
+          await setBotState(env.DB, telegramId, 'admin_panel_wizard_creds', {
+            panelType: draft.panelType,
+            name: draft.name,
+            baseUrl: normalized.baseUrl,
+          });
+          await tgSendMessage(
+            env,
+            chatId,
+            buildCorePanelCredentialsPrompt(draft.panelType),
+            buildCorePanelCancelMarkup()
+          );
+          return;
+        }
+
+        if (state.state_type === 'admin_panel_wizard_creds') {
+          if (!isEnvSuperAdmin(env, telegramId)) {
+            await clearBotState(env.DB, telegramId);
+            await tgSendMessage(env, chatId, '⛔ دسترسی غیرمجاز');
+            return;
+          }
+          const draft = JSON.parse(state.payload_json || '{}') as {
+            panelType?: string;
+            name?: string;
+            baseUrl?: string;
+          };
+          if (!isCorePanelType(draft.panelType) || !draft.name || !draft.baseUrl) {
+            await clearBotState(env.DB, telegramId);
+            await tgSendMessage(env, chatId, '❌ وضعیت گفتگو منقضی شد. لطفاً دوباره شروع کنید.');
+            return;
+          }
+
+          await tgDeleteMessage(env, chatId, msg.message_id);
+
+          const parsedCreds = parseCorePanelCredentialsInput(draft.panelType, text);
+          if (!parsedCreds.ok) {
+            await tgSendMessage(
+              env,
+              chatId,
+              `❌ ${escapeHtml(parsedCreds.error)}`,
+              buildCorePanelCancelMarkup()
+            );
+            return;
+          }
+
+          const liveTest = await testCorePanelConnection(env, {
+            id: 0,
+            panel_type: draft.panelType,
+            base_url: draft.baseUrl,
+            username: parsedCreds.value.username,
+            secret: parsedCreds.value.secret,
+            inbound_id: parsedCreds.value.inboundId,
+          });
+
+          if (!liveTest.ok) {
+            await tgSendMessage(
+              env,
+              chatId,
+              `❌ <b>احراز هویت / اتصال به پنل ناموفق بود!</b>\n` +
+                `🔍 خطا: <code>${escapeHtml(sanitizeTelegramText(liveTest.error || 'Auth failed', 220))}</code>\n\n` +
+                `لطفاً اطلاعات ورود صحیح را دوباره ارسال کنید یا انصراف دهید:`,
+              buildCorePanelCancelMarkup()
+            );
+            return;
+          }
+
+          const created = await createCorePanelRecord(env.DB, {
+            name: draft.name,
+            panelType: draft.panelType,
+            baseUrl: draft.baseUrl,
+            username: parsedCreds.value.username,
+            secret: parsedCreds.value.secret,
+            inboundId: parsedCreds.value.inboundId,
+            lastHealthMs: liveTest.latencyMs,
+          });
+
+          await clearBotState(env.DB, telegramId);
+          await tgSendMessage(
+            env,
+            chatId,
+            `✅ پنل با موفقیت متصل و ذخیره شد (${liveTest.latencyMs}ms)\n\n` +
+              `🖥 نام: <b>${escapeHtml(sanitizeTelegramText(created.name, 48, 'Panel'))}</b>\n` +
+              `🔸 نوع: <code>${escapeHtml(created.panel_type)}</code>\n` +
+              `🌐 آدرس: <code>${escapeHtml(sanitizeTelegramText(created.base_url, 128))}</code>`,
+            {
+              inline_keyboard: [
+                [{ text: '🖥 مدیریت پنل‌های هسته', callback_data: 'admin_panels_menu' }],
+                [{ text: '🔙 بازگشت به پنل مدیریت', callback_data: 'adm_panel_home' }],
+              ],
+            }
+          );
+          return;
+        }
       }
     }
 
@@ -8183,6 +8730,13 @@ async function handleTextMessage(
             );
             return;
           }
+          await tryProvisionCoreAccount(env, {
+            userId: ensured.user.id,
+            subscriptionId: ensured.sub?.id ?? null,
+            connectCode: ensured.sub?.connect_code ?? null,
+            dataLimitBytes: 500 * GIB_BYTES,
+            expiresAtIso: redeemed.expiresAt,
+          });
           await tgSendMessage(
             env,
             chatId,

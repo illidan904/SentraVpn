@@ -76,6 +76,22 @@ export interface WgGamingNodeRow {
   updated_at?: string;
 }
 
+export type CorePanelType = 'pasarguard' | 'marzban' | '3xui' | 'hiddify';
+
+export interface CorePanelRow {
+  id: number;
+  name: string;
+  panel_type: CorePanelType;
+  base_url: string;
+  username: string | null;
+  secret: string;
+  inbound_id: number;
+  is_active: number;
+  priority: number;
+  last_health_ms: number | null;
+  created_at: number;
+}
+
 export interface UserRow {
   id: number;
   user_uuid: string;
@@ -95,6 +111,9 @@ export interface UserRow {
   referred_by?: number | null;
   referral_count?: number;
   referral_bonus_days?: number;
+  panel_id?: number | null;
+  core_username?: string | null;
+  core_sub_url?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -131,6 +150,9 @@ export interface SubscriptionRow {
   quota_exceeded_warned_at?: string | null;
   last_devices_reset_at?: string | null;
   last_quota_reset: string;
+  panel_id?: number | null;
+  core_username?: string | null;
+  core_sub_url?: string | null;
   starts_at: string;
   expires_at: string;
   created_at: string;

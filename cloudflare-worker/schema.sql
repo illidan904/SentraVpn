@@ -24,6 +24,9 @@ CREATE TABLE IF NOT EXISTS users (
     referred_by             INTEGER,
     referral_count          INTEGER NOT NULL DEFAULT 0,
     referral_bonus_days     INTEGER NOT NULL DEFAULT 0,
+    panel_id                INTEGER DEFAULT NULL,
+    core_username           TEXT DEFAULT NULL,
+    core_sub_url            TEXT DEFAULT NULL,
     created_at              TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at              TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
@@ -35,6 +38,7 @@ CREATE INDEX IF NOT EXISTS idx_users_telegram_id ON users(telegram_id);
 CREATE INDEX IF NOT EXISTS idx_users_role ON users(role);
 CREATE INDEX IF NOT EXISTS idx_users_auth_code ON users(auth_code);
 CREATE INDEX IF NOT EXISTS idx_users_link_code ON users(link_code);
+CREATE INDEX IF NOT EXISTS idx_users_panel_id ON users(panel_id);
 
 -- 2. SUBSCRIPTIONS
 CREATE TABLE IF NOT EXISTS subscriptions (
@@ -73,6 +77,9 @@ CREATE TABLE IF NOT EXISTS subscriptions (
     quota_exceeded_warned_at TEXT,
     last_devices_reset_at   TEXT DEFAULT NULL,
     last_quota_reset        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    panel_id                INTEGER DEFAULT NULL,
+    core_username           TEXT DEFAULT NULL,
+    core_sub_url            TEXT DEFAULT NULL,
     starts_at               TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     expires_at              TEXT NOT NULL,
     created_at              TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -88,6 +95,7 @@ CREATE INDEX IF NOT EXISTS idx_subscriptions_tier ON subscriptions(tier);
 CREATE INDEX IF NOT EXISTS idx_subscriptions_plan_tier ON subscriptions(plan_tier);
 CREATE INDEX IF NOT EXISTS idx_subscriptions_plan_type ON subscriptions(plan_type);
 CREATE INDEX IF NOT EXISTS idx_subscriptions_gaming_dns_exp ON subscriptions(gaming_dns_expires_at);
+CREATE INDEX IF NOT EXISTS idx_subscriptions_panel_id ON subscriptions(panel_id);
 
 -- 3. DEVICE_SESSIONS
 CREATE TABLE IF NOT EXISTS device_sessions (
@@ -569,5 +577,19 @@ CREATE TABLE IF NOT EXISTS wg_gaming_nodes (
 
 CREATE INDEX IF NOT EXISTS idx_wg_gaming_nodes_active ON wg_gaming_nodes(is_active, region);
 
+-- 23. CORE_PANELS (Multi-Panel Core Orchestrator: PasarGuard, Marzban, 3x-ui, Hiddify)
+CREATE TABLE IF NOT EXISTS core_panels (
+    id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+    name                    TEXT NOT NULL,
+    panel_type              TEXT NOT NULL CHECK(panel_type IN ('pasarguard', 'marzban', '3xui', 'hiddify')),
+    base_url                TEXT NOT NULL,
+    username                TEXT,
+    secret                  TEXT NOT NULL,
+    inbound_id              INTEGER NOT NULL DEFAULT 1,
+    is_active               INTEGER NOT NULL DEFAULT 1,
+    priority                INTEGER NOT NULL DEFAULT 10,
+    last_health_ms          INTEGER DEFAULT NULL,
+    created_at              INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))
+);
 
-
+CREATE INDEX IF NOT EXISTS idx_core_panels_active_priority ON core_panels(is_active, priority, id);

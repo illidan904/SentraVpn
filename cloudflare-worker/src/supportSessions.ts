@@ -241,6 +241,24 @@ export async function ensureSchemaColumns(db: D1Database): Promise<void> {
             `ALTER TABLE subscriptions ADD COLUMN last_devices_reset_at TEXT DEFAULT NULL`
           );
         }
+        if (!subCols.has('panel_id')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE subscriptions ADD COLUMN panel_id INTEGER DEFAULT NULL`
+          );
+        }
+        if (!subCols.has('core_username')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE subscriptions ADD COLUMN core_username TEXT DEFAULT NULL`
+          );
+        }
+        if (!subCols.has('core_sub_url')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE subscriptions ADD COLUMN core_sub_url TEXT DEFAULT NULL`
+          );
+        }
       }
       const devInfo = await db
         .prepare(`SELECT name FROM pragma_table_info('device_sessions')`)
@@ -359,6 +377,24 @@ export async function ensureSchemaColumns(db: D1Database): Promise<void> {
             `ALTER TABLE users ADD COLUMN referral_bonus_days INTEGER NOT NULL DEFAULT 0`
           );
         }
+        if (!userCols.has('panel_id')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE users ADD COLUMN panel_id INTEGER DEFAULT NULL`
+          );
+        }
+        if (!userCols.has('core_username')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE users ADD COLUMN core_username TEXT DEFAULT NULL`
+          );
+        }
+        if (!userCols.has('core_sub_url')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE users ADD COLUMN core_sub_url TEXT DEFAULT NULL`
+          );
+        }
       }
     } catch (err) {
       if (isIgnorableSchemaSyncError(err)) {
@@ -395,6 +431,43 @@ export async function ensureSchemaColumns(db: D1Database): Promise<void> {
       await runIdempotentSchemaStatement(
         db,
         `CREATE INDEX IF NOT EXISTS idx_broadcast_pins_created ON broadcast_pins(created_at)`
+      );
+    }
+
+    // 3d. Ensure `core_panels` table & index exist for Multi-Panel Core Orchestrator
+    let corePanelsTableExists = false;
+    try {
+      const cpInfo = await db
+        .prepare(`SELECT name FROM pragma_table_info('core_panels')`)
+        .all<{ name: string }>();
+      if ((cpInfo.results || []).length > 0) {
+        corePanelsTableExists = true;
+      }
+    } catch (err) {
+      if (isIgnorableSchemaSyncError(err)) {
+        return;
+      }
+    }
+    if (!corePanelsTableExists) {
+      await runIdempotentSchemaStatement(
+        db,
+        `CREATE TABLE IF NOT EXISTS core_panels (
+          id              INTEGER PRIMARY KEY AUTOINCREMENT,
+          name            TEXT NOT NULL,
+          panel_type      TEXT NOT NULL CHECK(panel_type IN ('pasarguard', 'marzban', '3xui', 'hiddify')),
+          base_url        TEXT NOT NULL,
+          username        TEXT,
+          secret          TEXT NOT NULL,
+          inbound_id      INTEGER NOT NULL DEFAULT 1,
+          is_active       INTEGER NOT NULL DEFAULT 1,
+          priority        INTEGER NOT NULL DEFAULT 10,
+          last_health_ms  INTEGER DEFAULT NULL,
+          created_at      INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))
+        )`
+      );
+      await runIdempotentSchemaStatement(
+        db,
+        `CREATE INDEX IF NOT EXISTS idx_core_panels_active_priority ON core_panels(is_active, priority, id)`
       );
     }
 
