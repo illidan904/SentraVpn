@@ -38,6 +38,14 @@ import type {
 } from './types.ts';
 
 export const UPSTASH_CACHE_KEY_ACTIVE_NODES = 'cache:nodes:active';
+export const UPSTASH_CACHE_KEY_WG_NODES = 'cache:wg_nodes';
+export const UPSTASH_SUB_CACHE_KEYS = [
+  'cache:sub:nodes',
+  'cache:nodes:snapshot',
+  'cache:compiled:free',
+  'cache:compiled:pro',
+  'cache:compiled:flow_plus',
+] as const;
 export const UPSTASH_ACTIVE_NODES_TTL_SEC = 300;
 
 export type {
@@ -341,6 +349,8 @@ export async function invalidateNodesCache(
       ? upstashDel(
           upstashEnv,
           UPSTASH_CACHE_KEY_ACTIVE_NODES,
+          UPSTASH_CACHE_KEY_WG_NODES,
+          ...UPSTASH_SUB_CACHE_KEYS,
           ...IRAN_ISP_PROFILES.map((p) => `cache:isp:${p.id}`),
           'cache:isp:unknown'
         )

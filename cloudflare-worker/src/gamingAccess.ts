@@ -6,6 +6,8 @@ import {
   setSystemSetting,
 } from './telegramTopics.ts';
 import { detectRequestIsp, serializeIspProfileSummary } from './gamingIsp.ts';
+import { upstashGetJson, upstashSetJson } from './upstash.ts';
+import { UPSTASH_CACHE_KEY_WG_NODES } from './workerCache.ts';
 import type { Env, PlanType, SubscriptionRow, WgGamingNodeRow } from './types.ts';
 
 export const GAMING_TRIAL_DURATION_SECONDS = 86400; // 24 hours
@@ -603,7 +605,19 @@ export async function handleGamingWgNodesRequest(
   const detectedIsp = detectRequestIsp(request, ispOverride);
   const ispType = detectedIsp.profile?.type || null;
 
-  const activeNodes = await listWgGamingNodes(env.DB, true);
+  let activeNodes: WgGamingNodeRow[] | null = null;
+  if (env.UPSTASH_REDIS_REST_URL && env.UPSTASH_REDIS_REST_TOKEN) {
+    const cachedWg = await upstashGetJson<WgGamingNodeRow[]>(env, UPSTASH_CACHE_KEY_WG_NODES);
+    if (Array.isArray(cachedWg)) {
+      activeNodes = cachedWg;
+    }
+  }
+  if (!activeNodes) {
+    activeNodes = await listWgGamingNodes(env.DB, true);
+    if (env.UPSTASH_REDIS_REST_URL && env.UPSTASH_REDIS_REST_TOKEN) {
+      await upstashSetJson(env, UPSTASH_CACHE_KEY_WG_NODES, activeNodes, 180).catch(() => false);
+    }
+  }
   const matchedNodes = activeNodes
     .filter((node) => nodeSupportsGame(node.supported_games, gameId))
     .map((node) => {

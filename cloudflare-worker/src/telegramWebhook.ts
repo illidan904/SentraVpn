@@ -117,6 +117,16 @@ import {
   invalidateAppReleaseVersionsCache,
   invalidateNodesCache,
 } from './workerCache.ts';
+import {
+  ADMIN_NODES_PAGE_SIZE,
+  deleteManagedNodeAndInvalidateCache,
+  getManagedNodeById,
+  getManagedNodesPage,
+  parseAdminNodeSource,
+  pruneOfflineAndDeadNodesAndInvalidateCache,
+  type AdminNodeSource,
+  type ManagedAdminNode,
+} from './adminNodeManager.ts';
 import { getLatestGithubRelease } from './githubReleases.ts';
 import type { AppReleaseFileRow, Env, SubscriptionRow, UserRow } from './types.ts';
 
@@ -1707,7 +1717,7 @@ function buildAdminPanelHomeView(
       { text: '➕ افزودن نود بدون شرایط', callback_data: 'adm_add_node_bypass' },
     ]);
     rows.push([
-      { text: '📋 لیست نودها', callback_data: 'adm_list_nodes' },
+      { text: '📋 مدیریت نودها (مشاهده / حذف)', callback_data: 'adm_list_nodes' },
       { text: '🔗 منابع سابسکریپشن', callback_data: 'adm_sub_sources' },
     ]);
     rows.push([
@@ -2121,7 +2131,7 @@ async function handleAdminSubSourceSubmission(
     )
     .run();
 
-  await invalidateNodesCache(env.DB, env.SENTRA_KV);
+  await invalidateNodesCache(env.DB, env.SENTRA_KV, null, env);
   await rebuildNodesSnapshot(env);
 
   const gamingNote =
@@ -2302,69 +2312,192 @@ function buildAdminAddNodeView(bypassConditions = false): {
   };
 }
 
+function formatManagedNodeShortButton(node: ManagedAdminNode): string {
+  const shortTag =
+    node.badge === '[Admin]'
+      ? '🛡'
+      : node.badge === '[WG-Gaming]'
+        ? '🛰'
+        : '🌾';
+  const nameTrimmed = node.name.length > 18 ? `${node.name.slice(0, 17)}…` : node.name;
+  const pingPart = node.latencyMs > 0 ? ` · ${node.latencyMs}ms` : '';
+  return `${shortTag} #${node.id} ${nameTrimmed} (${node.countryCode}${pingPart})`;
+}
+
 async function buildAdminNodesView(
-  env: Env
+  env: Env,
+  requestedPage = 0,
+  noticeHtml?: string
 ): Promise<{ text: string; replyMarkup: Record<string, unknown> }> {
-  await ensureSchemaColumns(env.DB);
-  const [countsRes, recentRes] = await executeD1Batch<Record<string, unknown>>(env.DB, [
-    env.DB.prepare(
-      `SELECT
-         COUNT(*) AS total,
-         SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS active_cnt,
-         SUM(CASE WHEN status = 'active' AND allow_gaming = 1 THEN 1 ELSE 0 END) AS gaming_cnt,
-         SUM(CASE WHEN status = 'active' AND allow_static_ip = 1 THEN 1 ELSE 0 END) AS static_cnt
-       FROM donated_outbounds`
-    ),
-    env.DB.prepare(
-      `SELECT id, tag, protocol, country_code, status, latency_ms, allocation_mode, bypass_conditions
-       FROM donated_outbounds
-       ORDER BY id DESC
-       LIMIT 10`
-    ),
-  ]);
+  const pageData = await getManagedNodesPage(env.DB, requestedPage, ADMIN_NODES_PAGE_SIZE);
 
-  const counts = (countsRes?.results?.[0] as unknown as
-    | { total: number; active_cnt: number | null; gaming_cnt: number | null; static_cnt: number | null }
-    | undefined) ?? null;
-
-  const recentRows = ((recentRes?.results || []) as unknown) as Array<{
-    id: number;
-    tag: string;
-    protocol: string;
-    country_code: string;
-    status: string;
-    latency_ms: number;
-    allocation_mode: string;
-    bypass_conditions?: number;
-  }>;
-
-  const lines = recentRows.map((n) => {
-    const icon = n.status === 'active' ? '🟢' : '🔴';
-    const bypassMark = Number(n.bypass_conditions || 0) === 1 ? ' 🔓' : '';
-    return `${icon} <b>#${n.id}</b> <code>${escapeHtml(n.protocol)}</code>${bypassMark} | ${escapeHtml(n.tag.slice(0, 28))} (${escapeHtml(n.country_code)}) — <code>${escapeHtml(n.allocation_mode)}</code>`;
+  const lines = pageData.items.map((n, idx) => {
+    const num = pageData.page * pageData.pageSize + idx + 1;
+    const pingText = n.latencyMs > 0 ? ` · <b>${n.latencyMs}ms</b>` : '';
+    return (
+      `${num}. 🟢 <code>${escapeHtml(n.badge)}</code> <b>#${n.id}</b> ` +
+      `<code>${escapeHtml(n.protocol)}</code> | ${escapeHtml(n.name.slice(0, 32))} ` +
+      `(${escapeHtml(n.countryCode)})${pingText}\n` +
+      `   ↳ <code>${escapeHtml(n.endpoint)}</code> · ${escapeHtml(n.extraInfo)}`
+    );
   });
 
+  const headerNotice = noticeHtml ? `${noticeHtml}\n\n` : '';
   const text =
-    `📋 <b>لیست نودهای ثبت‌شده</b>\n\n` +
-    `🔹 کل نودها: <b>${counts?.total || 0}</b> (فعال: <b>${counts?.active_cnt || 0}</b>)\n` +
-    `🎮 گیمینگ فعال: <b>${counts?.gaming_cnt || 0}</b> | 💎 آی‌پی ثابت: <b>${counts?.static_cnt || 0}</b>\n\n` +
-    (lines.length > 0 ? lines.join('\n') : '<i>هیچ نودی هنوز ثبت نشده است.</i>');
+    `${headerNotice}📋 <b>مدیریت نودهای فعال (مشاهده / حذف)</b>\n\n` +
+    `🔹 کل نودهای فعال: <b>${pageData.total}</b> ` +
+    `(صفحه <b>${pageData.page + 1}</b> از <b>${pageData.totalPages}</b>)\n` +
+    `🛡 <code>[Admin]</code>: <b>${pageData.counts.admin}</b> | ` +
+    `🛰 <code>[WG-Gaming]</code>: <b>${pageData.counts.wgGaming}</b> | ` +
+    `🌾 <code>[Harvested]</code>: <b>${pageData.counts.harvested}</b>\n\n` +
+    (lines.length > 0
+      ? lines.join('\n')
+      : '<i>هیچ نود فعالی در دیتابیس یافت نشد.</i>');
+
+  const keyboard: Array<Array<{ text: string; callback_data: string }>> = [];
+
+  for (const node of pageData.items) {
+    keyboard.push([
+      {
+        text: formatManagedNodeShortButton(node),
+        callback_data: `adm_mnode_view:${node.source}:${node.id}:${pageData.page}`,
+      },
+      {
+        text: '🗑 حذف',
+        callback_data: `adm_mnode_del:${node.source}:${node.id}:${pageData.page}`,
+      },
+    ]);
+  }
+
+  if (pageData.totalPages > 1) {
+    const navRow: Array<{ text: string; callback_data: string }> = [];
+    if (pageData.page > 0) {
+      navRow.push({
+        text: '⬅️ قبلی',
+        callback_data: `adm_list_nodes:${pageData.page - 1}`,
+      });
+    }
+    navRow.push({
+      text: `📄 ${pageData.page + 1}/${pageData.totalPages}`,
+      callback_data: `adm_list_nodes:${pageData.page}`,
+    });
+    if (pageData.page < pageData.totalPages - 1) {
+      navRow.push({
+        text: 'بعدی ➡️',
+        callback_data: `adm_list_nodes:${pageData.page + 1}`,
+      });
+    }
+    keyboard.push(navRow);
+  }
+
+  keyboard.push([
+    { text: '🧹 پاک‌سازی نودهای آفلاین / خراب', callback_data: 'adm_nodes_prune' },
+  ]);
+  keyboard.push([
+    { text: '➕ افزودن نود جدید', callback_data: 'adm_add_node' },
+    { text: '➕ افزودن نود بدون شرایط', callback_data: 'adm_add_node_bypass' },
+  ]);
+  keyboard.push([
+    { text: '🔄 بروزرسانی', callback_data: `adm_list_nodes:${pageData.page}` },
+    { text: '🔙 بازگشت به پنل مدیریت', callback_data: 'adm_panel_home' },
+  ]);
 
   return {
     text,
+    replyMarkup: { inline_keyboard: keyboard },
+  };
+}
+
+function buildManagedNodeDetailView(
+  node: ManagedAdminNode,
+  page: number
+): { text: string; replyMarkup: Record<string, unknown> } {
+  const pingLabel = node.latencyMs > 0 ? `${node.latencyMs}ms` : 'نامشخص';
+  return {
+    text:
+      `🔎 <b>جزئیات نود فعال</b>\n\n` +
+      `🏷 دسته: <code>${escapeHtml(node.badge)}</code> (<code>${escapeHtml(node.source)}</code>)\n` +
+      `🆔 شناسه: <code>#${node.id}</code>\n` +
+      `📛 نام: <b>${escapeHtml(node.name)}</b>\n` +
+      `⚙️ پروتکل: <code>${escapeHtml(node.protocol)}</code>\n` +
+      `🌍 منطقه/کشور: <code>${escapeHtml(node.countryCode)}</code>\n` +
+      `🌐 آدرس (Endpoint): <code>${escapeHtml(node.endpoint)}</code>\n` +
+      `⚡ تأخیر (Ping): <b>${escapeHtml(pingLabel)}</b>\n` +
+      `📌 وضعیت: <code>${escapeHtml(node.status)}</code>\n` +
+      `ℹ️ جزئیات: ${escapeHtml(node.extraInfo)}`,
     replyMarkup: {
       inline_keyboard: [
         [
-          { text: '➕ افزودن نود جدید', callback_data: 'adm_add_node' },
-          { text: '➕ افزودن نود بدون شرایط', callback_data: 'adm_add_node_bypass' },
+          {
+            text: '🗑 حذف دائمی این نود',
+            callback_data: `adm_mnode_del:${node.source}:${node.id}:${page}`,
+          },
         ],
         [
-          { text: '🔄 بروزرسانی', callback_data: 'adm_list_nodes' },
-          { text: '🔙 بازگشت به پنل مدیریت', callback_data: 'adm_panel_home' },
+          { text: '🔙 بازگشت به لیست نودها', callback_data: `adm_list_nodes:${page}` },
         ],
       ],
     },
   };
+}
+
+function buildManagedNodeDeleteConfirmView(
+  node: ManagedAdminNode,
+  page: number
+): { text: string; replyMarkup: Record<string, unknown> } {
+  return {
+    text:
+      `⚠️ <b>تأیید حذف نود</b>\n\n` +
+      `آیا از حذف دائمی نود زیر مطمئن هستید؟\n\n` +
+      `🏷 <code>${escapeHtml(node.badge)}</code> <b>#${node.id}</b> — <b>${escapeHtml(node.name)}</b>\n` +
+      `⚙️ <code>${escapeHtml(node.protocol)}</code> | 🌐 <code>${escapeHtml(node.endpoint)}</code>\n\n` +
+      `پس از تأیید، نود از دیتابیس D1 حذف و تمام کش‌های لبه (Upstash/KV/Snapshot) بلافاصله پاک‌سازی می‌شوند.`,
+    replyMarkup: {
+      inline_keyboard: [
+        [
+          {
+            text: '✅ بله، حذف قطعی',
+            callback_data: `adm_mnode_del_ok:${node.source}:${node.id}:${page}`,
+          },
+          {
+            text: '❌ انصراف',
+            callback_data: `adm_list_nodes:${page}`,
+          },
+        ],
+      ],
+    },
+  };
+}
+
+function buildAdminPruneNodesConfirmView(): { text: string; replyMarkup: Record<string, unknown> } {
+  return {
+    text:
+      `🧹 <b>تأیید پاک‌سازی نودهای آفلاین و خراب</b>\n\n` +
+      `این عملیات تمام نودهای غیرفعال، ردشده، قرنطینه‌شده، دارای خطای متوالی بالا (<code>fail_count ≥ 3</code> یا <code>consecutive_failures ≥ 2</code>) و نودهای وایرگارد غیرفعال را از D1 پاک کرده و کش‌های سیستم را بلافاصله بروزرسانی می‌کند.\n\n` +
+      `آیا ادامه می‌دهید؟`,
+    replyMarkup: {
+      inline_keyboard: [
+        [
+          { text: '✅ بله، پاک‌سازی شود', callback_data: 'adm_nodes_prune_ok' },
+          { text: '❌ انصراف', callback_data: 'adm_list_nodes:0' },
+        ],
+      ],
+    },
+  };
+}
+
+function parseManagedNodeCallbackPayload(
+  rawSuffix: string
+): { source: AdminNodeSource; nodeId: number; page: number } | null {
+  const parts = rawSuffix.split(':');
+  if (parts.length < 2) return null;
+  const source = parseAdminNodeSource(parts[0]);
+  const nodeId = Number(parts[1]);
+  const page = Math.max(0, Math.floor(Number(parts[2] || 0) || 0));
+  if (!source || !Number.isSafeInteger(nodeId) || nodeId <= 0) {
+    return null;
+  }
+  return { source, nodeId, page };
 }
 
 interface AdminSubSummaryRow {
@@ -3499,6 +3632,10 @@ function resolveAdminCallbackScope(
     data === 'adm_add_node' ||
     data === 'adm_add_node_bypass' ||
     data === 'adm_list_nodes' ||
+    data.startsWith('adm_list_nodes:') ||
+    data.startsWith('adm_mnode_') ||
+    data === 'adm_nodes_prune' ||
+    data === 'adm_nodes_prune_ok' ||
     data === 'adm_sub_sources' ||
     data.startsWith('adm_subsrc_') ||
     data === 'adm_pending_nodes' ||
@@ -3607,7 +3744,7 @@ async function handleCallbackQuery(
         return;
       }
 
-      await invalidateNodesCache(env.DB, env.SENTRA_KV);
+      await invalidateNodesCache(env.DB, env.SENTRA_KV, null, env);
       await rebuildNodesSnapshot(env);
 
       let donorName = 'نامشخص';
@@ -4805,6 +4942,7 @@ async function handleCallbackQuery(
         const nodeId = Number(data.slice('adm_wg_node_toggle:'.length));
         if (Number.isSafeInteger(nodeId) && nodeId > 0) {
           await toggleWgGamingNodeActive(env.DB, nodeId);
+          await invalidateNodesCache(env.DB, env.SENTRA_KV, null, env);
         }
         const view = await buildAdminWgNodesView(env, adminAccess);
         await sendOrEditView(env, chatId, messageId, view);
@@ -4815,6 +4953,7 @@ async function handleCallbackQuery(
         const nodeId = Number(data.slice('adm_wg_node_del:'.length));
         if (Number.isSafeInteger(nodeId) && nodeId > 0) {
           await removeWgGamingNode(env.DB, nodeId);
+          await invalidateNodesCache(env.DB, env.SENTRA_KV, null, env);
         }
         const view = await buildAdminWgNodesView(env, adminAccess);
         await sendOrEditView(env, chatId, messageId, view);
@@ -5104,8 +5243,83 @@ async function handleCallbackQuery(
         return;
       }
 
-      if (data === 'adm_list_nodes') {
-        const view = await buildAdminNodesView(env);
+      if (data === 'adm_list_nodes' || data.startsWith('adm_list_nodes:')) {
+        const requestedPage = data.startsWith('adm_list_nodes:')
+          ? Math.max(0, Math.floor(Number(data.slice('adm_list_nodes:'.length)) || 0))
+          : 0;
+        const view = await buildAdminNodesView(env, requestedPage);
+        await sendOrEditView(env, chatId, messageId, view);
+        return;
+      }
+
+      if (data.startsWith('adm_mnode_view:')) {
+        const parsed = parseManagedNodeCallbackPayload(data.slice('adm_mnode_view:'.length));
+        if (!parsed) return;
+        const node = await getManagedNodeById(env.DB, parsed.source, parsed.nodeId);
+        if (!node) {
+          const view = await buildAdminNodesView(
+            env,
+            parsed.page,
+            '⚠️ نود مورد نظر یافت نشد یا قبلاً حذف شده است.'
+          );
+          await sendOrEditView(env, chatId, messageId, view);
+          return;
+        }
+        await sendOrEditView(env, chatId, messageId, buildManagedNodeDetailView(node, parsed.page));
+        return;
+      }
+
+      if (data.startsWith('adm_mnode_del:')) {
+        const parsed = parseManagedNodeCallbackPayload(data.slice('adm_mnode_del:'.length));
+        if (!parsed) return;
+        const node = await getManagedNodeById(env.DB, parsed.source, parsed.nodeId);
+        if (!node) {
+          const view = await buildAdminNodesView(
+            env,
+            parsed.page,
+            '⚠️ نود مورد نظر یافت نشد یا قبلاً حذف شده است.'
+          );
+          await sendOrEditView(env, chatId, messageId, view);
+          return;
+        }
+        await sendOrEditView(
+          env,
+          chatId,
+          messageId,
+          buildManagedNodeDeleteConfirmView(node, parsed.page)
+        );
+        return;
+      }
+
+      if (data.startsWith('adm_mnode_del_ok:')) {
+        const parsed = parseManagedNodeCallbackPayload(data.slice('adm_mnode_del_ok:'.length));
+        if (!parsed) return;
+        const result = await deleteManagedNodeAndInvalidateCache(
+          env,
+          parsed.source,
+          parsed.nodeId
+        );
+        const noticeHtml = result.deleted
+          ? `✅ نود <b>#${result.nodeId}</b> (<code>${escapeHtml(result.source)}</code>) با موفقیت حذف و کش‌های لبه پاک‌سازی شدند.`
+          : `⚠️ نود <b>#${result.nodeId}</b> یافت نشد یا قبلاً حذف شده بود.`;
+        const view = await buildAdminNodesView(env, parsed.page, noticeHtml);
+        await sendOrEditView(env, chatId, messageId, view);
+        return;
+      }
+
+      if (data === 'adm_nodes_prune') {
+        await sendOrEditView(env, chatId, messageId, buildAdminPruneNodesConfirmView());
+        return;
+      }
+
+      if (data === 'adm_nodes_prune_ok') {
+        const pruned = await pruneOfflineAndDeadNodesAndInvalidateCache(env);
+        const noticeHtml =
+          pruned.totalDeleted > 0
+            ? `🧹 پاک‌سازی کامل شد: <b>${pruned.totalDeleted}</b> نود آفلاین/خراب حذف شد ` +
+              `(اوتباند: <b>${pruned.deletedDonated}</b> | وایرگارد: <b>${pruned.deletedWg}</b>) و کش‌های سیستم بروزرسانی شدند.`
+            : `✅ هیچ نود آفلاین یا خرابی برای پاک‌سازی وجود نداشت (کش‌ها بروزرسانی شدند).`;
+        const view = await buildAdminNodesView(env, 0, noticeHtml);
         await sendOrEditView(env, chatId, messageId, view);
         return;
       }
@@ -5182,7 +5396,7 @@ async function handleCallbackQuery(
         )
           .bind(nextStatus, srcId)
           .run();
-        await invalidateNodesCache(env.DB, env.SENTRA_KV);
+        await invalidateNodesCache(env.DB, env.SENTRA_KV, null, env);
         await rebuildNodesSnapshot(env);
 
         if (srcRow.submitter_telegram_id) {
@@ -5204,7 +5418,7 @@ async function handleCallbackQuery(
         const srcId = Number(data.slice('adm_subsrc_del_'.length));
         if (!Number.isInteger(srcId) || srcId <= 0) return;
         await env.DB.prepare('DELETE FROM subscription_sources WHERE id = ?').bind(srcId).run();
-        await invalidateNodesCache(env.DB, env.SENTRA_KV);
+        await invalidateNodesCache(env.DB, env.SENTRA_KV, null, env);
         await rebuildNodesSnapshot(env);
         const view = await buildAdminSubSourcesView(env);
         await sendOrEditView(env, chatId, messageId, view);
@@ -5250,7 +5464,7 @@ async function handleCallbackQuery(
           )
             .bind(nodeId)
             .run();
-          await invalidateNodesCache(env.DB, env.SENTRA_KV);
+          await invalidateNodesCache(env.DB, env.SENTRA_KV, null, env);
           await rebuildNodesSnapshot(env);
 
           if (nodeRow.donor_telegram_id) {
@@ -5270,7 +5484,7 @@ async function handleCallbackQuery(
           )
             .bind('رد شده توسط مدیریت', nodeId)
             .run();
-          await invalidateNodesCache(env.DB, env.SENTRA_KV);
+          await invalidateNodesCache(env.DB, env.SENTRA_KV, null, env);
           await rebuildNodesSnapshot(env);
 
           if (nodeRow.donor_telegram_id) {
@@ -6890,7 +7104,7 @@ async function handleTextMessage(
           }
 
           // Immediately invalidate node caches and rebuild NodesSnapshot so the node is live in Free tier
-          await invalidateNodesCache(env.DB, env.SENTRA_KV);
+          await invalidateNodesCache(env.DB, env.SENTRA_KV, null, env);
           await rebuildNodesSnapshot(env);
 
           // Post full donor & node report to configured «اوتباندهای اهدایی» group/topic
@@ -7843,6 +8057,7 @@ async function handleTextMessage(
             await tgSendMessage(env, chatId, `❌ ${escapeHtml(savedNode.error)}`, buildCancelStateInlineMarkup());
             return;
           }
+          await invalidateNodesCache(env.DB, env.SENTRA_KV, null, env);
           await clearBotState(env.DB, telegramId);
           const view = await buildAdminWgNodesView(env, adminAccess);
           await tgSendMessage(
