@@ -92,9 +92,11 @@ import {
   type PromoCodeRow,
 } from './adminFeatures.ts';
 import {
+  safeTruncate,
   sanitizeTelegramPayload,
   sanitizeTelegramReplyMarkup,
   sanitizeTelegramText,
+  sanitizeUtf8,
   truncateTelegramText,
 } from './telegramUtf8.ts';
 import {
@@ -504,7 +506,7 @@ export async function tgApi(
     }
 
     if (!resp.ok || !parsed || parsed.ok !== true) {
-      const desc = parsed?.description ?? rawText.slice(0, 500);
+      const desc = safeTruncate(parsed?.description ?? rawText, 500);
       if (
         (method === 'editMessageText' || method === 'editMessageReplyMarkup') &&
         /message is not modified/i.test(desc)
@@ -688,7 +690,10 @@ async function tgCallQuiet(
       ok,
       status: resp.status,
       errorCode: parsed?.error_code,
-      description: parsed?.description ?? (ok ? undefined : rawText.slice(0, 200)),
+      description: safeTruncate(
+        parsed?.description ?? (ok ? '' : rawText),
+        200
+      ) || undefined,
       messageId,
     };
   } catch (err) {
@@ -751,9 +756,9 @@ function parseBroadcastButtonInput(
       error: 'فرمت صحیح نیست. لطفاً به شکل «متن دکمه | https://...» ارسال کنید یا برای حذف کلمه «حذف» را بفرستید.',
     };
   }
-  const btnText = trimmed.slice(0, pipeIdx).trim();
+  const btnText = sanitizeUtf8(trimmed.slice(0, pipeIdx)).trim();
   const rawUrl = trimmed.slice(pipeIdx + 1).trim();
-  if (!btnText || btnText.length > 64) {
+  if (!btnText || Array.from(btnText).length > 64) {
     return { ok: false, error: 'متن دکمه باید بین ۱ تا ۶۴ کاراکتر باشد.' };
   }
   const urlCheck = validateBroadcastButtonUrl(rawUrl);
@@ -1011,7 +1016,7 @@ async function tgSendJsonDocument(
     }
 
     if (!resp.ok || !parsed || parsed.ok !== true) {
-      const desc = parsed?.description ?? rawText.slice(0, 500);
+      const desc = safeTruncate(parsed?.description ?? rawText, 500);
       console.error('[Telegram sendDocument Error]', {
         http_status: resp.status,
         error_code: parsed?.error_code ?? null,
@@ -1953,7 +1958,7 @@ async function buildAdminPanelsMenuView(
         : '-';
     return [
       {
-        text: sanitizeTelegramText(`${icon} ${safeName} | ${p.panel_type} | ${healthText}`, 58, 'Panel'),
+        text: sanitizeTelegramText(`${icon} ${safeName} | ${p.panel_type} | ${healthText}`, 64, 'Panel'),
         callback_data: `admin_panel_view:${p.id}`,
       },
     ];
@@ -2184,7 +2189,7 @@ async function buildAdminSubSourcesView(
 
   const list = rows.results || [];
   const lines = list.map((s) => {
-    const shortUrl = s.sub_url.length > 48 ? `${s.sub_url.slice(0, 48)}...` : s.sub_url;
+    const shortUrl = truncateTelegramText(s.sub_url, 49, s.sub_url);
     const statusIcon =
       s.status === 'pending' ? '⏳' : s.status === 'rejected' ? '❌' : '🟢';
     const bypassFlag = Number(s.bypass_conditions || 0) === 1 ? ' | 🔓 بدون شرایط' : '';
@@ -2455,8 +2460,8 @@ async function buildAdminPendingDonationsView(
       ? `${escapeHtml(d.first_name)} (@${escapeHtml(d.username)})`
       : `${escapeHtml(d.first_name)} (ID:${d.telegram_id ?? 'N/A'})`;
     const refPreview = d.receipt_file_id.startsWith('text_ref:')
-      ? `کد پیگیری: <code>${escapeHtml(d.receipt_file_id.slice('text_ref:'.length, 60))}</code>`
-      : `فایل فیش: <code>${escapeHtml(d.receipt_file_id.slice(0, 24))}...</code>`;
+      ? `کد پیگیری: <code>${escapeHtml(safeTruncate(d.receipt_file_id.slice('text_ref:'.length), 51))}</code>`
+      : `فایل فیش: <code>${escapeHtml(safeTruncate(d.receipt_file_id, 24))}...</code>`;
     return (
       `💳 <b>فیش #DON-${d.id}</b> — <b>${d.amount.toLocaleString('en-US')} تومان</b>\n` +
       `   👤 ${userLabel}\n` +
@@ -2815,8 +2820,8 @@ function buildDevicesListSectionHtml(
   }
   const lines = devices.slice(0, 8).map((d, idx) => {
     const icon = formatDeviceOsIcon(d.os);
-    const name = escapeHtml(d.device_name || 'Sentra Client');
-    const ver = d.app_version ? ` <code>v${escapeHtml(d.app_version)}</code>` : '';
+    const name = escapeHtml(sanitizeUtf8(d.device_name || 'Sentra Client'));
+    const ver = d.app_version ? ` <code>v${escapeHtml(sanitizeUtf8(d.app_version))}</code>` : '';
     const seen = escapeHtml(formatDeviceLastSeen(d.last_seen_at));
     return `   ${idx + 1}. ${icon} <b>${name}</b>${ver} — <code>${seen}</code>`;
   });
@@ -6387,7 +6392,7 @@ async function handleCallbackQuery(
       env,
       chatId,
       showDetail
-        ? `⚠️ <b>خطای پنل مدیریت:</b>\n<code>${escapeHtml(errMsg.slice(0, 350))}</code>`
+        ? `⚠️ <b>خطای پنل مدیریت:</b>\n<code>${escapeHtml(safeTruncate(errMsg, 350))}</code>`
         : '⚠️ خطایی در پردازش درخواست شما رخ داد. لطفاً لحظاتی دیگر دوباره تلاش کنید یا /start را ارسال نمایید.'
     );
   }
@@ -7722,7 +7727,7 @@ async function handleTextMessage(
             ? msg.photo[msg.photo.length - 1]
             : null;
         const receiptFileId =
-          largestPhoto?.file_id || msg.document?.file_id || (text ? `text_ref:${text.slice(0, 180)}` : '');
+          largestPhoto?.file_id || msg.document?.file_id || (text ? `text_ref:${safeTruncate(text, 180)}` : '');
         const fileUniqueId =
           largestPhoto?.file_unique_id ||
           msg.document?.file_unique_id ||
@@ -8877,7 +8882,7 @@ async function handleTextMessage(
       env,
       chatId,
       showDetail
-        ? `⚠️ <b>خطای پنل مدیریت:</b>\n<code>${escapeHtml(errMsg.slice(0, 350))}</code>`
+        ? `⚠️ <b>خطای پنل مدیریت:</b>\n<code>${escapeHtml(safeTruncate(errMsg, 350))}</code>`
         : '⚠️ خطایی در پردازش پیام شما رخ داد. لطفاً لحظاتی دیگر دوباره تلاش کنید یا /start را ارسال نمایید.'
     );
   }

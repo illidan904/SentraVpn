@@ -13,6 +13,7 @@ import { resolvePlanTier } from './singboxCompiler.ts';
 import { ensureSchemaColumns } from './supportSessions.ts';
 import { saveD1BackupMirrorToTurso } from './tursoClient.ts';
 import {
+  safeTruncate,
   sanitizeTelegramPayload,
   sanitizeTelegramText,
 } from './telegramUtf8.ts';
@@ -386,7 +387,7 @@ export async function sendToDonatedTopicWithResult(
       console.error('[Sentra Donated Topic Send Failed]', {
         http_status: resp.status,
         error_code: parsed?.error_code ?? null,
-        description: parsed?.description ?? rawText.slice(0, 300),
+        description: safeTruncate(parsed?.description ?? rawText, 300),
       });
       return { ok: false };
     }
@@ -506,7 +507,7 @@ export async function sendToTopicWithResult(
         topicType,
         http_status: resp.status,
         error_code: parsed?.error_code ?? null,
-        description: parsed?.description ?? rawText.slice(0, 300),
+        description: safeTruncate(parsed?.description ?? rawText, 300),
       });
       return { ok: false };
     }
@@ -611,7 +612,7 @@ export async function sendMediaToTopic(
         method,
         http_status: resp.status,
         error_code: parsed?.error_code ?? null,
-        description: parsed?.description ?? rawText.slice(0, 300),
+        description: safeTruncate(parsed?.description ?? rawText, 300),
       });
       return false;
     }
@@ -673,7 +674,7 @@ export async function createSupportForumTopic(
 
     const threadId = parsed?.result?.message_thread_id;
     if (!resp.ok || !parsed || parsed.ok !== true || typeof threadId !== 'number' || threadId <= 0) {
-      const desc = parsed?.description ?? rawText.slice(0, 250);
+      const desc = safeTruncate(parsed?.description ?? rawText, 250);
       console.warn('[Sentra createForumTopic Failed]', {
         http_status: resp.status,
         error_code: parsed?.error_code ?? null,
@@ -733,7 +734,7 @@ export async function deleteSupportForumTopic(
         threadId,
         http_status: resp.status,
         error_code: parsed?.error_code ?? null,
-        description: parsed?.description ?? rawText.slice(0, 250),
+        description: safeTruncate(parsed?.description ?? rawText, 250),
       });
       return false;
     }
@@ -991,7 +992,7 @@ export async function sendDatabaseBackup(
     }
 
     if (!resp.ok || !parsed || parsed.ok !== true) {
-      const desc = parsed?.description ?? rawText.slice(0, 300);
+      const desc = safeTruncate(parsed?.description ?? rawText, 300);
       const error = `ارسال فایل بکاپ به تلگرام ناموفق بود (HTTP ${resp.status}): ${desc}`;
       console.error('[Sentra Backup Upload Failed]', {
         http_status: resp.status,

@@ -1,5 +1,6 @@
 import { ensureSchemaColumns } from './supportSessions.ts';
 import { escapeTelegramHtml } from './telegramTopics.ts';
+import { safeTruncate, sanitizeUtf8 } from './telegramUtf8.ts';
 import type { Env, UserRow } from './types.ts';
 
 export const ADMIN_PERMISSIONS = ['users', 'outbounds', 'licenses', 'broadcast'] as const;
@@ -197,7 +198,7 @@ export async function upsertBotAdmin(
   initialPermissions: AdminPermission[] = []
 ): Promise<{ telegram_id: number; name: string; permissions: AdminPermission[] }> {
   await ensureSchemaColumns(db);
-  const safeName = name.trim().slice(0, 80) || `Admin ${telegramId}`;
+  const safeName = safeTruncate(name.trim(), 80).trim() || `Admin ${telegramId}`;
   const existing = await getBotAdmin(db, telegramId);
   const perms = existing ? existing.permissions : Array.from(new Set(initialPermissions));
 
@@ -282,20 +283,20 @@ export function buildDonatedOutboundGroupReport(
   const connectCode = params.donorConnectCode
     ? `<code>${escapeTelegramHtml(params.donorConnectCode)}</code>`
     : '<code>نامشخص</code>';
-  const safeRawLink = escapeTelegramHtml(params.rawLink.slice(0, 1400));
+  const safeRawLink = escapeTelegramHtml(safeTruncate(params.rawLink, 1400));
 
   const text =
     `🎁 <b>اوتباند اهدایی جدید (#${params.outboundId})</b>\n\n` +
-    `📌 <b>وضعیت فعلی:</b> ${escapeTelegramHtml(params.tierStatusLabel)}\n\n` +
+    `📌 <b>وضعیت فعلی:</b> ${escapeTelegramHtml(sanitizeUtf8(params.tierStatusLabel))}\n\n` +
     `👤 <b>مشخصات اهداکننده:</b>\n` +
-    `   • نام: <b>${escapeTelegramHtml(params.donorName)}</b>\n` +
+    `   • نام: <b>${escapeTelegramHtml(sanitizeUtf8(params.donorName))}</b>\n` +
     `   • یوزرنیم: ${donorHandle}\n` +
     `   • شناسه عددی: <code>${params.donorTelegramId}</code>\n` +
     `   • کد اتصال ۸ رقمی: ${connectCode}\n\n` +
     `🌐 <b>مشخصات فنی نود:</b>\n` +
-    `   • پروتکل: <code>${escapeTelegramHtml(params.protocol.toUpperCase())}</code>\n` +
-    `   • آدرس: <code>${escapeTelegramHtml(params.serverAddress)}:${params.serverPort}</code>\n` +
-    `   • کشور: <b>${escapeTelegramHtml(params.countryName)}</b>\n\n` +
+    `   • پروتکل: <code>${escapeTelegramHtml(sanitizeUtf8(params.protocol.toUpperCase()))}</code>\n` +
+    `   • آدرس: <code>${escapeTelegramHtml(sanitizeUtf8(params.serverAddress))}:${params.serverPort}</code>\n` +
+    `   • کشور: <b>${escapeTelegramHtml(sanitizeUtf8(params.countryName))}</b>\n\n` +
     `🔗 <b>لینک خام کانفیگ (برای کپی و تست):</b>\n` +
     `<code>${safeRawLink}</code>`;
 

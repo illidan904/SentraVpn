@@ -2,6 +2,7 @@ import {
   escapeTelegramHtml,
   sendToTopic,
 } from './telegramTopics.ts';
+import { safeTruncate, sanitizeUtf8 } from './telegramUtf8.ts';
 import { logTelemetryToTurso } from './tursoClient.ts';
 import type { Env } from './types.ts';
 
@@ -212,13 +213,13 @@ function sanitizeContextValue(
     return String(value);
   }
   if (typeof value === 'string') {
-    return sanitizeSecrets(value, extraSecrets).replace(/\r?\n/g, ' ').slice(0, 260);
+    return safeTruncate(sanitizeSecrets(value, extraSecrets).replace(/\r?\n/g, ' '), 260);
   }
   if (depth >= 2) {
     return '[Object]';
   }
   try {
-    return sanitizeSecrets(JSON.stringify(value), extraSecrets).slice(0, 260);
+    return safeTruncate(sanitizeSecrets(JSON.stringify(value), extraSecrets), 260);
   } catch {
     return '[Unserializable]';
   }
@@ -237,7 +238,7 @@ function formatContextBlock(
 
   return entries
     .map(([rawKey, rawVal]) => {
-      const key = String(rawKey).replace(/[\r\n]/g, '').slice(0, 64);
+      const key = safeTruncate(String(rawKey).replace(/[\r\n]/g, ''), 64);
       const val = sensitiveKeyPattern.test(key)
         ? REDACTED
         : sanitizeContextValue(rawVal, extraSecrets);
@@ -260,38 +261,39 @@ export function formatAiReadyErrorMessage(
   );
   const meta = PLATFORM_META[report.platform] ?? PLATFORM_META.worker;
 
-  const timestamp = (report.timestamp || new Date().toISOString()).trim().slice(0, 64);
+  const timestamp = safeTruncate((report.timestamp || new Date().toISOString()).trim(), 64);
   const appVersion = sanitizeSecrets(
-    (report.appVersion || 'unknown').trim().slice(0, 48),
+    safeTruncate((report.appVersion || 'unknown').trim(), 48),
     secrets
   );
   const moduleOrFile = sanitizeSecrets(
-    (report.moduleOrFile || 'unknown').trim().slice(0, 180),
+    safeTruncate((report.moduleOrFile || 'unknown').trim(), 180),
     secrets
   );
   const actionOrRoute = sanitizeSecrets(
-    (report.actionOrRoute || 'unknown').trim().slice(0, 180),
+    safeTruncate((report.actionOrRoute || 'unknown').trim(), 180),
     secrets
   );
   const errorName = sanitizeSecrets(
-    (report.errorName || 'Error').trim().slice(0, 120),
+    safeTruncate((report.errorName || 'Error').trim(), 120),
     secrets
   );
   const errorMessage = sanitizeSecrets(
-    (report.errorMessage || 'Unknown error').trim().slice(0, 800),
+    safeTruncate((report.errorMessage || 'Unknown error').trim(), 800),
     secrets
   );
   const sentryOrigin = isSentryErrorReport(report);
   const sentryProject = sanitizeSecrets(
-    (
-      report.sentryProject ||
-      (typeof report.context?.sentry_project === 'string' ? report.context.sentry_project : '') ||
-      (report.platform === 'android' || report.platform === 'windows'
-        ? 'sentra-client'
-        : 'sentra-worker')
-    )
-      .trim()
-      .slice(0, 64),
+    safeTruncate(
+      (
+        report.sentryProject ||
+        (typeof report.context?.sentry_project === 'string' ? report.context.sentry_project : '') ||
+        (report.platform === 'android' || report.platform === 'windows'
+          ? 'sentra-client'
+          : 'sentra-worker')
+      ).trim(),
+      64
+    ),
     secrets
   );
   const sentryLevel = sanitizeSecrets(
@@ -365,24 +367,24 @@ export function formatAiReadyErrorMessage(
   const wrapperOverhead = headerHtml.length + '<pre><code></code></pre>'.length;
   const maxEscapedBodyLen = Math.max(400, TELEGRAM_MAX_MESSAGE_LEN - wrapperOverhead);
 
-  let stackCandidate = rawStack.slice(0, 1800);
+  let stackCandidate = safeTruncate(rawStack, 1800);
   let escapedBody = escapeTelegramHtml(buildCodeBody(stackCandidate));
 
   if (escapedBody.length > maxEscapedBodyLen && stackCandidate.length > 0) {
     const excess = escapedBody.length - maxEscapedBodyLen + 32;
-    const nextLen = Math.max(0, stackCandidate.length - excess);
+    const nextLen = Math.max(0, Array.from(stackCandidate).length - excess);
     stackCandidate =
-      nextLen > 40 ? `${stackCandidate.slice(0, nextLen)}\n...[truncated]` : '';
+      nextLen > 40 ? `${safeTruncate(stackCandidate, nextLen)}\n...[truncated]` : '';
     escapedBody = escapeTelegramHtml(buildCodeBody(stackCandidate));
   }
 
   if (escapedBody.length > maxEscapedBodyLen) {
-    // Hard trim raw body safely before HTML-escaping so entities (&lt; etc.) are never split
-    const rawTrimmed = buildCodeBody('').slice(0, Math.floor(maxEscapedBodyLen * 0.75));
+    // Hard trim raw body safely before HTML-escaping so entities (&lt; etc.) and UTF-8 chars are never split
+    const rawTrimmed = safeTruncate(buildCodeBody(''), Math.floor(maxEscapedBodyLen * 0.75));
     escapedBody = `${escapeTelegramHtml(rawTrimmed)}\n...[truncated]`;
   }
 
-  return `${headerHtml}<pre><code>${escapedBody}</code></pre>`;
+  return sanitizeUtf8(`${headerHtml}<pre><code>${escapedBody}</code></pre>`);
 }
 
 /**
@@ -464,9 +466,9 @@ export function checkIngestionRateAndDedup(
   // 2. Deduplicate identical error signature within ERROR_DEDUP_WINDOW_MS (5 minutes)
   const fingerprint = [
     report.platform,
-    report.moduleOrFile.slice(0, 80),
-    report.errorName.slice(0, 60),
-    report.errorMessage.slice(0, 140),
+    safeTruncate(report.moduleOrFile, 80),
+    safeTruncate(report.errorName, 60),
+    safeTruncate(report.errorMessage, 140),
   ].join('|');
 
   const lastSeen = recentFingerprints.get(fingerprint);
@@ -585,11 +587,11 @@ export function parseExternalErrorPayload(raw: unknown):
     report: {
       platform: platformRaw,
       appVersion,
-      moduleOrFile: (moduleOrFile || 'unknown').slice(0, 180),
-      actionOrRoute: (actionOrRoute || 'unknown').slice(0, 180),
-      errorName: (errorName || 'Error').slice(0, 120),
-      errorMessage: errorMessage.slice(0, 1200),
-      stackTrace,
+      moduleOrFile: safeTruncate(moduleOrFile || 'unknown', 180),
+      actionOrRoute: safeTruncate(actionOrRoute || 'unknown', 180),
+      errorName: safeTruncate(errorName || 'Error', 120),
+      errorMessage: safeTruncate(errorMessage, 1200),
+      stackTrace: stackTrace ? safeTruncate(stackTrace, 4000) : undefined,
       context,
       timestamp,
       ...(source ? { source } : {}),
@@ -717,26 +719,28 @@ export function parseSentryWebhookPayload(raw: unknown):
       ? (issue.metadata as Record<string, unknown>)
       : {};
 
-  const errorName = String(
-    firstExc?.type ||
-      issueMeta.type ||
-      root.action ||
-      'SentryError'
-  )
-    .trim()
-    .slice(0, 120);
+  const errorName = safeTruncate(
+    String(
+      firstExc?.type ||
+        issueMeta.type ||
+        root.action ||
+        'SentryError'
+    ).trim(),
+    120
+  );
 
-  const errorMessage = String(
-    firstExc?.value ||
-      issueMeta.value ||
-      issue.title ||
-      eventObj.title ||
-      eventObj.message ||
-      root.message ||
-      ''
-  )
-    .trim()
-    .slice(0, 1200);
+  const errorMessage = safeTruncate(
+    String(
+      firstExc?.value ||
+        issueMeta.value ||
+        issue.title ||
+        eventObj.title ||
+        eventObj.message ||
+        root.message ||
+        ''
+    ).trim(),
+    1200
+  );
 
   if (!errorMessage) {
     return { ok: false, error: 'پیلود وب‌هوک Sentry فاقد متن خطا یا عنوان Issue است.' };
@@ -755,30 +759,32 @@ export function parseSentryWebhookPayload(raw: unknown):
         const col = frame.colno ? `:${frame.colno}` : '';
         return `  at ${fn} (${file}${line}${col})`;
       });
-    stackTrace = formattedFrames.join('\n').slice(0, 3500);
+    stackTrace = safeTruncate(formattedFrames.join('\n'), 3500);
   }
 
-  const culprit = String(
-    eventObj.culprit ||
-      issue.culprit ||
-      (Array.isArray(stackObj?.frames) && stackObj.frames.length > 0
-        ? stackObj.frames[stackObj.frames.length - 1]?.filename || ''
-        : '') ||
-      sentryProject
-  )
-    .trim()
-    .slice(0, 180);
+  const culprit = safeTruncate(
+    String(
+      eventObj.culprit ||
+        issue.culprit ||
+        (Array.isArray(stackObj?.frames) && stackObj.frames.length > 0
+          ? stackObj.frames[stackObj.frames.length - 1]?.filename || ''
+          : '') ||
+        sentryProject
+    ).trim(),
+    180
+  );
 
-  const actionOrRoute = String(
-    (eventObj.request && typeof eventObj.request === 'object'
-      ? (eventObj.request as Record<string, unknown>).url
-      : '') ||
-      root.action ||
-      issue.shortId ||
-      'sentry_webhook'
-  )
-    .trim()
-    .slice(0, 180);
+  const actionOrRoute = safeTruncate(
+    String(
+      (eventObj.request && typeof eventObj.request === 'object'
+        ? (eventObj.request as Record<string, unknown>).url
+        : '') ||
+        root.action ||
+        issue.shortId ||
+        'sentry_webhook'
+    ).trim(),
+    180
+  );
 
   const appVersion = String(
     eventObj.release ||
@@ -1020,11 +1026,11 @@ export async function reportUnifiedError(
     const htmlMessage = formatAiReadyErrorMessage(report, secrets);
 
     const sanitizedDetails = {
-      appVersion: sanitizeSecrets((report.appVersion || 'unknown').slice(0, 48), secrets),
-      moduleOrFile: sanitizeSecrets((report.moduleOrFile || 'unknown').slice(0, 180), secrets),
-      actionOrRoute: sanitizeSecrets((report.actionOrRoute || 'unknown').slice(0, 180), secrets),
-      errorName: sanitizeSecrets((report.errorName || 'Error').slice(0, 120), secrets),
-      errorMessage: sanitizeSecrets((report.errorMessage || 'Unknown error').slice(0, 800), secrets),
+      appVersion: sanitizeSecrets(safeTruncate(report.appVersion || 'unknown', 48), secrets),
+      moduleOrFile: sanitizeSecrets(safeTruncate(report.moduleOrFile || 'unknown', 180), secrets),
+      actionOrRoute: sanitizeSecrets(safeTruncate(report.actionOrRoute || 'unknown', 180), secrets),
+      errorName: sanitizeSecrets(safeTruncate(report.errorName || 'Error', 120), secrets),
+      errorMessage: sanitizeSecrets(safeTruncate(report.errorMessage || 'Unknown error', 800), secrets),
       context: sanitizeContextObject(report.context, secrets),
       timestamp: report.timestamp || new Date().toISOString(),
     };
