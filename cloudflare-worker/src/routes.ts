@@ -2751,6 +2751,7 @@ export async function routeRequest(
       if (usePrecompiledPlanCache) {
         const ready = await getCachedPrecompiledPlanConfig(env.DB, planTier, {
           kv: env.SENTRA_KV,
+          upstashEnv: env,
           onError: (source, details) => {
             void dispatchErrorAlert(env, ctx, source, details);
           },
@@ -2767,6 +2768,7 @@ export async function routeRequest(
           preferFirstAsDefault: preferFirst,
           includeClashApi: true,
           kv: env.SENTRA_KV,
+          upstashEnv: env,
           onError: (source, details) => {
             void dispatchErrorAlert(env, ctx, source, details);
           },

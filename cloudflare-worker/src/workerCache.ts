@@ -446,10 +446,11 @@ export async function getCachedCompiledSingbox(
     includeClashApi: boolean;
     onError?: (source: string, errorDetails: unknown) => void;
     kv?: KVNamespace;
+    upstashEnv?: UpstashEnvLike | null;
     nowMs?: number;
   }
 ): Promise<{ config: Record<string, unknown>; json: string; poolVersion: string }> {
-  const pool = await getCachedActiveNodesPool(db, options.kv, options.nowMs);
+  const pool = await getCachedActiveNodesPool(db, options.kv, options.nowMs, options.upstashEnv);
   const store = getStore(db);
   const locKey = (options.locationCode || 'AUTO').trim().toUpperCase() || 'AUTO';
   const platformKey = options.platform || 'windows';
@@ -508,6 +509,7 @@ export async function getCachedPrecompiledPlanConfig(
   planTier: PlanTier,
   options: {
     kv?: KVNamespace;
+    upstashEnv?: UpstashEnvLike | null;
     nowMs?: number;
     onError?: (source: string, errorDetails: unknown) => void;
   } = {}
@@ -522,7 +524,7 @@ export async function getCachedPrecompiledPlanConfig(
     options.kv,
     planTier,
     async () => {
-      const pool = await getCachedActiveNodesPool(db, options.kv, options.nowMs);
+      const pool = await getCachedActiveNodesPool(db, options.kv, options.nowMs, options.upstashEnv);
       const compiled = compilePlanTierSingboxConfig(pool.core, pool.donated, planTier, {
         includeClashApi: true,
         onError: options.onError,

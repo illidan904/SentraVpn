@@ -1,8 +1,8 @@
-name: Zero-Cost Node Harvester & Quality Pipeline
+name: Node Harvester & Quality Pipeline
 
 on:
   schedule:
-    # Run every 2 hours to harvest, strictly test via sing-box, and sync top 25 verified nodes to D1
+    # Run every 2 hours to harvest, strictly test via sing-box, and sync top 30 verified nodes to D1
     - cron: '0 */2 * * *'
   workflow_dispatch:
   push:
@@ -25,7 +25,7 @@ env:
 
 jobs:
   node-harvester:
-    name: Harvest, Strict 4-Gate sing-box Test & Sync Top 25 Nodes
+    name: Harvest, sing-box Probe & Sync Top 30 Nodes
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -72,15 +72,17 @@ jobs:
           sudo install -m 0755 "${CACHED_BIN}" /usr/local/bin/sing-box
           sing-box version
 
-      - name: Run 3-Stage Node Harvester Pipeline & Sync Top 25 Nodes
+      - name: Run Node Harvester Pipeline & Sync Top 30 Nodes
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         env:
-          WORKER_BASE_URL: ${{ secrets.WORKER_BASE_URL || secrets.SENTRA_WORKER_URL || 'https://pol.cyberservice.sbs' }}
+          WORKER_URL: ${{ secrets.WORKER_URL || secrets.WORKER_BASE_URL || secrets.SENTRA_WORKER_URL || 'https://pol.cyberservice.sbs' }}
           HARVESTER_SECRET: ${{ secrets.HARVESTER_SECRET || secrets.QUALITY_SECRET || secrets.QUALITY_ENGINE_SECRET }}
           SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
           GITHUB_SERVER_URL: ${{ github.server_url }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_RUN_ID: ${{ github.run_id }}
           SINGBOX_BIN: /usr/local/bin/sing-box
-          HARVESTER_TOP_LIMIT: '25'
-        run: npm --prefix node-harvester run pipeline
+          HARVESTER_MAX_TEST_CANDIDATES: '300'
+          HARVESTER_BATCH_SIZE: '20'
+          HARVESTER_TOP_LIMIT: '30'
+        run: node node-harvester/run-harvester.mjs

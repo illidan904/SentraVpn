@@ -14,12 +14,20 @@ import {
   scoreCandidatePriority,
   validateAndNormalizeOutbound,
 } from './harvest.js';
-import { computeCompositeScore, probeNodeWithGates } from './tester.js';
+import {
+  applyAdaptiveFallbackTier,
+  computeCompositeScore,
+  probeNodeWithGates,
+} from './tester.js';
 import {
   buildPipelineSummaryMarkdown,
   rankTopHarvestedNodes,
   syncHarvestedNodesToWorker,
 } from './sync-to-worker.js';
+import {
+  resolvePipelineOptions,
+  runHarvesterPipeline,
+} from './run-harvester.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -728,6 +736,219 @@ test('Stage 1 harvestNodes handles failing sources gracefully and records per-so
     assert.ok(md.includes('#### Per-Source Yield'));
     assert.ok(md.includes('`soroush-reality`'));
     assert.ok(md.includes('Empty (0)'));
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test('Stage 2 adaptive fallback promotes clean 2/3-round <=950ms nodes only when < 10 pass strict gates', async () => {
+  const candidate = {
+    fingerprint_sha256: 'fp-fallback-1',
+    outbound: {
+      type: 'vless',
+      server: '93.184.216.90',
+      server_port: 443,
+      uuid: VALID_UUID,
+    },
+  };
+
+  // 2/3 rounds succeed with 780ms latency, Gate 3 clean DE, Gate 4 returns 0.3 Mbps
+  let cfRound = 0;
+  const partialNode = await probeNodeWithGates(candidate, 18090, {
+    collectFallback: true,
+    probeFn: async (_port, url) => {
+      if (url.includes('cp.cloudflare.com')) {
+        cfRound += 1;
+        if (cfRound === 2) {
+          return { ok: false, statusCode: 0, latencyMs: 5000, body: '', bodyBytes: 0, error: 'timeout' };
+        }
+        return { ok: true, statusCode: 204, latencyMs: 780, body: '', bodyBytes: 0 };
+      }
+      if (url.includes('gstatic.com')) {
+        return { ok: true, statusCode: 204, latencyMs: 760, body: '', bodyBytes: 0 };
+      }
+      if (url.includes('api.github.com/zen')) {
+        return { ok: true, statusCode: 200, latencyMs: 250, body: 'Mind your words.', bodyBytes: 16 };
+      }
+      if (url.includes('cdn-cgi/trace')) {
+        return { ok: true, statusCode: 200, latencyMs: 200, body: 'loc=DE\n', bodyBytes: 7 };
+      }
+      return {
+        ok: true,
+        statusCode: 200,
+        latencyMs: 3000,
+        downloadDurationMs: 3000,
+        body: '',
+        bodyBytes: 150_000,
+      };
+    },
+  });
+
+  assert.equal(partialNode.passed, false);
+  assert.equal(partialNode.failed_gate, 'gate1_stability');
+  assert.equal(partialNode.rounds_passed, 2);
+  assert.ok(partialNode.fallback_node);
+  assert.equal(partialNode.fallback_node.quality_tier, 'adaptive_fallback');
+  assert.equal(partialNode.fallback_node.country_code, 'DE');
+
+  // > 950ms latency must NOT qualify for adaptive fallback
+  const tooSlowForFallback = await probeNodeWithGates(candidate, 18091, {
+    collectFallback: true,
+    probeFn: async () => ({ ok: true, statusCode: 204, latencyMs: 1100, body: '', bodyBytes: 0 }),
+  });
+  assert.equal(tooSlowForFallback.passed, false);
+  assert.equal(tooSlowForFallback.fallback_node, undefined);
+
+  // When fewer than 10 strict nodes pass, fallback nodes are included
+  const withFallback = applyAdaptiveFallbackTier([partialNode], { fallbackMinStrict: 10 });
+  assert.equal(withFallback.strict_passed_count, 0);
+  assert.equal(withFallback.fallback_passed_count, 1);
+  assert.equal(withFallback.fallback_triggered, true);
+  assert.equal(withFallback.passed_count, 1);
+
+  // When >= 10 strict nodes pass, fallback nodes are omitted
+  const tenStrict = Array.from({ length: 10 }, (_, idx) => ({
+    passed: true,
+    fingerprint_sha256: `strict-${idx}`,
+    avg_latency_ms: 120 + idx,
+    jitter_ms: 10,
+    speed_mbps: 20,
+    outbound: candidate.outbound,
+  }));
+  const withoutFallback = applyAdaptiveFallbackTier([...tenStrict, partialNode], {
+    fallbackMinStrict: 10,
+  });
+  assert.equal(withoutFallback.strict_passed_count, 10);
+  assert.equal(withoutFallback.fallback_passed_count, 0);
+  assert.equal(withoutFallback.fallback_triggered, false);
+  assert.equal(withoutFallback.passed_count, 10);
+});
+
+test('run-harvester.mjs resolves WORKER_URL, defaults top-30 limit, and completes unified pipeline cleanly', async () => {
+  const opts = resolvePipelineOptions(['--dry-run'], {
+    WORKER_URL: 'https://worker.example.org',
+    HARVESTER_SECRET: 'secret-123',
+  });
+  assert.equal(opts.dryRun, true);
+  assert.equal(opts.workerUrl, 'https://worker.example.org');
+  assert.equal(opts.maxCandidates, 300);
+  assert.equal(opts.batchSize, 20);
+  assert.equal(opts.topLimit, 30);
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sentra-run-harvester-'));
+  const tmpSources = path.join(tmpDir, 'sources.json');
+  try {
+    await fs.writeFile(
+      tmpSources,
+      JSON.stringify({
+        defaults: { timeoutMs: 10000, maxCandidates: 300 },
+        sources: [
+          {
+            id: 'soroush-reality',
+            name: 'Reality Feed',
+            url: 'https://example.org/reality.txt',
+            format: 'text',
+            priority: 1,
+            enabled: true,
+          },
+        ],
+      }),
+      'utf8'
+    );
+
+    let postedUrl = '';
+    let postedAuth = '';
+    const res = await runHarvesterPipeline({
+      sourcesPath: tmpSources,
+      dryRun: false,
+      writeReports: false,
+      workerUrl: 'https://worker.example.org',
+      harvesterSecret: 'runner-secret',
+      fetchImpl: async () =>
+        new Response(
+          `vless://${VALID_UUID}@93.184.216.95:443?security=reality&sni=www.microsoft.com&pbk=${REALITY_PBK}#OK\n`,
+          { status: 200 }
+        ),
+      runStressTestsFn: async (candidates) => {
+        const resProbe = await probeNodeWithGates(candidates[0], 18099, {
+          probeFn: async (_port, url) => {
+            if (url.includes('generate_204')) {
+              return { ok: true, statusCode: 204, latencyMs: 120, body: '', bodyBytes: 0 };
+            }
+            if (url.includes('api.github.com/zen')) {
+              return { ok: true, statusCode: 200, latencyMs: 110, body: 'Zen', bodyBytes: 3 };
+            }
+            if (url.includes('cdn-cgi/trace')) {
+              return { ok: true, statusCode: 200, latencyMs: 100, body: 'loc=DE\n', bodyBytes: 7 };
+            }
+            return {
+              ok: true,
+              statusCode: 200,
+              latencyMs: 120,
+              downloadDurationMs: 120,
+              body: '',
+              bodyBytes: 262_144,
+            };
+          },
+        });
+        return applyAdaptiveFallbackTier([resProbe]);
+      },
+      syncFetchImpl: async (url, init) => {
+        postedUrl = String(url);
+        postedAuth = init.headers.Authorization;
+        return new Response(JSON.stringify({ ok: true, inserted: 1 }), { status: 200 });
+      },
+    });
+
+    assert.ok(res.summaryLine.includes('Harvested: 1'));
+    assert.ok(res.summaryLine.includes('Tested: 1'));
+    assert.ok(res.summaryLine.includes('Passed: 1'));
+    assert.ok(res.summaryLine.includes('Worker Response Status: HTTP 200'));
+    assert.equal(postedUrl, 'https://worker.example.org/api/admin/sync-harvested-nodes');
+    assert.equal(postedAuth, 'Bearer runner-secret');
+
+    // Verify WORKER_URL env fallback in syncHarvestedNodesToWorker
+    const prevWorkerUrl = process.env.WORKER_URL;
+    process.env.WORKER_URL = 'https://env-worker.example.org';
+    try {
+      let resolvedEndpoint = '';
+      const syncEnvRes = await syncHarvestedNodesToWorker({
+        verifiedData: {
+          tested_count: 1,
+          passed_count: 1,
+          passed_nodes: [
+            {
+              fingerprint_sha256: 'fp-env-1',
+              country_code: 'NL',
+              avg_latency_ms: 110,
+              jitter_ms: 8,
+              speed_mbps: 15,
+              outbound: {
+                type: 'vless',
+                server: '93.184.216.96',
+                server_port: 443,
+                uuid: VALID_UUID,
+                tls: {
+                  enabled: true,
+                  server_name: 'www.microsoft.com',
+                  reality: { enabled: true, public_key: REALITY_PBK },
+                },
+              },
+            },
+          ],
+        },
+        harvesterSecret: 'env-secret',
+        fetchImpl: async (url) => {
+          resolvedEndpoint = String(url);
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        },
+      });
+      assert.equal(resolvedEndpoint, 'https://env-worker.example.org/api/admin/sync-harvested-nodes');
+      assert.equal(syncEnvRes.worker_status, 'HTTP 200');
+    } finally {
+      if (prevWorkerUrl === undefined) delete process.env.WORKER_URL;
+      else process.env.WORKER_URL = prevWorkerUrl;
+    }
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
   }

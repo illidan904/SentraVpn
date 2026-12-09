@@ -4,14 +4,16 @@
   "description": "Zero-cost, multi-stage anti-censorship node harvester and strict sing-box quality assurance pipeline",
   "private": true,
   "type": "module",
+  "main": "run-harvester.mjs",
   "engines": {
     "node": ">=20.0.0"
   },
   "scripts": {
+    "start": "node run-harvester.mjs",
     "harvest": "node harvest.js",
     "test:nodes": "node tester.js",
     "sync": "node sync-to-worker.js",
-    "pipeline": "node harvest.js && node tester.js && node sync-to-worker.js",
+    "pipeline": "node run-harvester.mjs",
     "test": "node --test harvester.test.mjs"
   }
 }

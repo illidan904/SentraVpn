@@ -31,6 +31,9 @@ export const GATE_LIMITS = {
   MIN_SPEED_MBPS: Number(process.env.HARVESTER_MIN_SPEED_MBPS || 0.5),
   PROBE_TIMEOUT_MS: Number(process.env.HARVESTER_PROBE_TIMEOUT_MS || 5500),
   THROUGHPUT_TIMEOUT_MS: Number(process.env.HARVESTER_SPEED_TIMEOUT_MS || 12000),
+  FALLBACK_MIN_ROUNDS_PASSED: Number(process.env.HARVESTER_FALLBACK_MIN_ROUNDS || 2),
+  FALLBACK_MAX_LATENCY_MS: Number(process.env.HARVESTER_FALLBACK_MAX_LATENCY_MS || 950),
+  FALLBACK_TRIGGER_MIN_STRICT: Number(process.env.HARVESTER_FALLBACK_MIN_STRICT || 10),
 };
 
 const DEFAULT_SINGBOX_VERSION = '1.14.0';
@@ -277,66 +280,7 @@ function isChallengeOrBlockedBody(bodyText) {
  *   Gate 3: Anti-sanction & Clean IP check (api.github.com/zen + exit geolocation)
  *   Gate 4: Minimum throughput test (256KB-512KB download via speed.cloudflare.com)
  */
-export async function probeNodeWithGates(candidate, proxyPort, options = {}) {
-  const probeUrl = options.probeFn || httpsGetViaLocalProxy;
-  const maxLatencyMs = Number(options.maxLatencyMs ?? GATE_LIMITS.MAX_AVG_LATENCY_MS);
-  const maxJitterMs = Number(options.maxJitterMs ?? GATE_LIMITS.MAX_JITTER_MS);
-  const minSpeedBytes = Number(options.minSpeedBytes ?? GATE_LIMITS.MIN_SPEED_BYTES);
-  const minSpeedMbps = Number(options.minSpeedMbps ?? GATE_LIMITS.MIN_SPEED_MBPS);
-  const probeTimeoutMs = Number(options.probeTimeoutMs ?? GATE_LIMITS.PROBE_TIMEOUT_MS);
-  const speedTimeoutMs = Number(options.speedTimeoutMs ?? GATE_LIMITS.THROUGHPUT_TIMEOUT_MS);
-
-  // Gate 1: 3-Round Sequential Stability Probe
-  const roundLatencies = [];
-  for (let round = 1; round <= GATE_LIMITS.STABILITY_ROUNDS; round += 1) {
-    const [cfRes, gstaticRes] = await Promise.all([
-      probeUrl(proxyPort, 'https://cp.cloudflare.com/generate_204', { timeoutMs: probeTimeoutMs }),
-      probeUrl(proxyPort, 'https://www.gstatic.com/generate_204', { timeoutMs: probeTimeoutMs }),
-    ]);
-
-    const cfOk = cfRes.ok && (cfRes.statusCode === 204 || cfRes.statusCode === 200);
-    const gsOk = gstaticRes.ok && (gstaticRes.statusCode === 204 || gstaticRes.statusCode === 200);
-    if (!cfOk || !gsOk) {
-      return {
-        ...candidate,
-        passed: false,
-        failed_gate: 'gate1_stability',
-        reason: `round_${round}_failed:${!cfOk ? `cf_${cfRes.statusCode || cfRes.error}` : `gs_${gstaticRes.statusCode || gstaticRes.error}`}`,
-      };
-    }
-
-    roundLatencies.push(Math.round((cfRes.latencyMs + gstaticRes.latencyMs) / 2));
-  }
-
-  // Gate 2: Latency & Jitter Threshold
-  const avgLatencyMs = Math.round(
-    roundLatencies.reduce((acc, v) => acc + v, 0) / roundLatencies.length
-  );
-  const jitterMs = Math.max(...roundLatencies) - Math.min(...roundLatencies);
-
-  if (avgLatencyMs > maxLatencyMs) {
-    return {
-      ...candidate,
-      passed: false,
-      failed_gate: 'gate2_latency',
-      avg_latency_ms: avgLatencyMs,
-      jitter_ms: jitterMs,
-      reason: `avg_latency_${avgLatencyMs}ms_exceeds_${maxLatencyMs}ms`,
-    };
-  }
-
-  if (jitterMs > maxJitterMs) {
-    return {
-      ...candidate,
-      passed: false,
-      failed_gate: 'gate2_jitter',
-      avg_latency_ms: avgLatencyMs,
-      jitter_ms: jitterMs,
-      reason: `jitter_${jitterMs}ms_exceeds_${maxJitterMs}ms`,
-    };
-  }
-
-  // Gate 3: Anti-Sanction & Clean IP Verification
+async function evaluateAntiSanctionAndGeo(probeUrl, proxyPort, probeTimeoutMs) {
   const [githubRes, cfTraceRes] = await Promise.all([
     probeUrl(proxyPort, 'https://api.github.com/zen', { timeoutMs: probeTimeoutMs }),
     probeUrl(proxyPort, 'https://www.cloudflare.com/cdn-cgi/trace', { timeoutMs: probeTimeoutMs }),
@@ -351,11 +295,8 @@ export async function probeNodeWithGates(candidate, proxyPort, options = {}) {
     isChallengeOrBlockedBody(githubRes.body)
   ) {
     return {
-      ...candidate,
-      passed: false,
+      ok: false,
       failed_gate: 'gate3_antisanction',
-      avg_latency_ms: avgLatencyMs,
-      jitter_ms: jitterMs,
       reason: `github_zen_blocked:${githubRes.statusCode || githubRes.error}`,
     };
   }
@@ -367,11 +308,8 @@ export async function probeNodeWithGates(candidate, proxyPort, options = {}) {
     isChallengeOrBlockedBody(cfTraceRes.body)
   ) {
     return {
-      ...candidate,
-      passed: false,
+      ok: false,
       failed_gate: 'gate3_clean_ip',
-      avg_latency_ms: avgLatencyMs,
-      jitter_ms: jitterMs,
       reason: `cloudflare_trace_blocked:${cfTraceRes.statusCode || cfTraceRes.error}`,
     };
   }
@@ -397,14 +335,182 @@ export async function probeNodeWithGates(candidate, proxyPort, options = {}) {
 
   if (!/^[A-Z]{2}$/.test(countryCode) || countryCode === 'XX' || SANCTIONED_COUNTRIES.has(countryCode)) {
     return {
-      ...candidate,
-      passed: false,
+      ok: false,
       failed_gate: 'gate3_country',
-      avg_latency_ms: avgLatencyMs,
-      jitter_ms: jitterMs,
       reason: `sanctioned_or_unknown_country:${countryCode}`,
     };
   }
+
+  return { ok: true, countryCode };
+}
+
+/**
+ * Runs ALL 4 strict quality gates sequentially on a single proxy tunnel port:
+ *   Gate 1: 3-Round sequential HTTP 204 probes (cp.cloudflare.com + gstatic.com) -> 3/3 required
+ *   Gate 2: Mean latency <= 550ms AND Jitter <= 180ms
+ *   Gate 3: Anti-sanction & Clean IP check (api.github.com/zen + exit geolocation)
+ *   Gate 4: Minimum throughput test (256KB-512KB download via speed.cloudflare.com)
+ * When `options.collectFallback` is enabled, also evaluates an adaptive fallback descriptor
+ * (>= 2/3 rounds passed, avg_latency <= 950ms, Gate 3 clean) for low-yield protection.
+ */
+export async function probeNodeWithGates(candidate, proxyPort, options = {}) {
+  const probeUrl = options.probeFn || httpsGetViaLocalProxy;
+  const maxLatencyMs = Number(options.maxLatencyMs ?? GATE_LIMITS.MAX_AVG_LATENCY_MS);
+  const maxJitterMs = Number(options.maxJitterMs ?? GATE_LIMITS.MAX_JITTER_MS);
+  const minSpeedBytes = Number(options.minSpeedBytes ?? GATE_LIMITS.MIN_SPEED_BYTES);
+  const minSpeedMbps = Number(options.minSpeedMbps ?? GATE_LIMITS.MIN_SPEED_MBPS);
+  const probeTimeoutMs = Number(options.probeTimeoutMs ?? GATE_LIMITS.PROBE_TIMEOUT_MS);
+  const speedTimeoutMs = Number(options.speedTimeoutMs ?? GATE_LIMITS.THROUGHPUT_TIMEOUT_MS);
+  const collectFallback = Boolean(options.collectFallback);
+  const fallbackMinRounds = Number(options.fallbackMinRoundsPassed ?? GATE_LIMITS.FALLBACK_MIN_ROUNDS_PASSED);
+  const fallbackMaxLatencyMs = Number(options.fallbackMaxLatencyMs ?? GATE_LIMITS.FALLBACK_MAX_LATENCY_MS);
+
+  // Gate 1: 3-Round Sequential Stability Probe
+  const roundLatencies = [];
+  let roundsPassed = 0;
+  let roundsFailed = 0;
+  let firstRoundFailReason = '';
+  const maxAllowedFailures = collectFallback
+    ? Math.max(0, GATE_LIMITS.STABILITY_ROUNDS - fallbackMinRounds)
+    : 0;
+
+  for (let round = 1; round <= GATE_LIMITS.STABILITY_ROUNDS; round += 1) {
+    const [cfRes, gstaticRes] = await Promise.all([
+      probeUrl(proxyPort, 'https://cp.cloudflare.com/generate_204', { timeoutMs: probeTimeoutMs }),
+      probeUrl(proxyPort, 'https://www.gstatic.com/generate_204', { timeoutMs: probeTimeoutMs }),
+    ]);
+
+    const cfOk = cfRes.ok && (cfRes.statusCode === 204 || cfRes.statusCode === 200);
+    const gsOk = gstaticRes.ok && (gstaticRes.statusCode === 204 || gstaticRes.statusCode === 200);
+    if (!cfOk || !gsOk) {
+      roundsFailed += 1;
+      if (!firstRoundFailReason) {
+        firstRoundFailReason = `round_${round}_failed:${!cfOk ? `cf_${cfRes.statusCode || cfRes.error}` : `gs_${gstaticRes.statusCode || gstaticRes.error}`}`;
+      }
+      if (!collectFallback || roundsFailed > maxAllowedFailures) {
+        return {
+          ...candidate,
+          passed: false,
+          failed_gate: 'gate1_stability',
+          rounds_passed: roundsPassed,
+          total_rounds: GATE_LIMITS.STABILITY_ROUNDS,
+          reason: firstRoundFailReason,
+        };
+      }
+      continue;
+    }
+
+    roundsPassed += 1;
+    roundLatencies.push(Math.round((cfRes.latencyMs + gstaticRes.latencyMs) / 2));
+  }
+
+  if (roundLatencies.length === 0) {
+    return {
+      ...candidate,
+      passed: false,
+      failed_gate: 'gate1_stability',
+      rounds_passed: 0,
+      total_rounds: GATE_LIMITS.STABILITY_ROUNDS,
+      reason: firstRoundFailReason || 'all_rounds_failed',
+    };
+  }
+
+  // Gate 2: Latency & Jitter Threshold
+  const avgLatencyMs = Math.round(
+    roundLatencies.reduce((acc, v) => acc + v, 0) / roundLatencies.length
+  );
+  const jitterMs = Math.max(...roundLatencies) - Math.min(...roundLatencies);
+  const strictStabilityOk = roundsPassed === GATE_LIMITS.STABILITY_ROUNDS;
+  const strictLatencyOk = avgLatencyMs <= maxLatencyMs;
+  const strictJitterOk = jitterMs <= maxJitterMs;
+
+  if (!strictStabilityOk || !strictLatencyOk || !strictJitterOk) {
+    const failedGate = !strictStabilityOk
+      ? 'gate1_stability'
+      : !strictLatencyOk
+      ? 'gate2_latency'
+      : 'gate2_jitter';
+    const failReason = !strictStabilityOk
+      ? firstRoundFailReason
+      : !strictLatencyOk
+      ? `avg_latency_${avgLatencyMs}ms_exceeds_${maxLatencyMs}ms`
+      : `jitter_${jitterMs}ms_exceeds_${maxJitterMs}ms`;
+
+    let fallbackNode = null;
+    if (
+      collectFallback &&
+      roundsPassed >= fallbackMinRounds &&
+      avgLatencyMs <= fallbackMaxLatencyMs
+    ) {
+      const geoCheck = await evaluateAntiSanctionAndGeo(probeUrl, proxyPort, probeTimeoutMs);
+      if (geoCheck.ok) {
+        const speedUrl = `https://speed.cloudflare.com/__down?bytes=${minSpeedBytes}`;
+        const speedStart = performance.now();
+        const speedRes = await probeUrl(proxyPort, speedUrl, {
+          timeoutMs: speedTimeoutMs,
+          maxCaptureBytes: 4096,
+        });
+        const downloadElapsedMs = Math.max(
+          1,
+          speedRes.downloadDurationMs || speedRes.latencyMs || performance.now() - speedStart
+        );
+        const downloadedBytes = Number(speedRes.bodyBytes || 0);
+        const fallbackSpeedMbps =
+          speedRes.ok && speedRes.statusCode === 200 && downloadedBytes > 0
+            ? Math.round(((downloadedBytes * 8) / (downloadElapsedMs / 1000) / 1_000_000) * 100) / 100
+            : 0.25;
+        const { speedBonus, score } = computeCompositeScore({
+          avgLatencyMs,
+          jitterMs,
+          speedMbps: fallbackSpeedMbps,
+        });
+        const reliabilityPenalty = strictStabilityOk ? 4 : 12;
+        fallbackNode = {
+          ...candidate,
+          passed: true,
+          fallback_eligible: true,
+          quality_tier: 'adaptive_fallback',
+          rounds_passed: roundsPassed,
+          total_rounds: GATE_LIMITS.STABILITY_ROUNDS,
+          country_code: geoCheck.countryCode,
+          avg_latency_ms: avgLatencyMs,
+          jitter_ms: jitterMs,
+          speed_mbps: fallbackSpeedMbps,
+          speed_bonus: speedBonus,
+          quality_score: Math.max(1, Math.round((score - reliabilityPenalty) * 100) / 100),
+          verified_at: new Date().toISOString(),
+        };
+      }
+    }
+
+    return {
+      ...candidate,
+      passed: false,
+      failed_gate: failedGate,
+      rounds_passed: roundsPassed,
+      total_rounds: GATE_LIMITS.STABILITY_ROUNDS,
+      avg_latency_ms: avgLatencyMs,
+      jitter_ms: jitterMs,
+      reason: failReason,
+      ...(fallbackNode ? { fallback_node: fallbackNode } : {}),
+    };
+  }
+
+  // Gate 3: Anti-Sanction & Clean IP Verification
+  const gate3 = await evaluateAntiSanctionAndGeo(probeUrl, proxyPort, probeTimeoutMs);
+  if (!gate3.ok) {
+    return {
+      ...candidate,
+      passed: false,
+      failed_gate: gate3.failed_gate,
+      rounds_passed: roundsPassed,
+      total_rounds: GATE_LIMITS.STABILITY_ROUNDS,
+      avg_latency_ms: avgLatencyMs,
+      jitter_ms: jitterMs,
+      reason: gate3.reason,
+    };
+  }
+  const countryCode = gate3.countryCode;
 
   // Gate 4: Minimum Throughput Check (256KB-512KB download)
   const speedUrl = `https://speed.cloudflare.com/__down?bytes=${minSpeedBytes}`;
@@ -421,6 +527,8 @@ export async function probeNodeWithGates(candidate, proxyPort, options = {}) {
       ...candidate,
       passed: false,
       failed_gate: 'gate4_throughput',
+      rounds_passed: roundsPassed,
+      total_rounds: GATE_LIMITS.STABILITY_ROUNDS,
       avg_latency_ms: avgLatencyMs,
       jitter_ms: jitterMs,
       country_code: countryCode,
@@ -432,15 +540,42 @@ export async function probeNodeWithGates(candidate, proxyPort, options = {}) {
     Math.round(((downloadedBytes * 8) / (downloadElapsedMs / 1000) / 1_000_000) * 100) / 100;
 
   if (speedMbps < minSpeedMbps) {
+    let fallbackNode = null;
+    if (collectFallback && avgLatencyMs <= fallbackMaxLatencyMs && speedMbps >= 0.15) {
+      const { speedBonus, score } = computeCompositeScore({
+        avgLatencyMs,
+        jitterMs,
+        speedMbps,
+      });
+      fallbackNode = {
+        ...candidate,
+        passed: true,
+        fallback_eligible: true,
+        quality_tier: 'adaptive_fallback',
+        rounds_passed: roundsPassed,
+        total_rounds: GATE_LIMITS.STABILITY_ROUNDS,
+        country_code: countryCode,
+        avg_latency_ms: avgLatencyMs,
+        jitter_ms: jitterMs,
+        speed_mbps: speedMbps,
+        speed_bonus: speedBonus,
+        quality_score: Math.max(1, Math.round((score - 6) * 100) / 100),
+        verified_at: new Date().toISOString(),
+      };
+    }
+
     return {
       ...candidate,
       passed: false,
       failed_gate: 'gate4_throughput',
+      rounds_passed: roundsPassed,
+      total_rounds: GATE_LIMITS.STABILITY_ROUNDS,
       avg_latency_ms: avgLatencyMs,
       jitter_ms: jitterMs,
       country_code: countryCode,
       speed_mbps: speedMbps,
       reason: `throughput_too_slow:${speedMbps}Mbps<${minSpeedMbps}Mbps`,
+      ...(fallbackNode ? { fallback_node: fallbackNode } : {}),
     };
   }
 
@@ -453,6 +588,9 @@ export async function probeNodeWithGates(candidate, proxyPort, options = {}) {
   return {
     ...candidate,
     passed: true,
+    quality_tier: 'strict',
+    rounds_passed: roundsPassed,
+    total_rounds: GATE_LIMITS.STABILITY_ROUNDS,
     country_code: countryCode,
     avg_latency_ms: avgLatencyMs,
     jitter_ms: jitterMs,
@@ -668,6 +806,56 @@ async function testCandidateBatch(singboxBin, batchItems, options = {}) {
   }
 }
 
+export function applyAdaptiveFallbackTier(results, options = {}) {
+  const safeResults = Array.isArray(results) ? results : [];
+  const strictPassed = safeResults
+    .filter((r) => r && r.passed)
+    .map((r) => ({ ...r, quality_tier: r.quality_tier || 'strict' }));
+  const failed = safeResults.filter((r) => !r || !r.passed);
+
+  const adaptiveEnabled = options.adaptiveFallback !== false;
+  const minStrictTrigger = Number(
+    options.fallbackMinStrict ?? GATE_LIMITS.FALLBACK_TRIGGER_MIN_STRICT
+  );
+  const maxTotal = Number(options.fallbackMaxTotal ?? process.env.HARVESTER_TOP_LIMIT ?? 30);
+
+  let fallbackUsed = [];
+  if (adaptiveEnabled && strictPassed.length < minStrictTrigger) {
+    const candidates = failed
+      .map((r) => r?.fallback_node)
+      .filter(Boolean)
+      .sort((a, b) => {
+        if ((b.quality_score || 0) !== (a.quality_score || 0)) {
+          return (b.quality_score || 0) - (a.quality_score || 0);
+        }
+        if ((b.rounds_passed || 0) !== (a.rounds_passed || 0)) {
+          return (b.rounds_passed || 0) - (a.rounds_passed || 0);
+        }
+        return (a.avg_latency_ms || 9999) - (b.avg_latency_ms || 9999);
+      });
+    const room = Math.max(0, maxTotal - strictPassed.length);
+    fallbackUsed = candidates.slice(0, room);
+  }
+
+  const combinedPassed = [...strictPassed, ...fallbackUsed];
+  const gateFailures = {};
+  for (const item of failed) {
+    const gate = item?.failed_gate || 'unknown';
+    gateFailures[gate] = (gateFailures[gate] || 0) + 1;
+  }
+
+  return {
+    tested_count: safeResults.length,
+    strict_passed_count: strictPassed.length,
+    fallback_passed_count: fallbackUsed.length,
+    fallback_triggered: fallbackUsed.length > 0,
+    passed_count: combinedPassed.length,
+    failed_count: safeResults.length - combinedPassed.length,
+    gate_failures: gateFailures,
+    passed_nodes: combinedPassed,
+  };
+}
+
 export async function runStressTests(candidates, options = {}) {
   const maxCandidates = Number(
     options.maxCandidates ?? process.env.HARVESTER_MAX_TEST_CANDIDATES ?? 350
@@ -679,31 +867,25 @@ export async function runStressTests(candidates, options = {}) {
   const list = Array.isArray(candidates) ? candidates.slice(0, maxCandidates) : [];
 
   const singboxBin = options.singboxBin || (await ensureSingboxBinary());
+  const batchOptions = {
+    ...options,
+    collectFallback: options.adaptiveFallback !== false,
+  };
   const results = [];
   for (let i = 0; i < list.length; i += batchSize) {
     const batch = list.slice(i, i + batchSize);
     console.log(
       `[Harvester Stage 2] Testing batch ${Math.floor(i / batchSize) + 1}/${Math.ceil(list.length / batchSize)} (${batch.length} nodes)...`
     );
-    const batchOut = await testCandidateBatch(singboxBin, batch, options);
+    const batchOut = await testCandidateBatch(singboxBin, batch, batchOptions);
     results.push(...batchOut);
   }
 
-  const passed = results.filter((r) => r.passed);
-  const failed = results.filter((r) => !r.passed);
-  const gateFailures = {};
-  for (const item of failed) {
-    const gate = item.failed_gate || 'unknown';
-    gateFailures[gate] = (gateFailures[gate] || 0) + 1;
-  }
+  const summary = applyAdaptiveFallbackTier(results, options);
 
   return {
     tested_at: new Date().toISOString(),
-    tested_count: results.length,
-    passed_count: passed.length,
-    failed_count: failed.length,
-    gate_failures: gateFailures,
-    passed_nodes: passed,
+    ...summary,
   };
 }
 

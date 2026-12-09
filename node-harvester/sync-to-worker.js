@@ -270,7 +270,11 @@ export function buildPipelineSummaryMarkdown(report) {
 
 export async function syncHarvestedNodesToWorker({
   verifiedData,
-  workerBaseUrl = process.env.WORKER_BASE_URL || process.env.SENTRA_WORKER_URL || DEFAULT_WORKER_BASE_URL,
+  workerBaseUrl =
+    process.env.WORKER_URL ||
+    process.env.WORKER_BASE_URL ||
+    process.env.SENTRA_WORKER_URL ||
+    DEFAULT_WORKER_BASE_URL,
   harvesterSecret = process.env.HARVESTER_SECRET || process.env.QUALITY_SECRET || '',
   sentryDsn = process.env.SENTRY_DSN || '',
   runUrl = buildGithubRunUrl(),
@@ -298,6 +302,9 @@ export async function syncHarvestedNodesToWorker({
       : [],
     tested_count: verifiedData?.tested_count ?? 0,
     passed_count: passedNodes.length,
+    strict_passed_count: verifiedData?.strict_passed_count ?? passedNodes.length,
+    fallback_passed_count: verifiedData?.fallback_passed_count ?? 0,
+    fallback_triggered: Boolean(verifiedData?.fallback_triggered),
     failed_count: verifiedData?.failed_count ?? 0,
     gate_failures: verifiedData?.gate_failures ?? {},
     synced_count: topNodes.length,
