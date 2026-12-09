@@ -1878,10 +1878,28 @@ function buildCorePanelCancelMarkup(): Record<string, unknown> {
   };
 }
 
+function buildCorePanelInboundMarkup(): Record<string, unknown> {
+  return {
+    inline_keyboard: [
+      [{ text: '✅ استفاده از پیش‌فرض (1)', callback_data: 'admin_add_panel_inbound_default' }],
+      [{ text: '❌ انصراف', callback_data: 'admin_add_panel_cancel' }],
+    ],
+  };
+}
+
+function buildCorePanelAuthRetryMarkup(): Record<string, unknown> {
+  return {
+    inline_keyboard: [
+      [{ text: '👤 تغییر نام کاربری', callback_data: 'admin_add_panel_retry_username' }],
+      [{ text: '❌ انصراف', callback_data: 'admin_add_panel_cancel' }],
+    ],
+  };
+}
+
 function buildAdminAddPanelTypeView(): { text: string; replyMarkup: Record<string, unknown> } {
   return {
     text:
-      `➕ <b>افزودن پنل هسته جدید (مرحله ۱ از ۴)</b>\n\n` +
+      `➕ <b>افزودن پنل هسته جدید (مرحله ۱)</b>\n\n` +
       `لطفاً نوع پنل بالادستی مورد نظر خود را انتخاب کنید:`,
     replyMarkup: {
       inline_keyboard: [
@@ -1895,25 +1913,88 @@ function buildAdminAddPanelTypeView(): { text: string; replyMarkup: Record<strin
   };
 }
 
-function buildCorePanelCredentialsPrompt(panelType: 'pasarguard' | 'marzban' | '3xui' | 'hiddify'): string {
-  if (panelType === 'hiddify') {
-    return (
-      `🔑 <b>اطلاعات احراز هویت هیدیفای (مرحله ۴ از ۴)</b>\n\n` +
-      `لطفاً کلید <b>Hiddify-API-Key</b> پنل را ارسال کنید:`
-    );
+async function verifyAndSaveWizardCorePanel(
+  env: Env,
+  params: {
+    chatId: number;
+    telegramId: number;
+    panelType: 'pasarguard' | 'marzban' | '3xui' | 'hiddify';
+    name: string;
+    baseUrl: string;
+    username: string | null;
+    secret: string;
+    inboundId: number;
   }
-  if (panelType === '3xui') {
-    return (
-      `🔑 <b>اطلاعات ورود 3x-ui (مرحله ۴ از ۴)</b>\n\n` +
-      `اطلاعات را به فرمت زیر ارسال کنید (<code>inbound_id</code> اختیاری است و پیش‌فرض <code>1</code> است):\n` +
-      `<code>username:password:inbound_id</code>\n\n` +
-      `مثال:\n<code>admin:mySecretPass:1</code>`
+): Promise<void> {
+  const liveTest = await testCorePanelConnection(env, {
+    id: 0,
+    panel_type: params.panelType,
+    base_url: params.baseUrl,
+    username: params.username,
+    secret: params.secret,
+    inbound_id: params.inboundId,
+  });
+
+  if (!liveTest.ok) {
+    if (params.panelType === 'hiddify') {
+      await setBotState(env.DB, params.telegramId, 'awaiting_panel_api_key', {
+        panelType: params.panelType,
+        name: params.name,
+        baseUrl: params.baseUrl,
+      });
+      await tgSendMessage(
+        env,
+        params.chatId,
+        `❌ <b>احراز هویت / اتصال به پنل ناموفق بود!</b>\n` +
+          `🔍 خطا: <code>${escapeHtml(sanitizeTelegramText(liveTest.error || 'Auth failed', 220))}</code>\n\n` +
+          `لطفاً کلید API صحیح را دوباره ارسال کنید یا انصراف دهید:`,
+        buildCorePanelCancelMarkup()
+      );
+      return;
+    }
+
+    await setBotState(env.DB, params.telegramId, 'awaiting_panel_password', {
+      panelType: params.panelType,
+      name: params.name,
+      baseUrl: params.baseUrl,
+      username: params.username,
+      inboundId: params.inboundId,
+    });
+    await tgSendMessage(
+      env,
+      params.chatId,
+      `❌ <b>احراز هویت / اتصال به پنل ناموفق بود!</b>\n` +
+        `🔍 خطا: <code>${escapeHtml(sanitizeTelegramText(liveTest.error || 'Auth failed', 220))}</code>\n\n` +
+        `لطفاً رمز عبور (Password) صحیح را دوباره وارد کنید، نام کاربری را تغییر دهید یا انصراف دهید:`,
+      buildCorePanelAuthRetryMarkup()
     );
+    return;
   }
-  return (
-    `🔑 <b>اطلاعات ورود ${escapeHtml(CORE_PANEL_TYPE_LABELS[panelType])} (مرحله ۴ از ۴)</b>\n\n` +
-    `نام کاربری و رمز عبور ادمین پنل را با دو نقطه ارسال کنید:\n` +
-    `<code>username:password</code>`
+
+  const created = await createCorePanelRecord(env.DB, {
+    name: params.name,
+    panelType: params.panelType,
+    baseUrl: params.baseUrl,
+    username: params.username,
+    secret: params.secret,
+    inboundId: params.inboundId,
+    lastHealthMs: liveTest.latencyMs,
+  });
+
+  await clearBotState(env.DB, params.telegramId);
+  await tgSendMessage(
+    env,
+    params.chatId,
+    `✅ پنل با موفقیت متصل و ذخیره شد (${liveTest.latencyMs}ms)\n\n` +
+      `🖥 نام: <b>${escapeHtml(sanitizeTelegramText(created.name, 48, 'Panel'))}</b>\n` +
+      `🔸 نوع: <code>${escapeHtml(created.panel_type)}</code>\n` +
+      `🌐 آدرس: <code>${escapeHtml(sanitizeTelegramText(created.base_url, 128))}</code>`,
+    {
+      inline_keyboard: [
+        [{ text: '🖥 مدیریت پنل‌های هسته', callback_data: 'admin_panels_menu' }],
+        [{ text: '🔙 بازگشت به پنل مدیریت', callback_data: 'adm_panel_home' }],
+      ],
+    }
   );
 }
 
@@ -5148,6 +5229,8 @@ async function handleCallbackQuery(
         data === 'admin_panels_menu' ||
         data === 'admin_add_panel_start' ||
         data === 'admin_add_panel_cancel' ||
+        data === 'admin_add_panel_inbound_default' ||
+        data === 'admin_add_panel_retry_username' ||
         data.startsWith('admin_add_panel_type:') ||
         data.startsWith('admin_panel_view:') ||
         data.startsWith('admin_panel_test:') ||
@@ -5183,13 +5266,77 @@ async function handleCallbackQuery(
         if (data.startsWith('admin_add_panel_type:')) {
           const panelType = data.slice('admin_add_panel_type:'.length);
           if (!isCorePanelType(panelType)) return;
-          await setBotState(env.DB, telegramId, 'admin_panel_wizard_name', { panelType });
+          await setBotState(env.DB, telegramId, 'awaiting_panel_name', { panelType });
           await sendOrEditView(env, chatId, messageId, {
             text:
-              `🏷 <b>نام نمایشی پنل (مرحله ۲ از ۴)</b>\n\n` +
-              `نوع انتخاب‌شده: <b>${escapeHtml(CORE_PANEL_TYPE_LABELS[panelType])}</b>\n` +
-              `یک نام کوتاه برای این پنل ارسال کنید (مثال: <code>پاسارگارد آلمان</code>):`,
+              `🏷 <b>انتخاب نوع: ${escapeHtml(CORE_PANEL_TYPE_LABELS[panelType])}</b>\n\n` +
+              `📝 یک نام دلخواه برای این پنل وارد کنید (مثلاً: پاسارگارد آلمان):`,
             replyMarkup: buildCorePanelCancelMarkup(),
+          });
+          return;
+        }
+
+        if (data === 'admin_add_panel_retry_username') {
+          const state = await getBotState(env.DB, telegramId);
+          const draft = state
+            ? (JSON.parse(state.payload_json || '{}') as {
+                panelType?: string;
+                name?: string;
+                baseUrl?: string;
+                inboundId?: number;
+              })
+            : {};
+          if (!isCorePanelType(draft.panelType) || !draft.name || !draft.baseUrl || draft.panelType === 'hiddify') {
+            await clearBotState(env.DB, telegramId);
+            await tgSendMessage(env, chatId, '❌ وضعیت گفتگو منقضی شد. لطفاً دوباره شروع کنید.');
+            return;
+          }
+          await setBotState(env.DB, telegramId, 'awaiting_panel_username', {
+            panelType: draft.panelType,
+            name: draft.name,
+            baseUrl: draft.baseUrl,
+            ...(typeof draft.inboundId === 'number' ? { inboundId: draft.inboundId } : {}),
+          });
+          await sendOrEditView(env, chatId, messageId, {
+            text: `👤 نام کاربری (Username) ادمین پنل را وارد کنید:`,
+            replyMarkup: buildCorePanelCancelMarkup(),
+          });
+          return;
+        }
+
+        if (data === 'admin_add_panel_inbound_default') {
+          const state = await getBotState(env.DB, telegramId);
+          const draft = state
+            ? (JSON.parse(state.payload_json || '{}') as {
+                panelType?: string;
+                name?: string;
+                baseUrl?: string;
+                username?: string;
+                password?: string;
+              })
+            : {};
+          if (
+            !state ||
+            state.state_type !== 'awaiting_panel_inbound_id' ||
+            draft.panelType !== '3xui' ||
+            !draft.name ||
+            !draft.baseUrl ||
+            !draft.username ||
+            !draft.password
+          ) {
+            await clearBotState(env.DB, telegramId);
+            await tgSendMessage(env, chatId, '❌ وضعیت گفتگو منقضی شد. لطفاً دوباره شروع کنید.');
+            return;
+          }
+          await verifyAndSaveWizardCorePanel(env, {
+            chatId,
+            telegramId,
+            panelType: '3xui',
+            name: draft.name,
+            baseUrl: draft.baseUrl,
+            username: draft.username,
+            secret: draft.password,
+            inboundId: 1,
           });
           return;
         }
@@ -7949,7 +8096,7 @@ async function handleTextMessage(
         return;
       }
 
-      if (state.state_type.startsWith('admin_')) {
+      if (state.state_type.startsWith('admin_') || state.state_type.startsWith('awaiting_panel_')) {
         if (!isAdmin) {
           await clearBotState(env.DB, telegramId);
           await tgSendMessage(env, chatId, '⛔ دسترسی غیرمجاز');
@@ -8485,7 +8632,7 @@ async function handleTextMessage(
           return;
         }
 
-        if (state.state_type === 'admin_panel_wizard_name') {
+        if (state.state_type === 'awaiting_panel_name') {
           if (!isEnvSuperAdmin(env, telegramId)) {
             await clearBotState(env.DB, telegramId);
             await tgSendMessage(env, chatId, '⛔ دسترسی غیرمجاز');
@@ -8507,22 +8654,21 @@ async function handleTextMessage(
             );
             return;
           }
-          await setBotState(env.DB, telegramId, 'admin_panel_wizard_url', {
+          await setBotState(env.DB, telegramId, 'awaiting_panel_url', {
             panelType: draft.panelType,
             name: cleanName,
           });
           await tgSendMessage(
             env,
             chatId,
-            `🌐 <b>آدرس پایه پنل (مرحله ۳ از ۴)</b>\n\n` +
-              `نام پنل: <b>${escapeHtml(cleanName)}</b>\n` +
-              `لطفاً آدرس کامل پنل را ارسال کنید (بدون مسیر اضافه یا با پورت، مثال: <code>https://panel.example.com:2053</code>):`,
+            `🌐 <b>نام پنل:</b> <b>${escapeHtml(cleanName)}</b>\n\n` +
+              `🔗 آدرس کامل پنل (URL) را وارد کنید (مثلاً: https://panel.example.com:2053):`,
             buildCorePanelCancelMarkup()
           );
           return;
         }
 
-        if (state.state_type === 'admin_panel_wizard_url') {
+        if (state.state_type === 'awaiting_panel_url') {
           if (!isEnvSuperAdmin(env, telegramId)) {
             await clearBotState(env.DB, telegramId);
             await tgSendMessage(env, chatId, '⛔ دسترسی غیرمجاز');
@@ -8547,7 +8693,23 @@ async function handleTextMessage(
             );
             return;
           }
-          await setBotState(env.DB, telegramId, 'admin_panel_wizard_creds', {
+
+          if (draft.panelType === 'hiddify') {
+            await setBotState(env.DB, telegramId, 'awaiting_panel_api_key', {
+              panelType: draft.panelType,
+              name: draft.name,
+              baseUrl: normalized.baseUrl,
+            });
+            await tgSendMessage(
+              env,
+              chatId,
+              '🔑 کلید API پنل هیدیفای (Hiddify-API-Key) را وارد کنید:',
+              buildCorePanelCancelMarkup()
+            );
+            return;
+          }
+
+          await setBotState(env.DB, telegramId, 'awaiting_panel_username', {
             panelType: draft.panelType,
             name: draft.name,
             baseUrl: normalized.baseUrl,
@@ -8555,13 +8717,13 @@ async function handleTextMessage(
           await tgSendMessage(
             env,
             chatId,
-            buildCorePanelCredentialsPrompt(draft.panelType),
+            '👤 نام کاربری (Username) ادمین پنل را وارد کنید:',
             buildCorePanelCancelMarkup()
           );
           return;
         }
 
-        if (state.state_type === 'admin_panel_wizard_creds') {
+        if (state.state_type === 'awaiting_panel_api_key') {
           if (!isEnvSuperAdmin(env, telegramId)) {
             await clearBotState(env.DB, telegramId);
             await tgSendMessage(env, chatId, '⛔ دسترسی غیرمجاز');
@@ -8572,7 +8734,98 @@ async function handleTextMessage(
             name?: string;
             baseUrl?: string;
           };
-          if (!isCorePanelType(draft.panelType) || !draft.name || !draft.baseUrl) {
+          if (draft.panelType !== 'hiddify' || !draft.name || !draft.baseUrl) {
+            await clearBotState(env.DB, telegramId);
+            await tgSendMessage(env, chatId, '❌ وضعیت گفتگو منقضی شد. لطفاً دوباره شروع کنید.');
+            return;
+          }
+          await tgDeleteMessage(env, chatId, msg.message_id);
+          const apiKey = text.replace(/^`+|`+$/g, '').trim();
+          if (!apiKey || apiKey.length < 4 || /[\r\n]/.test(apiKey)) {
+            await tgSendMessage(
+              env,
+              chatId,
+              '❌ کلید Hiddify-API-Key نامعتبر است. لطفاً مقدار کامل کلید API را ارسال کنید:',
+              buildCorePanelCancelMarkup()
+            );
+            return;
+          }
+          await verifyAndSaveWizardCorePanel(env, {
+            chatId,
+            telegramId,
+            panelType: 'hiddify',
+            name: draft.name,
+            baseUrl: draft.baseUrl,
+            username: null,
+            secret: apiKey,
+            inboundId: 1,
+          });
+          return;
+        }
+
+        if (state.state_type === 'awaiting_panel_username') {
+          if (!isEnvSuperAdmin(env, telegramId)) {
+            await clearBotState(env.DB, telegramId);
+            await tgSendMessage(env, chatId, '⛔ دسترسی غیرمجاز');
+            return;
+          }
+          const draft = JSON.parse(state.payload_json || '{}') as {
+            panelType?: string;
+            name?: string;
+            baseUrl?: string;
+            inboundId?: number;
+          };
+          if (!isCorePanelType(draft.panelType) || draft.panelType === 'hiddify' || !draft.name || !draft.baseUrl) {
+            await clearBotState(env.DB, telegramId);
+            await tgSendMessage(env, chatId, '❌ وضعیت گفتگو منقضی شد. لطفاً دوباره شروع کنید.');
+            return;
+          }
+          const username = text.trim();
+          if (!username || /[\r\n]/.test(username)) {
+            await tgSendMessage(
+              env,
+              chatId,
+              '❌ نام کاربری نمی‌تواند خالی یا چندخطی باشد. لطفاً نام کاربری ادمین پنل را وارد کنید:',
+              buildCorePanelCancelMarkup()
+            );
+            return;
+          }
+          await setBotState(env.DB, telegramId, 'awaiting_panel_password', {
+            panelType: draft.panelType,
+            name: draft.name,
+            baseUrl: draft.baseUrl,
+            username,
+            ...(typeof draft.inboundId === 'number' ? { inboundId: draft.inboundId } : {}),
+          });
+          await tgSendMessage(
+            env,
+            chatId,
+            '🔑 رمز عبور (Password) ادمین پنل را وارد کنید:',
+            buildCorePanelCancelMarkup()
+          );
+          return;
+        }
+
+        if (state.state_type === 'awaiting_panel_password') {
+          if (!isEnvSuperAdmin(env, telegramId)) {
+            await clearBotState(env.DB, telegramId);
+            await tgSendMessage(env, chatId, '⛔ دسترسی غیرمجاز');
+            return;
+          }
+          const draft = JSON.parse(state.payload_json || '{}') as {
+            panelType?: string;
+            name?: string;
+            baseUrl?: string;
+            username?: string;
+            inboundId?: number;
+          };
+          if (
+            !isCorePanelType(draft.panelType) ||
+            draft.panelType === 'hiddify' ||
+            !draft.name ||
+            !draft.baseUrl ||
+            !draft.username
+          ) {
             await clearBotState(env.DB, telegramId);
             await tgSendMessage(env, chatId, '❌ وضعیت گفتگو منقضی شد. لطفاً دوباره شروع کنید.');
             return;
@@ -8580,63 +8833,104 @@ async function handleTextMessage(
 
           await tgDeleteMessage(env, chatId, msg.message_id);
 
-          const parsedCreds = parseCorePanelCredentialsInput(draft.panelType, text);
-          if (!parsedCreds.ok) {
+          // Preserve exact password string (including colons, symbols, or edge spaces) without trimming
+          const password = typeof msg.text === 'string' ? msg.text : '';
+          if (!password || /[\r\n]/.test(password)) {
             await tgSendMessage(
               env,
               chatId,
-              `❌ ${escapeHtml(parsedCreds.error)}`,
+              '❌ رمز عبور نمی‌تواند خالی یا چندخطی باشد. لطفاً رمز عبور صحیح را وارد کنید:',
               buildCorePanelCancelMarkup()
             );
             return;
           }
 
-          const liveTest = await testCorePanelConnection(env, {
-            id: 0,
-            panel_type: draft.panelType,
-            base_url: draft.baseUrl,
-            username: parsedCreds.value.username,
-            secret: parsedCreds.value.secret,
-            inbound_id: parsedCreds.value.inboundId,
-          });
-
-          if (!liveTest.ok) {
+          if (draft.panelType === '3xui' && typeof draft.inboundId !== 'number') {
+            await setBotState(env.DB, telegramId, 'awaiting_panel_inbound_id', {
+              panelType: '3xui',
+              name: draft.name,
+              baseUrl: draft.baseUrl,
+              username: draft.username,
+              password,
+            });
             await tgSendMessage(
               env,
               chatId,
-              `❌ <b>احراز هویت / اتصال به پنل ناموفق بود!</b>\n` +
-                `🔍 خطا: <code>${escapeHtml(sanitizeTelegramText(liveTest.error || 'Auth failed', 220))}</code>\n\n` +
-                `لطفاً اطلاعات ورود صحیح را دوباره ارسال کنید یا انصراف دهید:`,
-              buildCorePanelCancelMarkup()
+              '🔢 شماره Inbound ID را وارد کنید (یا روی دکمه پیش‌فرض بزنید):',
+              buildCorePanelInboundMarkup()
             );
             return;
           }
 
-          const created = await createCorePanelRecord(env.DB, {
-            name: draft.name,
-            panelType: draft.panelType,
-            baseUrl: draft.baseUrl,
-            username: parsedCreds.value.username,
-            secret: parsedCreds.value.secret,
-            inboundId: parsedCreds.value.inboundId,
-            lastHealthMs: liveTest.latencyMs,
-          });
-
-          await clearBotState(env.DB, telegramId);
-          await tgSendMessage(
-            env,
+          await verifyAndSaveWizardCorePanel(env, {
             chatId,
-            `✅ پنل با موفقیت متصل و ذخیره شد (${liveTest.latencyMs}ms)\n\n` +
-              `🖥 نام: <b>${escapeHtml(sanitizeTelegramText(created.name, 48, 'Panel'))}</b>\n` +
-              `🔸 نوع: <code>${escapeHtml(created.panel_type)}</code>\n` +
-              `🌐 آدرس: <code>${escapeHtml(sanitizeTelegramText(created.base_url, 128))}</code>`,
-            {
-              inline_keyboard: [
-                [{ text: '🖥 مدیریت پنل‌های هسته', callback_data: 'admin_panels_menu' }],
-                [{ text: '🔙 بازگشت به پنل مدیریت', callback_data: 'adm_panel_home' }],
-              ],
-            }
-          );
+            telegramId,
+            panelType: draft.panelType,
+            name: draft.name,
+            baseUrl: draft.baseUrl,
+            username: draft.username,
+            secret: password,
+            inboundId: typeof draft.inboundId === 'number' ? draft.inboundId : 1,
+          });
+          return;
+        }
+
+        if (state.state_type === 'awaiting_panel_inbound_id') {
+          if (!isEnvSuperAdmin(env, telegramId)) {
+            await clearBotState(env.DB, telegramId);
+            await tgSendMessage(env, chatId, '⛔ دسترسی غیرمجاز');
+            return;
+          }
+          const draft = JSON.parse(state.payload_json || '{}') as {
+            panelType?: string;
+            name?: string;
+            baseUrl?: string;
+            username?: string;
+            password?: string;
+          };
+          if (
+            draft.panelType !== '3xui' ||
+            !draft.name ||
+            !draft.baseUrl ||
+            !draft.username ||
+            !draft.password
+          ) {
+            await clearBotState(env.DB, telegramId);
+            await tgSendMessage(env, chatId, '❌ وضعیت گفتگو منقضی شد. لطفاً دوباره شروع کنید.');
+            return;
+          }
+
+          const rawId = text.trim();
+          if (!/^\d+$/.test(rawId)) {
+            await tgSendMessage(
+              env,
+              chatId,
+              '❌ شناسه Inbound باید یک عدد صحیح بزرگ‌تر از صفر باشد. لطفاً شماره Inbound ID را وارد کنید یا از پیش‌فرض استفاده کنید:',
+              buildCorePanelInboundMarkup()
+            );
+            return;
+          }
+          const inboundId = Number(rawId);
+          if (!Number.isSafeInteger(inboundId) || inboundId < 1 || inboundId > 999999) {
+            await tgSendMessage(
+              env,
+              chatId,
+              '❌ شناسه Inbound باید عددی بین ۱ تا ۹۹۹۹۹۹ باشد:',
+              buildCorePanelInboundMarkup()
+            );
+            return;
+          }
+
+          await verifyAndSaveWizardCorePanel(env, {
+            chatId,
+            telegramId,
+            panelType: '3xui',
+            name: draft.name,
+            baseUrl: draft.baseUrl,
+            username: draft.username,
+            secret: draft.password,
+            inboundId,
+          });
           return;
         }
       }

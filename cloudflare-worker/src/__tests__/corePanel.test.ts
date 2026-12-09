@@ -540,13 +540,15 @@ test('provisionCoreUserForAccount load-balances to the active panel with fewest 
   }
 });
 
-test('Telegram Admin Multi-Panel Wizard restricts access to ADMIN_TELEGRAM_ID, validates live creds, toggles, tests, deletes, and provisions on trial activation', async () => {
+test('Telegram Admin Multi-Panel Wizard restricts access to ADMIN_TELEGRAM_ID, collects separate username/password/inbound_id, validates live creds, toggles, tests, deletes, and provisions on trial activation', async () => {
   const { db, sqlite } = createSqliteD1Adapter();
   const ADMIN_ID = 999001;
   const USER_ID = 555002;
 
   const tgCalls: Array<{ method: string; body: Record<string, unknown> }> = [];
   let xuiAuthAttempt = 0;
+  let lastReceivedUsername = '';
+  let lastReceivedPassword = '';
 
   const originalFetch = globalThis.fetch;
   globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
@@ -569,7 +571,9 @@ test('Telegram Admin Multi-Panel Wizard restricts access to ADMIN_TELEGRAM_ID, v
         username: string;
         password: string;
       };
-      if (reqBody.password !== 'validpass') {
+      lastReceivedUsername = reqBody.username;
+      lastReceivedPassword = reqBody.password;
+      if (reqBody.password !== 'valid:pass:123') {
         return new Response(JSON.stringify({ success: false, msg: 'Invalid password' }), {
           status: 401,
         });
@@ -636,6 +640,12 @@ test('Telegram Admin Multi-Panel Wizard restricts access to ADMIN_TELEGRAM_ID, v
     assert.equal(res.status, 200);
   }
 
+  function currentWizardState(): { state_type: string; payload_json: string } | undefined {
+    return sqlite
+      .prepare('SELECT state_type, payload_json FROM telegram_states WHERE telegram_id = ?')
+      .get(ADMIN_ID) as { state_type: string; payload_json: string } | undefined;
+  }
+
   try {
     // 1. Non-admin is strictly denied
     await sendCb(USER_ID, 'admin_panels_menu');
@@ -651,28 +661,53 @@ test('Telegram Admin Multi-Panel Wizard restricts access to ADMIN_TELEGRAM_ID, v
     const homeMarkupStr = JSON.stringify(homeEdit.body.reply_markup || {});
     assert.ok(homeMarkupStr.includes('admin_panels_menu'));
 
-    // 3. Start Add Panel wizard -> pick 3xui -> Name (with flag emoji) -> URL (trailing slash) -> bad creds -> retry good creds
+    // 3. Start Add Panel wizard -> pick 3xui -> awaiting_panel_name -> awaiting_panel_url -> awaiting_panel_username -> awaiting_panel_password -> awaiting_panel_inbound_id
     await sendCb(ADMIN_ID, 'admin_add_panel_start');
     assert.ok(
       tgCalls.some((c) => JSON.stringify(c.body.reply_markup || {}).includes('admin_add_panel_type:3xui'))
     );
 
     await sendCb(ADMIN_ID, 'admin_add_panel_type:3xui');
-    await sendMsg(ADMIN_ID, '🇩🇪 سرور گیمینگ X-UI');
-    await sendMsg(ADMIN_ID, 'https://xui-wizard.example.com:2053/');
+    assert.equal(currentWizardState()?.state_type, 'awaiting_panel_name');
 
-    // First attempt with wrong credentials fails live test and keeps state for retry
-    await sendMsg(ADMIN_ID, 'admin:wrongpass:4');
+    await sendMsg(ADMIN_ID, '🇩🇪 سرور گیمینگ X-UI');
+    assert.equal(currentWizardState()?.state_type, 'awaiting_panel_url');
+
+    await sendMsg(ADMIN_ID, 'https://xui-wizard.example.com:2053/');
+    assert.equal(currentWizardState()?.state_type, 'awaiting_panel_username');
+    assert.ok(
+      tgCalls.some((c) => String(c.body.text || '').includes('نام کاربری (Username)'))
+    );
+
+    await sendMsg(ADMIN_ID, 'xui_admin');
+    assert.equal(currentWizardState()?.state_type, 'awaiting_panel_password');
+    assert.ok(
+      tgCalls.some((c) => String(c.body.text || '').includes('رمز عبور (Password)'))
+    );
+
+    // Wrong password containing colons moves to inbound_id then fails auth cleanly for retry
+    await sendMsg(ADMIN_ID, 'wrong:pass');
+    assert.equal(currentWizardState()?.state_type, 'awaiting_panel_inbound_id');
+    assert.ok(
+      tgCalls.some((c) => JSON.stringify(c.body.reply_markup || {}).includes('admin_add_panel_inbound_default'))
+    );
+
+    await sendMsg(ADMIN_ID, '4');
     assert.equal(xuiAuthAttempt, 1);
+    assert.equal(lastReceivedUsername, 'xui_admin');
+    assert.equal(lastReceivedPassword, 'wrong:pass');
+    assert.equal(currentWizardState()?.state_type, 'awaiting_panel_password');
     assert.ok(
       tgCalls.some((c) => c.method === 'sendMessage' && String(c.body.text).includes('401')),
       'Failed live test must display exact HTTP error'
     );
     assert.equal((await listCorePanels(db)).length, 0);
 
-    // Second attempt succeeds and persists panel
-    await sendMsg(ADMIN_ID, 'admin:validpass:4');
+    // Second password attempt (with multiple colons!) succeeds and persists panel with preserved inbound_id=4
+    await sendMsg(ADMIN_ID, 'valid:pass:123');
     assert.equal(xuiAuthAttempt, 2);
+    assert.equal(lastReceivedUsername, 'xui_admin');
+    assert.equal(lastReceivedPassword, 'valid:pass:123');
     assert.ok(
       tgCalls.some(
         (c) =>
@@ -680,11 +715,14 @@ test('Telegram Admin Multi-Panel Wizard restricts access to ADMIN_TELEGRAM_ID, v
           String(c.body.text).includes('✅ پنل با موفقیت متصل و ذخیره شد')
       )
     );
+    assert.equal(currentWizardState(), undefined);
 
     const panels = await listCorePanels(db);
     assert.equal(panels.length, 1);
     assert.equal(panels[0].panel_type, '3xui');
     assert.equal(panels[0].base_url, 'https://xui-wizard.example.com:2053');
+    assert.equal(panels[0].username, 'xui_admin');
+    assert.equal(panels[0].secret, 'valid:pass:123');
     assert.equal(panels[0].inbound_id, 4);
     assert.ok((panels[0].last_health_ms ?? 0) > 0);
 
@@ -716,3 +754,190 @@ test('Telegram Admin Multi-Panel Wizard restricts access to ADMIN_TELEGRAM_ID, v
     globalThis.fetch = originalFetch;
   }
 });
+
+test('Telegram Add-Panel wizard handles separate username & password steps (with colons) for PasarGuard, Marzban, 3x-ui default button, and Hiddify API key', async () => {
+  const { db, sqlite } = createSqliteD1Adapter();
+  const ADMIN_ID = 999007;
+
+  const tgCalls: Array<{ method: string; body: Record<string, unknown> }> = [];
+  const authRequests: Array<{ host: string; username: string | null; password: string }> = [];
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+    const urlStr = String(url);
+    if (urlStr.includes('api.telegram.org')) {
+      const method = urlStr.split('/').pop() || 'unknown';
+      const body =
+        typeof init?.body === 'string'
+          ? (JSON.parse(init.body) as Record<string, unknown>)
+          : {};
+      tgCalls.push({ method, body });
+      return new Response(JSON.stringify({ ok: true, result: { message_id: tgCalls.length } }), {
+        status: 200,
+      });
+    }
+
+    if (urlStr === 'https://pg-sep.example.com/api/admin/token' || urlStr === 'https://mz-sep.example.com/api/admin/token') {
+      const form = new URLSearchParams(String(init?.body || ''));
+      authRequests.push({
+        host: new URL(urlStr).hostname,
+        username: form.get('username'),
+        password: form.get('password') || '',
+      });
+      return new Response(JSON.stringify({ access_token: 'jwt-ok' }), { status: 200 });
+    }
+
+    if (urlStr === 'https://xui-default.example.com:2053/login') {
+      const reqBody = JSON.parse(String(init?.body || '{}')) as { username: string; password: string };
+      authRequests.push({
+        host: 'xui-default.example.com',
+        username: reqBody.username,
+        password: reqBody.password,
+      });
+      return new Response(JSON.stringify({ success: true }), {
+        status: 200,
+        headers: { 'Set-Cookie': '3x-ui=sess_def; Path=/' },
+      });
+    }
+
+    if (urlStr === 'https://hf-wizard.example.com/api/v2/admin/user/') {
+      const headers = new Headers(init?.headers);
+      authRequests.push({
+        host: 'hf-wizard.example.com',
+        username: null,
+        password: headers.get('Hiddify-API-Key') || '',
+      });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+
+    return new Response('Not Found', { status: 404 });
+  }) as typeof fetch;
+
+  const env = {
+    DB: db,
+    TELEGRAM_BOT_TOKEN: 'bot-token-test',
+    ADMIN_TELEGRAM_ID: String(ADMIN_ID),
+  } as Env;
+
+  async function sendCb(data: string) {
+    tgCalls.length = 0;
+    const res = await handleTelegramWebhook(
+      new Request('https://worker.test/telegram/webhook', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          update_id: Math.floor(Math.random() * 100000),
+          callback_query: {
+            id: `cb-${Date.now()}`,
+            from: { id: ADMIN_ID, is_bot: false, first_name: 'Admin' },
+            message: { message_id: 11, chat: { id: ADMIN_ID, type: 'private' } },
+            data,
+          },
+        }),
+      }),
+      env
+    );
+    assert.equal(res.status, 200);
+  }
+
+  async function sendMsg(text: string) {
+    tgCalls.length = 0;
+    const res = await handleTelegramWebhook(
+      new Request('https://worker.test/telegram/webhook', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          update_id: Math.floor(Math.random() * 100000),
+          message: {
+            message_id: 50 + Math.floor(Math.random() * 500),
+            from: { id: ADMIN_ID, is_bot: false, first_name: 'Admin' },
+            chat: { id: ADMIN_ID, type: 'private' },
+            date: Math.floor(Date.now() / 1000),
+            text,
+          },
+        }),
+      }),
+      env
+    );
+    assert.equal(res.status, 200);
+  }
+
+  function currentState(): string | undefined {
+    const row = sqlite
+      .prepare('SELECT state_type FROM telegram_states WHERE telegram_id = ?')
+      .get(ADMIN_ID) as { state_type: string } | undefined;
+    return row?.state_type;
+  }
+
+  try {
+    // 1. PasarGuard: separate username & password containing ':' -> saves directly after password
+    await sendCb('admin_add_panel_type:pasarguard');
+    assert.equal(currentState(), 'awaiting_panel_name');
+    await sendMsg('پاسارگارد آلمان');
+    assert.equal(currentState(), 'awaiting_panel_url');
+    await sendMsg('https://pg-sep.example.com/');
+    assert.equal(currentState(), 'awaiting_panel_username');
+    await sendMsg('pgadmin');
+    assert.equal(currentState(), 'awaiting_panel_password');
+    await sendMsg('pg:pass:with:colons!');
+    assert.equal(currentState(), undefined);
+    assert.ok(tgCalls.some((c) => String(c.body.text || '').includes('✅ پنل با موفقیت متصل و ذخیره شد')));
+
+    // 2. Marzban: separate username & password containing ':' & leading/internal spaces
+    await sendCb('admin_add_panel_type:marzban');
+    assert.equal(currentState(), 'awaiting_panel_name');
+    await sendMsg('مرزبان هلند');
+    assert.equal(currentState(), 'awaiting_panel_url');
+    await sendMsg('https://mz-sep.example.com');
+    assert.equal(currentState(), 'awaiting_panel_username');
+    await sendMsg('mzadmin');
+    assert.equal(currentState(), 'awaiting_panel_password');
+    await sendMsg('mz:sec:ret#99');
+    assert.equal(currentState(), undefined);
+    assert.ok(tgCalls.some((c) => String(c.body.text || '').includes('✅ پنل با موفقیت متصل و ذخیره شد')));
+
+    // 3. 3x-ui using default button (`admin_add_panel_inbound_default`)
+    await sendCb('admin_add_panel_type:3xui');
+    assert.equal(currentState(), 'awaiting_panel_name');
+    await sendMsg('اکس‌یوآی فنلاند');
+    assert.equal(currentState(), 'awaiting_panel_url');
+    await sendMsg('https://xui-default.example.com:2053');
+    assert.equal(currentState(), 'awaiting_panel_username');
+    await sendMsg('xuiuser');
+    assert.equal(currentState(), 'awaiting_panel_password');
+    await sendMsg('xui:pass:colon');
+    assert.equal(currentState(), 'awaiting_panel_inbound_id');
+    await sendCb('admin_add_panel_inbound_default');
+    assert.equal(currentState(), undefined);
+    assert.ok(tgCalls.some((c) => String(c.body.text || '').includes('✅ پنل با موفقیت متصل و ذخیره شد')));
+
+    // 4. Hiddify branches from URL directly to awaiting_panel_api_key (no username/password split)
+    await sendCb('admin_add_panel_type:hiddify');
+    assert.equal(currentState(), 'awaiting_panel_name');
+    await sendMsg('هیدیفای فرانسه');
+    assert.equal(currentState(), 'awaiting_panel_url');
+    await sendMsg('https://hf-wizard.example.com/');
+    assert.equal(currentState(), 'awaiting_panel_api_key');
+    await sendMsg('hf_live_api_key_xyz');
+    assert.equal(currentState(), undefined);
+    assert.ok(tgCalls.some((c) => String(c.body.text || '').includes('✅ پنل با موفقیت متصل و ذخیره شد')));
+
+    assert.deepEqual(authRequests, [
+      { host: 'pg-sep.example.com', username: 'pgadmin', password: 'pg:pass:with:colons!' },
+      { host: 'mz-sep.example.com', username: 'mzadmin', password: 'mz:sec:ret#99' },
+      { host: 'xui-default.example.com', username: 'xuiuser', password: 'xui:pass:colon' },
+      { host: 'hf-wizard.example.com', username: null, password: 'hf_live_api_key_xyz' },
+    ]);
+
+    const savedPanels = await listCorePanels(db);
+    assert.equal(savedPanels.length, 4);
+    assert.equal(savedPanels.find((p) => p.panel_type === 'pasarguard')?.secret, 'pg:pass:with:colons!');
+    assert.equal(savedPanels.find((p) => p.panel_type === 'marzban')?.secret, 'mz:sec:ret#99');
+    assert.equal(savedPanels.find((p) => p.panel_type === '3xui')?.inbound_id, 1);
+    assert.equal(savedPanels.find((p) => p.panel_type === 'hiddify')?.username, null);
+    assert.equal(savedPanels.find((p) => p.panel_type === 'hiddify')?.secret, 'hf_live_api_key_xyz');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
