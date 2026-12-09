@@ -92,6 +92,12 @@ import {
   type PromoCodeRow,
 } from './adminFeatures.ts';
 import {
+  sanitizeTelegramPayload,
+  sanitizeTelegramReplyMarkup,
+  sanitizeTelegramText,
+  truncateTelegramText,
+} from './telegramUtf8.ts';
+import {
   createSupportForumTopic,
   deleteSupportForumTopic,
   dispatchErrorAlert,
@@ -467,10 +473,11 @@ export async function tgApi(
   }
 
   try {
+    const safePayload = sanitizeTelegramPayload(payload, method);
     const resp = await fetch(`https://api.telegram.org/bot${botToken}/${method}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
+      body: JSON.stringify(safePayload),
     });
 
     const rawText = await resp.text();
@@ -641,10 +648,11 @@ async function tgCallQuiet(
     return { ok: false, status: 0, description: 'MISSING_BOT_TOKEN' };
   }
   try {
+    const safePayload = sanitizeTelegramPayload(payload, method);
     const resp = await fetch(`https://api.telegram.org/bot${botToken}/${method}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
+      body: JSON.stringify(safePayload),
     });
     const rawText = await resp.text();
     let parsed: {
@@ -964,10 +972,10 @@ async function tgSendJsonDocument(
   try {
     const form = new FormData();
     form.append('chat_id', String(chatId));
-    form.append('caption', caption);
+    form.append('caption', sanitizeTelegramText(caption, 1024));
     form.append('parse_mode', 'HTML');
     if (replyMarkup) {
-      form.append('reply_markup', JSON.stringify(replyMarkup));
+      form.append('reply_markup', JSON.stringify(sanitizeTelegramReplyMarkup(replyMarkup)));
     }
     form.append(
       'document',
@@ -1817,9 +1825,10 @@ async function buildAdminWgNodesView(
   rows.push([{ text: '➕ افزودن نود وایرگارد گیمینگ', callback_data: 'adm_wg_node_add' }]);
 
   for (const n of nodes.slice(0, 12)) {
+    const safeWgName = sanitizeTelegramText(n.name, 14, 'WG');
     rows.push([
       {
-        text: `${n.is_active === 1 ? '⏸ غیرفعال‌سازی' : '▶️ فعال‌سازی'} #${n.id} ${n.name.slice(0, 14)}`,
+        text: `${n.is_active === 1 ? '⏸ غیرفعال‌سازی' : '▶️ فعال‌سازی'} #${n.id} ${safeWgName}`,
         callback_data: `adm_wg_node_toggle:${n.id}`,
       },
       {
@@ -1854,7 +1863,7 @@ async function buildAdminAdminsView(
 
   const adminRows: Array<Array<{ text: string; callback_data: string }>> = admins.map((a) => [
     {
-      text: `⚙️ ${a.name.slice(0, 22)} (${a.telegram_id})`,
+      text: `⚙️ ${sanitizeTelegramText(a.name, 22, 'Admin')} (${a.telegram_id})`,
       callback_data: `adm_admin_view_${a.telegram_id}`,
     },
   ]);
@@ -2195,7 +2204,7 @@ async function buildAdminPendingNodesView(
       : 'ناشناس';
     return (
       `🔹 <b>نود #${n.id}</b> — <code>${escapeHtml(n.protocol)}</code>\n` +
-      `   🏷 ${escapeHtml(n.tag.slice(0, 32))} | 🌍 ${escapeHtml(n.country_name)}\n` +
+      `   🏷 ${escapeHtml(sanitizeTelegramText(n.tag, 32, 'Node'))} | 🌍 ${escapeHtml(n.country_name)}\n` +
       `   🌐 <code>${escapeHtml(n.server_address)}:${n.server_port}</code> | 👤 اهداکننده: ${donor}`
     );
   });
@@ -2319,9 +2328,13 @@ function formatManagedNodeShortButton(node: ManagedAdminNode): string {
       : node.badge === '[WG-Gaming]'
         ? '🛰'
         : '🌾';
-  const nameTrimmed = node.name.length > 18 ? `${node.name.slice(0, 17)}…` : node.name;
+  const nameTrimmed = truncateTelegramText(node.name, 18, 'Node');
   const pingPart = node.latencyMs > 0 ? ` · ${node.latencyMs}ms` : '';
-  return `${shortTag} #${node.id} ${nameTrimmed} (${node.countryCode}${pingPart})`;
+  return sanitizeTelegramText(
+    `${shortTag} #${node.id} ${nameTrimmed} (${node.countryCode}${pingPart})`,
+    undefined,
+    'Node'
+  );
 }
 
 async function buildAdminNodesView(
@@ -2334,11 +2347,12 @@ async function buildAdminNodesView(
   const lines = pageData.items.map((n, idx) => {
     const num = pageData.page * pageData.pageSize + idx + 1;
     const pingText = n.latencyMs > 0 ? ` · <b>${n.latencyMs}ms</b>` : '';
+    const safeName = sanitizeTelegramText(n.name, 32, 'Node');
     return (
       `${num}. 🟢 <code>${escapeHtml(n.badge)}</code> <b>#${n.id}</b> ` +
-      `<code>${escapeHtml(n.protocol)}</code> | ${escapeHtml(n.name.slice(0, 32))} ` +
+      `<code>${escapeHtml(n.protocol)}</code> | ${escapeHtml(safeName)} ` +
       `(${escapeHtml(n.countryCode)})${pingText}\n` +
-      `   ↳ <code>${escapeHtml(n.endpoint)}</code> · ${escapeHtml(n.extraInfo)}`
+      `   ↳ <code>${escapeHtml(n.endpoint)}</code> · ${escapeHtml(sanitizeTelegramText(n.extraInfo, 64))}`
     );
   });
 
@@ -2555,7 +2569,9 @@ async function buildAdminSubscriptionsView(
   for (let i = 0; i < list.length; i += 2) {
     const rowBtns: Array<{ text: string; callback_data: string }> = [];
     for (const item of list.slice(i, i + 2)) {
-      const label = item.username ? `@${item.username}` : `#${item.id} (${item.first_name.slice(0, 10)})`;
+      const label = item.username
+        ? `@${sanitizeTelegramText(item.username, 24)}`
+        : `#${item.id} (${sanitizeTelegramText(item.first_name, 10, 'User')})`;
       rowBtns.push({ text: `⚙️ ${label}`, callback_data: `adm_sub_view_${item.id}` });
     }
     subButtons.push(rowBtns);
@@ -3586,7 +3602,7 @@ async function buildUserSupportView(
   const ticketLines = list.map(
     (t) =>
       `• <code>${escapeHtml(t.ticket_number)}</code> — ${statusMap[t.status] || escapeHtml(t.status)}\n` +
-      `  ${escapeHtml(t.subject.slice(0, 60))}`
+      `  ${escapeHtml(sanitizeTelegramText(t.subject, 60))}`
   );
 
   return {
@@ -6184,7 +6200,7 @@ async function forwardUserSupportMessageToGroup(
   if (params.largestPhoto) {
     const mediaCaption =
       supportHeader +
-      `📝 <b>توضیحات:</b> ${escapeHtml(params.effectiveBody.slice(0, 500))}\n\n` +
+      `📝 <b>توضیحات:</b> ${escapeHtml(sanitizeTelegramText(params.effectiveBody, 500))}\n\n` +
       footerHint;
     await sendMediaToTopic(
       env,
@@ -6200,7 +6216,7 @@ async function forwardUserSupportMessageToGroup(
     const mediaCaption =
       supportHeader +
       `📎 <b>فایل:</b> <code>${escapeHtml(params.attachedDoc.file_name || 'document')}</code>\n` +
-      `📝 <b>توضیحات:</b> ${escapeHtml(params.effectiveBody.slice(0, 450))}\n\n` +
+      `📝 <b>توضیحات:</b> ${escapeHtml(sanitizeTelegramText(params.effectiveBody, 450))}\n\n` +
       footerHint;
     await sendMediaToTopic(
       env,
@@ -6217,7 +6233,7 @@ async function forwardUserSupportMessageToGroup(
       env,
       'support',
       supportHeader +
-        `📝 <b>متن پیام:</b>\n${escapeHtml(params.effectiveBody.slice(0, 2000))}\n\n` +
+        `📝 <b>متن پیام:</b>\n${escapeHtml(sanitizeTelegramText(params.effectiveBody, 2000))}\n\n` +
         footerHint,
       sendOptions
     );
@@ -6260,7 +6276,7 @@ async function deliverAdminSupportReply(
     delivered = await tgApi(env, 'sendPhoto', {
       chat_id: params.targetUserId,
       photo: params.largestPhoto.file_id,
-      caption: replyCaption.slice(0, 1020),
+      caption: sanitizeTelegramText(replyCaption, 1020),
       parse_mode: 'HTML',
       ...replyExtra,
     });
@@ -6268,7 +6284,7 @@ async function deliverAdminSupportReply(
     delivered = await tgApi(env, 'sendDocument', {
       chat_id: params.targetUserId,
       document: params.attachedDoc.file_id,
-      caption: replyCaption.slice(0, 1020),
+      caption: sanitizeTelegramText(replyCaption, 1020),
       parse_mode: 'HTML',
       ...replyExtra,
     });
@@ -7504,7 +7520,7 @@ async function handleTextMessage(
           (largestPhoto
             ? '[تصویر پیوست‌شده توسط کاربر]'
             : `[فایل پیوست‌شده: ${attachedDoc?.file_name || 'document'}]`);
-        const subject = effectiveBody.split('\n')[0].slice(0, 80);
+        const subject = sanitizeTelegramText(effectiveBody.split('\n')[0], 80, 'تیکت پشتیبانی');
 
         await env.DB.prepare(
           `INSERT INTO support_tickets (ticket_number, user_id, subscription_id, category, subject, description, priority, status)
@@ -7516,7 +7532,7 @@ async function handleTextMessage(
             ensured.sub?.id ?? null,
             category,
             subject,
-            effectiveBody.slice(0, 2000)
+            sanitizeTelegramText(effectiveBody, 2000)
           )
           .run();
 

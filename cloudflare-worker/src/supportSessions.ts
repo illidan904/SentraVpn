@@ -7,6 +7,8 @@
  * while incurring zero DDL overhead on hot VPN config/node routes.
  */
 
+import { truncateTelegramText } from './telegramUtf8.ts';
+
 export const SUPPORT_TOPIC_ESCALATION_THRESHOLD = 3; // Escalate after > 2 messages/exchanges
 
 export interface SupportSessionRow {
@@ -1127,7 +1129,7 @@ export function buildSupportTopicTitle(params: {
   const suffix = ` (${params.userId})`;
   const prefix = '🎫 پشتیبانی: ';
   const maxNameLen = Math.max(8, 128 - prefix.length - suffix.length);
-  const clipped = display.length > maxNameLen ? `${display.slice(0, maxNameLen - 1)}…` : display;
+  const clipped = truncateTelegramText(display, maxNameLen, 'کاربر');
   return `${prefix}${clipped}${suffix}`;
 }
 

@@ -60,6 +60,7 @@ import {
   resetSubscriptionDevices,
   type IncomingDeviceMetadata,
 } from './deviceSessions.ts';
+import { sanitizeTelegramPayload } from './telegramUtf8.ts';
 import { checkUpstashRateLimit } from './upstash.ts';
 import { applyIspTuningToSingboxConfig } from '../../shared/iranIsps.js';
 import {
@@ -928,20 +929,25 @@ async function sendTelegram2faPrompt(params: {
     const res = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        chat_id: params.telegramId,
-        text,
-        parse_mode: 'HTML',
-        disable_web_page_preview: true,
-        reply_markup: {
-          inline_keyboard: [
-            [
-              { text: '✅ تایید ورود | Approve Login', callback_data: `approve_login:${params.pendingId}` },
-              { text: '❌ رد ورود | Deny Login', callback_data: `deny_login:${params.pendingId}` },
-            ],
-          ],
-        },
-      }),
+      body: JSON.stringify(
+        sanitizeTelegramPayload(
+          {
+            chat_id: params.telegramId,
+            text,
+            parse_mode: 'HTML',
+            disable_web_page_preview: true,
+            reply_markup: {
+              inline_keyboard: [
+                [
+                  { text: '✅ تایید ورود | Approve Login', callback_data: `approve_login:${params.pendingId}` },
+                  { text: '❌ رد ورود | Deny Login', callback_data: `deny_login:${params.pendingId}` },
+                ],
+              ],
+            },
+          },
+          'sendMessage'
+        )
+      ),
     });
     if (!res.ok) return null;
     const json = (await res.json().catch(() => null)) as {

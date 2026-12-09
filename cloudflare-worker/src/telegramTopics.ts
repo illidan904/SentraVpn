@@ -13,6 +13,10 @@ import { resolvePlanTier } from './singboxCompiler.ts';
 import { ensureSchemaColumns } from './supportSessions.ts';
 import { saveD1BackupMirrorToTurso } from './tursoClient.ts';
 import {
+  sanitizeTelegramPayload,
+  sanitizeTelegramText,
+} from './telegramUtf8.ts';
+import {
   executeD1Batch,
   invalidateNodesCache,
 } from './workerCache.ts';
@@ -350,7 +354,7 @@ export async function sendToDonatedTopicWithResult(
 
     const payload: Record<string, unknown> = {
       chat_id: groupId,
-      text: text.slice(0, 4000),
+      text: sanitizeTelegramText(text, 4000),
       parse_mode: 'HTML',
       disable_web_page_preview: true,
     };
@@ -366,7 +370,7 @@ export async function sendToDonatedTopicWithResult(
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
+        body: JSON.stringify(sanitizeTelegramPayload(payload, 'sendMessage')),
       }
     );
 
@@ -465,7 +469,7 @@ export async function sendToTopicWithResult(
 
     const payload: Record<string, unknown> = {
       chat_id: groupId,
-      text: text.slice(0, 4000),
+      text: sanitizeTelegramText(text, 4000),
       parse_mode: 'HTML',
       disable_web_page_preview: true,
     };
@@ -485,7 +489,7 @@ export async function sendToTopicWithResult(
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
+        body: JSON.stringify(sanitizeTelegramPayload(payload, 'sendMessage')),
       }
     );
 
@@ -570,7 +574,7 @@ export async function sendMediaToTopic(
     const payload: Record<string, unknown> = {
       chat_id: groupId,
       [fieldName]: media.fileId,
-      caption: media.caption.slice(0, 1020),
+      caption: sanitizeTelegramText(media.caption, 1020),
       parse_mode: 'HTML',
     };
     if (threadId !== null) {
@@ -589,7 +593,7 @@ export async function sendMediaToTopic(
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
+        body: JSON.stringify(sanitizeTelegramPayload(payload, method)),
       }
     );
 
@@ -639,7 +643,7 @@ export async function createSupportForumTopic(
       return { ok: false, error: 'Invalid management group ID' };
     }
 
-    const cleanName = name.trim().slice(0, 128);
+    const cleanName = sanitizeTelegramText(name, 128).trim();
     if (!cleanName) return { ok: false, error: 'Empty topic name' };
 
     const resp = await fetch(
@@ -647,10 +651,15 @@ export async function createSupportForumTopic(
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          chat_id: groupId,
-          name: cleanName,
-        }),
+        body: JSON.stringify(
+          sanitizeTelegramPayload(
+            {
+              chat_id: groupId,
+              name: cleanName,
+            },
+            'createForumTopic'
+          )
+        ),
       }
     );
 
@@ -949,7 +958,7 @@ export async function sendDatabaseBackup(
     if (canSendToForumTopic && topicTarget.threadId !== null) {
       form.append('message_thread_id', String(topicTarget.threadId));
     }
-    form.append('caption', caption);
+    form.append('caption', sanitizeTelegramText(caption, 1024));
     form.append('parse_mode', 'HTML');
     form.append(
       'document',
@@ -1081,13 +1090,18 @@ export async function sendQuietTelegramDm(
     const resp = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        chat_id: chatId,
-        text,
-        parse_mode: 'HTML',
-        disable_web_page_preview: true,
-        ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
-      }),
+      body: JSON.stringify(
+        sanitizeTelegramPayload(
+          {
+            chat_id: chatId,
+            text,
+            parse_mode: 'HTML',
+            disable_web_page_preview: true,
+            ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+          },
+          'sendMessage'
+        )
+      ),
     });
     if (!resp.ok) return false;
     const parsed = (await resp.json().catch(() => null)) as TelegramApiResponse | null;
