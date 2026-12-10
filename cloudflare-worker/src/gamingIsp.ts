@@ -139,7 +139,7 @@ function normalizeDnsId(raw: unknown): string | null {
 /**
  * GET /api/network/isp
  * Inspects `request.cf?.asn` and `request.cf?.asOrganization` (with optional `?isp_id=` override
- * and `?game_id=`) to identify the user's Iranian ISP across all 10 operators and merge
+ * and `?game_id=`) to identify the user's Iranian ISP across all 20 operators and merge
  * crowdsourced D1 latency telemetry with curated ISP presets.
  */
 export async function handleNetworkIspRequest(

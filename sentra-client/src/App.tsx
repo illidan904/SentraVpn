@@ -3,6 +3,7 @@ import type {
   ActiveGamingDnsState,
   ActiveServerSelection,
   BootstrapResponse,
+  BootstrapSubscription,
   ConnectionModeId,
   ConnectionStatus,
   DonatedOutboundRecord,
@@ -2240,6 +2241,49 @@ export const App: React.FC = () => {
 
   const outbounds = bootstrap?.outbounds || [];
   const totalProfilesCount = outbounds.length + personalConfigs.length;
+  const effectiveSubscription: BootstrapSubscription =
+    bootstrap?.subscription || {
+      tier:
+        session.tier ||
+        (session.plan_tier === 'flow_plus'
+          ? 'Sentra Flow+'
+          : session.plan_tier === 'pro'
+          ? 'Sentra Pro'
+          : 'Sentra Lite'),
+      plan_tier: session.plan_tier || 'free',
+      connect_code: session.connect_code ?? null,
+      token: session.subscription_token,
+      status: 'active',
+      upload_bytes: 0,
+      download_bytes: 0,
+      used_bytes: session.used_bytes ?? 0,
+      traffic_limit_bytes:
+        session.traffic_limit_bytes && session.traffic_limit_bytes > 0
+          ? session.traffic_limit_bytes
+          : session.plan_tier === 'flow_plus'
+          ? 120 * 1024 * 1024 * 1024
+          : session.plan_tier === 'pro'
+          ? 50 * 1024 * 1024 * 1024
+          : 5 * 1024 * 1024 * 1024,
+      remaining_bytes:
+        session.traffic_limit_bytes && session.traffic_limit_bytes > 0
+          ? Math.max(0, session.traffic_limit_bytes - (session.used_bytes ?? 0))
+          : session.plan_tier === 'flow_plus'
+          ? 120 * 1024 * 1024 * 1024
+          : session.plan_tier === 'pro'
+          ? 50 * 1024 * 1024 * 1024
+          : 5 * 1024 * 1024 * 1024,
+      used_gb: session.used_gb,
+      total_gb: session.total_gb,
+      web_browsing_used_mb: 0,
+      download_used_mb: 0,
+      static_ip_used_mb: 0,
+      active_devices_count: 1,
+      max_concurrent_devices:
+        session.plan_tier === 'flow_plus' ? 5 : session.plan_tier === 'pro' ? 3 : 2,
+      remaining_days: 30,
+      expires_at: session.expires_at || new Date(Date.now() + 30 * 86400_000).toISOString(),
+    };
 
   return (
     <div className="sentra-app-shell flex h-screen w-full overflow-hidden bg-slate-50 dark:bg-[#0B0C0F] text-slate-900 dark:text-slate-100">
@@ -2257,7 +2301,7 @@ export const App: React.FC = () => {
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
         <TopSubscriptionBar
           lang={lang}
-          subscription={bootstrap?.subscription || null}
+          subscription={effectiveSubscription}
           modes={bootstrap?.modes || []}
           syncing={syncing}
           onSync={() => void syncWithServer(session)}
@@ -2339,8 +2383,8 @@ export const App: React.FC = () => {
             <HomeView
               lang={lang}
               username={bootstrap?.user.username || bootstrap?.user.first_name || session.username || ''}
-              subscription={bootstrap?.subscription || null}
-              connectCode={bootstrap?.subscription?.connect_code ?? session.connect_code ?? null}
+              subscription={effectiveSubscription}
+              connectCode={effectiveSubscription.connect_code ?? session.connect_code ?? null}
               connectionStatus={connectionStatus}
               connectionError={connectionError}
               selectedMode={selectedMode}

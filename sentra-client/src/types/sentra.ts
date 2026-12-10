@@ -12,6 +12,10 @@ export interface PersistedSession {
   username: string;
   tier: string;
   expires_at: string | null;
+  used_bytes?: number;
+  traffic_limit_bytes?: number;
+  used_gb?: number;
+  total_gb?: number;
 }
 
 export interface BootstrapUser {
@@ -41,6 +45,8 @@ export interface BootstrapSubscription {
   quota_exceeded?: boolean;
   traffic_limit_bytes: number;
   remaining_bytes: number;
+  used_gb?: number;
+  total_gb?: number;
   web_used_bytes?: number;
   download_used_bytes?: number;
   special_quota_bytes?: number;

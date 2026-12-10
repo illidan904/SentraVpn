@@ -1008,8 +1008,14 @@ export async function routeRequest(
     );
   }
 
-  // 1b. Iranian ISP ASN Detection & Crowdsourced Gaming DNS Telemetry
-  if (method === 'GET' && (path === '/api/network/isp' || path === '/api/v1/network/isp')) {
+  // 1b. Iranian ISP ASN Detection & Crowdsourced Gaming DNS Telemetry (20 Iranian Operators)
+  if (
+    method === 'GET' &&
+    (path === '/api/network/isp' ||
+      path === '/api/v1/network/isp' ||
+      path === '/api/network/isps' ||
+      path === '/api/v1/network/isps')
+  ) {
     return await handleNetworkIspRequest(request, url, env);
   }
   if (method === 'POST' && (path === '/api/gaming/telemetry' || path === '/api/v1/gaming/telemetry')) {
@@ -3938,6 +3944,12 @@ export async function routeRequest(
             connect_code: byCode.sub.connect_code,
             token: byCode.sub.token,
             status: byCode.sub.status,
+            used_bytes: byCode.sub.upload_bytes + byCode.sub.download_bytes,
+            traffic_limit_bytes: byCode.sub.traffic_limit_bytes,
+            used_gb: Number(
+              ((byCode.sub.upload_bytes + byCode.sub.download_bytes) / (1024 * 1024 * 1024)).toFixed(2)
+            ),
+            total_gb: Number((byCode.sub.traffic_limit_bytes / (1024 * 1024 * 1024)).toFixed(2)),
             remaining_bytes: Math.max(
               0,
               byCode.sub.traffic_limit_bytes - (byCode.sub.upload_bytes + byCode.sub.download_bytes)
@@ -4910,6 +4922,8 @@ export async function routeRequest(
         quota_bytes: unifiedUsage.quotaBytes,
         quota_exceeded: unifiedUsage.quotaExceeded,
         traffic_limit_bytes: effectiveQuotaBytes,
+        used_gb: Number((usedBytes / (1024 * 1024 * 1024)).toFixed(2)),
+        total_gb: Number((effectiveQuotaBytes / (1024 * 1024 * 1024)).toFixed(2)),
         remaining_bytes: remainingBytes,
         web_used_bytes: webUsedBytes,
         download_used_bytes: dlUsedBytes,

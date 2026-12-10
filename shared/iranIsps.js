@@ -510,7 +510,17 @@ export function getIranIspById(id) {
   if (clean === 'adaptive_unknown') {
     return buildAdaptiveUnknownIspProfile();
   }
-  return IRAN_ISP_PROFILES.find((p) => p.id === clean) || null;
+  const exact = IRAN_ISP_PROFILES.find((p) => p.id === clean);
+  if (exact) return exact;
+  const compact = clean.replace(/[\s_-]+/g, '');
+  const byCompact = IRAN_ISP_PROFILES.find((p) => p.id.replace(/[\s_-]+/g, '') === compact);
+  if (byCompact) return byCompact;
+  const asnMatch = /^(?:as)?(\d{3,10})$/i.exec(clean);
+  if (asnMatch) {
+    const asnNum = Number(asnMatch[1]);
+    return IRAN_ISP_PROFILES.find((p) => p.asns.includes(asnNum)) || null;
+  }
+  return null;
 }
 
 /**

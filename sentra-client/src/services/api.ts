@@ -1588,7 +1588,6 @@ export async function fetchBootstrap(
         ...(bypassClientEtag || forceRefresh ? { cache: 'no-store' as RequestCache } : {}),
         headers: {
           'X-Subscription-Token': token,
-          ...(bypassClientEtag || forceRefresh ? { 'Cache-Control': 'no-cache' } : {}),
           ...buildDeviceHeaders(deviceMeta),
         },
       },
@@ -3247,24 +3246,7 @@ export async function runConnectionDiagnostics(): Promise<
     }
   }
 
-  let driftSecs: number | null = 0;
-  try {
-    const resp = await fetch('https://cp.cloudflare.com/generate_204', {
-      method: 'HEAD',
-      cache: 'no-store',
-    });
-    const dateHdr = resp.headers.get('Date');
-    if (dateHdr) {
-      const remoteMs = Date.parse(dateHdr);
-      if (Number.isFinite(remoteMs)) {
-        driftSecs = Math.round(Math.abs(Date.now() - remoteMs) / 1000);
-      }
-    }
-  } catch {
-    driftSecs = 0;
-  }
-
-  return buildWebDiagnosticsFallback(driftSecs);
+  return buildWebDiagnosticsFallback(0);
 }
 
 /**

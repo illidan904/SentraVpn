@@ -447,21 +447,57 @@ export function resolveSubscriptionQuotas(
   const hasSplitQuota = isLite || webLimitBytes > 0 || downloadLimitBytes > 0;
   const splitLimitSum = webLimitBytes + downloadLimitBytes;
 
+  const normalizedPlan = (subscription?.plan_tier || subscription?.tier || '').trim().toLowerCase();
+  const planDefaultLimitBytes =
+    normalizedPlan.includes('flow')
+      ? 120 * GIB_BYTES
+      : normalizedPlan.includes('pro')
+      ? 50 * GIB_BYTES
+      : 5 * GIB_BYTES;
+
   const rawTotalLimit =
     typeof subscription?.traffic_limit_bytes === 'number' &&
     Number.isFinite(subscription.traffic_limit_bytes) &&
     subscription.traffic_limit_bytes > 0
       ? subscription.traffic_limit_bytes
+      : typeof subscription?.quota_bytes === 'number' &&
+        Number.isFinite(subscription.quota_bytes) &&
+        subscription.quota_bytes > 0
+      ? subscription.quota_bytes
+      : typeof subscription?.total_gb === 'number' &&
+        Number.isFinite(subscription.total_gb) &&
+        subscription.total_gb > 0
+      ? Math.round(subscription.total_gb * GIB_BYTES)
       : 0;
 
   const totalLimitBytes =
-    rawTotalLimit > 0 ? rawTotalLimit : hasSplitQuota ? splitLimitSum : 0;
+    rawTotalLimit > 0
+      ? rawTotalLimit
+      : hasSplitQuota && splitLimitSum > 0
+      ? splitLimitSum
+      : subscription
+      ? planDefaultLimitBytes
+      : 0;
+
+  const combinedUpDownBytes =
+    (typeof subscription?.upload_bytes === 'number' && Number.isFinite(subscription.upload_bytes)
+      ? Math.max(0, subscription.upload_bytes)
+      : 0) +
+    (typeof subscription?.download_bytes === 'number' && Number.isFinite(subscription.download_bytes)
+      ? Math.max(0, subscription.download_bytes)
+      : 0);
 
   const rawTotalUsed =
     typeof subscription?.used_bytes === 'number' &&
     Number.isFinite(subscription.used_bytes) &&
     subscription.used_bytes > 0
       ? subscription.used_bytes
+      : combinedUpDownBytes > 0
+      ? combinedUpDownBytes
+      : typeof subscription?.used_gb === 'number' &&
+        Number.isFinite(subscription.used_gb) &&
+        subscription.used_gb > 0
+      ? Math.round(subscription.used_gb * GIB_BYTES)
       : 0;
 
   const totalUsedBytes = Math.max(rawTotalUsed, webUsedBytes + downloadUsedBytes);

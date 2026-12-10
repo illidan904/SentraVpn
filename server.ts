@@ -2,6 +2,12 @@ import path from 'node:path';
 import express from 'express';
 import type { Request, Response } from 'express';
 import { SentraStore, StoreError } from './server/store.ts';
+import {
+  IRAN_ISPS,
+  detectIranIsp,
+  getIranIspById,
+  buildIspSingBoxTuning,
+} from './shared/iranIsps.js';
 
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
@@ -186,6 +192,68 @@ export function createApiApp(store: SentraStore): express.Express {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     res.json({ status: 'ok' });
   });
+
+  const handleNetworkIsp = async (req: Request, res: Response) => {
+    try {
+      if (await tryProxyToUpstream(req, res)) return;
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      const rawIspId =
+        typeof req.query.isp_id === 'string'
+          ? req.query.isp_id
+          : typeof req.query.isp === 'string'
+            ? req.query.isp
+            : '';
+      const rawAsn =
+        typeof req.query.asn === 'string' ? Number.parseInt(req.query.asn, 10) : null;
+      const rawOrg = typeof req.query.org === 'string' ? req.query.org : null;
+      const detected = rawIspId
+        ? getIranIspById(rawIspId)
+        : detectIranIsp(Number.isFinite(rawAsn) ? rawAsn : null, rawOrg);
+      const tuning = buildIspSingBoxTuning(detected ? detected.id : rawIspId || null);
+
+      res.status(200).json({
+        success: true,
+        ip: getClientIp(req),
+        country: 'IR',
+        city: null,
+        asn: detected ? detected.asns[0] : Number.isFinite(rawAsn) ? rawAsn : null,
+        as_organization: detected ? detected.nameEn : rawOrg,
+        colo: 'THR',
+        detected_isp: detected
+          ? {
+              id: detected.id,
+              name_fa: detected.nameFa,
+              name_en: detected.nameEn,
+              category: detected.category,
+              recommended_mtu: detected.recommendedMtu,
+              prefer_ipv4: detected.preferIpv4,
+              gaming_notes_fa: detected.gamingNotesFa,
+              best_protocols: detected.bestProtocols,
+              recommended_dns: detected.recommendedDns,
+            }
+          : null,
+        singbox_tuning: tuning,
+        available_isps: IRAN_ISPS.map((item) => ({
+          id: item.id,
+          name_fa: item.nameFa,
+          name_en: item.nameEn,
+          category: item.category,
+          asns: item.asns,
+          recommended_mtu: item.recommendedMtu,
+          best_protocols: item.bestProtocols,
+          recommended_dns: item.recommendedDns,
+          gaming_notes_fa: item.gamingNotesFa,
+        })),
+      });
+    } catch (err) {
+      handleError(res, err);
+    }
+  };
+
+  app.get('/api/network/isp', handleNetworkIsp);
+  app.get('/api/v1/network/isp', handleNetworkIsp);
+  app.get('/api/network/isps', handleNetworkIsp);
+  app.get('/api/v1/network/isps', handleNetworkIsp);
 
   app.post('/api/v1/auth/register', async (req, res) => {
     const ip = getClientIp(req);

@@ -4,6 +4,7 @@ on:
   workflow_run:
     workflows:
       - Deploy Sentra Web Dashboard to GitHub Pages
+      - Deploy Sentra Cloudflare Worker & D1
     types:
       - completed
   push:
