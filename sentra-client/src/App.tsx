@@ -107,9 +107,11 @@ import {
   redeemLicenseKey,
   removeUserDevice,
   reportNodeFailure,
+  checkDesktopUpdaterManifest,
   requestTelegramLinkCode,
   resolveClientDeviceMetadata,
   restorePersistedSession,
+  runConnectionDiagnostics,
   savePersonalConfigs,
   setActiveOutboundNative,
   setAutoReconnectNative,
@@ -137,10 +139,15 @@ import {
   getActiveGamingDns,
 } from './services/gamingAnalyzer.js';
 import { AddConfigModal } from './components/AddConfigModal';
+import { DiagnosticsModal } from './components/DiagnosticsModal';
 import { DonateModal } from './components/DonateModal';
 import { UpgradeModal } from './components/UpgradeModal';
 import { WebConnectPreviewModal } from './components/WebConnectPreviewModal';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import {
+  DEFAULT_KILL_SWITCH_ENABLED,
+  type ConnectionDiagnosticsReport,
+} from './utils/smartConnect';
 import {
   loadCachedActiveServer,
   loadCachedBootstrapFromCacheStorage,
@@ -278,7 +285,7 @@ export const App: React.FC = () => {
 
   const [routingMode, setRoutingMode] = useState<RoutingMode>('tunnel');
   const [splitTunneling, setSplitTunneling] = useState(true);
-  const [killSwitch, setKillSwitch] = useState(true);
+  const [killSwitch, setKillSwitch] = useState<boolean>(DEFAULT_KILL_SWITCH_ENABLED);
   const [autoReconnect, setAutoReconnect] = useState<boolean>(getInitialAutoReconnect);
   const [batteryOptStatus, setBatteryOptStatus] = useState<BatteryOptimizationStatus | null>(null);
   const [batteryWarningDismissed, setBatteryWarningDismissed] = useState<boolean>(
@@ -314,12 +321,17 @@ export const App: React.FC = () => {
   const [logs, setLogs] = useState<LogEntry[]>([]);
 
   const [addConfigOpen, setAddConfigOpen] = useState(false);
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
+  const [diagnosticsRunning, setDiagnosticsRunning] = useState(false);
+  const [diagnosticsReport, setDiagnosticsReport] = useState<ConnectionDiagnosticsReport | null>(null);
   const [upgradeModalOpen, setUpgradeModalOpen] = useState(false);
   const [webConnectModalOpen, setWebConnectModalOpen] = useState(false);
   const [donateModalConfig, setDonateModalConfig] = useState<PersonalConfigItem | null>(null);
   const [toast, setToast] = useState<{ kind: 'success' | 'error' | 'info'; text: string } | null>(null);
+  const [failoverToast, setFailoverToast] = useState<string | null>(null);
 
   const toastTimerRef = useRef<number | null>(null);
+  const failoverToastTimerRef = useRef<number | null>(null);
   const langRef = useRef<Language>(lang);
   langRef.current = lang;
   const autoReconnectRef = useRef<boolean>(autoReconnect);
@@ -457,15 +469,22 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  // Non-blocking background refresh of anti-censorship endpoints.json + update check
+  // Non-blocking background refresh of anti-censorship endpoints.json + silent desktop updater check
   useEffect(() => {
     let cancelled = false;
     void refreshDynamicEndpoints(false).finally(() => {
       if (cancelled) return;
-      void checkGithubLatestRelease(APP_VERSION).then((update) => {
-        if (!cancelled && update) {
-          setReleaseUpdate(update);
-          pushLog('INFO', `Update available: ${update.version} (${update.url})`);
+      void Promise.allSettled([
+        checkDesktopUpdaterManifest(),
+        checkGithubLatestRelease(APP_VERSION),
+      ]).then(([manifestRes, releaseRes]) => {
+        if (cancelled) return;
+        const manifestUpdate = manifestRes.status === 'fulfilled' ? manifestRes.value : null;
+        const releaseFallback = releaseRes.status === 'fulfilled' ? releaseRes.value : null;
+        const resolved = manifestUpdate || releaseFallback;
+        if (resolved) {
+          setReleaseUpdate(resolved);
+          pushLog('INFO', `Update available: ${resolved.version} (${resolved.url})`);
         }
       });
     });
@@ -474,13 +493,76 @@ export const App: React.FC = () => {
     };
   }, [pushLog]);
 
+  // Listen for native Rust tunnel watchdog auto-failover notifications on desktop
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    const tauriGlobal = (
+      window as unknown as {
+        __TAURI__?: {
+          event?: {
+            listen?: (
+              event: string,
+              cb: (ev: { payload?: { message_fa?: string; message_en?: string; target_tag?: string } }) => void
+            ) => Promise<() => void>;
+          };
+        };
+      }
+    ).__TAURI__;
+    const listenFn = tauriGlobal?.event?.listen;
+    if (typeof listenFn === 'function') {
+      void listenFn('sentra-failover-toast', (ev) => {
+        if (disposed) return;
+        const text =
+          langRef.current === 'fa'
+            ? ev.payload?.message_fa || 'اتصال به صورت خودکار به سرور پایدارتر منتقل شد'
+            : ev.payload?.message_en || 'Connection automatically switched to a more stable server';
+        setFailoverToast(text);
+        pushLog('INFO', `Auto-failover completed: ${ev.payload?.target_tag || 'stable-node'}`);
+        if (failoverToastTimerRef.current) window.clearTimeout(failoverToastTimerRef.current);
+        failoverToastTimerRef.current = window.setTimeout(() => setFailoverToast(null), 5200);
+      })
+        .then((fn) => {
+          if (disposed) {
+            fn();
+          } else {
+            unlisten = fn;
+          }
+        })
+        .catch(() => {});
+    }
+    return () => {
+      disposed = true;
+      if (unlisten) unlisten();
+      if (failoverToastTimerRef.current) window.clearTimeout(failoverToastTimerRef.current);
+    };
+  }, [pushLog]);
+
+  const handleRunConnectionDiagnostics = useCallback(async () => {
+    setDiagnosticsRunning(true);
+    try {
+      const report = await runConnectionDiagnostics();
+      setDiagnosticsReport(report);
+      pushLog(
+        report.all_healthy ? 'INFO' : 'WARN',
+        `Diagnostics completed (${report.all_healthy ? 'healthy' : 'attention needed'}).`
+      );
+    } catch (err) {
+      showToast('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setDiagnosticsRunning(false);
+    }
+  }, [pushLog, showToast]);
+
   const toggleTheme = useCallback(() => {
     setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
   }, []);
 
   const syncWithServer = useCallback(
-    async (activeSession: PersistedSession, options?: { silent?: boolean }) => {
+    async (activeSession: PersistedSession, options?: { silent?: boolean; forceRefresh?: boolean }) => {
       const silent = Boolean(options?.silent);
+      const forceRefresh = !silent || Boolean(options?.forceRefresh);
       if (syncingInFlightRef.current && silent) return;
       syncingInFlightRef.current = true;
       if (!silent) {
@@ -489,7 +571,9 @@ export const App: React.FC = () => {
         pushLog('SYNC', `Requesting live subscription and outbounds from ${API_BASE_URL}...`);
       }
       try {
-        const rawData = await fetchBootstrap(activeSession.subscription_token);
+        const rawData = await fetchBootstrap(activeSession.subscription_token, {
+          forceRefresh,
+        });
         const data: BootstrapResponse = {
           ...rawData,
           outbounds: normalizeOutboundsDisplayNames(rawData.outbounds || []),
@@ -2158,7 +2242,7 @@ export const App: React.FC = () => {
   const totalProfilesCount = outbounds.length + personalConfigs.length;
 
   return (
-    <div className="sentra-app-shell flex h-screen w-full overflow-hidden bg-slate-50 dark:bg-[#090E1A] text-slate-900 dark:text-slate-100">
+    <div className="sentra-app-shell flex h-screen w-full overflow-hidden bg-slate-50 dark:bg-[#0B0C0F] text-slate-900 dark:text-slate-100">
       <Sidebar
         lang={lang}
         activeTab={activeTab}
@@ -2276,6 +2360,19 @@ export const App: React.FC = () => {
               onOpenProfiles={() => setActiveTab('profiles')}
               onOpenUpgrade={() => setUpgradeModalOpen(true)}
               onOpenGaming={() => setActiveTab('gaming')}
+              onOpenDiagnostics={() => setDiagnosticsOpen(true)}
+              routingMode={routingMode}
+              onChangeRoutingMode={(m) => {
+                setRoutingMode(m);
+                void setRoutingModeNative(m).catch((e) =>
+                  showToast('error', e instanceof Error ? e.message : String(e))
+                );
+              }}
+              killSwitch={killSwitch}
+              onToggleKillSwitch={(v) => {
+                setKillSwitch(v);
+                void setKillSwitchNative(v);
+              }}
               wgGamingEnabled={Boolean(bootstrap?.wg_gaming_enabled)}
               activeGamingDns={activeGamingDns}
               onPingActiveServer={() => {
@@ -2465,18 +2562,38 @@ export const App: React.FC = () => {
         onClose={() => setWebConnectModalOpen(false)}
       />
 
+      <DiagnosticsModal
+        lang={lang}
+        open={diagnosticsOpen}
+        running={diagnosticsRunning}
+        report={diagnosticsReport}
+        onClose={() => setDiagnosticsOpen(false)}
+        onRun={() => void handleRunConnectionDiagnostics()}
+      />
+
       <OfflineIndicator lang={lang} cachedAt={lastConfigCachedAt} />
+
+      {/* Subtle Auto-Failover Toast */}
+      {failoverToast && (
+        <div
+          role="status"
+          data-testid="failover-toast"
+          className="fixed bottom-16 md:bottom-6 start-4 md:start-6 z-50 max-w-sm rounded-xl border border-emerald-500/35 bg-[#14161B] px-4 py-2.5 text-xs font-medium text-emerald-200"
+        >
+          {failoverToast}
+        </div>
+      )}
 
       {/* Toast Notification */}
       {toast && (
         <div
           role="status"
-          className={`fixed top-16 md:top-auto md:bottom-6 end-4 md:end-6 z-50 max-w-sm rounded-xl border px-4 py-3 text-xs font-semibold shadow-lg transition-opacity duration-200 ${
+          className={`fixed top-16 md:top-auto md:bottom-6 end-4 md:end-6 z-50 max-w-sm rounded-xl border px-4 py-3 text-xs font-semibold transition-opacity duration-200 ${
             toast.kind === 'error'
-              ? 'border-rose-500/40 bg-rose-950/90 text-rose-100'
+              ? 'border-rose-500/40 bg-[#1B1215] text-rose-100'
               : toast.kind === 'info'
-              ? 'border-amber-500/45 bg-slate-900/95 text-amber-100'
-              : 'border-emerald-500/40 bg-slate-900/95 text-emerald-100'
+              ? 'border-amber-500/45 bg-[#14161B] text-amber-100'
+              : 'border-emerald-500/40 bg-[#14161B] text-emerald-100'
           }`}
         >
           {toast.text}

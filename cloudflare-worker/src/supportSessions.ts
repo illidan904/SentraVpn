@@ -359,6 +359,16 @@ export async function ensureSchemaColumns(db: D1Database): Promise<void> {
         .all<{ name: string }>();
       const userCols = new Set((userInfo.results || []).map((r) => String(r.name)));
       if (userCols.size > 0) {
+        if (!userCols.has('referral_code')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE users ADD COLUMN referral_code TEXT`
+          );
+          await runIdempotentSchemaStatement(
+            db,
+            `CREATE UNIQUE INDEX IF NOT EXISTS idx_users_referral_code ON users(referral_code) WHERE referral_code IS NOT NULL`
+          );
+        }
         if (!userCols.has('referred_by')) {
           await runIdempotentSchemaStatement(
             db,
@@ -375,6 +385,12 @@ export async function ensureSchemaColumns(db: D1Database): Promise<void> {
           await runIdempotentSchemaStatement(
             db,
             `ALTER TABLE users ADD COLUMN referral_bonus_days INTEGER NOT NULL DEFAULT 0`
+          );
+        }
+        if (!userCols.has('referral_rewarded_at')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE users ADD COLUMN referral_rewarded_at DATETIME`
           );
         }
         if (!userCols.has('panel_id')) {
@@ -1206,20 +1222,111 @@ export function buildSupportTopicTitle(params: {
   return `${prefix}${clipped}${suffix}`;
 }
 
-export const REFERRAL_BONUS_DAYS = 3;
+export const REFERRAL_BONUS_DAYS = 5;
 
-export function parseReferralStartParam(rawParam?: string | null): number | null {
+const REFERRAL_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+/**
+ * Generates a short, URL-safe, human-friendly referral code (e.g. `S9K4M2PQ`).
+ */
+export function generateReferralCode(userId: number): string {
+  const bytes = new Uint8Array(6);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  const idPart = Math.max(1, Math.floor(userId)).toString(36).toUpperCase().slice(-3);
+  let randPart = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    randPart += REFERRAL_ALPHABET[bytes[i] % REFERRAL_ALPHABET.length];
+  }
+  return `S${idPart}${randPart}`.slice(0, 10);
+}
+
+/**
+ * Ensures the given user row has a persisted unique `referral_code` in D1.
+ */
+export async function ensureUserReferralCode(
+  db: D1Database,
+  userId: number,
+  existingCode?: string | null
+): Promise<string> {
+  const cleanExisting = typeof existingCode === 'string' ? existingCode.trim() : '';
+  if (/^[A-Za-z0-9_-]{4,32}$/.test(cleanExisting)) {
+    return cleanExisting;
+  }
+
+  await ensureSchemaColumns(db);
+
+  const row = await db
+    .prepare('SELECT referral_code FROM users WHERE id = ? LIMIT 1')
+    .bind(userId)
+    .first<{ referral_code?: string | null }>();
+  if (row?.referral_code && /^[A-Za-z0-9_-]{4,32}$/.test(row.referral_code.trim())) {
+    return row.referral_code.trim();
+  }
+
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const candidate = generateReferralCode(userId + attempt * 997);
+    try {
+      await db
+        .prepare(
+          `UPDATE users
+           SET referral_code = ?, updated_at = CURRENT_TIMESTAMP
+           WHERE id = ? AND (referral_code IS NULL OR referral_code = '')`
+        )
+        .bind(candidate, userId)
+        .run();
+      const verified = await db
+        .prepare('SELECT referral_code FROM users WHERE id = ? LIMIT 1')
+        .bind(userId)
+        .first<{ referral_code?: string | null }>();
+      if (verified?.referral_code) {
+        return verified.referral_code;
+      }
+    } catch {
+      // Retry on rare UNIQUE collision
+    }
+  }
+
+  return generateReferralCode(userId);
+}
+
+export function buildReferralDeepLink(botUsername: string, referralCode: string): string {
+  const cleanBot = (botUsername || 'sentraconnect_bot').replace(/^@/, '').trim();
+  return `https://t.me/${cleanBot}?start=ref_${encodeURIComponent(referralCode)}`;
+}
+
+/**
+ * Parses either a unique alphanumeric `ref_<CODE>` or legacy numeric `ref_<TG_ID>` start parameter.
+ */
+export function parseReferralStartToken(
+  rawParam?: string | null
+): { kind: 'code'; code: string } | { kind: 'telegram_id'; telegramId: number } | null {
   if (!rawParam || typeof rawParam !== 'string') return null;
   const trimmed = rawParam.trim();
-  const match = /^ref[_-](\d{4,20})$/i.exec(trimmed);
+  const match = /^ref[_-]([A-Za-z0-9_-]{4,32})$/i.exec(trimmed);
   if (!match) return null;
-  const id = Number(match[1]);
-  if (!Number.isSafeInteger(id) || id <= 0) return null;
-  return id;
+  const token = match[1];
+  if (/^\d{4,20}$/.test(token)) {
+    const id = Number(token);
+    if (!Number.isSafeInteger(id) || id <= 0) return null;
+    return { kind: 'telegram_id', telegramId: id };
+  }
+  return { kind: 'code', code: token.toUpperCase() };
+}
+
+export function parseReferralStartParam(rawParam?: string | null): number | null {
+  const parsed = parseReferralStartToken(rawParam);
+  return parsed && parsed.kind === 'telegram_id' ? parsed.telegramId : null;
 }
 
 export interface ReferralCreditResult {
   credited: boolean;
+  reason?: 'invalid_code' | 'self_referral' | 'referrer_not_found' | 'already_claimed';
   referrerTelegramId?: number;
   referrerUserId?: number;
   referrerFirstName?: string;
@@ -1230,8 +1337,9 @@ export interface ReferralCreditResult {
 }
 
 /**
- * Idempotently credits a referrer with +3 days subscription extension when a brand-new user
- * joins via `ref_<REFERRER_TG_ID>`. Strictly guards self-referrals, invalid IDs, and duplicate credits.
+ * Idempotently credits a referrer with +5 days subscription extension when a brand-new user
+ * joins via `ref_<REFERRAL_CODE>` or legacy `ref_<REFERRER_TG_ID>`.
+ * Strictly guards self-referrals, invalid codes, banned referrers, and duplicate claims.
  */
 export async function creditReferralIfEligible(
   db: D1Database,
@@ -1242,45 +1350,77 @@ export async function creditReferralIfEligible(
     nowMs?: number;
   }
 ): Promise<ReferralCreditResult> {
-  const referrerTgId = parseReferralStartParam(params.rawStartParam);
-  if (!referrerTgId || referrerTgId === params.newUserTelegramId) {
-    return { credited: false };
+  const parsedToken = parseReferralStartToken(params.rawStartParam);
+  if (!parsedToken) {
+    return { credited: false, reason: 'invalid_code' };
+  }
+  if (parsedToken.kind === 'telegram_id' && parsedToken.telegramId === params.newUserTelegramId) {
+    return { credited: false, reason: 'self_referral' };
   }
 
   await ensureSchemaColumns(db);
 
-  const referrer = await db
-    .prepare(
-      `SELECT id, telegram_id, first_name, referral_count, referral_bonus_days
-       FROM users
-       WHERE telegram_id = ? AND status != 'banned'
-       LIMIT 1`
-    )
-    .bind(referrerTgId)
-    .first<{
-      id: number;
-      telegram_id: number;
-      first_name: string;
-      referral_count?: number;
-      referral_bonus_days?: number;
-    }>();
+  const referrer =
+    parsedToken.kind === 'telegram_id'
+      ? await db
+          .prepare(
+            `SELECT id, telegram_id, first_name, referral_code, referral_count, referral_bonus_days
+             FROM users
+             WHERE telegram_id = ? AND status != 'banned'
+             LIMIT 1`
+          )
+          .bind(parsedToken.telegramId)
+          .first<{
+            id: number;
+            telegram_id: number | null;
+            first_name: string;
+            referral_code?: string | null;
+            referral_count?: number;
+            referral_bonus_days?: number;
+          }>()
+      : await db
+          .prepare(
+            `SELECT id, telegram_id, first_name, referral_code, referral_count, referral_bonus_days
+             FROM users
+             WHERE UPPER(referral_code) = UPPER(?) AND status != 'banned'
+             LIMIT 1`
+          )
+          .bind(parsedToken.code)
+          .first<{
+            id: number;
+            telegram_id: number | null;
+            first_name: string;
+            referral_code?: string | null;
+            referral_count?: number;
+            referral_bonus_days?: number;
+          }>();
 
-  if (!referrer || referrer.id === params.newUserId) {
-    return { credited: false };
+  if (!referrer) {
+    return { credited: false, reason: 'referrer_not_found' };
+  }
+  if (
+    referrer.id === params.newUserId ||
+    (referrer.telegram_id != null && referrer.telegram_id === params.newUserTelegramId)
+  ) {
+    return { credited: false, reason: 'self_referral' };
   }
 
-  // Atomic guard: only credit if this user has never been attributed to a referrer before
+  const referrerAttributionId = referrer.telegram_id ?? referrer.id;
+
+  // Atomic guard: only credit if this user has never been attributed or rewarded before
   const bindRes = await db
     .prepare(
       `UPDATE users
-       SET referred_by = ?, updated_at = CURRENT_TIMESTAMP
-       WHERE id = ? AND referred_by IS NULL`
+       SET referred_by = ?,
+           referral_rewarded_at = CURRENT_TIMESTAMP,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = ? AND referred_by IS NULL AND referral_rewarded_at IS NULL`
     )
-    .bind(referrer.telegram_id, params.newUserId)
+    .bind(referrerAttributionId, params.newUserId)
     .run();
 
   if (Number(bindRes.meta?.changes ?? 0) === 0) {
-    return { credited: false };
+    return { credited: false, reason: 'already_claimed' };
   }
 
   const nextCount = Number(referrer.referral_count ?? 0) + 1;
@@ -1323,7 +1463,7 @@ export async function creditReferralIfEligible(
 
   return {
     credited: true,
-    referrerTelegramId: referrer.telegram_id,
+    referrerTelegramId: referrer.telegram_id ?? undefined,
     referrerUserId: referrer.id,
     referrerFirstName: referrer.first_name,
     newReferralCount: nextCount,

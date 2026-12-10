@@ -9,13 +9,18 @@ import { constantTimeEquals, extractBearerOrHeaderSecret } from './security.ts';
 import { rebuildNodesSnapshot } from './snapshot.ts';
 import { ensureSchemaColumns } from './supportSessions.ts';
 import { filterEligibleActiveDonatedNodes } from './nodeFilters.ts';
+import {
+  isTursoConfigured,
+  syncHarvestedNodesToTurso,
+  type TursoHarvestedNodeUpsert,
+} from './turso.ts';
 import type { Env } from './types.ts';
 import { invalidateNodesCache } from './workerCache.ts';
 
 export { filterEligibleActiveDonatedNodes };
 
 const MAX_HARVESTED_INPUT_NODES = 100;
-const HARVESTED_FRESH_WINDOW_MS = 4 * 60 * 60 * 1000;
+const HARVESTED_FRESH_WINDOW_MS = 90 * 60 * 1000; // 90 minutes (3 missed 30-minute cycles)
 
 const COUNTRY_ENGLISH_NAMES: Record<string, string> = {
   DE: 'Germany',
@@ -233,51 +238,10 @@ export async function handleSyncHarvestedNodes(
     );
   }
 
-  await ensureSchemaColumns(env.DB);
-
-  const existingRes = await env.DB.prepare(
-    `SELECT id, fingerprint_sha256, server_address, server_port, protocol,
-            status, is_harvested, consecutive_passes, consecutive_failures,
-            last_verified_at, last_checked_at, updated_at
-     FROM donated_outbounds`
-  ).all<{
-    id: number;
-    fingerprint_sha256: string | null;
-    server_address: string;
-    server_port: number;
-    protocol: string;
-    status: string;
-    is_harvested: number;
-    consecutive_passes: number;
-    consecutive_failures: number;
-    last_verified_at: string | null;
-    last_checked_at: string | null;
-    updated_at: string | null;
-  }>();
-
-  const existingByFp = new Map<string, NonNullable<typeof existingRes.results>[number]>();
-  const existingByHost = new Map<string, NonNullable<typeof existingRes.results>[number]>();
-  const existingHarvestedRows: Array<NonNullable<typeof existingRes.results>[number]> = [];
-
-  for (const row of existingRes.results || []) {
-    if (row.fingerprint_sha256) {
-      existingByFp.set(row.fingerprint_sha256, row);
-    }
-    const hostKey = `${String(row.protocol || '').toLowerCase()}|${String(row.server_address || '').toLowerCase()}|${Number(row.server_port)}`;
-    if (!existingByHost.has(hostKey)) {
-      existingByHost.set(hostKey, row);
-    }
-    if (Number(row.is_harvested || 0) === 1) {
-      existingHarvestedRows.push(row);
-    }
-  }
-
-  const statements: D1PreparedStatement[] = [];
-  const seenExistingIds = new Set<number>();
+  const startMs = Date.now();
   const seenFingerprints = new Set<string>();
-  let inserted = 0;
-  let updated = 0;
   let rejectedCount = 0;
+  const validatedNodes: TursoHarvestedNodeUpsert[] = [];
   const syncedTags: string[] = [];
 
   for (const rawNode of body.nodes.slice(0, MAX_HARVESTED_INPUT_NODES)) {
@@ -358,17 +322,124 @@ export async function handleSyncHarvestedNodes(
         : null;
     const rawOutboundStr = JSON.stringify(outboundRaw);
 
-    const hostKey = `${canonical.type.toLowerCase()}|${canonical.server.toLowerCase()}|${canonical.server_port}`;
-    const existing =
-      existingByFp.get(fingerprint) ||
-      existingByFp.get(computedFp) ||
-      existingByHost.get(hostKey);
+    syncedTags.push(displayTag);
+    validatedNodes.push({
+      fingerprint_sha256: fingerprint,
+      tag: displayTag,
+      label: displayTag,
+      display_name: displayTag,
+      protocol: canonical.type,
+      server_address: canonical.server,
+      server_port: canonical.server_port,
+      config_json: rawOutboundStr,
+      compiled_outbound_json: rawOutboundStr,
+      raw_link: rawLink,
+      country_code: countryCode,
+      country_name: countryName,
+      latency_ms: avgLatencyMs,
+      avg_latency_ms: avgLatencyMs,
+      jitter_ms: jitterMs,
+      speed_mbps: speedMbps,
+      speed_score: speedScore,
+      quality_score: qualityScore,
+      health_score: clampedHealth,
+      verified_at: verifiedAt,
+    });
+  }
+
+  // Tier 3 (Turso libSQL): Offload high-frequency 30-minute harvester writes away from D1
+  if (isTursoConfigured(env)) {
+    const tursoOutcome = await syncHarvestedNodesToTurso(env, validatedNodes, {
+      runner: typeof body.runner === 'string' && body.runner.trim() ? body.runner.trim() : 'node-harvester',
+      checkedAtIso: nowIso,
+      nowMs,
+      inputCount: body.nodes.length,
+      rejectedCount,
+      durationMs: Date.now() - startMs,
+    });
+
+    if (tursoOutcome.ok) {
+      await Promise.allSettled([
+        invalidateNodesCache(env.DB, env.SENTRA_KV, request, env),
+        invalidateActiveNodesKvCache(env.DB, env.SENTRA_KV),
+        invalidateEdgeNodesCache(request),
+      ]);
+      await rebuildNodesSnapshot(env, request, nowMs).catch((err) => {
+        console.warn('[Sentra Harvester Snapshot Rebuild Warning]', err);
+      });
+
+      const keepAlive = ctx?.waitUntil;
+      void keepAlive;
+
+      return adminJsonResponse({
+        ok: true,
+        success: true,
+        storage: 'turso',
+        checked_at: nowIso,
+        synced_count: tursoOutcome.inserted + tursoOutcome.updated,
+        inserted: tursoOutcome.inserted,
+        updated: tursoOutcome.updated,
+        pruned: tursoOutcome.pruned,
+        missed_marked: tursoOutcome.missedMarked,
+        rejected_count: rejectedCount,
+        sample_tags: syncedTags.slice(0, 10),
+      });
+    }
+  }
+
+  // Graceful D1 fallback when Turso is unconfigured or unreachable
+  await ensureSchemaColumns(env.DB);
+
+  const existingRes = await env.DB.prepare(
+    `SELECT id, fingerprint_sha256, server_address, server_port, protocol,
+            status, is_harvested, consecutive_passes, consecutive_failures,
+            last_verified_at, last_checked_at, updated_at
+     FROM donated_outbounds`
+  ).all<{
+    id: number;
+    fingerprint_sha256: string | null;
+    server_address: string;
+    server_port: number;
+    protocol: string;
+    status: string;
+    is_harvested: number;
+    consecutive_passes: number;
+    consecutive_failures: number;
+    last_verified_at: string | null;
+    last_checked_at: string | null;
+    updated_at: string | null;
+  }>();
+
+  const existingByFp = new Map<string, NonNullable<typeof existingRes.results>[number]>();
+  const existingByHost = new Map<string, NonNullable<typeof existingRes.results>[number]>();
+  const existingHarvestedRows: Array<NonNullable<typeof existingRes.results>[number]> = [];
+
+  for (const row of existingRes.results || []) {
+    if (row.fingerprint_sha256) {
+      existingByFp.set(row.fingerprint_sha256, row);
+    }
+    const hostKey = `${String(row.protocol || '').toLowerCase()}|${String(row.server_address || '').toLowerCase()}|${Number(row.server_port)}`;
+    if (!existingByHost.has(hostKey)) {
+      existingByHost.set(hostKey, row);
+    }
+    if (Number(row.is_harvested || 0) === 1) {
+      existingHarvestedRows.push(row);
+    }
+  }
+
+  const statements: D1PreparedStatement[] = [];
+  const seenExistingIds = new Set<number>();
+  let inserted = 0;
+  let updated = 0;
+
+  for (const node of validatedNodes) {
+    const hostKey = `${node.protocol.toLowerCase()}|${node.server_address.toLowerCase()}|${node.server_port}`;
+    const existing = existingByFp.get(node.fingerprint_sha256) || existingByHost.get(hostKey);
 
     if (existing && !seenExistingIds.has(existing.id)) {
       seenExistingIds.add(existing.id);
       const nextPasses = Math.max(1, Number(existing.consecutive_passes || 0) + 1);
       updated += 1;
-      syncedTags.push(displayTag);
       statements.push(
         env.DB.prepare(
           `UPDATE donated_outbounds
@@ -404,34 +475,33 @@ export async function handleSyncHarvestedNodes(
                updated_at = CURRENT_TIMESTAMP
            WHERE id = ?`
         ).bind(
-          displayTag,
-          displayTag,
-          displayTag,
-          canonical.type,
-          canonical.server,
-          canonical.server_port,
-          rawOutboundStr,
-          rawOutboundStr,
-          rawLink,
-          countryCode,
-          countryName,
-          avgLatencyMs,
-          avgLatencyMs,
-          jitterMs,
-          speedMbps,
-          speedScore,
-          qualityScore,
-          clampedHealth,
+          node.tag,
+          node.label,
+          node.display_name,
+          node.protocol,
+          node.server_address,
+          node.server_port,
+          node.config_json,
+          node.compiled_outbound_json,
+          node.raw_link,
+          node.country_code,
+          node.country_name,
+          node.latency_ms,
+          node.avg_latency_ms,
+          node.jitter_ms,
+          node.speed_mbps,
+          node.speed_score,
+          node.quality_score,
+          node.health_score,
           nextPasses,
-          verifiedAt,
-          verifiedAt,
+          node.verified_at,
+          node.verified_at,
           nowIso,
           existing.id
         )
       );
     } else if (!existing) {
       inserted += 1;
-      syncedTags.push(displayTag);
       statements.push(
         env.DB.prepare(
           `INSERT INTO donated_outbounds (
@@ -457,34 +527,34 @@ export async function handleSyncHarvestedNodes(
              'auto', ?, ?
            )`
         ).bind(
-          displayTag,
-          displayTag,
-          displayTag,
-          canonical.type,
-          canonical.server,
-          canonical.server_port,
-          rawOutboundStr,
-          rawOutboundStr,
-          rawLink,
-          fingerprint,
-          countryCode,
-          countryName,
-          avgLatencyMs,
-          avgLatencyMs,
-          jitterMs,
-          speedMbps,
-          speedScore,
-          qualityScore,
-          clampedHealth,
-          verifiedAt,
-          verifiedAt,
+          node.tag,
+          node.label,
+          node.display_name,
+          node.protocol,
+          node.server_address,
+          node.server_port,
+          node.config_json,
+          node.compiled_outbound_json,
+          node.raw_link,
+          node.fingerprint_sha256,
+          node.country_code,
+          node.country_name,
+          node.latency_ms,
+          node.avg_latency_ms,
+          node.jitter_ms,
+          node.speed_mbps,
+          node.speed_score,
+          node.quality_score,
+          node.health_score,
+          node.verified_at,
+          node.verified_at,
           nowIso
         )
       );
     }
   }
 
-  // Prune harvested nodes missing >= 2 consecutive cycles OR older than 4 hours
+  // Deactivate stale harvested nodes not seen within the last 90 minutes (3 missed 30-min cycles)
   let missedMarked = 0;
   let pruned = 0;
   for (const row of existingHarvestedRows) {
@@ -492,10 +562,10 @@ export async function handleSyncHarvestedNodes(
 
     const verifiedStr = row.last_verified_at || row.last_checked_at || row.updated_at || '';
     const verifiedMs = Date.parse(verifiedStr);
-    const isOlderThan4Hours = !Number.isFinite(verifiedMs) || nowMs - verifiedMs > HARVESTED_FRESH_WINDOW_MS;
+    const isStaleBeyond90Min = !Number.isFinite(verifiedMs) || nowMs - verifiedMs > HARVESTED_FRESH_WINDOW_MS;
     const nextMisses = Math.max(0, Number(row.consecutive_failures || 0)) + 1;
 
-    if (isOlderThan4Hours || nextMisses >= 2) {
+    if (isStaleBeyond90Min) {
       pruned += 1;
       statements.push(
         env.DB.prepare(
@@ -541,6 +611,7 @@ export async function handleSyncHarvestedNodes(
   return adminJsonResponse({
     ok: true,
     success: true,
+    storage: 'd1',
     checked_at: nowIso,
     synced_count: inserted + updated,
     inserted,

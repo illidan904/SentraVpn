@@ -6,6 +6,7 @@
  * - Honest reporting: UDP-only servers in browser sandbox report `udp_only` (zero fake pings)
  */
 
+import { buildAdaptiveUnknownIspProfile } from '../../../shared/iranIsps.js';
 import { isValidDnsIpv4 } from '../data/gamingDns';
 import { getActiveBackendUrls, isTauriRuntime } from './api';
 import {
@@ -832,21 +833,18 @@ export async function getActiveGamingDns() {
 }
 
 /**
- * Detects user's ISP/ASN via Cloudflare Worker (`GET /api/network/isp`) and fetches
- * crowdsourced top Gaming DNS recommendations for the user's ISP & game.
+ * Automatically detects the user's ISP/ASN via Cloudflare Worker (`GET /api/network/isp`).
+ * Never returns a dead state: if the endpoint is unreachable or the ASN is unrecognized,
+ * synthesizes an `adaptive_unknown` profile (`mtu: 1360`, adaptive TLS fragmentation).
  * @param {string} [gameId]
- * @param {string | null} [ispIdOverride]
  */
-export async function detectNetworkIsp(gameId = 'all', ispIdOverride = null) {
+export async function detectNetworkIsp(gameId = 'all') {
   const urls = getActiveBackendUrls();
   const cleanGameId = encodeURIComponent(String(gameId || 'all').trim() || 'all');
-  const ispQuery = ispIdOverride
-    ? `&isp_id=${encodeURIComponent(String(ispIdOverride).trim())}`
-    : '';
 
   for (const baseUrl of urls) {
     const cleanBase = String(baseUrl || '').replace(/\/+$/, '');
-    const target = `${cleanBase}/api/network/isp?game_id=${cleanGameId}${ispQuery}`;
+    const target = `${cleanBase}/api/network/isp?game_id=${cleanGameId}`;
     try {
       const res = await fetchWithTimeout(
         target,
@@ -860,13 +858,150 @@ export async function detectNetworkIsp(gameId = 'all', ispIdOverride = null) {
       if (!res.ok) continue;
       const data = await res.json();
       if (data && data.success) {
+        if (!data.id) {
+          const adaptive = buildAdaptiveUnknownIspProfile({
+            asn: data.asn ?? null,
+            asOrganization: data.raw_org ?? null,
+          });
+          return {
+            ...data,
+            id: adaptive.id,
+            nameEn: adaptive.nameEn,
+            nameFa: adaptive.nameFa,
+            type: adaptive.type,
+            network_type: adaptive.networkType,
+            mtu: adaptive.mtu,
+            is_adaptive_fallback: true,
+            matched_by: 'adaptive_fallback',
+            tuning: adaptive.tuning,
+            recommendedDns: adaptive.recommendedDns,
+            recommended_dns: adaptive.recommendedDns,
+            recommended_dns_ids: adaptive.recommendedDns,
+          };
+        }
         return data;
       }
     } catch {
       // try next backend mirror
     }
   }
-  return null;
+
+  const offlineAdaptive = buildAdaptiveUnknownIspProfile();
+  return {
+    success: true,
+    id: offlineAdaptive.id,
+    nameEn: offlineAdaptive.nameEn,
+    nameFa: offlineAdaptive.nameFa,
+    type: offlineAdaptive.type,
+    network_type: offlineAdaptive.networkType,
+    mtu: offlineAdaptive.mtu,
+    is_adaptive_fallback: true,
+    isp_name: offlineAdaptive.nameEn,
+    dpi_profile: offlineAdaptive.dpiProfile,
+    asn: null,
+    country: 'XX',
+    raw_org: null,
+    matched_by: 'adaptive_fallback',
+    game_id: gameId,
+    tuning: offlineAdaptive.tuning,
+    recommendedDns: offlineAdaptive.recommendedDns,
+    recommended_dns: offlineAdaptive.recommendedDns,
+    recommended_dns_ids: offlineAdaptive.recommendedDns,
+    recommendations: offlineAdaptive.recommendedDns.map((dnsId) => ({
+      dns_id: dnsId,
+      avg_ping_ms: null,
+      success_count: 0,
+      source: 'curated_preset',
+    })),
+  };
+}
+
+/**
+ * Deep Connection Analyzer for unknown / adaptive ISPs:
+ * Probes baseline RTT, jitter, packet loss, and TLS handshake behavior across clean edge
+ * endpoints and synthesizes an optimal `adaptive_unknown` profile (`mtu: 1360`, adaptive
+ * `tlsFragment` toggle).
+ * @param {{
+ *   asn?: number | null;
+ *   asOrganization?: string | null;
+ *   timeoutMs?: number;
+ *   probeUrlFn?: (url: string, timeoutMs: number) => Promise<number | null>;
+ * }} [options]
+ */
+export async function runAdaptiveConnectionProbe(options = {}) {
+  const timeoutMs = Number(options.timeoutMs || 2200);
+  const defaultProbeUrl = async (url, limitMs) => {
+    const started = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    try {
+      await fetchWithTimeout(
+        url,
+        { method: 'HEAD', mode: 'no-cors', cache: 'no-store' },
+        limitMs
+      );
+      return Math.max(
+        1,
+        Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - started)
+      );
+    } catch {
+      return null;
+    }
+  };
+
+  const probeUrl = options.probeUrlFn || defaultProbeUrl;
+  const targets = [
+    'https://cp.cloudflare.com/generate_204',
+    'https://1.1.1.1/cdn-cgi/trace',
+    'https://www.gstatic.com/generate_204',
+    'https://cp.cloudflare.com/generate_204',
+  ];
+
+  const samples = [];
+  for (const url of targets) {
+    const ms = await probeUrl(url, timeoutMs);
+    if (typeof ms === 'number' && Number.isFinite(ms)) {
+      samples.push(ms);
+    }
+  }
+
+  const packetLossPct = Math.round(((targets.length - samples.length) / targets.length) * 100);
+  const avgLatencyMs =
+    samples.length > 0
+      ? Math.round(samples.reduce((acc, v) => acc + v, 0) / samples.length)
+      : null;
+
+  let jitterMs = null;
+  if (samples.length >= 2) {
+    let diffSum = 0;
+    for (let i = 1; i < samples.length; i += 1) {
+      diffSum += Math.abs(samples[i] - samples[i - 1]);
+    }
+    jitterMs = Math.round(diffSum / (samples.length - 1));
+  }
+
+  // Enable TLS fragmentation whenever packet loss > 0, RTT >= 140ms, jitter >= 35ms, or probe blocked
+  const preferTlsFragment =
+    avgLatencyMs === null ||
+    packetLossPct > 0 ||
+    avgLatencyMs >= 140 ||
+    (jitterMs !== null && jitterMs >= 35);
+
+  const profile = buildAdaptiveUnknownIspProfile({
+    asn: options.asn ?? null,
+    asOrganization: options.asOrganization ?? null,
+    preferTlsFragment,
+    avgLatencyMs,
+    packetLossPct,
+  });
+
+  return {
+    profile,
+    avgLatencyMs,
+    jitterMs,
+    packetLossPct,
+    tlsFragmentRecommended: preferTlsFragment,
+    safeMtu: 1360,
+    measuredAt: new Date().toISOString(),
+  };
 }
 
 /**
@@ -1364,6 +1499,22 @@ export async function disconnectWireguardGamingNode() {
     }
   }
 }
+
+/**
+ * Scans installed desktop games via native Rust `scan_installed_games` Tauri command.
+ * Returns an empty array cleanly on Web preview mode.
+ * @returns {Promise<Array<{ id: string; name: string; launcher: string; install_path?: string | null }>>}
+ */
+export async function scanInstalledGames() {
+  if (!isTauriRuntime()) return [];
+  try {
+    const detected = await invokeTauriRaw('scan_installed_games');
+    return Array.isArray(detected) ? detected : [];
+  } catch {
+    return [];
+  }
+}
+
 
 
 

@@ -2,8 +2,8 @@ name: Node Harvester & Quality Pipeline
 
 on:
   schedule:
-    # Run every 2 hours to harvest, strictly test via sing-box, and sync top 30 verified nodes to D1
-    - cron: '0 */2 * * *'
+    # Run every 30 minutes to harvest, fast-test via sing-box (+ TCP/TLS fallback), and sync top 40 nodes to D1
+    - cron: '*/30 * * * *'
   workflow_dispatch:
   push:
     branches:
@@ -13,7 +13,7 @@ on:
       - '.github/workflows/node-harvester.yml'
 
 concurrency:
-  group: sentra-node-harvester
+  group: node-harvester
   cancel-in-progress: true
 
 permissions:
@@ -25,9 +25,9 @@ env:
 
 jobs:
   node-harvester:
-    name: Harvest, sing-box Probe & Sync Top 30 Nodes
+    name: Harvest, sing-box Probe & Sync Top 40 Nodes
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 12
 
     steps:
       - name: Checkout repository
@@ -72,10 +72,10 @@ jobs:
           sudo install -m 0755 "${CACHED_BIN}" /usr/local/bin/sing-box
           sing-box version
 
-      - name: Run Node Harvester Pipeline & Sync Top 30 Nodes
+      - name: Run Node Harvester Pipeline & Sync Top 40 Nodes
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         env:
-          WORKER_URL: ${{ secrets.WORKER_URL || secrets.WORKER_BASE_URL || secrets.SENTRA_WORKER_URL || 'https://pol.cyberservice.sbs' }}
+          WORKER_URL: ${{ secrets.WORKER_URL || secrets.WORKER_BASE_URL || secrets.SENTRA_WORKER_URL }}
           HARVESTER_SECRET: ${{ secrets.HARVESTER_SECRET || secrets.QUALITY_SECRET || secrets.QUALITY_ENGINE_SECRET }}
           SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
           GITHUB_SERVER_URL: ${{ github.server_url }}
@@ -83,6 +83,17 @@ jobs:
           GITHUB_RUN_ID: ${{ github.run_id }}
           SINGBOX_BIN: /usr/local/bin/sing-box
           HARVESTER_MAX_TEST_CANDIDATES: '300'
-          HARVESTER_BATCH_SIZE: '20'
-          HARVESTER_TOP_LIMIT: '30'
-        run: node node-harvester/run-harvester.mjs
+          HARVESTER_BATCH_SIZE: '40'
+          HARVESTER_TOP_LIMIT: '40'
+          HARVESTER_PROBE_TIMEOUT_MS: '4000'
+        run: |
+          set -euo pipefail
+          if [ -z "${WORKER_URL:-}" ]; then
+            echo "::error::Missing required GitHub secret WORKER_URL (or WORKER_BASE_URL / SENTRA_WORKER_URL). Aborting harvester sync instead of silently skipping."
+            exit 1
+          fi
+          if [ -z "${HARVESTER_SECRET:-}" ]; then
+            echo "::error::Missing required GitHub secret HARVESTER_SECRET (or QUALITY_SECRET / QUALITY_ENGINE_SECRET). Aborting harvester sync instead of silently skipping."
+            exit 1
+          fi
+          node node-harvester/run-harvester.mjs

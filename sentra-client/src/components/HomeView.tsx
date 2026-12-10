@@ -15,7 +15,9 @@ import {
   Lock,
   Power,
   ShieldCheck,
+  SlidersHorizontal,
   User,
+  Wrench,
   Zap,
 } from 'lucide-react';
 import type {
@@ -25,6 +27,7 @@ import type {
   ConnectionModeId,
   ConnectionModeItem,
   ConnectionStatus,
+  RoutingMode,
   TelemetrySnapshot,
 } from '../types/sentra';
 import { detectNetworkIsp } from '../services/gamingAnalyzer.js';
@@ -48,6 +51,7 @@ import { QuickConnectWidget } from './QuickConnectWidget';
 import { SitePingCard } from './SitePingCard';
 import type { TrafficPoint } from '../utils/trafficHistory';
 import { isTauriRuntime } from '../services/api';
+import { stripProtocolJargon } from '../utils/smartConnect';
 
 interface HomeViewProps {
   lang: Language;
@@ -76,6 +80,11 @@ interface HomeViewProps {
   wgGamingEnabled?: boolean;
   activeGamingDns?: ActiveGamingDnsState | null;
   onPingActiveServer: () => void;
+  onOpenDiagnostics?: () => void;
+  routingMode?: RoutingMode;
+  onChangeRoutingMode?: (mode: RoutingMode) => void;
+  killSwitch?: boolean;
+  onToggleKillSwitch?: (enabled: boolean) => void;
   onLogEvent?: (level: 'INFO' | 'WARN' | 'ERROR', message: string) => void;
 }
 
@@ -117,9 +126,15 @@ export const HomeView: React.FC<HomeViewProps> = ({
   wgGamingEnabled = false,
   activeGamingDns = null,
   onPingActiveServer,
+  onOpenDiagnostics,
+  routingMode = 'tunnel',
+  onChangeRoutingMode,
+  killSwitch = false,
+  onToggleKillSwitch,
   onLogEvent,
 }) => {
   const [copiedCode, setCopiedCode] = React.useState(false);
+  const [advancedDrawerOpen, setAdvancedDrawerOpen] = React.useState(false);
   const [gamingIspName, setGamingIspName] = React.useState<string | null>(null);
   const [gamingIspAsn, setGamingIspAsn] = React.useState<number | null>(null);
   const [gamingRecommendedPingMs, setGamingRecommendedPingMs] = React.useState<number | null>(null);
@@ -234,8 +249,151 @@ export const HomeView: React.FC<HomeViewProps> = ({
         isConnected={isConnected}
       />
 
-      {/* Account Hero Card (حساب کاربری) + Top Control Bar */}
+      {/* Compact Subscription & Network Strip (Matte Obsidian · tabular-nums · Zero Protocol Jargon) */}
       <div className="relative z-10 mx-auto w-full max-w-3xl shrink-0 space-y-3">
+        <div
+          data-testid="home-subscription-network-strip"
+          className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 rounded-xl border border-slate-200/90 dark:border-[#262A34] bg-white/95 dark:bg-[#14161B] px-4 py-2.5 text-xs"
+        >
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 tabular-nums text-slate-600 dark:text-slate-300">
+            <span className="inline-flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
+              <Clock size={13} strokeWidth={1.5} className="text-emerald-500" />
+              <span>{remainingDaysText}</span>
+            </span>
+            <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">|</span>
+            <span dir="ltr" className="font-mono text-[11px] text-slate-700 dark:text-slate-300">
+              {subscription
+                ? limitBytes > 0
+                  ? `${formatBytes(usedBytes)} / ${formatBytes(limitBytes)}`
+                  : formatBytes(usedBytes)
+                : '—'}
+            </span>
+            <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">|</span>
+            <span
+              data-testid="home-strip-isp"
+              className="inline-flex items-center gap-1.5 text-slate-700 dark:text-slate-200"
+            >
+              <Globe size={13} strokeWidth={1.5} className="text-emerald-500" />
+              <span>{gamingIspName || t(lang, 'gamingAdaptiveBadge')}</span>
+            </span>
+            <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">|</span>
+            <span
+              data-testid="home-strip-latency"
+              dir="ltr"
+              className={`inline-flex items-center gap-1 font-mono font-semibold ${pingColorClass}`}
+            >
+              <Activity size={13} strokeWidth={1.5} />
+              <span>
+                {typeof displayPing === 'number' && displayPing > 0 ? `${displayPing} ms` : '—'}
+              </span>
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {onOpenDiagnostics && (
+              <button
+                type="button"
+                data-testid="open-diagnostics-btn"
+                onClick={onOpenDiagnostics}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-[#262A34] bg-slate-50 dark:bg-[#0B0C0F] px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:border-emerald-500/50 hover:text-emerald-500 transition-colors"
+              >
+                <Wrench size={13} strokeWidth={1.5} />
+                <span>{lang === 'fa' ? 'عیب‌یابی هوشمند' : 'Troubleshoot'}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              data-testid="open-advanced-drawer-btn"
+              aria-expanded={advancedDrawerOpen}
+              onClick={() => setAdvancedDrawerOpen((prev) => !prev)}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold transition-colors ${
+                advancedDrawerOpen
+                  ? 'border-emerald-500/50 bg-emerald-500/10 text-emerald-500'
+                  : 'border-slate-200 dark:border-[#262A34] bg-slate-50 dark:bg-[#0B0C0F] text-slate-700 dark:text-slate-200 hover:border-emerald-500/50'
+              }`}
+            >
+              <SlidersHorizontal size={13} strokeWidth={1.5} />
+              <span>{lang === 'fa' ? 'تنظیمات پیشرفته' : 'Advanced Settings'}</span>
+            </button>
+          </div>
+        </div>
+
+        {advancedDrawerOpen && (
+          <div
+            data-testid="home-advanced-drawer"
+            className="rounded-xl border border-slate-200/90 dark:border-[#262A34] bg-white/95 dark:bg-[#14161B] p-4 space-y-3 text-xs"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 font-semibold text-slate-900 dark:text-slate-100">
+                <SlidersHorizontal size={14} strokeWidth={1.5} className="text-emerald-500" />
+                <span>
+                  {lang === 'fa'
+                    ? 'تنظیمات پیشرفته مسیریابی و حفاظت'
+                    : 'Advanced Routing & Transport Overrides'}
+                </span>
+              </div>
+              {activeServer?.protocol && (
+                <span className="font-mono text-[11px] text-slate-400" dir="ltr">
+                  {activeServer.protocol.toUpperCase()}
+                </span>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+              <div className="rounded-lg border border-slate-200/80 dark:border-[#262A34] bg-slate-50 dark:bg-[#0B0C0F] p-3 space-y-2">
+                <div className="text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+                  {lang === 'fa' ? 'حالت هسته / مسیریابی' : 'Transport / Routing Mode'}
+                </div>
+                <div className="grid grid-cols-3 gap-1">
+                  {(['tunnel', 'system_proxy', 'proxy'] as RoutingMode[]).map((rm) => (
+                    <button
+                      key={rm}
+                      type="button"
+                      onClick={() => onChangeRoutingMode?.(rm)}
+                      className={`rounded-md px-2 py-1.5 text-[11px] font-medium transition-colors ${
+                        routingMode === rm
+                          ? 'bg-emerald-600 text-white'
+                          : 'bg-white dark:bg-[#14161B] text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-[#262A34]'
+                      }`}
+                    >
+                      {rm === 'tunnel' ? 'TUN' : rm === 'system_proxy' ? 'Proxy' : 'Local'}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-3 rounded-lg border border-slate-200/80 dark:border-[#262A34] bg-slate-50 dark:bg-[#0B0C0F] p-3">
+                <div className="min-w-0">
+                  <div className="text-[11px] font-semibold text-slate-700 dark:text-slate-200">
+                    {t(lang, 'killSwitchTitle')}
+                  </div>
+                  <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                    {lang === 'fa'
+                      ? 'مسدودسازی نشت ترافیک هنگام قطع ناگهانی تونل'
+                      : 'Block non-tunnel traffic on unexpected drop'}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  dir="ltr"
+                  aria-checked={killSwitch}
+                  onClick={() => onToggleKillSwitch?.(!killSwitch)}
+                  className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                    killSwitch ? 'bg-emerald-600' : 'bg-slate-300 dark:bg-slate-700'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
+                      killSwitch ? 'translate-x-5' : 'translate-x-0.5'
+                    }`}
+                  />
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
         <section
           data-testid="account-hero-card"
           aria-label={t(lang, 'accountHeroTitle')}
@@ -487,14 +645,19 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 )}
               </div>
 
-              <span className="inline-flex items-center gap-1 text-xs font-bold tracking-tight">
-                <Power size={12} className="shrink-0 opacity-85" />
+              <span
+                data-testid="smart-connect-cta-label"
+                className="inline-flex items-center gap-1 text-xs font-bold tracking-tight"
+              >
+                <Power size={12} strokeWidth={1.5} className="shrink-0 opacity-85" />
                 <span>
                   {isConnected
                     ? t(lang, 'disconnect')
                     : isConnecting
                     ? t(lang, 'connecting')
-                    : t(lang, 'connect')}
+                    : lang === 'fa'
+                    ? 'اتصال هوشمند'
+                    : 'Smart Connect'}
                 </span>
               </span>
             </button>
@@ -585,31 +748,45 @@ export const HomeView: React.FC<HomeViewProps> = ({
       {/* Bottom Stack: Active Server Bar + Site Accessibility Test */}
       <div className="relative z-10 mx-auto w-full max-w-2xl shrink-0 space-y-3">
         <div className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 px-4 py-3.5 shadow-sm">
-          {/* Active Server Info + Switch Server */}
+          {/* Active Server Info + Switch Server (protocol jargon hidden from primary card) */}
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-3 min-w-0">
-              <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-slate-100 dark:bg-slate-800 text-xl">
+              <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-slate-100 dark:bg-[#0B0C0F] border border-slate-200/70 dark:border-[#262A34]">
                 {autoMode && !activeServer ? (
-                  <Zap size={18} className="text-emerald-500" />
+                  <Zap size={18} strokeWidth={1.5} className="text-emerald-500" />
                 ) : (
-                  activeServer?.flag || '🌐'
+                  <Globe size={18} strokeWidth={1.5} className="text-emerald-500" />
                 )}
               </span>
               <div className="min-w-0">
                 <div className="flex items-center gap-2 min-w-0">
-                  <span className="truncate text-sm font-bold text-slate-900 dark:text-white">
+                  <span
+                    data-testid="home-active-server-name"
+                    className="truncate text-sm font-bold text-slate-900 dark:text-white"
+                  >
                     {autoMode
                       ? activeServer
-                        ? `${t(lang, 'autoSelect')} · ${activeServer.name}`
-                        : t(lang, 'autoSelect')
+                        ? `${lang === 'fa' ? 'اتصال هوشمند' : 'Smart Connect'} · ${stripProtocolJargon(
+                            activeServer.country_name || activeServer.name,
+                            activeServer.country_code || 'Auto'
+                          )}`
+                        : lang === 'fa'
+                        ? 'اتصال هوشمند'
+                        : 'Smart Connect'
                       : activeServer
-                      ? activeServer.name
+                      ? stripProtocolJargon(
+                          activeServer.country_name || activeServer.name,
+                          activeServer.country_code || 'Auto'
+                        )
                       : t(lang, 'noServerSelected')}
                   </span>
                 </div>
                 <div className="mt-0.5 truncate text-xs text-slate-500 dark:text-slate-400">
                   {activeServer
-                    ? activeServer.country_name || activeServer.country_code
+                    ? stripProtocolJargon(
+                        activeServer.country_name || activeServer.country_code,
+                        activeServer.country_code || 'Global'
+                      )
                     : autoMode
                     ? t(lang, 'autoFastestSub')
                     : t(lang, 'selectServerHint')}
@@ -657,12 +834,6 @@ export const HomeView: React.FC<HomeViewProps> = ({
               >
                 {formatDuration(sessionSeconds)}
               </span>
-              {isSessionTimerRunning && (
-                <span
-                  aria-hidden="true"
-                  className="h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse"
-                />
-              )}
             </div>
 
             <div className="flex flex-wrap items-center gap-3.5 font-mono text-xs tabular-nums" dir="ltr">
@@ -680,13 +851,13 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   )}
                 </span>
               </span>
-              <span aria-hidden="true" className="h-3 w-px bg-slate-200 dark:bg-slate-700" />
+              <span aria-hidden="true" className="h-3 w-px bg-slate-200 dark:bg-[#262A34]" />
               <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
-                <ArrowDown size={13} aria-hidden="true" />
+                <ArrowDown size={13} strokeWidth={1.5} aria-hidden="true" />
                 <span>{formatSpeed(telemetry.download_speed_bps)}</span>
               </span>
               <span className="inline-flex items-center gap-1 text-sky-600 dark:text-sky-400">
-                <ArrowUp size={13} aria-hidden="true" />
+                <ArrowUp size={13} strokeWidth={1.5} aria-hidden="true" />
                 <span>{formatSpeed(telemetry.upload_speed_bps)}</span>
               </span>
             </div>
@@ -701,19 +872,19 @@ export const HomeView: React.FC<HomeViewProps> = ({
           />
         </div>
 
-        {/* Home Gaming Mode Slide (Smart Gaming DNS Active · WireGuard Locked by Default) */}
+        {/* Home Gaming Hub Card (Matte Obsidian · Smart Gaming DNS Active · WireGuard Locked by Default) */}
         <div
           data-testid="home-gaming-slide"
-          className="rounded-2xl border border-[#00F5D4]/25 bg-[#0D1322] text-slate-100 p-4 sm:p-5 shadow-[0_12px_32px_-16px_rgba(0,245,212,0.18)]"
+          className="rounded-xl border border-slate-200 dark:border-[#262A34] bg-[#14161B] text-slate-100 p-4 sm:p-5"
         >
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3.5">
             <div className="min-w-0 space-y-1.5">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-[#00F5D4]/30 bg-[#00F5D4]/10 text-[#00F5D4]">
-                  <Gamepad2 size={17} />
+              <div className="flex flex-wrap items-center gap-2.5">
+                <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[#262A34] bg-[#0B0C0F] text-emerald-400">
+                  <Gamepad2 size={17} strokeWidth={1.5} />
                 </span>
                 <div className="min-w-0">
-                  <h2 className="text-sm font-bold tracking-tight text-white">
+                  <h2 className="text-sm font-bold tracking-tight text-slate-100">
                     {t(lang, 'homeGamingTitle')}
                   </h2>
                   <p className="text-[11px] leading-snug text-slate-400">
@@ -722,12 +893,12 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 </div>
               </div>
 
-              {/* Clean unboxed telemetry line: Detected Iranian ISP · Live Gaming Ping · DNS / WG status */}
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-1 text-[11px] text-slate-300">
+              {/* Unboxed telemetry line: Detected Iranian ISP · Live Gaming Ping · Active DNS */}
+              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 pt-1 text-[11px] text-slate-400">
                 <span data-testid="home-gaming-isp" className="inline-flex items-center gap-1">
-                  <span className="text-slate-400">{t(lang, 'homeGamingIspLabel')}:</span>
-                  <strong className="font-semibold text-white">
-                    {gamingIspName || t(lang, 'gamingIspUnknown')}
+                  <span>{t(lang, 'homeGamingIspLabel')}:</span>
+                  <strong className="font-semibold text-slate-100">
+                    {gamingIspName || t(lang, 'gamingAdaptiveBadge')}
                   </strong>
                   {gamingIspAsn ? (
                     <span className="font-mono text-[10px] text-slate-400 tabular-nums" dir="ltr">
@@ -739,8 +910,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 <span aria-hidden="true" className="text-slate-600">·</span>
 
                 <span data-testid="home-gaming-ping" className="inline-flex items-center gap-1">
-                  <span className="text-slate-400">{t(lang, 'homeGamingPingLabel')}:</span>
-                  <strong className="font-mono font-semibold tabular-nums text-[#00F5D4]" dir="ltr">
+                  <span>{t(lang, 'homeGamingPingLabel')}:</span>
+                  <strong className="font-mono font-semibold tabular-nums text-emerald-400" dir="ltr">
                     {typeof telemetry.ping_ms === 'number' && telemetry.ping_ms > 0
                       ? `${telemetry.ping_ms} ms`
                       : typeof gamingRecommendedPingMs === 'number'
@@ -752,9 +923,9 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 {activeGamingDns && (
                   <>
                     <span aria-hidden="true" className="text-slate-600">·</span>
-                    <span className="inline-flex items-center gap-1 text-[#00F5D4] font-semibold">
+                    <span className="inline-flex items-center gap-1 text-emerald-400 font-semibold">
                       <span>{t(lang, 'homeGamingLiveDnsActive')}:</span>
-                      <span>{activeGamingDns.provider_name}</span>
+                      <span>{activeGamingDns.game_name || activeGamingDns.provider_name}</span>
                     </span>
                   </>
                 )}
@@ -765,49 +936,49 @@ export const HomeView: React.FC<HomeViewProps> = ({
               type="button"
               data-testid="home-gaming-open-btn"
               onClick={() => onOpenGaming?.()}
-              className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl bg-[#00F5D4] hover:bg-[#26FFE1] px-4 py-2.5 text-xs font-bold text-[#061014] whitespace-nowrap transition-colors duration-150 active:scale-[0.98]"
+              className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 px-4 py-2 text-xs font-semibold text-white whitespace-nowrap transition-colors duration-100"
             >
-              <Zap size={14} />
+              <Zap size={14} strokeWidth={1.5} />
               <span>{t(lang, 'homeGamingOpenBtn')}</span>
-              <ChevronIcon size={14} />
+              <ChevronIcon size={14} strokeWidth={1.5} />
             </button>
           </div>
 
-          {/* Two-Column Gaming Capabilities Strip: Smart Gaming DNS (Active) vs WireGuard Gaming (Locked/Active) */}
-          <div className="mt-3.5 grid grid-cols-1 sm:grid-cols-2 gap-2.5 border-t border-slate-800/90 pt-3">
-            <div className="flex items-center justify-between gap-2 rounded-xl border border-[#00F5D4]/22 bg-[#10141F] px-3 py-2">
+          {/* Two-Column Capabilities Row: Smart Gaming DNS vs WireGuard Gaming */}
+          <div className="mt-3.5 grid grid-cols-1 sm:grid-cols-2 gap-2.5 border-t border-[#262A34] pt-3">
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-[#262A34] bg-[#0B0C0F] px-3 py-2">
               <div className="flex items-center gap-2 min-w-0">
-                <ShieldCheck size={15} className="shrink-0 text-[#00F5D4]" />
-                <span className="truncate text-xs font-semibold text-slate-100">
+                <ShieldCheck size={15} strokeWidth={1.5} className="shrink-0 text-emerald-400" />
+                <span className="truncate text-xs font-medium text-slate-200">
                   {t(lang, 'homeGamingDnsLabel')}
                 </span>
               </div>
               <span
                 data-testid="home-gaming-dns-status"
-                className="shrink-0 font-mono text-[11px] font-bold text-[#00F5D4] whitespace-nowrap"
+                className="shrink-0 font-mono text-[11px] font-semibold text-emerald-400 whitespace-nowrap"
               >
                 {t(lang, 'homeGamingDnsActive')}
               </span>
             </div>
 
-            <div className="flex items-center justify-between gap-2 rounded-xl border border-[#8B5CF6]/28 bg-[#10141F] px-3 py-2">
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-[#262A34] bg-[#0B0C0F] px-3 py-2">
               <div className="flex items-center gap-2 min-w-0">
                 {wgGamingEnabled ? (
-                  <Zap size={15} className="shrink-0 text-[#8B5CF6]" />
+                  <Zap size={15} strokeWidth={1.5} className="shrink-0 text-emerald-400" />
                 ) : (
-                  <Lock size={14} className="shrink-0 text-slate-400" />
+                  <Lock size={14} strokeWidth={1.5} className="shrink-0 text-amber-400" />
                 )}
-                <span className="truncate text-xs font-semibold text-slate-100">
+                <span className="truncate text-xs font-medium text-slate-200">
                   {t(lang, 'homeGamingWgLabel')}
                 </span>
               </div>
               <span
                 data-testid="home-gaming-wg-status"
-                className={`shrink-0 font-mono text-[11px] font-bold whitespace-nowrap ${
-                  wgGamingEnabled ? 'text-[#00F5D4]' : 'text-violet-300'
+                className={`shrink-0 font-mono text-[11px] font-semibold whitespace-nowrap ${
+                  wgGamingEnabled ? 'text-emerald-400' : 'text-amber-400'
                 }`}
               >
-                {wgGamingEnabled ? t(lang, 'homeGamingWgActive') : `🔒 ${t(lang, 'homeGamingWgLocked')}`}
+                {wgGamingEnabled ? t(lang, 'homeGamingWgActive') : t(lang, 'homeGamingWgLocked')}
               </span>
             </div>
           </div>

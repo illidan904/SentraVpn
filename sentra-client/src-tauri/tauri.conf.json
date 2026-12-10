@@ -32,7 +32,7 @@
   },
   "bundle": {
     "active": true,
-    "createUpdaterArtifacts": false,
+    "createUpdaterArtifacts": true,
     "targets": [
       "nsis"
     ],
@@ -64,8 +64,8 @@
     "updater": {
       "pubkey": "",
       "endpoints": [
-        "https://pol.cyberservice.sbs/api/v1/app/updater/windows.json",
-        "https://github.com/illidan904/SentraVpn/releases/latest/download/latest.json"
+        "https://github.com/illidan904/SentraVPN/releases/latest/download/latest.json",
+        "https://pol.cyberservice.sbs/api/v1/app/updater/windows.json"
       ],
       "windows": {
         "installMode": "passive"

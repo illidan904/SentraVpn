@@ -3,8 +3,10 @@ pub mod auth;
 pub mod commands;
 pub mod config_manager;
 pub mod device_id;
+pub mod diagnostics;
 pub mod error;
 pub mod error_reporter;
+pub mod game_scanner;
 pub mod gaming_dns;
 pub mod local_proxy;
 pub mod process_util;
@@ -13,6 +15,7 @@ pub mod state;
 pub mod sysproxy;
 pub mod telemetry;
 pub mod vpn_manager;
+pub mod watchdog;
 
 use auth::AuthManager;
 use gaming_dns::GamingDnsManager;
@@ -196,7 +199,12 @@ pub fn run() {
                 }
                 vpn_for_watchdog.spawn_network_and_wake_watchdog(
                     app.handle().clone(),
+                    Arc::clone(&state_for_watchdog),
+                );
+                watchdog::spawn_tunnel_failover_watchdog(
+                    app.handle().clone(),
                     state_for_watchdog,
+                    vpn_for_watchdog,
                 );
             }
             #[cfg(not(desktop))]
@@ -291,7 +299,9 @@ pub fn run() {
             commands::restore_default_dns,
             commands::get_active_gaming_dns,
             commands::start_singbox_profile,
-            commands::stop_singbox_profile
+            commands::stop_singbox_profile,
+            commands::scan_installed_games,
+            commands::run_connection_diagnostics
         ])
         .on_window_event(move |window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -342,6 +352,7 @@ pub fn run() {
             let state = Arc::clone(&state_for_exit);
             let handle = app_handle.clone();
             tauri::async_runtime::block_on(async move {
+                let _ = watchdog::disable_kill_switch_firewall();
                 let _ = gaming.stop_gaming_dns(&state).await;
                 let _ = vpn.stop_vpn(handle, state).await;
                 vpn.cleanup_network_and_core().await;
@@ -354,6 +365,7 @@ pub fn run() {
             let state = Arc::clone(&state_for_exit);
             let handle = app_handle.clone();
             tauri::async_runtime::block_on(async move {
+                let _ = watchdog::disable_kill_switch_firewall();
                 let _ = gaming.stop_gaming_dns(&state).await;
                 let _ = vpn.stop_vpn(handle, state).await;
                 vpn.cleanup_network_and_core().await;

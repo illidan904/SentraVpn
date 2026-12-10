@@ -166,21 +166,25 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({
         }
       }}
       tabIndex={0}
-      className="flex flex-col gap-1.5 cursor-pointer border-b border-emerald-500/25 bg-emerald-500/[0.08] hover:bg-emerald-500/[0.13] dark:bg-emerald-500/[0.11] dark:hover:bg-emerald-500/[0.16] px-3.5 md:px-6 py-2 text-xs text-emerald-900 dark:text-emerald-200 transition-colors duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-emerald-500/50"
+      className="flex flex-col gap-1.5 cursor-pointer border-b border-emerald-500/25 bg-[#14161B] hover:bg-[#1C1F26] px-3.5 md:px-6 py-2 text-xs text-slate-100 transition-colors duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-emerald-500/50"
     >
       <div className="flex items-center justify-between gap-3">
         <div className="flex items-center gap-2 min-w-0">
-          <Sparkles size={14} className="shrink-0 text-emerald-600 dark:text-emerald-400" />
-          <span className="font-semibold whitespace-nowrap">{t(lang, 'updateAvailable')}</span>
-          <span className="text-emerald-700/70 dark:text-emerald-300/70" aria-hidden="true">
+          <Sparkles size={14} strokeWidth={1.5} className="shrink-0 text-emerald-400" />
+          <span className="font-semibold whitespace-nowrap text-slate-100">
+            {lang === 'fa'
+              ? 'نسخه جدید آماده است — نصب و راه‌اندازی مجدد'
+              : 'New version ready — Install & Restart'}
+          </span>
+          <span className="text-slate-600" aria-hidden="true">
             ·
           </span>
-          <span className="truncate tabular-nums text-[11px]">
-            {t(lang, 'updateVersion', { version: resolved.version })}
+          <span className="truncate font-mono tabular-nums text-[11px] text-emerald-400" dir="ltr">
+            v{resolved.version}
           </span>
           {cleanChangelog && !isDownloading && (
             <span
-              className="hidden sm:inline truncate text-[11px] text-emerald-800/80 dark:text-emerald-200/80"
+              className="hidden sm:inline truncate text-[11px] text-slate-400"
               title={cleanChangelog}
             >
               — {cleanChangelog}
@@ -201,7 +205,7 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({
           >
             {isDownloading ? (
               <>
-                <Loader2 size={13} className="animate-spin" />
+                <Loader2 size={13} strokeWidth={1.5} className="animate-spin" />
                 <span className="tabular-nums">
                   {progress?.stage === 'installing' || progress?.stage === 'restarting'
                     ? lang === 'fa'
@@ -212,9 +216,11 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({
               </>
             ) : (
               <>
-                <Download size={13} />
-                <span>{t(lang, 'downloadUpdate')}</span>
-                <ArrowUpRight size={13} />
+                <Download size={13} strokeWidth={1.5} />
+                <span>
+                  {lang === 'fa' ? 'نصب و راه‌اندازی مجدد' : t(lang, 'downloadUpdate')}
+                </span>
+                <ArrowUpRight size={13} strokeWidth={1.5} />
               </>
             )}
           </button>
@@ -227,9 +233,9 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({
                 onDismiss(resolved.version);
               }}
               aria-label={t(lang, 'dismissUpdate')}
-              className="inline-flex h-6 w-6 items-center justify-center rounded-md text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/15 active:scale-95 transition"
+              className="inline-flex h-6 w-6 items-center justify-center rounded-md text-slate-400 hover:bg-white/10 hover:text-white active:scale-95 transition"
             >
-              <X size={14} />
+              <X size={14} strokeWidth={1.5} />
             </button>
           )}
         </div>

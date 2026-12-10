@@ -62,7 +62,11 @@ import {
   type IncomingDeviceMetadata,
 } from './deviceSessions.ts';
 import { sanitizeTelegramPayload } from './telegramUtf8.ts';
-import { checkUpstashRateLimit } from './upstash.ts';
+import {
+  checkUpstashRateLimit,
+  getCachedSubPayloadRedis,
+  setCachedSubPayloadRedis,
+} from './upstash.ts';
 import { applyIspTuningToSingboxConfig } from '../../shared/iranIsps.js';
 import {
   detectRequestIsp,
@@ -76,6 +80,10 @@ import {
   handleGamingWgNodesRequest,
   isWgGamingEnabled,
 } from './gamingAccess.ts';
+import {
+  getActiveFirefoxEdgeOutbounds,
+  injectFirefoxOutboundsIntoSingboxConfig,
+} from './firefoxRelay.ts';
 import { handleSyncHarvestedNodes } from './harvestedNodesSync.ts';
 import { invalidateActiveNodesKvCache } from './kvCache.ts';
 import { handleTelegramWebhook } from './telegramWebhook.ts';
@@ -95,6 +103,10 @@ import {
   verifySentryWebhookSignature,
 } from './errorReporter.ts';
 import { logTelemetryToTurso } from './tursoClient.ts';
+import {
+  dispatchTursoBackgroundWrite,
+  logSecurityAuditToTurso,
+} from './turso.ts';
 import {
   EDGE_CACHE_PATHS,
   EDGE_TTL_METADATA_SECONDS,
@@ -1001,7 +1013,7 @@ export async function routeRequest(
     return await handleNetworkIspRequest(request, url, env);
   }
   if (method === 'POST' && (path === '/api/gaming/telemetry' || path === '/api/v1/gaming/telemetry')) {
-    return await handleGamingTelemetryPost(request, env);
+    return await handleGamingTelemetryPost(request, env, ctx);
   }
   if (
     method === 'POST' &&
@@ -2498,15 +2510,41 @@ export async function routeRequest(
   }
 
   // 6. V2Box-Compatible iOS Subscription (`/sub/:code?platform=ios` or `?client=v2box`)
-  //    Non-iOS / generic public V2Ray subscription routes remain disabled (403 PUBLIC_SUB_DISABLED).
+  //    AND Dynamic Hiddify / sing-box JSON Subscription (`/sub/:code?client=hiddify`, `?format=singbox`).
+  //    Generic unauthenticated browser/V2Ray subscription requests remain disabled (403 PUBLIC_SUB_DISABLED).
   const subMatch = /^\/(?:api\/v1\/)?sub(?:\/([^/?#]+))?\/?$/.exec(path);
   if (subMatch) {
     const subClient = (url.searchParams.get('client') || '').trim().toLowerCase();
     const subPlatform = (url.searchParams.get('platform') || '').trim().toLowerCase();
+    const subFormat = (url.searchParams.get('format') || '').trim().toLowerCase();
+    const subMode = (url.searchParams.get('mode') || '').trim().toLowerCase();
+    const userAgent = request.headers.get('User-Agent') || '';
+
+    const rawPathCode = subMatch[1] ? decodeURIComponent(subMatch[1]) : '';
+    const rawCode = (
+      rawPathCode ||
+      url.searchParams.get('code') ||
+      url.searchParams.get('connect_code') ||
+      ''
+    )
+      .trim()
+      .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+      .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+      .replace(/[\s\-_]+/g, '');
+
     const isIosV2BoxRequest =
       subClient === 'v2box' || subClient === 'ios' || subPlatform === 'ios';
+    const isSingboxOrHiddifyRequest =
+      !isIosV2BoxRequest &&
+      isValidEightDigitConnectCode(rawCode) &&
+      (subFormat === 'singbox' ||
+        subFormat === 'sing-box' ||
+        subClient === 'hiddify' ||
+        subClient === 'singbox' ||
+        subClient === 'sing-box' ||
+        /Hiddify|sing-box|\bSFA\b|\bSFI\b|\bSFM\b/i.test(userAgent));
 
-    if (!isIosV2BoxRequest) {
+    if (!isIosV2BoxRequest && !isSingboxOrHiddifyRequest) {
       return errorResponse(
         403,
         'دریافت لینک اشتراک عمومی (V2Ray/Subscription) غیرفعال شده است. لطفاً کد اتصال ۸ رقمی خود را از ربات تلگرام دریافت کرده و فقط در اپلیکیشن رسمی SentraVPN وارد کنید.',
@@ -2530,18 +2568,6 @@ export async function routeRequest(
         { 'Retry-After': String(rate.retryAfterSec) }
       );
     }
-
-    const rawPathCode = subMatch[1] ? decodeURIComponent(subMatch[1]) : '';
-    const rawCode = (
-      rawPathCode ||
-      url.searchParams.get('code') ||
-      url.searchParams.get('connect_code') ||
-      ''
-    )
-      .trim()
-      .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
-      .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
-      .replace(/[\s\-_]+/g, '');
 
     if (!isValidEightDigitConnectCode(rawCode)) {
       return errorResponse(400, 'کد اتصال باید دقیقاً ۸ رقم عددی باشد.', 'INVALID_CONNECT_CODE');
@@ -2579,8 +2605,27 @@ export async function routeRequest(
       );
     }
 
-    // Serve the full shared pool of active donated/admin outbounds + verified harvested nodes
-    // with V2Box-compatible URI formatting and clean official location-only remarks (`#Location`).
+    const planTier = resolvePlanTier(found.sub);
+    const tierLabel = planTier === 'flow_plus' ? 'Flow+' : planTier === 'pro' ? 'Pro' : 'Lite';
+    const wantRaw =
+      subFormat === 'raw' || url.searchParams.get('raw') === '1';
+    const cacheKeySuffix = `${rawCode}:${
+      isSingboxOrHiddifyRequest
+        ? `singbox:${subMode || 'default'}`
+        : `v2box:${wantRaw ? 'raw' : 'b64'}`
+    }`;
+
+    const cachedSub = await getCachedSubPayloadRedis(env, cacheKeySuffix);
+    if (cachedSub) {
+      return new Response(method === 'HEAD' ? null : cachedSub.body, {
+        status: 200,
+        headers: {
+          ...cachedSub.headers,
+          'X-Sentra-Sub-Cache': 'HIT',
+        },
+      });
+    }
+
     const pool = await getCachedActiveNodesPool(env.DB, env.SENTRA_KV, undefined, env);
     const sortedDonated = [...pool.donated].sort((a, b) => {
       const scoreA = computeEffectiveNodeScore(a.health_score, a.client_fail_reports);
@@ -2594,6 +2639,51 @@ export async function routeRequest(
       return pingA - pingB;
     });
 
+    if (isSingboxOrHiddifyRequest) {
+      const exportTier: IosExportTier =
+        subMode === 'gaming' || planTier === 'flow_plus'
+          ? 'flow_plus'
+          : planTier === 'pro'
+          ? 'pro'
+          : 'lite';
+      const compiled = compileIosTierExportConfig(pool.core, sortedDonated, {
+        tier: exportTier,
+      });
+      // Strictly exclude Firefox HTTP ProxyPass outbounds from Gaming mode
+      const firefoxOutbounds =
+        subMode === 'gaming' ? [] : await getActiveFirefoxEdgeOutbounds(env);
+      const { config: mergedConfig } = injectFirefoxOutboundsIntoSingboxConfig(
+        compiled.config,
+        firefoxOutbounds
+      );
+      const bodyJson = JSON.stringify(mergedConfig, null, 2);
+      const baseHeaders = buildIosSubscriptionHeaders({
+        titleLabel: `SentraVPN - ${tierLabel}`,
+        usedBytes: quotaSnap.usedBytes,
+        quotaBytes: quotaSnap.quotaBytes,
+        expiresAt: found.sub.expires_at,
+      });
+      const headers: Record<string, string> = {
+        ...baseHeaders,
+        'profile-update-interval': '2',
+        'Content-Type': 'application/json; charset=utf-8',
+        'X-Sentra-Nodes-Count': String(compiled.nodeCount),
+        'X-Firefox-Edge-Count': String(firefoxOutbounds.length),
+      };
+
+      await setCachedSubPayloadRedis(env, cacheKeySuffix, {
+        body: bodyJson,
+        contentType: headers['Content-Type'],
+        headers,
+      });
+
+      return new Response(method === 'HEAD' ? null : bodyJson, {
+        status: 200,
+        headers,
+      });
+    }
+
+    // V2Box-compatible iOS subscription strictly excludes Firefox Edge HTTP ProxyPass outbounds
     const v2boxBundle = buildIosV2BoxSubscription(
       sortedDonated
         .filter((row) => Boolean(row.raw_link && row.raw_link.trim()))
@@ -2606,12 +2696,6 @@ export async function routeRequest(
         }))
     );
 
-    const planTier = resolvePlanTier(found.sub);
-    const tierLabel = planTier === 'flow_plus' ? 'Flow+' : planTier === 'pro' ? 'Pro' : 'Lite';
-    const wantRaw =
-      (url.searchParams.get('format') || '').trim().toLowerCase() === 'raw' ||
-      url.searchParams.get('raw') === '1';
-
     const headers: Record<string, string> = {
       ...buildIosSubscriptionHeaders({
         titleLabel: `SentraVPN - ${tierLabel}`,
@@ -2621,9 +2705,16 @@ export async function routeRequest(
       }),
       'Content-Type': 'text/plain; charset=utf-8',
       'X-V2Box-Nodes-Count': String(v2boxBundle.entries.length),
+      'X-Firefox-Edge-Count': '0',
     };
 
     const bodyText = wantRaw ? v2boxBundle.rawText : v2boxBundle.base64Text;
+    await setCachedSubPayloadRedis(env, cacheKeySuffix, {
+      body: bodyText,
+      contentType: headers['Content-Type'],
+      headers,
+    });
+
     return new Response(method === 'HEAD' ? null : bodyText, {
       status: 200,
       headers,
@@ -3991,6 +4082,16 @@ export async function routeRequest(
 
     if (!user || !(await verifyPassword(password, user.password_hash))) {
       recordAuthFailure(clientIp);
+      dispatchTursoBackgroundWrite(ctx, () =>
+        logSecurityAuditToTurso(env, {
+          eventType: 'auth_login_failed',
+          severity: 'warn',
+          actor: user?.id != null ? String(user.id) : identifier,
+          ipAddress: clientIp,
+          route: path,
+          details: { identifier },
+        })
+      );
       return errorResponse(401, 'نام کاربری یا رمز عبور اشتباه است.', 'INVALID_CREDENTIALS');
     }
     if (user.status !== 'active') {

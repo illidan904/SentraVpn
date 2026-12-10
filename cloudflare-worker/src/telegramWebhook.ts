@@ -29,11 +29,13 @@ import {
 } from './singboxCompiler.ts';
 import {
   attachTopicToSupportSession,
+  buildReferralDeepLink,
   buildSupportTopicTitle,
   bumpSubscriptionAccountRev,
   closeSupportSession,
   creditReferralIfEligible,
   ensureSchemaColumns,
+  ensureUserReferralCode,
   getOpenSupportSessionByTopic,
   getOpenSupportSessionByUser,
   recordSupportSessionActivity,
@@ -151,7 +153,20 @@ import {
   type CoreProvisionResult,
 } from './corePanel.ts';
 import { getLatestGithubRelease } from './githubReleases.ts';
+import {
+  getFirefoxEdgeSubEnabled,
+  getFirefoxRelayCacheHealth,
+  setFirefoxEdgeSubEnabled,
+} from './firefoxRelay.ts';
+import {
+  clearTelegramWizardStateRedis,
+  getTelegramWizardStateRedis,
+   getUpstashCredentials,
+  setTelegramWizardStateRedis,
+} from './upstash.ts';
 import type { AppReleaseFileRow, Env, SubscriptionRow, UserRow } from './types.ts';
+
+let activeWebhookEnv: Env | null = null;
 
 interface TelegramUser {
   id: number;
@@ -293,6 +308,7 @@ function getAdminTelegramIds(env: Env): number[] {
 const USER_BTN = {
   ACCOUNT: '👤 حساب کاربری',
   AUTH: '📝 ثبت‌نام / ورود',
+  INVITE_FRIENDS: '🎁 دعوت از دوستان',
   UPGRADE: '💎 ارتقای اشتراک',
   REDEEM_LICENSE: '🔑 فعال‌سازی کد لایسنس',
   DONATE_OUTBOUND: '🤝 اهدای اوتباند / سابلینک',
@@ -310,6 +326,7 @@ const LEGACY_ADMIN_PANEL_BUTTON = '🛡 پنل مدیریت اوتباندها';
 type MenuAction =
   | 'account'
   | 'auth'
+  | 'invite_friends'
   | 'get_sub'
   | 'ios_menu'
   | 'upgrade'
@@ -454,6 +471,15 @@ function matchMenuAction(rawText: string): MenuAction | null {
     norm === 'تیکت پشتیبانی'
   ) {
     return 'support';
+  }
+  if (
+    text === USER_BTN.INVITE_FRIENDS ||
+    norm === '🎁 دعوت از دوستان' ||
+    norm === 'دعوت از دوستان' ||
+    norm === 'دعوت دوستان' ||
+    norm === 'لینک دعوت'
+  ) {
+    return 'invite_friends';
   }
 
   return null;
@@ -1146,6 +1172,7 @@ function buildMainKeyboard(
     [{ text: USER_BTN.UPGRADE }, { text: USER_BTN.DONATE_OUTBOUND }],
     [{ text: USER_BTN.DOWNLOAD_APP }, { text: USER_BTN.IOS_CONNECT }],
     [{ text: USER_BTN.GUIDE }, { text: USER_BTN.SUPPORT }],
+    [{ text: USER_BTN.INVITE_FRIENDS }],
   ];
   if (isAdmin) {
     rows.push([{ text: ADMIN_PANEL_BUTTON }]);
@@ -1231,13 +1258,21 @@ async function ensureTelegramUserAndSubscription(
     if (!user) {
       throw new Error('Failed to load newly inserted user from D1');
     }
+    const assignedRefCode = await ensureUserReferralCode(db, user.id, user.referral_code);
+    user = { ...user, referral_code: assignedRefCode };
     isNewUser = true;
-  } else if (isAdmin && user.role !== 'admin') {
-    await db
-      .prepare("UPDATE users SET role = 'admin', updated_at = CURRENT_TIMESTAMP WHERE id = ?")
-      .bind(user.id)
-      .run();
-    user = { ...user, role: 'admin' };
+  } else {
+    if (!user.referral_code) {
+      const assignedRefCode = await ensureUserReferralCode(db, user.id, null);
+      user = { ...user, referral_code: assignedRefCode };
+    }
+    if (isAdmin && user.role !== 'admin') {
+      await db
+        .prepare("UPDATE users SET role = 'admin', updated_at = CURRENT_TIMESTAMP WHERE id = ?")
+        .bind(user.id)
+        .run();
+      user = { ...user, role: 'admin' };
+    }
   }
 
   let sub = existing?.sub ?? null;
@@ -1291,6 +1326,23 @@ async function setBotState(
   stateType: string,
   payload: Record<string, unknown> = {}
 ): Promise<void> {
+  if (activeWebhookEnv && getUpstashCredentials(activeWebhookEnv)) {
+    const savedRedis = await setTelegramWizardStateRedis(
+      activeWebhookEnv,
+      telegramId,
+      stateType,
+      JSON.stringify(payload)
+    );
+    if (savedRedis) {
+      // Best-effort clear any stale D1 row without writing new wizard state to D1
+      await db
+        .prepare('DELETE FROM telegram_states WHERE telegram_id = ?')
+        .bind(telegramId)
+        .run()
+        .catch(() => {});
+      return;
+    }
+  }
   await db
     .prepare(
       `INSERT INTO telegram_states (telegram_id, state_type, payload_json, updated_at)
@@ -1305,6 +1357,16 @@ async function setBotState(
 }
 
 async function getBotState(db: D1Database, telegramId: number): Promise<BotStateRow | null> {
+  if (activeWebhookEnv && getUpstashCredentials(activeWebhookEnv)) {
+    const redisState = await getTelegramWizardStateRedis(activeWebhookEnv, telegramId);
+    if (redisState) {
+      return {
+        telegram_id: telegramId,
+        state_type: redisState.state_type,
+        payload_json: redisState.payload_json || '{}',
+      };
+    }
+  }
   return (
     (await db
       .prepare('SELECT * FROM telegram_states WHERE telegram_id = ? LIMIT 1')
@@ -1314,7 +1376,14 @@ async function getBotState(db: D1Database, telegramId: number): Promise<BotState
 }
 
 async function clearBotState(db: D1Database, telegramId: number): Promise<void> {
-  await db.prepare('DELETE FROM telegram_states WHERE telegram_id = ?').bind(telegramId).run();
+  if (activeWebhookEnv && getUpstashCredentials(activeWebhookEnv)) {
+    await clearTelegramWizardStateRedis(activeWebhookEnv, telegramId);
+  }
+  await db
+    .prepare('DELETE FROM telegram_states WHERE telegram_id = ?')
+    .bind(telegramId)
+    .run()
+    .catch(() => {});
 }
 
 async function insertOfficialOutboundD1(
@@ -1735,7 +1804,8 @@ const ADMIN_TIER_CONFIG: Record<
 
 function buildAdminPanelHomeView(
   access: AdminAccess = { isAdmin: true, isSuperAdmin: true, permissions: ['*'] },
-  wgGamingEnabled = false
+  wgGamingEnabled = false,
+  firefoxSubEnabled = true
 ): { text: string; replyMarkup: Record<string, unknown> } {
   const rows: Array<Array<{ text: string; callback_data: string }>> = [];
 
@@ -1784,6 +1854,14 @@ function buildAdminPanelHomeView(
         callback_data: 'admin_toggle_wg_gaming',
       },
     ]);
+    rows.push([
+      {
+        text: firefoxSubEnabled
+          ? '🦊 فایرفاکس در سابسکریپشن: 🟢 فعال'
+          : '🦊 فایرفاکس در سابسکریپشن: 🔴 غیرفعال',
+        callback_data: 'admin_toggle_firefox_sub',
+      },
+    ]);
     rows.push([{ text: '🛡 مدیریت ادمین‌ها', callback_data: 'adm_admins' }]);
     rows.push([
       { text: '📦 بروزرسانی فایل نصبی ربات', callback_data: 'adm_update_release_file' },
@@ -1802,7 +1880,8 @@ function buildAdminPanelHomeView(
     text:
       `🛠 <b>پنل مدیریت Sentra Platform (Cloudflare D1)</b>\n` +
       `🛡 نقش شما: <b>${escapeHtml(roleDesc)}</b>\n` +
-      `🎮 تونل وایرگارد گیمینگ: <b>${wgGamingEnabled ? '🟢 فعال' : '🔴 غیرفعال (قفل)'}</b>\n\n` +
+      `🎮 تونل وایرگارد گیمینگ: <b>${wgGamingEnabled ? '🟢 فعال' : '🔴 غیرفعال (قفل)'}</b>\n` +
+      `🦊 سرورهای Edge فایرفاکس در سابسکریپشن: <b>${firefoxSubEnabled ? '🟢 فعال' : '🔴 غیرفعال'}</b>\n\n` +
       `از منوی زیر بخش مورد نظر خود را انتخاب کنید:`,
     replyMarkup: {
       inline_keyboard: rows,
@@ -1814,8 +1893,11 @@ async function buildAdminPanelHomeViewWithFlags(
   env: Env,
   access: AdminAccess = { isAdmin: true, isSuperAdmin: true, permissions: ['*'] }
 ): Promise<{ text: string; replyMarkup: Record<string, unknown> }> {
-  const wgEnabled = await isWgGamingEnabled(env.DB, env.SENTRA_KV);
-  return buildAdminPanelHomeView(access, wgEnabled);
+  const [wgEnabled, ffEnabled] = await Promise.all([
+    isWgGamingEnabled(env.DB, env.SENTRA_KV),
+    getFirefoxEdgeSubEnabled(env),
+  ]);
+  return buildAdminPanelHomeView(access, wgEnabled, ffEnabled);
 }
 
 async function buildAdminWgNodesView(
@@ -1998,6 +2080,7 @@ async function verifyAndSaveWizardCorePanel(
     lastHealthMs: liveTest.latencyMs,
   });
 
+  await invalidateNodesCache(env.DB, env.SENTRA_KV, null, env);
   await clearBotState(env.DB, params.telegramId);
   await tgSendMessage(
     env,
@@ -3198,7 +3281,10 @@ function buildUserMenuHomeView(
 
   const inlineRows: Array<Array<{ text: string; callback_data: string }>> = user
     ? [
-        [{ text: '👤 حساب کاربری', callback_data: 'user_account' }],
+        [
+          { text: '👤 حساب کاربری', callback_data: 'user_account' },
+          { text: '🎁 دعوت از دوستان', callback_data: 'user_referral_menu' },
+        ],
         [
           { text: '💎 ارتقای اشتراک', callback_data: 'user_upgrade' },
           { text: '🤝 اهدای اوتباند / سابلینک', callback_data: 'user_donate_outbound' },
@@ -3369,6 +3455,7 @@ async function buildUserAccountView(
     ]);
   }
   inlineRows.push([
+    { text: '🎁 دعوت از دوستان', callback_data: 'user_referral_menu' },
     { text: '🔄 بازنشانی دستگاه‌ها', callback_data: 'user_reset_devices' },
   ]);
   inlineRows.push([
@@ -3388,11 +3475,10 @@ async function buildUserAccountView(
   );
 
   const botUsername = (env.BOT_USERNAME || 'sentraconnect_bot').replace(/^@/, '').trim();
+  const referralCode = await ensureUserReferralCode(env.DB, user.id, user.referral_code);
   const referralCount = Math.max(0, Number(user.referral_count || 0));
   const referralBonusDays = Math.max(0, Number(user.referral_bonus_days || 0));
-  const referralLink = user.telegram_id
-    ? `https://t.me/${botUsername}?start=ref_${user.telegram_id}`
-    : `https://t.me/${botUsername}`;
+  const referralLink = buildReferralDeepLink(botUsername, referralCode);
 
   const displayName =
     [user.first_name, user.last_name].filter(Boolean).join(' ').trim() ||
@@ -3428,6 +3514,37 @@ async function buildUserAccountView(
       `   • لینک دعوت اختصاصی:\n<code>${escapeHtml(referralLink)}</code>\n\n` +
       `💡 <i>این کد ۸ رقمی را مستقیماً داخل اپلیکیشن رسمی SentraVPN وارد کنید.</i>`,
     replyMarkup: { inline_keyboard: inlineRows },
+  };
+}
+
+async function buildUserReferralView(
+  env: Env,
+  user: UserRow
+): Promise<{ text: string; replyMarkup: Record<string, unknown> }> {
+  const botUsername = (env.BOT_USERNAME || 'sentraconnect_bot').replace(/^@/, '').trim();
+  const referralCode = await ensureUserReferralCode(env.DB, user.id, user.referral_code);
+  const referralCount = Math.max(0, Number(user.referral_count || 0));
+  const referralBonusDays = Math.max(0, Number(user.referral_bonus_days || 0));
+  const referralLink = buildReferralDeepLink(botUsername, referralCode);
+
+  const text = sanitizeTelegramText(
+    `🎁 <b>دعوت از دوستان و دریافت اشتراک هدیه</b>\n\n` +
+      `با اشتراک‌گذاری لینک دعوت اختصاصی خود، به ازای هر دوست جدیدی که برای اولین‌بار اشتراک یا تست خود را در ربات فعال کند، <b>+${REFERRAL_BONUS_DAYS} روز</b> به اعتبار اشتراک شما اضافه می‌شود!\n\n` +
+      `🔗 <b>لینک دعوت اختصاصی شما (برای کپی ضربه بزنید):</b>\n` +
+      `<code>${escapeHtml(referralLink)}</code>\n\n` +
+      `👥 <b>دوستان دعوت‌شده:</b> <b>${referralCount} نفر</b>\n` +
+      `⏳ <b>مجموع روزهای هدیه دریافتی:</b> <b>+${referralBonusDays} روز</b>`,
+    3800
+  );
+
+  return {
+    text,
+    replyMarkup: {
+      inline_keyboard: [
+        [{ text: '👤 حساب کاربری', callback_data: 'user_account' }],
+        [{ text: '🔙 منوی اصلی', callback_data: 'user_menu_home' }],
+      ],
+    },
   };
 }
 
@@ -4516,6 +4633,14 @@ async function handleCallbackQuery(
       return;
     }
 
+    // --- User Invite Friends / Referral View (`user_referral_menu`) ---
+    if (data === 'user_referral_menu') {
+      const ensured = await ensureTelegramUserAndSubscription(env.DB, q.from, isAdmin);
+      const view = await buildUserReferralView(env, ensured.user);
+      await sendOrEditView(env, chatId, messageId, view);
+      return;
+    }
+
     // --- User Device Slot Reset (24h cooldown for users, unlimited for admins) ---
     if (data === 'user_reset_devices') {
       const record = await getUserAndSubByTelegramId(env.DB, telegramId);
@@ -5428,6 +5553,7 @@ async function handleCallbackQuery(
             await sendOrEditView(env, chatId, messageId, listView);
             return;
           }
+          await invalidateNodesCache(env.DB, env.SENTRA_KV, null, env);
           const notice =
             updated.is_active === 1
               ? '🟢 پنل با موفقیت <b>فعال</b> شد.'
@@ -5442,6 +5568,7 @@ async function handleCallbackQuery(
         if (data.startsWith('admin_panel_delete:')) {
           const panelId = Number(data.slice('admin_panel_delete:'.length));
           await deleteCorePanelRecord(env, panelId);
+          await invalidateNodesCache(env.DB, env.SENTRA_KV, null, env);
           const listView = await buildAdminPanelsMenuView(env, '🗑 پنل با موفقیت حذف شد.');
           await sendOrEditView(env, chatId, messageId, listView);
           return;
@@ -5454,8 +5581,35 @@ async function handleCallbackQuery(
         const current = await isWgGamingEnabled(env.DB, env.SENTRA_KV);
         const nextVal = !current;
         await setWgGamingEnabled(env.DB, nextVal, env.SENTRA_KV, env);
-        const panel = buildAdminPanelHomeView(adminAccess, nextVal);
+        const ffEnabled = await getFirefoxEdgeSubEnabled(env);
+        const panel = buildAdminPanelHomeView(adminAccess, nextVal, ffEnabled);
         await sendOrEditView(env, chatId, messageId, panel);
+        return;
+      }
+
+      // --- Super Admin: Firefox Edge Subscription Outbounds Toggle (`admin_toggle_firefox_sub`) ---
+      if (data === 'admin_toggle_firefox_sub') {
+        if (!adminAccess.isSuperAdmin) {
+          await tgSendMessage(env, chatId, '⛔ دسترسی غیرمجاز (فقط مدیر کل)');
+          return;
+        }
+        await clearBotState(env.DB, telegramId);
+        const current = await getFirefoxEdgeSubEnabled(env);
+        const nextVal = !current;
+        await setFirefoxEdgeSubEnabled(env, nextVal);
+        await invalidateNodesCache(env.DB, env.SENTRA_KV, null, env);
+        const [wgEnabled, ffHealth] = await Promise.all([
+          isWgGamingEnabled(env.DB, env.SENTRA_KV),
+          getFirefoxRelayCacheHealth(env),
+        ]);
+        const panel = buildAdminPanelHomeView(adminAccess, wgEnabled, nextVal);
+        const healthLine = ffHealth.hasCachedToken
+          ? `\n📊 کش توکن ProxyPass: فعال (<code>${ffHealth.serverCount}</code> سرور، انقضا تا <code>${Math.ceil(ffHealth.expiresInSec / 60)}m</code>)`
+          : `\n📊 وضعیت اکانت فایرفاکس: ${ffHealth.configuredAccounts > 0 ? 'آماده دریافت توکن' : 'تنظیم نشده (FIREFOX_RELAY_CREDENTIALS)'}`;
+        await sendOrEditView(env, chatId, messageId, {
+          text: `${panel.text}${healthLine}`,
+          replyMarkup: panel.replyMarkup,
+        });
         return;
       }
 
@@ -9050,6 +9204,13 @@ async function handleTextMessage(
         return;
       }
 
+      case 'invite_friends': {
+        const ensured = await ensureTelegramUserAndSubscription(env.DB, from, envAdmin);
+        const view = await buildUserReferralView(env, ensured.user);
+        await tgSendMessage(env, chatId, view.text, view.replyMarkup);
+        return;
+      }
+
       case 'ios_menu': {
         const { sub } = await ensureTelegramUserAndSubscription(env.DB, from, envAdmin);
         const connectCode = await ensureSubscriptionConnectCode(env.DB, sub);
@@ -9283,6 +9444,7 @@ export async function handleTelegramWebhook(
     });
   }
 
+  activeWebhookEnv = env;
   try {
     if (update.callback_query) {
       await handleCallbackQuery(env, update.callback_query, ctx);

@@ -235,6 +235,9 @@ pub async fn toggle_kill_switch(
     enabled: bool,
     state: State<'_, AppState>,
 ) -> Result<ClientState, String> {
+    if !enabled {
+        let _ = crate::watchdog::disable_kill_switch_firewall();
+    }
     let mut app_state = state.lock().await;
     app_state.kill_switch = enabled;
     let msg = format!(
@@ -1889,6 +1892,32 @@ pub async fn stop_singbox_profile(
     vpn: State<'_, Arc<VpnManager>>,
 ) -> Result<ClientState, String> {
     disconnect_vpn(app, state, vpn).await
+}
+
+#[tauri::command]
+pub async fn scan_installed_games() -> Result<Vec<crate::game_scanner::DetectedInstalledGame>, String> {
+    tokio::task::spawn_blocking(crate::game_scanner::scan_installed_games_sync)
+        .await
+        .map_err(|e| format!("Failed to scan installed games: {}", e))
+}
+
+#[tauri::command]
+pub async fn run_connection_diagnostics(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    vpn: State<'_, Arc<VpnManager>>,
+) -> Result<crate::diagnostics::ConnectionDiagnosticsReport, String> {
+    // Gracefully stop active sing-box session first if currently running
+    let _ = vpn.stop_vpn(app, state.inner().clone()).await;
+    let report = crate::diagnostics::run_full_diagnostics().await;
+    {
+        let mut s = state.lock().await;
+        s.logs.push(format!(
+            "[INFO] [Diagnostics] One-click troubleshooter completed (all_healthy={})",
+            report.all_healthy
+        ));
+    }
+    Ok(report)
 }
 
 #[cfg(test)]

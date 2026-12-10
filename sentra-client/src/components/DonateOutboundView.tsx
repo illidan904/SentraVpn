@@ -118,10 +118,10 @@ export const DonateOutboundView: React.FC<DonateOutboundViewProps> = ({
     <div className="animate-sentra-view flex-1 overflow-y-auto px-4 md:px-8 py-6 pb-24 md:pb-10">
       <div className="mx-auto max-w-4xl space-y-7">
         {/* Donation Form Card */}
-        <section className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-5 md:p-6">
+        <section className="rounded-2xl border border-slate-200/90 dark:border-[#262A34] bg-white dark:bg-[#14161B] p-5 md:p-6">
           <div className="flex items-start gap-3">
             <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-amber-500/12 text-amber-600 dark:text-amber-400">
-              <Gift size={22} />
+              <Gift size={22} strokeWidth={1.5} />
             </div>
             <div>
               <h2 className="text-base md:text-lg font-bold text-slate-900 dark:text-white">
@@ -207,7 +207,7 @@ export const DonateOutboundView: React.FC<DonateOutboundViewProps> = ({
                     ? 'لینک اوتباند یا سابلینک خود را اینجا وارد کنید...'
                     : 'Paste your outbound or sublink URI here...'
                 }
-                className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-950/60 p-3 font-mono text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
+                className="w-full rounded-xl border border-slate-200 dark:border-[#262A34] bg-slate-50 dark:bg-[#0B0C0F] p-3 font-mono text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
               />
             </div>
 
@@ -225,7 +225,7 @@ export const DonateOutboundView: React.FC<DonateOutboundViewProps> = ({
                   value={name}
                   onChange={(e) => setName(e.target.value)}
                   placeholder={t(lang, 'serverNamePlaceholder')}
-                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-950/60 px-3.5 py-2.5 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
+                  className="w-full rounded-xl border border-slate-200 dark:border-[#262A34] bg-slate-50 dark:bg-[#0B0C0F] px-3.5 py-2.5 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
                 />
               </div>
 
@@ -242,7 +242,7 @@ export const DonateOutboundView: React.FC<DonateOutboundViewProps> = ({
                   value={note}
                   onChange={(e) => setNote(e.target.value)}
                   placeholder={t(lang, 'notePlaceholder')}
-                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-950/60 px-3.5 py-2.5 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
+                  className="w-full rounded-xl border border-slate-200 dark:border-[#262A34] bg-slate-50 dark:bg-[#0B0C0F] px-3.5 py-2.5 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
                 />
               </div>
             </div>
@@ -273,10 +273,11 @@ export const DonateOutboundView: React.FC<DonateOutboundViewProps> = ({
               type="button"
               onClick={onRefreshDonations}
               disabled={loadingDonations}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:border-emerald-500/50 active:scale-[0.97] transition"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-[#262A34] bg-white dark:bg-[#14161B] px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:border-emerald-500/50 active:scale-[0.97] transition"
             >
               <RefreshCw
                 size={15}
+                strokeWidth={1.5}
                 className={loadingDonations ? 'animate-spin text-emerald-500' : ''}
               />
               <span>{t(lang, 'refreshStatus')}</span>
@@ -284,7 +285,7 @@ export const DonateOutboundView: React.FC<DonateOutboundViewProps> = ({
           </div>
 
           {donations.length === 0 ? (
-            <div className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-800 bg-white/60 dark:bg-slate-900/40 px-6 py-10 text-center">
+            <div className="rounded-2xl border border-dashed border-slate-300 dark:border-[#262A34] bg-white dark:bg-[#14161B] px-6 py-10 text-center">
               <p className="text-sm font-semibold text-slate-700 dark:text-slate-300">
                 {t(lang, 'noDonationsTitle')}
               </p>
@@ -293,14 +294,14 @@ export const DonateOutboundView: React.FC<DonateOutboundViewProps> = ({
               </p>
             </div>
           ) : (
-            <div className="divide-y divide-slate-200/80 dark:divide-slate-800 rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900/80 overflow-hidden">
+            <div className="divide-y divide-slate-200/80 dark:divide-[#262A34] rounded-2xl border border-slate-200/90 dark:border-[#262A34] bg-white dark:bg-[#14161B] overflow-hidden">
               {donations.map((rec) => (
                 <div
                   key={rec.id}
                   className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4"
                 >
                   <div className="flex items-center gap-3 min-w-0">
-                    <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-slate-100 dark:bg-slate-800 text-xl">
+                    <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-slate-100 dark:bg-[#1C1F26] text-xl">
                       {rec.flag || '🌐'}
                     </span>
                     <div className="min-w-0">

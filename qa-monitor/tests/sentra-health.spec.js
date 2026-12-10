@@ -222,6 +222,24 @@ test.describe('Sentra Web Synthetic QA Health', () => {
       timeout: 20000,
     });
 
+    // Verify compact Subscription & Network Strip, Smart Connect CTA, Advanced Settings drawer, and One-Click Troubleshooter modal
+    await expect(page.getByTestId('home-subscription-network-strip')).toBeVisible();
+    await expect(page.getByTestId('smart-connect-cta-label')).toBeVisible();
+
+    const openAdvancedBtn = page.getByTestId('open-advanced-drawer-btn');
+    await expect(openAdvancedBtn).toBeVisible();
+    await openAdvancedBtn.click();
+    await expect(page.getByTestId('home-advanced-drawer')).toBeVisible();
+    await openAdvancedBtn.click();
+
+    const openDiagBtn = page.getByTestId('open-diagnostics-btn');
+    await expect(openDiagBtn).toBeVisible();
+    await openDiagBtn.click();
+    await expect(page.getByTestId('diagnostics-modal')).toBeVisible();
+    await page.getByTestId('run-diagnostics-btn').click();
+    await expect(page.getByTestId('diagnostics-results')).toBeVisible({ timeout: 10000 });
+    await page.getByTestId('close-diagnostics-btn').click();
+
     const updateBanner = page.getByTestId('update-banner');
     if (await updateBanner.isVisible().catch(() => false)) {
       const bannerText = (await updateBanner.innerText()).trim();
@@ -283,19 +301,19 @@ test.describe('Sentra Web Synthetic QA Health', () => {
     expect(diag.serverErrors5xx).toEqual([]);
   });
 
-  test('4. Worker ISP intelligence API & Gaming Mode (60+ DNS table, analyzer, Hybrid split-tunnel) work cleanly', async ({
+  test('4. Worker 20-ISP intelligence API & Game-Centric Gaming Hub (auto ISP, game cards, hidden DNS table) work cleanly', async ({
     page,
     request,
   }, testInfo) => {
     const diag = trackDiagnostics(page, testInfo.testId);
 
-    // A. Verify Worker ISP detection API returns 10 Iranian operators + recommendations
+    // A. Verify Worker ISP detection API returns 20 Iranian operators + recommendations
     const ispRes = await request.get(`${WORKER_API_BASE}/api/network/isp?game_id=valorant`);
     expect(ispRes.ok()).toBeTruthy();
     const ispJson = await ispRes.json();
     expect(ispJson.success).toBe(true);
     expect(Array.isArray(ispJson.available_isps)).toBe(true);
-    expect(ispJson.available_isps.length).toBe(10);
+    expect(ispJson.available_isps.length).toBe(20);
     expect(Array.isArray(ispJson.recommendations)).toBe(true);
     expect(ispJson.recommendations.length).toBeGreaterThan(0);
 
@@ -305,7 +323,7 @@ test.describe('Sentra Web Synthetic QA Health', () => {
     expect(mciJson.id).toBe('mci');
     expect(mciJson.tuning?.tlsFragment).toBe(true);
 
-    // B. Authenticate and exercise Gaming Mode UI
+    // B. Authenticate and exercise Game-Centric Gaming Hub UI
     await loginWithTestCode(page);
 
     const gamingTab = page.getByTestId('nav-tab-gaming');
@@ -315,44 +333,40 @@ test.describe('Sentra Web Synthetic QA Health', () => {
     await expect(page.getByTestId('gaming-view')).toBeVisible({ timeout: 15000 });
     await expect(page.getByTestId('gaming-isp-badge')).toBeVisible();
 
-    const ispSelect = page.getByTestId('gaming-isp-select');
-    await expect(ispSelect).toBeVisible();
-    const ispOptionCount = await ispSelect.locator('option').count();
-    expect(ispOptionCount).toBeGreaterThanOrEqual(11);
+    // Manual ISP dropdown and raw 60+ DNS table must NOT be rendered
+    await expect(page.getByTestId('gaming-isp-select')).toHaveCount(0);
+    await expect(page.getByTestId('gaming-dns-table')).toHaveCount(0);
 
-    const dnsTable = page.getByTestId('gaming-dns-table');
-    await expect(dnsTable).toBeVisible();
-    const dnsRowCount = await dnsTable.locator('[data-testid^="gaming-dns-row-"]').count();
-    expect(dnsRowCount).toBeGreaterThanOrEqual(60);
+    // Game-centric grid with 20+ supported titles
+    const gamesGrid = page.getByTestId('gaming-games-grid');
+    await expect(gamesGrid).toBeVisible();
+    const gameCardCount = await gamesGrid.getByTestId('gaming-game-card').count();
+    expect(gameCardCount).toBeGreaterThanOrEqual(20);
 
-    const analyzeBtn = page.getByTestId('gaming-analyze-btn');
-    await expect(analyzeBtn).toBeEnabled();
-    await analyzeBtn.click();
-    await expect(analyzeBtn).toBeEnabled({ timeout: 25000 });
+    // Clicking a game card triggers silent optimization & updates active session bar
+    await gamesGrid.getByTestId('gaming-game-card').first().click();
 
-    await expect(page.getByTestId('gaming-best-match-card')).toBeVisible({ timeout: 15000 });
-
-    const hybridToggle = page.getByTestId('gaming-hybrid-toggle');
-    await expect(hybridToggle).toBeVisible();
-    await hybridToggle.click();
-    await expect(page.getByTestId('gaming-hybrid-routes')).toBeVisible({ timeout: 10000 });
+    // WireGuard Gaming remains locked by default
+    await expect(page.getByTestId('gaming-wg-locked')).toBeVisible();
 
     expect(diag.pageErrors).toEqual([]);
     expect(diag.serverErrors5xx).toEqual([]);
   });
 
-  test('5. Multi-ISP config validation (mobile & fixed operators) produces valid sing-box 1.14+ configs with hysteresis & Iran bypass', async ({
+  test('5. Multi-ISP Worker intelligence profiles (mobile, fixed, fiber) & default Iran Direct Bypass stay valid', async ({
     page,
     request,
   }, testInfo) => {
     const diag = trackDiagnostics(page, testInfo.testId);
 
-    // Verify mobile (MCI, Irancell) and fixed (TCI, Shatel) ISP intelligence profiles from Worker
+    // Verify mobile (MCI, Irancell), fixed (TCI, Shatel), and expanded ISPs (HiWEB, Zitel)
     const ispExpectations = [
       { id: 'mci', type: 'mobile', tlsFragment: true },
       { id: 'irancell', type: 'mobile', tlsFragment: true },
       { id: 'tci', type: 'fixed', tlsFragment: true },
       { id: 'shatel', type: 'fixed', tlsFragment: false },
+      { id: 'hiweb', type: 'fixed', tlsFragment: true },
+      { id: 'zitel', type: 'fixed', tlsFragment: false },
     ];
 
     for (const expected of ispExpectations) {
@@ -375,79 +389,11 @@ test.describe('Sentra Web Synthetic QA Health', () => {
     await expect(iranBypassSwitch).toBeVisible({ timeout: 15000 });
     await expect(iranBypassSwitch).toHaveAttribute('aria-checked', 'true');
 
-    // Open Gaming Mode, enable Hybrid Gaming Mode, and validate exported sing-box 1.14+ JSON across all 4 ISPs
-    await page.getByTestId('nav-tab-gaming').click();
+    // Confirm Home Gaming Slide navigates cleanly to Gaming Hub
+    await sidebarNav.locator('button', { hasText: /Home/i }).click();
+    await expect(page.getByTestId('home-gaming-slide')).toBeVisible({ timeout: 10000 });
+    await page.getByTestId('home-gaming-open-btn').click();
     await expect(page.getByTestId('gaming-view')).toBeVisible({ timeout: 15000 });
-
-    const hybridToggle = page.getByTestId('gaming-hybrid-toggle');
-    if ((await hybridToggle.getAttribute('aria-checked')) !== 'true') {
-      await hybridToggle.click();
-    }
-    await expect(page.getByTestId('gaming-hybrid-export-btn')).toBeVisible({ timeout: 10000 });
-
-    // Capture clipboard writes cleanly in browser context
-    await page.evaluate(() => {
-      window.__sentraLastCopiedConfig = '';
-      try {
-        Object.defineProperty(navigator, 'clipboard', {
-          configurable: true,
-          value: {
-            writeText: async (text) => {
-              window.__sentraLastCopiedConfig = String(text || '');
-            },
-          },
-        });
-      } catch {
-        if (navigator.clipboard) {
-          navigator.clipboard.writeText = async (text) => {
-            window.__sentraLastCopiedConfig = String(text || '');
-          };
-        }
-      }
-    });
-
-    const ispSelect = page.getByTestId('gaming-isp-select');
-    const exportBtn = page.getByTestId('gaming-hybrid-export-btn');
-
-    for (const expected of ispExpectations) {
-      await ispSelect.selectOption(expected.id);
-      await exportBtn.click();
-
-      const rawJson = await page.evaluate(() => window.__sentraLastCopiedConfig || '');
-      expect(rawJson.length, `Empty Hybrid config exported for ${expected.id}`).toBeGreaterThan(100);
-
-      const parsed = JSON.parse(rawJson);
-      expect(parsed.dns).toBeTruthy();
-      expect(Array.isArray(parsed.outbounds)).toBe(true);
-      expect(parsed.route).toBeTruthy();
-
-      // Hysteresis check on urltest selector
-      const urltest = parsed.outbounds.find((o) => o && o.type === 'urltest');
-      if (urltest) {
-        expect(urltest.interval).toBe('3m');
-        expect(urltest.tolerance).toBe(80);
-        expect(urltest.interrupt_exist_connections).toBe(false);
-      }
-
-      // sing-box 1.14+ TLS fragment must strictly be boolean (never object)
-      for (const ob of parsed.outbounds) {
-        if (ob?.tls && ob.tls.fragment !== undefined) {
-          expect(typeof ob.tls.fragment).toBe('boolean');
-        }
-      }
-
-      // sing-box 1.14+ Iran direct bypass uses remote binary rule_set (no deprecated inline geoip/geosite)
-      const ruleSets = Array.isArray(parsed.route?.rule_set) ? parsed.route.rule_set : [];
-      const iranRuleSet = ruleSets.find((rs) => rs?.tag === 'geoip-ir');
-      expect(iranRuleSet, `Missing geoip-ir rule_set for ${expected.id}`).toBeTruthy();
-      expect(iranRuleSet.type).toBe('remote');
-      expect(iranRuleSet.format).toBe('binary');
-
-      for (const rule of parsed.route?.rules || []) {
-        expect(rule.geoip, 'Deprecated inline geoip field detected').toBeUndefined();
-        expect(rule.geosite, 'Deprecated inline geosite field detected').toBeUndefined();
-      }
-    }
 
     expect(diag.pageErrors).toEqual([]);
     expect(diag.serverErrors5xx).toEqual([]);
@@ -582,11 +528,12 @@ test.describe('Sentra Web Synthetic QA Health', () => {
     const cachedCards = page.getByTestId('outbound-card');
     expect(await cachedCards.count()).toBeGreaterThanOrEqual(2);
 
-    // Verify Gaming Mode hydrates cached ISP profile cleanly while offline
+    // Verify Gaming Hub hydrates cached ISP profile cleanly while offline
     await page.getByTestId('nav-tab-gaming').click();
     await expect(page.getByTestId('gaming-view')).toBeVisible({ timeout: 15000 });
     await expect(page.getByTestId('gaming-isp-badge')).toBeVisible();
-    await expect(page.getByTestId('gaming-dns-table')).toBeVisible();
+    await expect(page.getByTestId('gaming-games-grid')).toBeVisible();
+    await expect(page.getByTestId('gaming-dns-table')).toHaveCount(0);
 
     expect(diag.pageErrors).toEqual([]);
   });

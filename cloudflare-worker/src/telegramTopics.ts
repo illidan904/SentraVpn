@@ -3,6 +3,7 @@ import {
   reportUnifiedError,
 } from './errorReporter.ts';
 import {
+  DEFAULT_FIREFOX_SUB_ENABLED,
   DEFAULT_FREE_DOWNLOAD_QUOTA_GB,
   DEFAULT_FREE_WEB_QUOTA_GB,
   DEFAULT_WG_GAMING_ENABLED,
@@ -35,6 +36,8 @@ export const SYSTEM_SETTING_KEYS = {
   FREE_WEB_QUOTA_GB: 'free_web_quota_gb',
   FREE_DOWNLOAD_QUOTA_GB: 'free_download_quota_gb',
   WG_GAMING_ENABLED: 'wg_gaming_enabled',
+  FIREFOX_SUB_ENABLED: 'firefox_sub_enabled',
+  FIREFOX_RELAY_CREDENTIALS: 'firefox_relay_credentials',
 } as const;
 
 export type SystemSettingKey =
@@ -50,6 +53,7 @@ export interface TopicRoutingConfig {
   freeWebQuotaGb?: number;
   freeDownloadQuotaGb?: number;
   wgGamingEnabled?: string;
+  firefoxSubEnabled?: string;
 }
 
 export interface FreeQuotaSettings {
@@ -158,7 +162,7 @@ async function fetchTopicRoutingFromD1(db: D1Database): Promise<TopicRoutingConf
   const rows = await db
     .prepare(
       `SELECT key, value FROM system_settings
-       WHERE key IN (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       WHERE key IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .bind(
       SYSTEM_SETTING_KEYS.LOG_GROUP_ID,
@@ -169,7 +173,8 @@ async function fetchTopicRoutingFromD1(db: D1Database): Promise<TopicRoutingConf
       SYSTEM_SETTING_KEYS.TOPIC_DONATED_ID,
       SYSTEM_SETTING_KEYS.FREE_WEB_QUOTA_GB,
       SYSTEM_SETTING_KEYS.FREE_DOWNLOAD_QUOTA_GB,
-      SYSTEM_SETTING_KEYS.WG_GAMING_ENABLED
+      SYSTEM_SETTING_KEYS.WG_GAMING_ENABLED,
+      SYSTEM_SETTING_KEYS.FIREFOX_SUB_ENABLED
     )
     .all<{ key: string; value: string }>();
 
@@ -197,6 +202,10 @@ async function fetchTopicRoutingFromD1(db: D1Database): Promise<TopicRoutingConf
       map.get(SYSTEM_SETTING_KEYS.WG_GAMING_ENABLED) === '1'
         ? '1'
         : DEFAULT_WG_GAMING_ENABLED,
+    firefoxSubEnabled:
+      map.get(SYSTEM_SETTING_KEYS.FIREFOX_SUB_ENABLED) === '0'
+        ? '0'
+        : DEFAULT_FIREFOX_SUB_ENABLED,
   };
 }
 
@@ -243,6 +252,9 @@ export async function getSystemSetting(
   }
   if (key === SYSTEM_SETTING_KEYS.WG_GAMING_ENABLED) {
     return cached.wgGamingEnabled === '1' ? '1' : DEFAULT_WG_GAMING_ENABLED;
+  }
+  if (key === SYSTEM_SETTING_KEYS.FIREFOX_SUB_ENABLED) {
+    return cached.firefoxSubEnabled === '0' ? '0' : DEFAULT_FIREFOX_SUB_ENABLED;
   }
   const row = await db
     .prepare('SELECT value FROM system_settings WHERE key = ? LIMIT 1')

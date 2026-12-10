@@ -21,9 +21,11 @@ CREATE TABLE IF NOT EXISTS users (
     link_code               TEXT,
     link_code_expires_at    TEXT,
     outbound_reward_banned  INTEGER NOT NULL DEFAULT 0,
+    referral_code           TEXT,
     referred_by             INTEGER,
     referral_count          INTEGER NOT NULL DEFAULT 0,
     referral_bonus_days     INTEGER NOT NULL DEFAULT 0,
+    referral_rewarded_at    DATETIME,
     panel_id                INTEGER DEFAULT NULL,
     core_username           TEXT DEFAULT NULL,
     core_sub_url            TEXT DEFAULT NULL,
@@ -39,6 +41,7 @@ CREATE INDEX IF NOT EXISTS idx_users_role ON users(role);
 CREATE INDEX IF NOT EXISTS idx_users_auth_code ON users(auth_code);
 CREATE INDEX IF NOT EXISTS idx_users_link_code ON users(link_code);
 CREATE INDEX IF NOT EXISTS idx_users_panel_id ON users(panel_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_referral_code ON users(referral_code) WHERE referral_code IS NOT NULL;
 
 -- 2. SUBSCRIPTIONS
 CREATE TABLE IF NOT EXISTS subscriptions (

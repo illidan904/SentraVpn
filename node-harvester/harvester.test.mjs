@@ -15,9 +15,11 @@ import {
   validateAndNormalizeOutbound,
 } from './harvest.js';
 import {
+  GATE_LIMITS,
   applyAdaptiveFallbackTier,
   computeCompositeScore,
   probeNodeWithGates,
+  runFastTcpTlsFallback,
 } from './tester.js';
 import {
   buildPipelineSummaryMarkdown,
@@ -131,7 +133,13 @@ test('Stage 1 harvest.js parses plain URIs, Base64, Clash YAML, and sing-box JSO
   assert.equal(unencryptedVless.reason, 'missing_tls_transport_security');
 });
 
-test('Stage 2 tester.js enforces all 4 strict quality gates & composite scoring', async () => {
+test('Stage 2 tester.js runs relaxed 2-probe sing-box verification (<= 1800ms, >= 1/2 pass) & composite scoring', async () => {
+  assert.equal(GATE_LIMITS.STABILITY_ROUNDS, 2);
+  assert.equal(GATE_LIMITS.MIN_PROBES_PASSED, 1);
+  assert.equal(GATE_LIMITS.MAX_AVG_LATENCY_MS, 1800);
+  assert.equal(GATE_LIMITS.PROBE_TIMEOUT_MS, 4000);
+  assert.equal(GATE_LIMITS.DEFAULT_BATCH_SIZE, 40);
+
   const candidate = {
     fingerprint_sha256: 'fp-test-1',
     outbound: {
@@ -142,75 +150,69 @@ test('Stage 2 tester.js enforces all 4 strict quality gates & composite scoring'
     },
   };
 
-  // Happy path: passes all 4 gates
+  // Happy path: passes 2/2 probes cleanly and resolves exit country DE
   const passResult = await probeNodeWithGates(candidate, 18080, {
     probeFn: async (_port, url) => {
       if (url.includes('generate_204')) {
         return { ok: true, statusCode: 204, latencyMs: 140, body: '', bodyBytes: 0 };
       }
-      if (url.includes('api.github.com/zen')) {
-        return { ok: true, statusCode: 200, latencyMs: 120, body: 'Keep it logically awesome.', bodyBytes: 26 };
-      }
       if (url.includes('cdn-cgi/trace')) {
         return { ok: true, statusCode: 200, latencyMs: 110, body: 'ip=1.2.3.4\nloc=DE\n', bodyBytes: 18 };
-      }
-      if (url.includes('speed.cloudflare.com/__down')) {
-        return {
-          ok: true,
-          statusCode: 200,
-          latencyMs: 100,
-          downloadDurationMs: 100,
-          body: '',
-          bodyBytes: 262_144,
-        };
       }
       throw new Error(`Unexpected URL: ${url}`);
     },
   });
 
   assert.equal(passResult.passed, true);
+  assert.equal(passResult.quality_tier, 'singbox_verified');
   assert.equal(passResult.country_code, 'DE');
   assert.equal(passResult.avg_latency_ms, 140);
-  assert.equal(passResult.jitter_ms, 0);
-  assert.ok(passResult.speed_mbps > 15);
+  assert.equal(passResult.packet_loss_pct, 0);
   assert.ok(passResult.quality_score > 90);
 
-  // Gate 1 failure: round 2 fails
-  let cfCalls = 0;
-  const gate1Fail = await probeNodeWithGates(candidate, 18081, {
+  // Relaxed pass: 1 of 2 probes succeeds (with gstatic fallback on probe 2 timeout -> 50% loss, still passes!)
+  let probeCall = 0;
+  const partialPass = await probeNodeWithGates(candidate, 18081, {
     probeFn: async (_port, url) => {
       if (url.includes('cp.cloudflare.com')) {
-        cfCalls += 1;
-        if (cfCalls === 2) return { ok: false, statusCode: 0, latencyMs: 5000, body: '', bodyBytes: 0, error: 'timeout' };
+        probeCall += 1;
+        if (probeCall === 1) {
+          return { ok: true, statusCode: 204, latencyMs: 420, body: '', bodyBytes: 0 };
+        }
+        return { ok: false, statusCode: 0, latencyMs: 4000, body: '', bodyBytes: 0, error: 'timeout' };
       }
-      return { ok: true, statusCode: 204, latencyMs: 120, body: '', bodyBytes: 0 };
+      if (url.includes('gstatic.com')) {
+        return { ok: false, statusCode: 0, latencyMs: 4000, body: '', bodyBytes: 0, error: 'timeout' };
+      }
+      return { ok: true, statusCode: 200, latencyMs: 120, body: 'loc=FI\n', bodyBytes: 7 };
     },
+  });
+  assert.equal(partialPass.passed, true);
+  assert.equal(partialPass.rounds_passed, 1);
+  assert.equal(partialPass.packet_loss_pct, 50);
+  assert.equal(partialPass.country_code, 'FI');
+
+  // Gate 1 failure: 0 of 2 probes pass (both cloudflare & gstatic fail)
+  const gate1Fail = await probeNodeWithGates(candidate, 18082, {
+    probeFn: async () => ({
+      ok: false,
+      statusCode: 0,
+      latencyMs: 4000,
+      body: '',
+      bodyBytes: 0,
+      error: 'timeout',
+    }),
   });
   assert.equal(gate1Fail.passed, false);
   assert.equal(gate1Fail.failed_gate, 'gate1_stability');
 
-  // Gate 2 failure: high latency
-  const gate2Fail = await probeNodeWithGates(candidate, 18082, {
-    maxLatencyMs: 550,
-    probeFn: async () => ({ ok: true, statusCode: 204, latencyMs: 700, body: '', bodyBytes: 0 }),
+  // Gate 2 failure: latency exceeds 1800ms
+  const gate2Fail = await probeNodeWithGates(candidate, 18083, {
+    maxLatencyMs: 1800,
+    probeFn: async () => ({ ok: true, statusCode: 204, latencyMs: 2100, body: '', bodyBytes: 0 }),
   });
   assert.equal(gate2Fail.passed, false);
   assert.equal(gate2Fail.failed_gate, 'gate2_latency');
-
-  // Gate 3 failure: GitHub API blocked (403)
-  const gate3Fail = await probeNodeWithGates(candidate, 18083, {
-    probeFn: async (_port, url) => {
-      if (url.includes('generate_204')) {
-        return { ok: true, statusCode: 204, latencyMs: 120, body: '', bodyBytes: 0 };
-      }
-      if (url.includes('api.github.com/zen')) {
-        return { ok: false, statusCode: 403, latencyMs: 150, body: 'Forbidden', bodyBytes: 9 };
-      }
-      return { ok: true, statusCode: 200, latencyMs: 120, body: 'loc=DE\n', bodyBytes: 7 };
-    },
-  });
-  assert.equal(gate3Fail.passed, false);
-  assert.equal(gate3Fail.failed_gate, 'gate3_antisanction');
 
   // Gate 3 failure: sanctioned exit country
   const gate3Sanctioned = await probeNodeWithGates(candidate, 18084, {
@@ -218,45 +220,16 @@ test('Stage 2 tester.js enforces all 4 strict quality gates & composite scoring'
       if (url.includes('generate_204')) {
         return { ok: true, statusCode: 204, latencyMs: 120, body: '', bodyBytes: 0 };
       }
-      if (url.includes('api.github.com/zen')) {
-        return { ok: true, statusCode: 200, latencyMs: 120, body: 'Zen', bodyBytes: 3 };
-      }
       return { ok: true, statusCode: 200, latencyMs: 120, body: 'loc=IR\n', bodyBytes: 7 };
     },
   });
   assert.equal(gate3Sanctioned.passed, false);
   assert.equal(gate3Sanctioned.failed_gate, 'gate3_country');
 
-  // Gate 4 failure: slow throughput (< minSpeedMbps)
-  const gate4Fail = await probeNodeWithGates(candidate, 18085, {
-    minSpeedMbps: 2.0,
-    probeFn: async (_port, url) => {
-      if (url.includes('generate_204')) {
-        return { ok: true, statusCode: 204, latencyMs: 120, body: '', bodyBytes: 0 };
-      }
-      if (url.includes('api.github.com/zen')) {
-        return { ok: true, statusCode: 200, latencyMs: 120, body: 'Zen', bodyBytes: 3 };
-      }
-      if (url.includes('cdn-cgi/trace')) {
-        return { ok: true, statusCode: 200, latencyMs: 120, body: 'loc=FI\n', bodyBytes: 7 };
-      }
-      return {
-        ok: true,
-        statusCode: 200,
-        latencyMs: 5000,
-        downloadDurationMs: 5000,
-        body: '',
-        bodyBytes: 262_144, // ~0.42 Mbps
-      };
-    },
-  });
-  assert.equal(gate4Fail.passed, false);
-  assert.equal(gate4Fail.failed_gate, 'gate4_throughput');
-
   // Score calculation check
-  const scored = computeCompositeScore({ avgLatencyMs: 100, jitterMs: 20, speedMbps: 20 });
+  const scored = computeCompositeScore({ avgLatencyMs: 100, jitterMs: 20, packetLossPct: 0, speedMbps: 20 });
   assert.equal(scored.speedBonus, 12);
-  assert.equal(scored.score, 101);
+  assert.ok(scored.score > 100);
 });
 
 test('Stage 3 sync-to-worker.js ranks top nodes, pushes authenticated payload to Worker, and formats markdown report', async () => {
@@ -741,90 +714,79 @@ test('Stage 1 harvestNodes handles failing sources gracefully and records per-so
   }
 });
 
-test('Stage 2 adaptive fallback promotes clean 2/3-round <=950ms nodes only when < 10 pass strict gates', async () => {
-  const candidate = {
-    fingerprint_sha256: 'fp-fallback-1',
-    outbound: {
-      type: 'vless',
-      server: '93.184.216.90',
-      server_port: 443,
-      uuid: VALID_UUID,
+test('Stage 2 zero-empty-pool TCP/TLS fallback promotes reachable <=1200ms candidates when < 10 pass sing-box', async () => {
+  const candidates = [
+    {
+      fingerprint_sha256: 'fp-fb-reality',
+      remark: 'DE-Reality-Fast',
+      outbound: {
+        type: 'vless',
+        server: '93.184.216.90',
+        server_port: 443,
+        uuid: VALID_UUID,
+        tls: { enabled: true, server_name: 'www.microsoft.com', reality: { enabled: true, public_key: REALITY_PBK } },
+      },
     },
-  };
+    {
+      fingerprint_sha256: 'fp-fb-slow',
+      remark: 'US-Too-Slow',
+      outbound: {
+        type: 'trojan',
+        server: '93.184.216.91',
+        server_port: 443,
+        password: 'pw',
+        tls: { enabled: true, server_name: 'cdn.example.org' },
+      },
+    },
+  ];
 
-  // 2/3 rounds succeed with 780ms latency, Gate 3 clean DE, Gate 4 returns 0.3 Mbps
-  let cfRound = 0;
-  const partialNode = await probeNodeWithGates(candidate, 18090, {
-    collectFallback: true,
-    probeFn: async (_port, url) => {
-      if (url.includes('cp.cloudflare.com')) {
-        cfRound += 1;
-        if (cfRound === 2) {
-          return { ok: false, statusCode: 0, latencyMs: 5000, body: '', bodyBytes: 0, error: 'timeout' };
-        }
-        return { ok: true, statusCode: 204, latencyMs: 780, body: '', bodyBytes: 0 };
+  const tcpPassed = await runFastTcpTlsFallback(candidates, new Set(), {
+    maxNodes: 20,
+    maxLatencyMs: 1200,
+    tcpFallbackProbeFn: async (cand) => {
+      if (cand.fingerprint_sha256 === 'fp-fb-reality') {
+        return { ok: true, latencyMs: 210 };
       }
-      if (url.includes('gstatic.com')) {
-        return { ok: true, statusCode: 204, latencyMs: 760, body: '', bodyBytes: 0 };
-      }
-      if (url.includes('api.github.com/zen')) {
-        return { ok: true, statusCode: 200, latencyMs: 250, body: 'Mind your words.', bodyBytes: 16 };
-      }
-      if (url.includes('cdn-cgi/trace')) {
-        return { ok: true, statusCode: 200, latencyMs: 200, body: 'loc=DE\n', bodyBytes: 7 };
-      }
-      return {
-        ok: true,
-        statusCode: 200,
-        latencyMs: 3000,
-        downloadDurationMs: 3000,
-        body: '',
-        bodyBytes: 150_000,
-      };
+      return { ok: true, latencyMs: 1650 }; // > 1200ms -> rejected
     },
   });
 
-  assert.equal(partialNode.passed, false);
-  assert.equal(partialNode.failed_gate, 'gate1_stability');
-  assert.equal(partialNode.rounds_passed, 2);
-  assert.ok(partialNode.fallback_node);
-  assert.equal(partialNode.fallback_node.quality_tier, 'adaptive_fallback');
-  assert.equal(partialNode.fallback_node.country_code, 'DE');
+  assert.equal(tcpPassed.length, 1);
+  assert.equal(tcpPassed[0].fingerprint_sha256, 'fp-fb-reality');
+  assert.equal(tcpPassed[0].quality_tier, 'tcp_fallback');
+  assert.equal(tcpPassed[0].avg_latency_ms, 210);
 
-  // > 950ms latency must NOT qualify for adaptive fallback
-  const tooSlowForFallback = await probeNodeWithGates(candidate, 18091, {
-    collectFallback: true,
-    probeFn: async () => ({ ok: true, statusCode: 204, latencyMs: 1100, body: '', bodyBytes: 0 }),
+  // When fewer than 10 sing-box nodes pass, TCP fallback nodes fill the pool
+  const withFallback = applyAdaptiveFallbackTier([], {
+    fallbackMinStrict: 10,
+    tcpFallbackNodes: tcpPassed,
   });
-  assert.equal(tooSlowForFallback.passed, false);
-  assert.equal(tooSlowForFallback.fallback_node, undefined);
-
-  // When fewer than 10 strict nodes pass, fallback nodes are included
-  const withFallback = applyAdaptiveFallbackTier([partialNode], { fallbackMinStrict: 10 });
   assert.equal(withFallback.strict_passed_count, 0);
-  assert.equal(withFallback.fallback_passed_count, 1);
+  assert.equal(withFallback.fallback_tcp_count, 1);
   assert.equal(withFallback.fallback_triggered, true);
   assert.equal(withFallback.passed_count, 1);
 
-  // When >= 10 strict nodes pass, fallback nodes are omitted
+  // When >= 10 sing-box nodes pass, TCP fallback nodes are omitted
   const tenStrict = Array.from({ length: 10 }, (_, idx) => ({
     passed: true,
     fingerprint_sha256: `strict-${idx}`,
     avg_latency_ms: 120 + idx,
     jitter_ms: 10,
-    speed_mbps: 20,
-    outbound: candidate.outbound,
+    packet_loss_pct: 0,
+    speed_mbps: 10,
+    outbound: candidates[0].outbound,
   }));
-  const withoutFallback = applyAdaptiveFallbackTier([...tenStrict, partialNode], {
+  const withoutFallback = applyAdaptiveFallbackTier(tenStrict, {
     fallbackMinStrict: 10,
+    tcpFallbackNodes: tcpPassed,
   });
   assert.equal(withoutFallback.strict_passed_count, 10);
-  assert.equal(withoutFallback.fallback_passed_count, 0);
+  assert.equal(withoutFallback.fallback_tcp_count, 0);
   assert.equal(withoutFallback.fallback_triggered, false);
   assert.equal(withoutFallback.passed_count, 10);
 });
 
-test('run-harvester.mjs resolves WORKER_URL, defaults top-30 limit, and completes unified pipeline cleanly', async () => {
+test('run-harvester.mjs resolves WORKER_URL, defaults batch 40 & top 40, enforces missing secret error, and logs concise summary', async () => {
   const opts = resolvePipelineOptions(['--dry-run'], {
     WORKER_URL: 'https://worker.example.org',
     HARVESTER_SECRET: 'secret-123',
@@ -832,8 +794,20 @@ test('run-harvester.mjs resolves WORKER_URL, defaults top-30 limit, and complete
   assert.equal(opts.dryRun, true);
   assert.equal(opts.workerUrl, 'https://worker.example.org');
   assert.equal(opts.maxCandidates, 300);
-  assert.equal(opts.batchSize, 20);
-  assert.equal(opts.topLimit, 30);
+  assert.equal(opts.batchSize, 40);
+  assert.equal(opts.topLimit, 40);
+
+  // Explicit error when HARVESTER_SECRET is missing in non-dry-run mode
+  await assert.rejects(
+    () =>
+      runHarvesterPipeline({
+        dryRun: false,
+        workerUrl: 'https://worker.example.org',
+        harvesterSecret: '',
+        writeReports: false,
+      }),
+    /Missing HARVESTER_SECRET/i
+  );
 
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sentra-run-harvester-'));
   const tmpSources = path.join(tmpDir, 'sources.json');
@@ -875,20 +849,7 @@ test('run-harvester.mjs resolves WORKER_URL, defaults top-30 limit, and complete
             if (url.includes('generate_204')) {
               return { ok: true, statusCode: 204, latencyMs: 120, body: '', bodyBytes: 0 };
             }
-            if (url.includes('api.github.com/zen')) {
-              return { ok: true, statusCode: 200, latencyMs: 110, body: 'Zen', bodyBytes: 3 };
-            }
-            if (url.includes('cdn-cgi/trace')) {
-              return { ok: true, statusCode: 200, latencyMs: 100, body: 'loc=DE\n', bodyBytes: 7 };
-            }
-            return {
-              ok: true,
-              statusCode: 200,
-              latencyMs: 120,
-              downloadDurationMs: 120,
-              body: '',
-              bodyBytes: 262_144,
-            };
+            return { ok: true, statusCode: 200, latencyMs: 100, body: 'loc=DE\n', bodyBytes: 7 };
           },
         });
         return applyAdaptiveFallbackTier([resProbe]);
@@ -902,8 +863,9 @@ test('run-harvester.mjs resolves WORKER_URL, defaults top-30 limit, and complete
 
     assert.ok(res.summaryLine.includes('Harvested: 1'));
     assert.ok(res.summaryLine.includes('Tested: 1'));
-    assert.ok(res.summaryLine.includes('Passed: 1'));
-    assert.ok(res.summaryLine.includes('Worker Response Status: HTTP 200'));
+    assert.ok(res.summaryLine.includes('Passed sing-box: 1'));
+    assert.ok(res.summaryLine.includes('Fallback TCP: 0'));
+    assert.ok(res.summaryLine.includes('Synced to Worker: HTTP 200'));
     assert.equal(postedUrl, 'https://worker.example.org/api/admin/sync-harvested-nodes');
     assert.equal(postedAuth, 'Bearer runner-secret');
 

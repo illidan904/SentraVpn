@@ -78,8 +78,8 @@ function attachCf(req: Request, cf: { asn?: number; asOrganization?: string; cou
   return req;
 }
 
-test('Iranian ISP intelligence database detects all 10 operators by exact ASN & organization fallback', () => {
-  assert.equal(IRAN_ISP_PROFILES.length, 10);
+test('Iranian ISP intelligence database detects all 20 operators by exact ASN & organization fallback', () => {
+  assert.equal(IRAN_ISP_PROFILES.length, 20);
 
   const expectedByAsn: Array<[number, string]> = [
     [197207, 'mci'],
@@ -95,6 +95,16 @@ test('Iranian ISP intelligence database detects all 10 operators by exact ASN & 
     [16322, 'parsonline'],
     [60976, 'parsonline'],
     [39501, 'sabanet'],
+    [25124, 'hiweb'],
+    [202468, 'zitel'],
+    [48159, 'pishgaman'],
+    [43317, 'fanava'],
+    [25184, 'afranet'],
+    [42337, 'respina'],
+    [57566, 'didehbanet'],
+    [49666, 'petiak'],
+    [21341, 'datak'],
+    [50530, 'fdc'],
   ];
 
   for (const [asn, expectedId] of expectedByAsn) {
@@ -179,7 +189,7 @@ test('GET /api/network/isp detects request.cf ASN & merges crowdsourced POST /ap
     assert.equal(data.tuning.tcpKeepAlive, '10m');
     assert.equal(Array.isArray(data.recommended_dns_ids), true);
     assert.ok(data.recommended_dns_ids.length > 0);
-    assert.equal(data.available_isps.length, 10);
+    assert.equal(data.available_isps.length, 20);
 
     const electroRec = data.recommendations.find((r) => r.dns_id === 'electro');
     assert.ok(electroRec);
@@ -200,6 +210,27 @@ test('GET /api/network/isp detects request.cf ASN & merges crowdsourced POST /ap
     assert.equal(overrideData.id, 'shatel-mobile');
     assert.equal(overrideData.matched_by, 'override');
     assert.equal(overrideData.tuning.tlsFragment, false);
+
+    // 5. Unknown ASN falls back cleanly to adaptive_unknown (MTU 1360, adaptive fallback)
+    const unknownRes = await routeRequest(
+      attachCf(new Request('https://pol.cyberservice.sbs/api/network/isp'), {
+        asn: 64512,
+        asOrganization: 'Regional Fiber Net',
+        country: 'IR',
+      }),
+      env
+    );
+    assert.equal(unknownRes.status, 200);
+    const unknownData = (await unknownRes.json()) as {
+      id: string;
+      matched_by: string;
+      is_adaptive_fallback: boolean;
+      tuning: { mtu: number; tlsFragment: boolean };
+    };
+    assert.equal(unknownData.id, 'adaptive_unknown');
+    assert.equal(unknownData.matched_by, 'adaptive_fallback');
+    assert.equal(unknownData.is_adaptive_fallback, true);
+    assert.equal(unknownData.tuning.mtu, 1360);
   } finally {
     sqlite.close();
   }
@@ -414,7 +445,7 @@ test('POST /api/admin/sync-harvested-nodes enforces auth, formats tags, tracks c
     const poolSmall = await getCachedActiveNodesPool(db);
     assert.equal(poolSmall.donated.length, 2);
 
-    // 3. Seed 5 non-harvested official nodes -> verify strict filter hides 1-pass harvested nodes when total >= 5!
+    // 3. Seed 5 non-harvested official nodes -> verify freshly harvested 1-pass nodes are served IMMEDIATELY alongside official nodes (no quarantine gate!)
     for (let i = 1; i <= 5; i += 1) {
       sqlite
         .prepare(
@@ -438,12 +469,12 @@ test('POST /api/admin/sync-harvested-nodes enforces auth, formats tags, tracks c
     const poolWithOfficial = await getCachedActiveNodesPool(db);
     assert.equal(
       poolWithOfficial.donated.length,
-      5,
-      '1-pass harvested nodes must NOT be served when >= 5 total eligible nodes exist'
+      7,
+      'Freshly harvested 1-pass nodes must be served immediately alongside official nodes'
     );
     assert.equal(
-      poolWithOfficial.donated.every((r) => Number(r.is_harvested || 0) === 0),
-      true
+      poolWithOfficial.donated.filter((r) => Number(r.is_harvested || 0) === 1).length,
+      2
     );
 
     // 4. Second harvester cycle re-verifies ONLY node .101 (so .101 reaches consecutive_passes = 2; .102 misses 1 cycle)
@@ -482,22 +513,22 @@ test('POST /api/admin/sync-harvested-nodes enforces auth, formats tags, tracks c
     assert.equal(sync2Json.missed_marked, 1);
     assert.equal(sync2Json.pruned, 0);
 
-    // Now node .101 has 2 consecutive passes -> promoted into active pool alongside 5 official nodes (6 total)!
+    // Node .101 has 2 consecutive passes; .102 missed 1 cycle -> still active until 2nd miss or >90m stale
     resetAllWorkerCachesForTests();
     clearSnapshotRamCacheForTests();
     const poolPromoted = await getCachedActiveNodesPool(db);
-    assert.equal(poolPromoted.donated.length, 6);
+    assert.equal(poolPromoted.donated.length, 7);
     const promoted = poolPromoted.donated.find((r) => r.server_address === '198.51.100.101');
     assert.ok(promoted);
     assert.equal(promoted.consecutive_passes, 2);
     assert.equal(promoted.display_name, '🇩🇪 DE · VLESS-Reality · 138ms');
 
-    // Snapshot also reflects 6 healthy donated nodes
+    // Snapshot also reflects 7 healthy donated nodes
     const snap = await getOrBuildNodesSnapshot(env);
-    assert.equal(snap.snapshot.tiers.free.node_count, 6);
+    assert.equal(snap.snapshot.tiers.free.node_count, 7);
 
-    // 5. Third cycle also omits .102 -> missed 2 consecutive cycles -> pruned to inactive!
-    const now3 = new Date(Date.now() + 120_000).toISOString();
+    // 5. Third cycle 95 minutes later omits .102 -> exceeds 90-minute stale window -> pruned to inactive!
+    const now3 = new Date(Date.now() + 95 * 60 * 1000).toISOString();
     const sync3 = await routeRequest(
       new Request('https://pol.cyberservice.sbs/api/admin/sync-harvested-nodes', {
         method: 'POST',
@@ -532,8 +563,9 @@ test('POST /api/admin/sync-harvested-nodes enforces auth, formats tags, tracks c
     assert.equal(prunedRow.status, 'inactive');
     assert.equal(prunedRow.consecutive_passes, 0);
 
-    // 6. Direct filter check: harvested nodes verified > 4h ago are filtered out immediately
-    const fiveHoursAgo = new Date(Date.now() - 5 * 60 * 60 * 1000).toISOString();
+    // 6. Direct filter check: 90-minute stale window retains 30m-old nodes and filters >90m-old nodes
+    const ninetyFiveMinsAgo = new Date(Date.now() - 95 * 60 * 1000).toISOString();
+    const thirtyMinsAgo = new Date(Date.now() - 30 * 60 * 1000).toISOString();
     const filteredStale = filterEligibleActiveDonatedNodes([
       {
         id: 999,
@@ -550,11 +582,30 @@ test('POST /api/admin/sync-harvested-nodes enforces auth, formats tags, tracks c
         fail_count: 0,
         is_harvested: 1,
         consecutive_passes: 5,
-        last_verified_at: fiveHoursAgo,
-        created_at: fiveHoursAgo,
+        last_verified_at: ninetyFiveMinsAgo,
+        created_at: ninetyFiveMinsAgo,
+      } as DonatedOutboundRow,
+      {
+        id: 1000,
+        tag: 'Fresh',
+        protocol: 'vless',
+        server_address: '198.51.100.251',
+        server_port: 443,
+        config_json: '{}',
+        latency_ms: 90,
+        speed_mbps: 10,
+        assigned_tier: 'web_browsing',
+        health_score: 92,
+        status: 'active',
+        fail_count: 0,
+        is_harvested: 1,
+        consecutive_passes: 1,
+        last_verified_at: thirtyMinsAgo,
+        created_at: thirtyMinsAgo,
       } as DonatedOutboundRow,
     ]);
-    assert.equal(filteredStale.length, 0);
+    assert.equal(filteredStale.length, 1);
+    assert.equal(filteredStale[0].id, 1000);
   } finally {
     sqlite.close();
   }

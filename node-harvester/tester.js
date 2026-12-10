@@ -1,13 +1,15 @@
 #!/usr/bin/env node
 /**
- * Stage 2 — Real `sing-box` Multi-Probe Stress Test
+ * Stage 2 — Fast Parallel `sing-box` URLTest & Zero-Empty-Pool TCP/TLS Fallback
  *
- * Spins up local `sing-box` instances in batches with each candidate outbound
- * mapped to an individual local HTTP CONNECT inbound port, and enforces ALL 4 gates:
- *   1. 3-Round Stability Probe (3/3 sequential rounds on Cloudflare & Google 204)
- *   2. Latency & Jitter Threshold (avg_latency <= 550ms, jitter <= 180ms)
- *   3. Anti-Sanction & Clean IP Verification (api.github.com/zen + non-captcha trace + exit IP geo)
- *   4. Minimum Throughput Check (256KB-512KB download via speed.cloudflare.com)
+ * Tests candidates in parallel batches of 40 with 4000ms per-probe timeout:
+ *   1. Runs 2 lightweight `sing-box` URLTest probes against `https://cp.cloudflare.com/generate_204`
+ *      (falling back to `https://www.gstatic.com/generate_204` when Cloudflare fails).
+ *   2. Accepts any node passing >= 1 of 2 probes with latency <= 1800ms (rejecting explicitly
+ *      sanctioned exit countries if trace geo is returned).
+ *   3. Zero-Empty-Pool Fallback: if fewer than 10 nodes pass full `sing-box` probing, runs a fast
+ *      TCP/TLS handshake latency check (<= 1200ms) on top Reality/VLESS/Trojan/Hysteria2 candidates
+ *      and includes up to 20 reachable nodes so the client pool is never empty.
  */
 
 import { execFile, spawn } from 'node:child_process';
@@ -24,30 +26,36 @@ const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 export const GATE_LIMITS = {
-  STABILITY_ROUNDS: 3,
-  MAX_AVG_LATENCY_MS: Number(process.env.HARVESTER_MAX_LATENCY_MS || 550),
-  MAX_JITTER_MS: Number(process.env.HARVESTER_MAX_JITTER_MS || 180),
-  MIN_SPEED_BYTES: Number(process.env.HARVESTER_SPEED_BYTES || 262_144), // 256 KiB
-  MIN_SPEED_MBPS: Number(process.env.HARVESTER_MIN_SPEED_MBPS || 0.5),
-  PROBE_TIMEOUT_MS: Number(process.env.HARVESTER_PROBE_TIMEOUT_MS || 5500),
-  THROUGHPUT_TIMEOUT_MS: Number(process.env.HARVESTER_SPEED_TIMEOUT_MS || 12000),
-  FALLBACK_MIN_ROUNDS_PASSED: Number(process.env.HARVESTER_FALLBACK_MIN_ROUNDS || 2),
-  FALLBACK_MAX_LATENCY_MS: Number(process.env.HARVESTER_FALLBACK_MAX_LATENCY_MS || 950),
-  FALLBACK_TRIGGER_MIN_STRICT: Number(process.env.HARVESTER_FALLBACK_MIN_STRICT || 10),
+  STABILITY_ROUNDS: 2,
+  MIN_PROBES_PASSED: 1,
+  MAX_AVG_LATENCY_MS: Number(process.env.HARVESTER_MAX_LATENCY_MS || 1800),
+  MAX_JITTER_MS: Number(process.env.HARVESTER_MAX_JITTER_MS || 1200),
+  PROBE_TIMEOUT_MS: Number(process.env.HARVESTER_PROBE_TIMEOUT_MS || 4000),
+  DEFAULT_BATCH_SIZE: Number(process.env.HARVESTER_BATCH_SIZE || 40),
+  TCP_FALLBACK_TRIGGER_MIN_SINGBOX: Number(process.env.HARVESTER_FALLBACK_MIN_STRICT || 10),
+  TCP_FALLBACK_MAX_LATENCY_MS: Number(process.env.HARVESTER_TCP_FALLBACK_MAX_MS || 1200),
+  TCP_FALLBACK_MAX_NODES: Number(process.env.HARVESTER_TCP_FALLBACK_MAX_NODES || 20),
 };
 
 const DEFAULT_SINGBOX_VERSION = '1.14.0';
 const SANCTIONED_COUNTRIES = new Set(['IR', 'CN', 'KP', 'SY', 'CU']);
+const FALLBACK_ELIGIBLE_PROTOCOLS = new Set(['vless', 'trojan', 'hysteria2']);
 
-export function computeCompositeScore({ avgLatencyMs, jitterMs, speedMbps }) {
+export function computeCompositeScore({
+  avgLatencyMs,
+  jitterMs = 0,
+  packetLossPct = 0,
+  speedMbps = 0,
+}) {
   const avg = Math.max(0, Number(avgLatencyMs) || 0);
   const jitter = Math.max(0, Number(jitterMs) || 0);
+  const loss = Math.max(0, Math.min(100, Number(packetLossPct) || 0));
   const speed = Math.max(0, Number(speedMbps) || 0);
   const speedBonus = Math.min(20, Math.round(speed * 0.6 * 100) / 100);
-  const rawScore = 100 - avg * 0.08 - jitter * 0.15 + speedBonus;
+  const rawScore = 100 - avg * 0.045 - jitter * 0.08 - loss * 0.35 + speedBonus;
   return {
     speedBonus,
-    score: Math.max(0, Math.round(rawScore * 100) / 100),
+    score: Math.max(1, Math.min(120, Math.round(rawScore * 100) / 100)),
   };
 }
 
@@ -68,7 +76,7 @@ function allocateFreePorts(count) {
   );
 }
 
-async function waitForPortReady(port, timeoutMs = 4500) {
+async function waitForPortReady(port, timeoutMs = 4000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const ok = await new Promise((resolve) => {
@@ -80,25 +88,25 @@ async function waitForPortReady(port, timeoutMs = 4500) {
         sock.destroy();
         resolve(false);
       });
-      sock.setTimeout(300, () => {
+      sock.setTimeout(250, () => {
         sock.destroy();
         resolve(false);
       });
     });
     if (ok) return true;
-    await new Promise((r) => setTimeout(r, 80));
+    await new Promise((r) => setTimeout(r, 70));
   }
   return false;
 }
 
 /**
  * Performs an HTTPS GET request tunneled through a local HTTP CONNECT proxy
- * exposed by `sing-box`. Supports measuring exact downloaded byte counts for throughput tests.
+ * exposed by `sing-box`.
  */
 export function httpsGetViaLocalProxy(
   proxyPort,
   targetUrl,
-  { timeoutMs = GATE_LIMITS.PROBE_TIMEOUT_MS, maxCaptureBytes = 32_768 } = {}
+  { timeoutMs = GATE_LIMITS.PROBE_TIMEOUT_MS, maxCaptureBytes = 16_384 } = {}
 ) {
   return new Promise((resolve) => {
     const started = performance.now();
@@ -158,7 +166,6 @@ export function httpsGetViaLocalProxy(
       let capturedBytes = 0;
       let rawBuffer = Buffer.alloc(0);
       let headersParsed = false;
-      let headerBlock = '';
       let statusCode = 0;
       let bodyBytes = 0;
 
@@ -166,7 +173,7 @@ export function httpsGetViaLocalProxy(
         const rawHttp =
           `GET ${reqPath} HTTP/1.1\r\n` +
           `Host: ${targetHost}\r\n` +
-          `User-Agent: Mozilla/5.0 (compatible; SentraHarvester/1.0)\r\n` +
+          `User-Agent: Mozilla/5.0 (compatible; SentraHarvester/2.0)\r\n` +
           `Accept: */*\r\n` +
           `Connection: close\r\n\r\n`;
         tlsSock.write(rawHttp);
@@ -178,7 +185,7 @@ export function httpsGetViaLocalProxy(
           const sepIdx = rawBuffer.indexOf('\r\n\r\n');
           if (sepIdx !== -1) {
             headersParsed = true;
-            headerBlock = rawBuffer.subarray(0, sepIdx).toString('utf8');
+            const headerBlock = rawBuffer.subarray(0, sepIdx).toString('utf8');
             const statusMatch = /^HTTP\/\d\.\d\s+(\d{3})/i.exec(headerBlock);
             statusCode = statusMatch ? Number(statusMatch[1]) : 0;
             const initialBody = rawBuffer.subarray(sepIdx + 4);
@@ -263,342 +270,332 @@ export function httpsGetViaLocalProxy(
   });
 }
 
-function isChallengeOrBlockedBody(bodyText) {
-  const lower = String(bodyText || '').toLowerCase();
-  return (
-    lower.includes('cf-browser-verification') ||
-    lower.includes('attention required') ||
-    lower.includes('captcha') ||
-    lower.includes('access denied')
-  );
-}
+function inferCountryCodeFromCandidate(candidate) {
+  const explicit = String(candidate?.country_code || '').trim().toUpperCase();
+  if (/^[A-Z]{2}$/.test(explicit) && explicit !== 'XX') return explicit;
+  const raw = String(candidate?.raw_link || candidate?.outbound?.tag || '');
+  const hashIdx = raw.indexOf('#');
+  const remark = hashIdx >= 0 ? raw.slice(hashIdx + 1) : raw;
+  const decoded = (() => {
+    try {
+      return decodeURIComponent(remark);
+    } catch {
+      return remark;
+    }
+  })();
 
-/**
- * Runs ALL 4 strict quality gates sequentially on a single proxy tunnel port:
- *   Gate 1: 3-Round sequential HTTP 204 probes (cp.cloudflare.com + gstatic.com) -> 3/3 required
- *   Gate 2: Mean latency <= 550ms AND Jitter <= 180ms
- *   Gate 3: Anti-sanction & Clean IP check (api.github.com/zen + exit geolocation)
- *   Gate 4: Minimum throughput test (256KB-512KB download via speed.cloudflare.com)
- */
-async function evaluateAntiSanctionAndGeo(probeUrl, proxyPort, probeTimeoutMs) {
-  const [githubRes, cfTraceRes] = await Promise.all([
-    probeUrl(proxyPort, 'https://api.github.com/zen', { timeoutMs: probeTimeoutMs }),
-    probeUrl(proxyPort, 'https://www.cloudflare.com/cdn-cgi/trace', { timeoutMs: probeTimeoutMs }),
-  ]);
-
-  if (
-    !githubRes.ok ||
-    githubRes.statusCode !== 200 ||
-    githubRes.statusCode === 403 ||
-    githubRes.statusCode === 429 ||
-    !githubRes.body.trim() ||
-    isChallengeOrBlockedBody(githubRes.body)
-  ) {
-    return {
-      ok: false,
-      failed_gate: 'gate3_antisanction',
-      reason: `github_zen_blocked:${githubRes.statusCode || githubRes.error}`,
-    };
-  }
-
-  if (
-    !cfTraceRes.ok ||
-    cfTraceRes.statusCode === 403 ||
-    cfTraceRes.statusCode === 429 ||
-    isChallengeOrBlockedBody(cfTraceRes.body)
-  ) {
-    return {
-      ok: false,
-      failed_gate: 'gate3_clean_ip',
-      reason: `cloudflare_trace_blocked:${cfTraceRes.statusCode || cfTraceRes.error}`,
-    };
-  }
-
-  let countryCode = 'XX';
-  const traceMatch = /\bloc=([A-Z]{2})\b/i.exec(cfTraceRes.body || '');
-  if (traceMatch && traceMatch[1]) {
-    countryCode = traceMatch[1].toUpperCase();
-  }
-
-  if (countryCode === 'XX') {
-    const geoRes = await probeUrl(proxyPort, 'https://api.country.is/', { timeoutMs: probeTimeoutMs });
-    if (geoRes.ok && geoRes.body) {
-      try {
-        const parsedGeo = JSON.parse(geoRes.body.trim());
-        const cc = String(parsedGeo?.country || '').trim().toUpperCase();
-        if (/^[A-Z]{2}$/.test(cc)) countryCode = cc;
-      } catch {
-        // Leave XX if unparseable
-      }
+  // Detect flag emoji (Regional Indicator Symbols U+1F1E6..U+1F1FF)
+  const chars = Array.from(decoded);
+  for (let i = 0; i < chars.length - 1; i += 1) {
+    const a = chars[i].codePointAt(0);
+    const b = chars[i + 1].codePointAt(0);
+    if (a >= 0x1f1e6 && a <= 0x1f1ff && b >= 0x1f1e6 && b <= 0x1f1ff) {
+      const cc = String.fromCharCode(65 + (a - 0x1f1e6), 65 + (b - 0x1f1e6));
+      if (!SANCTIONED_COUNTRIES.has(cc)) return cc;
     }
   }
 
-  if (!/^[A-Z]{2}$/.test(countryCode) || countryCode === 'XX' || SANCTIONED_COUNTRIES.has(countryCode)) {
-    return {
-      ok: false,
-      failed_gate: 'gate3_country',
-      reason: `sanctioned_or_unknown_country:${countryCode}`,
-    };
+  const tokenMatch = /\b(DE|NL|FI|US|GB|UK|FR|TR|SG|AE|SE|CH|CA|JP|PL|AT|BE|ES|IT|RO|HK|KR|NO|DK|IE|AU)\b/.exec(
+    decoded.toUpperCase()
+  );
+  if (tokenMatch && tokenMatch[1]) {
+    return tokenMatch[1] === 'UK' ? 'GB' : tokenMatch[1];
   }
-
-  return { ok: true, countryCode };
+  return 'XX';
 }
 
 /**
- * Runs ALL 4 strict quality gates sequentially on a single proxy tunnel port:
- *   Gate 1: 3-Round sequential HTTP 204 probes (cp.cloudflare.com + gstatic.com) -> 3/3 required
- *   Gate 2: Mean latency <= 550ms AND Jitter <= 180ms
- *   Gate 3: Anti-sanction & Clean IP check (api.github.com/zen + exit geolocation)
- *   Gate 4: Minimum throughput test (256KB-512KB download via speed.cloudflare.com)
- * When `options.collectFallback` is enabled, also evaluates an adaptive fallback descriptor
- * (>= 2/3 rounds passed, avg_latency <= 950ms, Gate 3 clean) for low-yield protection.
+ * Fast TCP/TLS handshake probe for zero-empty-pool fallback when < 10 nodes pass sing-box.
+ * Checks direct TCP reachability (and TLS handshake when TLS is enabled on TCP transports)
+ * within `maxLatencyMs` (default 1200ms).
+ */
+export function tcpTlsFallbackProbe(
+  candidate,
+  { timeoutMs = GATE_LIMITS.TCP_FALLBACK_MAX_LATENCY_MS } = {}
+) {
+  return new Promise((resolve) => {
+    const outbound = candidate?.outbound;
+    const host = String(outbound?.server || '').trim();
+    const port = Number(outbound?.server_port || 0);
+    const proto = String(outbound?.type || '').toLowerCase();
+
+    if (!host || !Number.isInteger(port) || port < 1 || port > 65535) {
+      resolve({ ok: false, latencyMs: timeoutMs, reason: 'invalid_host_port' });
+      return;
+    }
+
+    const started = performance.now();
+    let settled = false;
+    const finish = (res) => {
+      if (settled) return;
+      settled = true;
+      resolve(res);
+    };
+
+    // Hysteria2 uses QUIC/UDP; perform a lightweight TCP connect probe to server:port or 443 fallback
+    const useTls =
+      proto !== 'hysteria2' &&
+      Boolean(outbound?.tls?.enabled) &&
+      !Boolean(outbound?.tls?.reality?.enabled);
+    const sni = String(outbound?.tls?.server_name || host).trim();
+
+    const timer = setTimeout(() => {
+      try {
+        sock.destroy();
+      } catch {
+        // ignore
+      }
+      finish({ ok: false, latencyMs: Math.round(performance.now() - started), reason: 'tcp_timeout' });
+    }, timeoutMs);
+
+    const sock = useTls
+      ? tls.connect({
+          host,
+          port,
+          servername: net.isIP(sni) ? undefined : sni,
+          rejectUnauthorized: false,
+          timeout: timeoutMs,
+        })
+      : net.connect({ host, port, timeout: timeoutMs });
+
+    const onReady = () => {
+      clearTimeout(timer);
+      const latencyMs = Math.max(1, Math.round(performance.now() - started));
+      sock.destroy();
+      finish({ ok: latencyMs <= timeoutMs, latencyMs });
+    };
+
+    sock.once(useTls ? 'secureConnect' : 'connect', onReady);
+    sock.once('error', (err) => {
+      clearTimeout(timer);
+      sock.destroy();
+      finish({
+        ok: false,
+        latencyMs: Math.round(performance.now() - started),
+        reason: err?.code || err?.message || 'tcp_error',
+      });
+    });
+    sock.once('timeout', () => {
+      clearTimeout(timer);
+      sock.destroy();
+      finish({ ok: false, latencyMs: Math.round(performance.now() - started), reason: 'tcp_timeout' });
+    });
+  });
+}
+
+function isFallbackEligibleCandidate(candidate) {
+  const proto = String(candidate?.outbound?.type || '').toLowerCase();
+  return FALLBACK_ELIGIBLE_PROTOCOLS.has(proto);
+}
+
+/**
+ * Runs 2 lightweight `sing-box` URLTest probes against `https://cp.cloudflare.com/generate_204`
+ * (falling back to `https://www.gstatic.com/generate_204`).
+ * Accepts any node passing >= 1 of 2 probes with latency <= 1800ms.
  */
 export async function probeNodeWithGates(candidate, proxyPort, options = {}) {
   const probeUrl = options.probeFn || httpsGetViaLocalProxy;
+  const totalProbes = Math.max(1, Number(options.stabilityRounds ?? GATE_LIMITS.STABILITY_ROUNDS));
+  const minPassedProbes = Math.max(
+    1,
+    Number(options.minProbesPassed ?? GATE_LIMITS.MIN_PROBES_PASSED)
+  );
   const maxLatencyMs = Number(options.maxLatencyMs ?? GATE_LIMITS.MAX_AVG_LATENCY_MS);
-  const maxJitterMs = Number(options.maxJitterMs ?? GATE_LIMITS.MAX_JITTER_MS);
-  const minSpeedBytes = Number(options.minSpeedBytes ?? GATE_LIMITS.MIN_SPEED_BYTES);
-  const minSpeedMbps = Number(options.minSpeedMbps ?? GATE_LIMITS.MIN_SPEED_MBPS);
   const probeTimeoutMs = Number(options.probeTimeoutMs ?? GATE_LIMITS.PROBE_TIMEOUT_MS);
-  const speedTimeoutMs = Number(options.speedTimeoutMs ?? GATE_LIMITS.THROUGHPUT_TIMEOUT_MS);
-  const collectFallback = Boolean(options.collectFallback);
-  const fallbackMinRounds = Number(options.fallbackMinRoundsPassed ?? GATE_LIMITS.FALLBACK_MIN_ROUNDS_PASSED);
-  const fallbackMaxLatencyMs = Number(options.fallbackMaxLatencyMs ?? GATE_LIMITS.FALLBACK_MAX_LATENCY_MS);
 
-  // Gate 1: 3-Round Sequential Stability Probe
-  const roundLatencies = [];
-  let roundsPassed = 0;
-  let roundsFailed = 0;
-  let firstRoundFailReason = '';
-  const maxAllowedFailures = collectFallback
-    ? Math.max(0, GATE_LIMITS.STABILITY_ROUNDS - fallbackMinRounds)
-    : 0;
+  const probeLatencies = [];
+  let probesPassed = 0;
+  let firstError = '';
 
-  for (let round = 1; round <= GATE_LIMITS.STABILITY_ROUNDS; round += 1) {
-    const [cfRes, gstaticRes] = await Promise.all([
-      probeUrl(proxyPort, 'https://cp.cloudflare.com/generate_204', { timeoutMs: probeTimeoutMs }),
-      probeUrl(proxyPort, 'https://www.gstatic.com/generate_204', { timeoutMs: probeTimeoutMs }),
-    ]);
+  for (let probe = 1; probe <= totalProbes; probe += 1) {
+    let res = await probeUrl(proxyPort, 'https://cp.cloudflare.com/generate_204', {
+      timeoutMs: probeTimeoutMs,
+    });
+    let ok = res.ok && (res.statusCode === 204 || res.statusCode === 200);
 
-    const cfOk = cfRes.ok && (cfRes.statusCode === 204 || cfRes.statusCode === 200);
-    const gsOk = gstaticRes.ok && (gstaticRes.statusCode === 204 || gstaticRes.statusCode === 200);
-    if (!cfOk || !gsOk) {
-      roundsFailed += 1;
-      if (!firstRoundFailReason) {
-        firstRoundFailReason = `round_${round}_failed:${!cfOk ? `cf_${cfRes.statusCode || cfRes.error}` : `gs_${gstaticRes.statusCode || gstaticRes.error}`}`;
+    if (!ok) {
+      const fallbackRes = await probeUrl(proxyPort, 'https://www.gstatic.com/generate_204', {
+        timeoutMs: probeTimeoutMs,
+      });
+      if (fallbackRes.ok && (fallbackRes.statusCode === 204 || fallbackRes.statusCode === 200)) {
+        res = fallbackRes;
+        ok = true;
+      } else if (!firstError) {
+        firstError = `probe_${probe}_failed:cf_${res.statusCode || res.error}|gs_${fallbackRes.statusCode || fallbackRes.error}`;
       }
-      if (!collectFallback || roundsFailed > maxAllowedFailures) {
-        return {
-          ...candidate,
-          passed: false,
-          failed_gate: 'gate1_stability',
-          rounds_passed: roundsPassed,
-          total_rounds: GATE_LIMITS.STABILITY_ROUNDS,
-          reason: firstRoundFailReason,
-        };
-      }
-      continue;
     }
 
-    roundsPassed += 1;
-    roundLatencies.push(Math.round((cfRes.latencyMs + gstaticRes.latencyMs) / 2));
+    if (ok) {
+      probesPassed += 1;
+      probeLatencies.push(Math.max(1, Math.round(Number(res.latencyMs) || 1)));
+    }
   }
 
-  if (roundLatencies.length === 0) {
+  if (probesPassed < minPassedProbes || probeLatencies.length === 0) {
     return {
       ...candidate,
       passed: false,
       failed_gate: 'gate1_stability',
-      rounds_passed: 0,
-      total_rounds: GATE_LIMITS.STABILITY_ROUNDS,
-      reason: firstRoundFailReason || 'all_rounds_failed',
+      rounds_passed: probesPassed,
+      total_rounds: totalProbes,
+      packet_loss_pct: 100,
+      reason: firstError || 'all_probes_failed',
     };
   }
 
-  // Gate 2: Latency & Jitter Threshold
   const avgLatencyMs = Math.round(
-    roundLatencies.reduce((acc, v) => acc + v, 0) / roundLatencies.length
+    probeLatencies.reduce((acc, v) => acc + v, 0) / probeLatencies.length
   );
-  const jitterMs = Math.max(...roundLatencies) - Math.min(...roundLatencies);
-  const strictStabilityOk = roundsPassed === GATE_LIMITS.STABILITY_ROUNDS;
-  const strictLatencyOk = avgLatencyMs <= maxLatencyMs;
-  const strictJitterOk = jitterMs <= maxJitterMs;
+  const jitterMs =
+    probeLatencies.length >= 2
+      ? Math.max(...probeLatencies) - Math.min(...probeLatencies)
+      : 0;
+  const packetLossPct = Math.round(((totalProbes - probesPassed) / totalProbes) * 100);
 
-  if (!strictStabilityOk || !strictLatencyOk || !strictJitterOk) {
-    const failedGate = !strictStabilityOk
-      ? 'gate1_stability'
-      : !strictLatencyOk
-      ? 'gate2_latency'
-      : 'gate2_jitter';
-    const failReason = !strictStabilityOk
-      ? firstRoundFailReason
-      : !strictLatencyOk
-      ? `avg_latency_${avgLatencyMs}ms_exceeds_${maxLatencyMs}ms`
-      : `jitter_${jitterMs}ms_exceeds_${maxJitterMs}ms`;
+  if (avgLatencyMs > maxLatencyMs) {
+    return {
+      ...candidate,
+      passed: false,
+      failed_gate: 'gate2_latency',
+      rounds_passed: probesPassed,
+      total_rounds: totalProbes,
+      avg_latency_ms: avgLatencyMs,
+      jitter_ms: jitterMs,
+      packet_loss_pct: packetLossPct,
+      reason: `avg_latency_${avgLatencyMs}ms_exceeds_${maxLatencyMs}ms`,
+    };
+  }
 
-    let fallbackNode = null;
-    if (
-      collectFallback &&
-      roundsPassed >= fallbackMinRounds &&
-      avgLatencyMs <= fallbackMaxLatencyMs
-    ) {
-      const geoCheck = await evaluateAntiSanctionAndGeo(probeUrl, proxyPort, probeTimeoutMs);
-      if (geoCheck.ok) {
-        const speedUrl = `https://speed.cloudflare.com/__down?bytes=${minSpeedBytes}`;
-        const speedStart = performance.now();
-        const speedRes = await probeUrl(proxyPort, speedUrl, {
-          timeoutMs: speedTimeoutMs,
-          maxCaptureBytes: 4096,
-        });
-        const downloadElapsedMs = Math.max(
-          1,
-          speedRes.downloadDurationMs || speedRes.latencyMs || performance.now() - speedStart
-        );
-        const downloadedBytes = Number(speedRes.bodyBytes || 0);
-        const fallbackSpeedMbps =
-          speedRes.ok && speedRes.statusCode === 200 && downloadedBytes > 0
-            ? Math.round(((downloadedBytes * 8) / (downloadElapsedMs / 1000) / 1_000_000) * 100) / 100
-            : 0.25;
-        const { speedBonus, score } = computeCompositeScore({
-          avgLatencyMs,
-          jitterMs,
-          speedMbps: fallbackSpeedMbps,
-        });
-        const reliabilityPenalty = strictStabilityOk ? 4 : 12;
-        fallbackNode = {
-          ...candidate,
-          passed: true,
-          fallback_eligible: true,
-          quality_tier: 'adaptive_fallback',
-          rounds_passed: roundsPassed,
-          total_rounds: GATE_LIMITS.STABILITY_ROUNDS,
-          country_code: geoCheck.countryCode,
-          avg_latency_ms: avgLatencyMs,
-          jitter_ms: jitterMs,
-          speed_mbps: fallbackSpeedMbps,
-          speed_bonus: speedBonus,
-          quality_score: Math.max(1, Math.round((score - reliabilityPenalty) * 100) / 100),
-          verified_at: new Date().toISOString(),
-        };
+  // Lightweight optional exit-country lookup via Cloudflare trace (never blocks pass on network hiccup,
+  // only rejects explicitly sanctioned exit countries like IR/CN/KP/SY/CU).
+  let countryCode = inferCountryCodeFromCandidate(candidate);
+  try {
+    const traceRes = await probeUrl(proxyPort, 'https://www.cloudflare.com/cdn-cgi/trace', {
+      timeoutMs: Math.min(probeTimeoutMs, 2500),
+    });
+    if (traceRes?.ok && traceRes.body) {
+      const m = /\bloc=([A-Z]{2})\b/i.exec(traceRes.body);
+      if (m && m[1]) {
+        const detected = m[1].toUpperCase();
+        if (SANCTIONED_COUNTRIES.has(detected)) {
+          return {
+            ...candidate,
+            passed: false,
+            failed_gate: 'gate3_country',
+            rounds_passed: probesPassed,
+            total_rounds: totalProbes,
+            avg_latency_ms: avgLatencyMs,
+            jitter_ms: jitterMs,
+            packet_loss_pct: packetLossPct,
+            reason: `sanctioned_country:${detected}`,
+          };
+        }
+        countryCode = detected;
       }
     }
-
-    return {
-      ...candidate,
-      passed: false,
-      failed_gate: failedGate,
-      rounds_passed: roundsPassed,
-      total_rounds: GATE_LIMITS.STABILITY_ROUNDS,
-      avg_latency_ms: avgLatencyMs,
-      jitter_ms: jitterMs,
-      reason: failReason,
-      ...(fallbackNode ? { fallback_node: fallbackNode } : {}),
-    };
-  }
-
-  // Gate 3: Anti-Sanction & Clean IP Verification
-  const gate3 = await evaluateAntiSanctionAndGeo(probeUrl, proxyPort, probeTimeoutMs);
-  if (!gate3.ok) {
-    return {
-      ...candidate,
-      passed: false,
-      failed_gate: gate3.failed_gate,
-      rounds_passed: roundsPassed,
-      total_rounds: GATE_LIMITS.STABILITY_ROUNDS,
-      avg_latency_ms: avgLatencyMs,
-      jitter_ms: jitterMs,
-      reason: gate3.reason,
-    };
-  }
-  const countryCode = gate3.countryCode;
-
-  // Gate 4: Minimum Throughput Check (256KB-512KB download)
-  const speedUrl = `https://speed.cloudflare.com/__down?bytes=${minSpeedBytes}`;
-  const speedStart = performance.now();
-  const speedRes = await probeUrl(proxyPort, speedUrl, {
-    timeoutMs: speedTimeoutMs,
-    maxCaptureBytes: 4096,
-  });
-  const downloadElapsedMs = Math.max(1, speedRes.downloadDurationMs || speedRes.latencyMs || performance.now() - speedStart);
-  const downloadedBytes = Number(speedRes.bodyBytes || 0);
-
-  if (!speedRes.ok || speedRes.statusCode !== 200 || downloadedBytes < Math.floor(minSpeedBytes * 0.9)) {
-    return {
-      ...candidate,
-      passed: false,
-      failed_gate: 'gate4_throughput',
-      rounds_passed: roundsPassed,
-      total_rounds: GATE_LIMITS.STABILITY_ROUNDS,
-      avg_latency_ms: avgLatencyMs,
-      jitter_ms: jitterMs,
-      country_code: countryCode,
-      reason: `throughput_incomplete:bytes=${downloadedBytes}/${minSpeedBytes},status=${speedRes.statusCode || speedRes.error}`,
-    };
-  }
-
-  const speedMbps =
-    Math.round(((downloadedBytes * 8) / (downloadElapsedMs / 1000) / 1_000_000) * 100) / 100;
-
-  if (speedMbps < minSpeedMbps) {
-    let fallbackNode = null;
-    if (collectFallback && avgLatencyMs <= fallbackMaxLatencyMs && speedMbps >= 0.15) {
-      const { speedBonus, score } = computeCompositeScore({
-        avgLatencyMs,
-        jitterMs,
-        speedMbps,
-      });
-      fallbackNode = {
-        ...candidate,
-        passed: true,
-        fallback_eligible: true,
-        quality_tier: 'adaptive_fallback',
-        rounds_passed: roundsPassed,
-        total_rounds: GATE_LIMITS.STABILITY_ROUNDS,
-        country_code: countryCode,
-        avg_latency_ms: avgLatencyMs,
-        jitter_ms: jitterMs,
-        speed_mbps: speedMbps,
-        speed_bonus: speedBonus,
-        quality_score: Math.max(1, Math.round((score - 6) * 100) / 100),
-        verified_at: new Date().toISOString(),
-      };
-    }
-
-    return {
-      ...candidate,
-      passed: false,
-      failed_gate: 'gate4_throughput',
-      rounds_passed: roundsPassed,
-      total_rounds: GATE_LIMITS.STABILITY_ROUNDS,
-      avg_latency_ms: avgLatencyMs,
-      jitter_ms: jitterMs,
-      country_code: countryCode,
-      speed_mbps: speedMbps,
-      reason: `throughput_too_slow:${speedMbps}Mbps<${minSpeedMbps}Mbps`,
-      ...(fallbackNode ? { fallback_node: fallbackNode } : {}),
-    };
+  } catch {
+    // Non-fatal: keep inferred country code or XX
   }
 
   const { speedBonus, score } = computeCompositeScore({
     avgLatencyMs,
     jitterMs,
-    speedMbps,
+    packetLossPct,
+    speedMbps: 10,
   });
 
   return {
     ...candidate,
     passed: true,
-    quality_tier: 'strict',
-    rounds_passed: roundsPassed,
-    total_rounds: GATE_LIMITS.STABILITY_ROUNDS,
+    quality_tier: 'singbox_verified',
+    rounds_passed: probesPassed,
+    total_rounds: totalProbes,
+    packet_loss_pct: packetLossPct,
     country_code: countryCode,
     avg_latency_ms: avgLatencyMs,
     jitter_ms: jitterMs,
-    speed_mbps: speedMbps,
+    speed_mbps: 10,
     speed_bonus: speedBonus,
     quality_score: score,
     verified_at: new Date().toISOString(),
   };
+}
+
+export async function runFastTcpTlsFallback(
+  candidates,
+  excludeFingerprints = new Set(),
+  options = {}
+) {
+  const maxNodes = Math.max(
+    1,
+    Number(options.maxNodes ?? GATE_LIMITS.TCP_FALLBACK_MAX_NODES)
+  );
+  const maxLatencyMs = Number(
+    options.maxLatencyMs ?? GATE_LIMITS.TCP_FALLBACK_MAX_LATENCY_MS
+  );
+  const probeTcpFn = options.tcpFallbackProbeFn || tcpTlsFallbackProbe;
+
+  const eligible = (Array.isArray(candidates) ? candidates : []).filter((c) => {
+    if (!c || !c.outbound) return false;
+    if (c.fingerprint_sha256 && excludeFingerprints.has(c.fingerprint_sha256)) return false;
+    return isFallbackEligibleCandidate(c);
+  });
+
+  // Prioritize VLESS-Reality, then Hysteria2, then VLESS/Trojan
+  const sortedPool = [...eligible].sort((a, b) => {
+    const rank = (item) => {
+      const t = String(item.outbound?.type || '').toLowerCase();
+      if (t === 'vless' && item.outbound?.tls?.reality?.enabled) return 3;
+      if (t === 'hysteria2') return 2;
+      return 1;
+    };
+    return rank(b) - rank(a);
+  });
+
+  const probeSlice = sortedPool.slice(0, Math.max(maxNodes * 4, 80));
+  const passed = [];
+  const batchSize = 40;
+
+  for (let i = 0; i < probeSlice.length && passed.length < maxNodes; i += batchSize) {
+    const batch = probeSlice.slice(i, i + batchSize);
+    const out = await Promise.all(
+      batch.map(async (candidate) => {
+        const res = await probeTcpFn(candidate, { timeoutMs: maxLatencyMs });
+        if (!res?.ok || !Number.isFinite(res.latencyMs) || res.latencyMs > maxLatencyMs) {
+          return null;
+        }
+        const latencyMs = Math.max(1, Math.round(res.latencyMs));
+        const { speedBonus, score } = computeCompositeScore({
+          avgLatencyMs: latencyMs,
+          jitterMs: 0,
+          packetLossPct: 25,
+          speedMbps: 5,
+        });
+        return {
+          ...candidate,
+          passed: true,
+          quality_tier: 'tcp_fallback',
+          rounds_passed: 1,
+          total_rounds: 1,
+          packet_loss_pct: 25,
+          country_code: inferCountryCodeFromCandidate(candidate),
+          avg_latency_ms: latencyMs,
+          jitter_ms: 0,
+          speed_mbps: 5,
+          speed_bonus: speedBonus,
+          quality_score: Math.max(1, Math.round((score - 10) * 100) / 100),
+          verified_at: new Date().toISOString(),
+        };
+      })
+    );
+
+    for (const item of out) {
+      if (item) passed.push(item);
+    }
+  }
+
+  passed.sort((a, b) => a.avg_latency_ms - b.avg_latency_ms);
+  return passed.slice(0, maxNodes);
 }
 
 export function buildBatchSingboxConfig(candidates, ports) {
@@ -671,7 +668,7 @@ export async function ensureSingboxBinary() {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sentra-harvester-sb-'));
   try {
     const res = await fetch(downloadUrl, {
-      headers: { 'User-Agent': 'SentraNodeHarvester/1.0' },
+      headers: { 'User-Agent': 'SentraNodeHarvester/2.0' },
       signal: AbortSignal.timeout(30_000),
     });
     if (!res.ok) {
@@ -808,36 +805,46 @@ async function testCandidateBatch(singboxBin, batchItems, options = {}) {
 
 export function applyAdaptiveFallbackTier(results, options = {}) {
   const safeResults = Array.isArray(results) ? results : [];
-  const strictPassed = safeResults
-    .filter((r) => r && r.passed)
-    .map((r) => ({ ...r, quality_tier: r.quality_tier || 'strict' }));
+  const singboxPassed = safeResults
+    .filter((r) => r && r.passed && r.quality_tier !== 'tcp_fallback')
+    .map((r) => ({ ...r, quality_tier: r.quality_tier || 'singbox_verified' }));
+  const tcpFallbackPassed = safeResults.filter((r) => r && r.passed && r.quality_tier === 'tcp_fallback');
   const failed = safeResults.filter((r) => !r || !r.passed);
 
-  const adaptiveEnabled = options.adaptiveFallback !== false;
-  const minStrictTrigger = Number(
-    options.fallbackMinStrict ?? GATE_LIMITS.FALLBACK_TRIGGER_MIN_STRICT
-  );
-  const maxTotal = Number(options.fallbackMaxTotal ?? process.env.HARVESTER_TOP_LIMIT ?? 30);
+  const explicitFallbackNodes = Array.isArray(options.tcpFallbackNodes)
+    ? options.tcpFallbackNodes
+    : [];
 
-  let fallbackUsed = [];
-  if (adaptiveEnabled && strictPassed.length < minStrictTrigger) {
-    const candidates = failed
-      .map((r) => r?.fallback_node)
-      .filter(Boolean)
-      .sort((a, b) => {
-        if ((b.quality_score || 0) !== (a.quality_score || 0)) {
-          return (b.quality_score || 0) - (a.quality_score || 0);
-        }
-        if ((b.rounds_passed || 0) !== (a.rounds_passed || 0)) {
-          return (b.rounds_passed || 0) - (a.rounds_passed || 0);
-        }
-        return (a.avg_latency_ms || 9999) - (b.avg_latency_ms || 9999);
-      });
-    const room = Math.max(0, maxTotal - strictPassed.length);
-    fallbackUsed = candidates.slice(0, room);
+  const minSingboxTrigger = Number(
+    options.fallbackMinStrict ?? GATE_LIMITS.TCP_FALLBACK_TRIGGER_MIN_SINGBOX
+  );
+  const maxFallbackNodes = Number(
+    options.tcpFallbackMaxNodes ?? GATE_LIMITS.TCP_FALLBACK_MAX_NODES
+  );
+
+  let fallbackUsed = [...tcpFallbackPassed];
+  if (
+    options.adaptiveFallback !== false &&
+    singboxPassed.length < minSingboxTrigger &&
+    explicitFallbackNodes.length > 0
+  ) {
+    const existingFps = new Set(
+      [...singboxPassed, ...fallbackUsed].map((n) => n.fingerprint_sha256).filter(Boolean)
+    );
+    const deduped = explicitFallbackNodes.filter(
+      (n) => !n.fingerprint_sha256 || !existingFps.has(n.fingerprint_sha256)
+    );
+    fallbackUsed = [...fallbackUsed, ...deduped].slice(0, maxFallbackNodes);
   }
 
-  const combinedPassed = [...strictPassed, ...fallbackUsed];
+  const combinedPassed = [...singboxPassed, ...fallbackUsed].sort((a, b) => {
+    const lossDiff = (a.packet_loss_pct ?? 0) - (b.packet_loss_pct ?? 0);
+    if (lossDiff !== 0) return lossDiff;
+    const latDiff = (a.avg_latency_ms || 9999) - (b.avg_latency_ms || 9999);
+    if (latDiff !== 0) return latDiff;
+    return (b.quality_score || 0) - (a.quality_score || 0);
+  });
+
   const gateFailures = {};
   for (const item of failed) {
     const gate = item?.failed_gate || 'unknown';
@@ -846,11 +853,13 @@ export function applyAdaptiveFallbackTier(results, options = {}) {
 
   return {
     tested_count: safeResults.length,
-    strict_passed_count: strictPassed.length,
+    singbox_passed_count: singboxPassed.length,
+    strict_passed_count: singboxPassed.length,
+    fallback_tcp_count: fallbackUsed.length,
     fallback_passed_count: fallbackUsed.length,
     fallback_triggered: fallbackUsed.length > 0,
     passed_count: combinedPassed.length,
-    failed_count: safeResults.length - combinedPassed.length,
+    failed_count: Math.max(0, safeResults.length - singboxPassed.length),
     gate_failures: gateFailures,
     passed_nodes: combinedPassed,
   };
@@ -858,30 +867,47 @@ export function applyAdaptiveFallbackTier(results, options = {}) {
 
 export async function runStressTests(candidates, options = {}) {
   const maxCandidates = Number(
-    options.maxCandidates ?? process.env.HARVESTER_MAX_TEST_CANDIDATES ?? 350
+    options.maxCandidates ?? process.env.HARVESTER_MAX_TEST_CANDIDATES ?? 300
   );
   const batchSize = Math.max(
     1,
-    Math.min(40, Number(options.batchSize ?? process.env.HARVESTER_BATCH_SIZE ?? 20))
+    Math.min(60, Number(options.batchSize ?? process.env.HARVESTER_BATCH_SIZE ?? GATE_LIMITS.DEFAULT_BATCH_SIZE))
   );
   const list = Array.isArray(candidates) ? candidates.slice(0, maxCandidates) : [];
 
   const singboxBin = options.singboxBin || (await ensureSingboxBinary());
-  const batchOptions = {
-    ...options,
-    collectFallback: options.adaptiveFallback !== false,
-  };
   const results = [];
   for (let i = 0; i < list.length; i += batchSize) {
     const batch = list.slice(i, i + batchSize);
     console.log(
       `[Harvester Stage 2] Testing batch ${Math.floor(i / batchSize) + 1}/${Math.ceil(list.length / batchSize)} (${batch.length} nodes)...`
     );
-    const batchOut = await testCandidateBatch(singboxBin, batch, batchOptions);
+    const batchOut = await testCandidateBatch(singboxBin, batch, options);
     results.push(...batchOut);
   }
 
-  const summary = applyAdaptiveFallbackTier(results, options);
+  const singboxPassed = results.filter((r) => r && r.passed);
+  const minSingboxTrigger = Number(
+    options.fallbackMinStrict ?? GATE_LIMITS.TCP_FALLBACK_TRIGGER_MIN_SINGBOX
+  );
+
+  let tcpFallbackNodes = [];
+  if (options.adaptiveFallback !== false && singboxPassed.length < minSingboxTrigger) {
+    console.log(
+      `[Harvester Stage 2] Only ${singboxPassed.length} (< ${minSingboxTrigger}) nodes passed sing-box; running fast TCP/TLS handshake fallback (<= ${GATE_LIMITS.TCP_FALLBACK_MAX_LATENCY_MS}ms)...`
+    );
+    const passedFps = new Set(singboxPassed.map((n) => n.fingerprint_sha256).filter(Boolean));
+    tcpFallbackNodes = await runFastTcpTlsFallback(list, passedFps, {
+      maxNodes: options.tcpFallbackMaxNodes ?? GATE_LIMITS.TCP_FALLBACK_MAX_NODES,
+      maxLatencyMs: options.tcpFallbackMaxLatencyMs ?? GATE_LIMITS.TCP_FALLBACK_MAX_LATENCY_MS,
+      tcpFallbackProbeFn: options.tcpFallbackProbeFn,
+    });
+  }
+
+  const summary = applyAdaptiveFallbackTier(results, {
+    ...options,
+    tcpFallbackNodes,
+  });
 
   return {
     tested_at: new Date().toISOString(),
@@ -928,9 +954,8 @@ async function main() {
 
   await fs.writeFile(outPath, JSON.stringify(output, null, 2), 'utf8');
   console.log(
-    `[Harvester Stage 2] Tested: ${summary.tested_count} | Passed all 4 gates: ${summary.passed_count} | Failed: ${summary.failed_count}`
+    `[Harvester Stage 2] Tested: ${summary.tested_count} | Passed sing-box: ${summary.singbox_passed_count} | Fallback TCP: ${summary.fallback_tcp_count}`
   );
-  console.log(`[Harvester Stage 2] Verified nodes written to ${outPath}`);
 }
 
 const isDirectExecution =

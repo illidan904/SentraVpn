@@ -22,11 +22,16 @@ import { invalidateEdgeNodesCache } from './edgeCache.ts';
 import { filterEligibleActiveDonatedNodes } from './nodeFilters.ts';
 import { IRAN_ISP_PROFILES } from '../../shared/iranIsps.js';
 import {
+  bumpSubCacheEpochRedis,
   resetUpstashFallbackForTests,
   upstashDel,
   upstashGetJson,
   upstashSetJson,
 } from './upstash.ts';
+import {
+  fetchActiveHarvestedNodesFromTurso,
+  isTursoConfigured,
+} from './turso.ts';
 import type {
   ClientPlatform,
   ClientRuntimeParams,
@@ -192,12 +197,15 @@ function deriveLocations(donated: DonatedOutboundRow[]): CachedLocationSummary[]
  *   L2: Cloudflare KV `cache:active_nodes_v1` (1 hour, 0 D1 reads, 0 KV writes)
  *   L3: Single batched D1 read with narrow columns -> populates L1 & L2
  */
-export type UpstashEnvLike = Pick<Env, 'UPSTASH_REDIS_REST_URL' | 'UPSTASH_REDIS_REST_TOKEN'>;
+export type UpstashEnvLike = Pick<
+  Env,
+  'UPSTASH_REDIS_REST_URL' | 'UPSTASH_REDIS_REST_TOKEN' | 'TURSO_DATABASE_URL' | 'TURSO_AUTH_TOKEN'
+>;
 
 export async function invalidateAllUpstashIspCaches(upstashEnv?: UpstashEnvLike | null): Promise<void> {
   if (!upstashEnv) return;
   const keys = IRAN_ISP_PROFILES.map((p) => `cache:isp:${p.id}`);
-  keys.push('cache:isp:unknown');
+  keys.push('cache:isp:unknown', 'cache:isp:adaptive_unknown');
   await upstashDel(upstashEnv, ...keys).catch(() => false);
 }
 
@@ -208,8 +216,11 @@ export async function getCachedActiveNodesPool(
   upstashEnv?: UpstashEnvLike | null
 ): Promise<ActiveNodesPoolSnapshot> {
   const store = getStore(db);
+  const hasRedis = Boolean(
+    upstashEnv?.UPSTASH_REDIS_REST_URL && upstashEnv?.UPSTASH_REDIS_REST_TOKEN
+  );
 
-  if (upstashEnv?.UPSTASH_REDIS_REST_URL && upstashEnv?.UPSTASH_REDIS_REST_TOKEN) {
+  if (hasRedis) {
     const redisSnap = await upstashGetJson<ActiveNodesPoolSnapshot>(
       upstashEnv,
       UPSTASH_CACHE_KEY_ACTIVE_NODES
@@ -290,7 +301,31 @@ export async function getCachedActiveNodesPool(
       }
 
       const donatedRaw = ((donatedRes?.results || []) as unknown) as DonatedOutboundRow[];
-      const donated = filterEligibleActiveDonatedNodes(donatedRaw, nowMs);
+
+      // Merge Turso offloaded harvested_nodes with D1 admin/donated outbounds when Turso is configured
+      let mergedDonatedRaw: DonatedOutboundRow[] = donatedRaw;
+      if (isTursoConfigured(upstashEnv)) {
+        const tursoHarvested = await fetchActiveHarvestedNodesFromTurso(upstashEnv);
+        if (tursoHarvested !== null) {
+          const d1AdminAndCommunity = donatedRaw.filter((row) => Number(row.is_harvested || 0) !== 1);
+          const seenFp = new Set<string>();
+          const seenHost = new Set<string>();
+          const combined: DonatedOutboundRow[] = [];
+
+          for (const row of [...d1AdminAndCommunity, ...tursoHarvested]) {
+            const fp = (row.fingerprint_sha256 || '').trim().toLowerCase();
+            const hostKey = `${String(row.protocol || '').toLowerCase()}|${String(row.server_address || '').toLowerCase()}|${Number(row.server_port || 0)}`;
+            if (fp && seenFp.has(fp)) continue;
+            if (seenHost.has(hostKey)) continue;
+            if (fp) seenFp.add(fp);
+            seenHost.add(hostKey);
+            combined.push(row);
+          }
+          mergedDonatedRaw = combined;
+        }
+      }
+
+      const donated = filterEligibleActiveDonatedNodes(mergedDonatedRaw, nowMs);
       const core = ((coreRes?.results || []) as unknown) as OutboundRow[];
 
       return {
@@ -310,11 +345,7 @@ export async function getCachedActiveNodesPool(
     store.compiledV2Ray.clear();
   }
 
-  if (
-    upstashEnv?.UPSTASH_REDIS_REST_URL &&
-    upstashEnv?.UPSTASH_REDIS_REST_TOKEN &&
-    source === 'l3'
-  ) {
+  if (hasRedis && (source === 'l3' || source === 'l2' || source === 'l1')) {
     await upstashSetJson(
       upstashEnv,
       UPSTASH_CACHE_KEY_ACTIVE_NODES,
@@ -352,9 +383,11 @@ export async function invalidateNodesCache(
           UPSTASH_CACHE_KEY_WG_NODES,
           ...UPSTASH_SUB_CACHE_KEYS,
           ...IRAN_ISP_PROFILES.map((p) => `cache:isp:${p.id}`),
-          'cache:isp:unknown'
+          'cache:isp:unknown',
+          'cache:isp:adaptive_unknown'
         )
       : Promise.resolve(false),
+    upstashEnv ? bumpSubCacheEpochRedis(upstashEnv) : Promise.resolve(false),
   ]);
 }
 

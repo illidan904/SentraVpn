@@ -173,7 +173,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
   const ArrowIcon = isRtl ? ArrowLeft : ArrowRight;
 
   return (
-    <div className="relative flex min-h-screen w-full items-center justify-center overflow-hidden bg-slate-50 dark:bg-[#080D18] px-4 py-10 text-slate-900 dark:text-slate-100">
+    <div className="relative flex min-h-screen w-full items-center justify-center overflow-hidden bg-slate-50 dark:bg-[#0B0C0F] px-4 py-10 text-slate-900 dark:text-slate-100">
       {/* Living dot-matrix world map with flowing encrypted bridge routes */}
       <WorldMapBackdrop ambientRoutes />
 
@@ -182,9 +182,9 @@ export const AuthView: React.FC<AuthViewProps> = ({
         <div
           role="radiogroup"
           aria-label={t(lang, 'languageTitle')}
-          className="inline-flex h-10 items-center gap-0.5 rounded-xl border border-slate-200/90 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 p-1"
+          className="inline-flex h-10 items-center gap-0.5 rounded-xl border border-slate-200/90 dark:border-[#262A34] bg-white dark:bg-[#14161B] p-1"
         >
-          <Globe size={14} className="mx-1.5 text-slate-400 shrink-0" aria-hidden="true" />
+          <Globe size={14} strokeWidth={1.5} className="mx-1.5 text-slate-400 shrink-0" aria-hidden="true" />
           <button
             type="button"
             role="radio"
@@ -196,7 +196,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
             }}
             className={`rounded-lg px-2.5 py-1 text-xs font-semibold transition duration-150 active:scale-95 ${
               lang === 'en'
-                ? 'bg-emerald-600 text-white shadow-sm'
+                ? 'bg-emerald-600 text-white'
                 : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
             }`}
           >
@@ -213,7 +213,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
             }}
             className={`rounded-lg px-2.5 py-1 text-xs font-semibold transition duration-150 active:scale-95 ${
               lang === 'fa'
-                ? 'bg-emerald-600 text-white shadow-sm'
+                ? 'bg-emerald-600 text-white'
                 : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
             }`}
           >
@@ -225,19 +225,14 @@ export const AuthView: React.FC<AuthViewProps> = ({
           type="button"
           onClick={onToggleTheme}
           aria-label={theme === 'dark' ? t(lang, 'lightMode') : t(lang, 'darkMode')}
-          className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-slate-200/90 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 text-slate-600 dark:text-slate-300 transition-colors duration-150 hover:border-emerald-500/50 hover:text-emerald-600 dark:hover:text-emerald-400 active:scale-95"
+          className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-slate-200/90 dark:border-[#262A34] bg-white dark:bg-[#14161B] text-slate-600 dark:text-slate-300 transition-colors duration-150 hover:border-emerald-500/50 hover:text-emerald-600 dark:hover:text-emerald-400 active:scale-95"
         >
-          {theme === 'dark' ? <Sun size={18} /> : <Moon size={18} />}
+          {theme === 'dark' ? <Sun size={18} strokeWidth={1.5} /> : <Moon size={18} strokeWidth={1.5} />}
         </button>
       </div>
 
       <main className="relative z-10 w-full max-w-[436px] animate-sentra-auth-card">
-        <div className="relative overflow-hidden rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 sm:p-7 shadow-lg">
-          {/* Precision top-edge specular hairline */}
-          <div
-            aria-hidden="true"
-            className="pointer-events-none absolute inset-x-10 top-0 h-px bg-gradient-to-r from-transparent via-emerald-500/55 to-transparent"
-          />
+        <div className="relative overflow-hidden rounded-2xl border border-slate-200/90 dark:border-[#262A34] bg-white dark:bg-[#14161B] p-6 sm:p-7">
 
           {/* Official Brand Lockup with organic orbital halo + suspension-bridge signal arch */}
           <div className="relative flex flex-col items-center text-center pt-2 pb-1">
@@ -315,7 +310,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
           <div
             role="tablist"
             aria-label={t(lang, 'authMethodAria')}
-            className="mt-5 grid grid-cols-3 gap-1 rounded-xl bg-slate-100/90 dark:bg-slate-800/80 p-1 animate-sentra-stagger-1"
+            className="mt-5 grid grid-cols-3 gap-1 rounded-xl border border-slate-200/80 dark:border-[#262A34] bg-slate-100 dark:bg-[#0B0C0F] p-1 animate-sentra-stagger-1"
           >
             <button
               type="button"
@@ -325,11 +320,11 @@ export const AuthView: React.FC<AuthViewProps> = ({
               onClick={() => switchTab('otp')}
               className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-2 px-2 text-xs font-semibold whitespace-nowrap transition duration-150 active:scale-[0.98] ${
                 tab === 'otp'
-                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
+                  ? 'bg-white dark:bg-[#1C1F26] text-slate-900 dark:text-white'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
               }`}
             >
-              <KeyRound size={13} className="shrink-0" />
+              <KeyRound size={13} strokeWidth={1.5} className="shrink-0" />
               <span>{t(lang, 'telegramCode')}</span>
             </button>
             <button
@@ -340,11 +335,11 @@ export const AuthView: React.FC<AuthViewProps> = ({
               onClick={() => switchTab('login')}
               className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-2 px-2 text-xs font-semibold whitespace-nowrap transition duration-150 active:scale-[0.98] ${
                 tab === 'login'
-                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
+                  ? 'bg-white dark:bg-[#1C1F26] text-slate-900 dark:text-white'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
               }`}
             >
-              <Lock size={13} className="shrink-0" />
+              <Lock size={13} strokeWidth={1.5} className="shrink-0" />
               <span>{t(lang, 'signIn')}</span>
             </button>
             <button
@@ -355,11 +350,11 @@ export const AuthView: React.FC<AuthViewProps> = ({
               onClick={() => switchTab('register')}
               className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-2 px-2 text-xs font-semibold whitespace-nowrap transition duration-150 active:scale-[0.98] ${
                 tab === 'register'
-                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
+                  ? 'bg-white dark:bg-[#1C1F26] text-slate-900 dark:text-white'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
               }`}
             >
-              <UserPlus size={13} className="shrink-0" />
+              <UserPlus size={13} strokeWidth={1.5} className="shrink-0" />
               <span>{t(lang, 'signUp')}</span>
             </button>
           </div>
@@ -582,7 +577,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
             <button
               type="submit"
               disabled={loading}
-              className="group flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:scale-[0.98] disabled:opacity-60 px-4 py-3 text-sm font-semibold text-white shadow-lg shadow-emerald-600/20 transition duration-150"
+              className="group flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:scale-[0.98] disabled:opacity-60 px-4 py-3 text-sm font-semibold text-white transition duration-150"
             >
               {loading && <Loader2 size={16} className="animate-spin shrink-0" aria-hidden="true" />}
               <span>{loading ? t(lang, 'connectingServer') : t(lang, 'continueBtn')}</span>

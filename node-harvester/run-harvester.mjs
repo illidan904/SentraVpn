@@ -22,8 +22,8 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_MAX_TEST_CANDIDATES = 300;
-const DEFAULT_BATCH_SIZE = 20;
-const DEFAULT_TOP_LIMIT = 30;
+const DEFAULT_BATCH_SIZE = 40;
+const DEFAULT_TOP_LIMIT = 40;
 const DEFAULT_WORKER_URL = 'https://pol.cyberservice.sbs';
 
 function parseCliFlagValue(argv, flag) {
@@ -88,6 +88,19 @@ export async function runHarvesterPipeline(options = {}) {
     ...options,
   };
 
+  if (!resolved.dryRun) {
+    if (!resolved.workerUrl) {
+      const msg = '[Harvester Pipeline] ERROR: Missing WORKER_URL environment variable.';
+      console.error(msg);
+      throw new Error(msg);
+    }
+    if (!resolved.harvesterSecret) {
+      const msg = '[Harvester Pipeline] ERROR: Missing HARVESTER_SECRET environment variable.';
+      console.error(msg);
+      throw new Error(msg);
+    }
+  }
+
   // Stage 1: Harvest & Deduplicate
   const harvestResult = await harvestNodes({
     sourcesPath: resolved.sourcesPath,
@@ -95,7 +108,7 @@ export async function runHarvesterPipeline(options = {}) {
     fetchImpl: options.fetchImpl,
   });
 
-  // Stage 2: Real sing-box Stress Test (Batches of 20 + Adaptive Fallback)
+  // Stage 2: Fast Parallel sing-box Probing (Batches of 40) + Zero-Empty-Pool TCP/TLS Fallback
   const stressRunner = options.runStressTestsFn || runStressTests;
   const testResult = await stressRunner(harvestResult.candidates, {
     maxCandidates: resolved.maxCandidates,
@@ -103,11 +116,11 @@ export async function runHarvesterPipeline(options = {}) {
     fallbackMaxTotal: resolved.topLimit,
     singboxBin: options.singboxBin,
     probeFn: options.probeFn,
+    tcpFallbackProbeFn: options.tcpFallbackProbeFn,
     adaptiveFallback: options.adaptiveFallback !== false,
     fallbackMinStrict: options.fallbackMinStrict,
     maxLatencyMs: options.maxLatencyMs,
-    maxJitterMs: options.maxJitterMs,
-    minSpeedMbps: options.minSpeedMbps,
+    probeTimeoutMs: options.probeTimeoutMs,
   });
 
   const verifiedData = {
@@ -125,7 +138,7 @@ export async function runHarvesterPipeline(options = {}) {
     ...testResult,
   };
 
-  // Stage 3: Rank Top 30 & Sync to Cloudflare Worker
+  // Stage 3: Rank Top 40 & Sync to Cloudflare Worker
   const report = await syncHarvestedNodesToWorker({
     verifiedData,
     workerBaseUrl: resolved.workerUrl,
@@ -138,11 +151,11 @@ export async function runHarvesterPipeline(options = {}) {
 
   const markdown = buildPipelineSummaryMarkdown(report);
   const summaryLine =
-    `[Harvester Summary] Harvested: ${report.raw_parsed_count} (Unique: ${report.unique_count}) | ` +
+    `Harvested: ${report.raw_parsed_count} | ` +
     `Tested: ${report.tested_count} | ` +
-    `Passed: ${report.passed_count} (Strict: ${report.strict_passed_count}, Fallback: ${report.fallback_passed_count}) | ` +
-    `Synced: ${report.synced_count} | ` +
-    `Worker Response Status: ${report.worker_status}`;
+    `Passed sing-box: ${report.singbox_passed_count} | ` +
+    `Fallback TCP: ${report.fallback_tcp_count} | ` +
+    `Synced to Worker: ${report.worker_status}`;
 
   if (options.writeReports !== false) {
     await fs.writeFile(resolved.reportJsonPath, JSON.stringify(report, null, 2), 'utf8');

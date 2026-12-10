@@ -1562,23 +1562,37 @@ function mergeUnifiedMetadataIntoBootstrap(
   };
 }
 
-export async function fetchBootstrap(token: string): Promise<BootstrapResponse> {
+export async function fetchBootstrap(
+  token: string,
+  options?: { forceRefresh?: boolean }
+): Promise<BootstrapResponse> {
+  const forceRefresh = Boolean(options?.forceRefresh);
   let raw: BootstrapResponse;
   const deviceMeta = await resolveClientDeviceMetadata();
-  const cachedEntry = clientBootstrapEtagCache.get(token) || null;
+  if (forceRefresh) {
+    clientBootstrapEtagCache.delete(token);
+    unifiedBootstrapEtagCache.clear();
+  }
+  const cachedEntry = forceRefresh ? null : clientBootstrapEtagCache.get(token) || null;
   const persistedOfflineBootstrap = cachedEntry?.data || loadCachedBootstrapSnapshot(token)?.data || null;
 
   const fetchFullClientBootstrapHttp = async (bypassClientEtag = false): Promise<BootstrapResponse> => {
+    const endpoint =
+      bypassClientEtag || forceRefresh
+        ? `/api/v1/client/bootstrap?_t=${Date.now()}`
+        : '/api/v1/client/bootstrap';
     const res = await fetchBackendConfigWithEtag(
-      '/api/v1/client/bootstrap',
+      endpoint,
       {
         method: 'GET',
+        ...(bypassClientEtag || forceRefresh ? { cache: 'no-store' as RequestCache } : {}),
         headers: {
           'X-Subscription-Token': token,
+          ...(bypassClientEtag || forceRefresh ? { 'Cache-Control': 'no-cache' } : {}),
           ...buildDeviceHeaders(deviceMeta),
         },
       },
-      bypassClientEtag ? null : cachedEntry?.etag ?? null
+      bypassClientEtag || forceRefresh ? null : cachedEntry?.etag ?? null
     );
     if (res.notModified && cachedEntry) {
       return cachedEntry.data;
@@ -1588,6 +1602,7 @@ export async function fetchBootstrap(token: string): Promise<BootstrapResponse> 
     }
     if (res.notModified) {
       const fresh = await fetchBackendJson<BootstrapResponse>('/api/v1/client/bootstrap', {
+        cache: 'no-store',
         headers: {
           'X-Subscription-Token': token,
           ...buildDeviceHeaders(deviceMeta),
@@ -1602,6 +1617,10 @@ export async function fetchBootstrap(token: string): Promise<BootstrapResponse> 
   };
 
   const fetchHttpWithEtag = async (): Promise<BootstrapResponse> => {
+    if (forceRefresh) {
+      return fetchFullClientBootstrapHttp(true);
+    }
+
     const persistedSession = loadLocalSession();
     let shouldBypassClientEtag = false;
     let latestAppFromUnified: LatestAppInfo | undefined;
@@ -1667,7 +1686,7 @@ export async function fetchBootstrap(token: string): Promise<BootstrapResponse> 
       : full;
   };
 
-  if (isTauriRuntime()) {
+  if (isTauriRuntime() && !forceRefresh) {
     try {
       raw = await invokeTauri<BootstrapResponse>('fetch_client_bootstrap');
     } catch (err) {
@@ -3203,5 +3222,87 @@ export async function fetchWireguardGamingNodes(
     error: 'NETWORK_UNREACHABLE',
   };
 }
+
+export const DESKTOP_UPDATER_MANIFEST_URL =
+  'https://github.com/illidan904/SentraVPN/releases/latest/download/latest.json';
+
+/**
+ * Runs the One-Click Connection Troubleshooter (`run_connection_diagnostics` Tauri command)
+ * on desktop, or returns a safe browser-compatible diagnostics report in Web mode.
+ */
+export async function runConnectionDiagnostics(): Promise<
+  import('../utils/smartConnect').ConnectionDiagnosticsReport
+> {
+  const { buildWebDiagnosticsFallback } = await import('../utils/smartConnect');
+  if (isTauriRuntime()) {
+    try {
+      const report = await invokeTauri<
+        import('../utils/smartConnect').ConnectionDiagnosticsReport
+      >('run_connection_diagnostics');
+      if (report && Array.isArray(report.steps)) {
+        return report;
+      }
+    } catch {
+      // Fall through to safe fallback report
+    }
+  }
+
+  let driftSecs: number | null = 0;
+  try {
+    const resp = await fetch('https://cp.cloudflare.com/generate_204', {
+      method: 'HEAD',
+      cache: 'no-store',
+    });
+    const dateHdr = resp.headers.get('Date');
+    if (dateHdr) {
+      const remoteMs = Date.parse(dateHdr);
+      if (Number.isFinite(remoteMs)) {
+        driftSecs = Math.round(Math.abs(Date.now() - remoteMs) / 1000);
+      }
+    }
+  } catch {
+    driftSecs = 0;
+  }
+
+  return buildWebDiagnosticsFallback(driftSecs);
+}
+
+/**
+ * Silently checks the signed GitHub Releases `latest.json` updater manifest on Desktop startup.
+ * Strictly a safe no-op in Web runtime (`!isTauriRuntime()`).
+ */
+export async function checkDesktopUpdaterManifest(): Promise<{
+  version: string;
+  url: string;
+  notes?: string;
+} | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    const resp = await fetch(DESKTOP_UPDATER_MANIFEST_URL, {
+      method: 'GET',
+      cache: 'no-store',
+    });
+    if (!resp.ok) return null;
+    const data = (await resp.json().catch(() => null)) as {
+      version?: string;
+      notes?: string;
+      platforms?: Record<string, { url?: string }>;
+    } | null;
+    const version = String(data?.version || '').trim();
+    if (!version) return null;
+    const firstPlatformUrl = data?.platforms
+      ? Object.values(data.platforms).find((p) => typeof p?.url === 'string' && p.url.startsWith('https://'))
+          ?.url
+      : undefined;
+    return {
+      version,
+      url: firstPlatformUrl || 'https://github.com/illidan904/SentraVPN/releases/latest',
+      notes: typeof data?.notes === 'string' ? data.notes : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
 
 

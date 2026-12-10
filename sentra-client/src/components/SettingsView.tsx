@@ -172,7 +172,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     <div className="animate-sentra-view flex-1 overflow-y-auto px-4 md:px-8 py-6 pb-24 md:pb-10">
       <div className="mx-auto max-w-4xl space-y-5">
         {/* Language Selector (English default LTR / فارسی RTL) */}
-        <section className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-5">
+        <section className="rounded-2xl border border-slate-200/90 dark:border-[#262A34] bg-white dark:bg-[#14161B] p-5">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="flex items-center gap-3">
               <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
@@ -226,7 +226,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </section>
 
         {/* Appearance */}
-        <section className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-5">
+        <section className="rounded-2xl border border-slate-200/90 dark:border-[#262A34] bg-white dark:bg-[#14161B] p-5">
           <div className="flex items-center justify-between gap-4">
             <div className="flex items-center gap-3">
               <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200">
@@ -283,7 +283,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </section>
 
         {/* Routing & Core Security */}
-        <section className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-5 space-y-5">
+        <section className="rounded-2xl border border-slate-200/90 dark:border-[#262A34] bg-white dark:bg-[#14161B] p-5 space-y-5">
           <div className="flex items-center gap-2.5">
             <Network size={18} className="text-emerald-500" />
             <h2 className="text-sm font-bold text-slate-900 dark:text-white">
@@ -363,6 +363,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 type="button"
                 role="switch"
                 dir="ltr"
+                data-testid="kill-switch-toggle"
                 aria-checked={killSwitch}
                 aria-label={t(lang, 'killSwitchAria')}
                 onClick={() => onToggleKillSwitch(!killSwitch)}
@@ -453,11 +454,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 aria-expanded={advancedNetworkOpen}
                 aria-controls="advanced-network-panel"
                 onClick={() => setAdvancedNetworkOpen((prev) => !prev)}
-                className="flex w-full items-center justify-between gap-3 rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 px-3.5 py-3 text-start hover:border-emerald-500/40 transition"
+                className="flex w-full items-center justify-between gap-3 rounded-xl border border-slate-200/80 dark:border-[#262A34] bg-slate-50 dark:bg-[#0B0C0F] px-3.5 py-3 text-start hover:border-emerald-500/40 transition"
               >
                 <div className="flex items-center gap-2.5 min-w-0">
                   <SlidersHorizontal
                     size={16}
+                    strokeWidth={1.5}
                     aria-hidden="true"
                     className="shrink-0 text-emerald-500"
                   />
@@ -472,6 +474,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
                 <ChevronDown
                   size={16}
+                  strokeWidth={1.5}
                   aria-hidden="true"
                   className={`shrink-0 text-slate-400 transition-transform duration-200 ${
                     advancedNetworkOpen ? 'rotate-180 text-emerald-500' : ''
@@ -483,7 +486,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <div
                   id="advanced-network-panel"
                   data-testid="advanced-network-accordion-panel"
-                  className="mt-3 rounded-xl border border-slate-200/80 dark:border-slate-800/90 bg-slate-50/40 dark:bg-slate-950/35 px-4 py-2 divide-y divide-slate-200/70 dark:divide-slate-800"
+                  className="mt-3 rounded-xl border border-slate-200/80 dark:border-[#262A34] bg-slate-50 dark:bg-[#0B0C0F] px-4 py-2 divide-y divide-slate-200/70 dark:divide-[#262A34]"
                 >
                   <div className="flex items-center justify-between gap-4 py-3">
                     <div>
@@ -552,7 +555,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         {/* Connection Doctor (Quick 4-Step Health Diagnostics) */}
         <section
           data-testid="connection-doctor-section"
-          className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-5 space-y-4"
+          className="rounded-2xl border border-slate-200/90 dark:border-[#262A34] bg-white dark:bg-[#14161B] p-5 space-y-4"
         >
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-3 min-w-0">
@@ -594,7 +597,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           {doctorReport && (
             <div
               data-testid="connection-doctor-results"
-              className="divide-y divide-slate-200/70 dark:divide-slate-800 rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/40 px-4"
+              className="divide-y divide-slate-200/70 dark:divide-[#262A34] rounded-xl border border-slate-200/80 dark:border-[#262A34] bg-slate-50 dark:bg-[#0B0C0F] px-4"
             >
               {[
                 {
@@ -697,7 +700,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </section>
 
         {/* Real Connected Devices */}
-        <section className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-5 space-y-4">
+        <section className="rounded-2xl border border-slate-200/90 dark:border-[#262A34] bg-white dark:bg-[#14161B] p-5 space-y-4">
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5">
               <Smartphone size={18} className="text-emerald-500" />
@@ -791,7 +794,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </section>
 
         {/* Telegram Account Linking */}
-        <section className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-5 space-y-4">
+        <section className="rounded-2xl border border-slate-200/90 dark:border-[#262A34] bg-white dark:bg-[#14161B] p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2.5 min-w-0">
               <Shield size={18} className="shrink-0 text-emerald-500" />
@@ -861,7 +864,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </section>
 
         {/* Account & Session Logout */}
-        <section className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-5">
+        <section className="rounded-2xl border border-slate-200/90 dark:border-[#262A34] bg-white dark:bg-[#14161B] p-5">
           <div className="flex items-center justify-between gap-4">
             <div className="min-w-0">
               <h2 className="text-sm font-bold text-slate-900 dark:text-white">

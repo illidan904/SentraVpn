@@ -251,3 +251,170 @@ export async function checkUpstashRateLimit(
     source: 'upstash',
   };
 }
+
+// ============================================================================
+// Ephemeral Edge State & Versioned Subscription Caching (Upstash Redis)
+// ============================================================================
+
+export const UPSTASH_WIZARD_TTL_SEC = 15 * 60; // 15 minutes
+export const UPSTASH_2FA_CODE_TTL_SEC = 5 * 60; // 5 minutes
+export const UPSTASH_SUB_PAYLOAD_TTL_SEC = 5 * 60; // 5 minutes
+export const UPSTASH_SUB_CACHE_VERSION_KEY = 'cache:sub:version';
+
+export interface RedisTelegramWizardState {
+  state_type: string;
+  payload_json: string | null;
+  updated_at: string;
+}
+
+export interface RedisTelegram2faEntry {
+  code: string;
+  subscription_id?: number;
+  device_id?: string;
+  created_at: string;
+}
+
+export interface RedisCachedSubPayload {
+  body: string;
+  contentType: string;
+  headers: Record<string, string>;
+  cachedAtMs: number;
+}
+
+type UpstashEnv = Pick<Env, 'UPSTASH_REDIS_REST_URL' | 'UPSTASH_REDIS_REST_TOKEN'> | undefined | null;
+
+export function buildTelegramWizardRedisKey(telegramId: number): string {
+  return `ephemeral:tg_wizard:${telegramId}`;
+}
+
+export function buildTelegram2faRedisKey(scopeKey: string): string {
+  const safe = String(scopeKey || '').trim().replace(/[^a-zA-Z0-9:_-]/g, '').slice(0, 96);
+  return `ephemeral:tg_2fa:${safe || 'default'}`;
+}
+
+export async function setTelegramWizardStateRedis(
+  env: UpstashEnv,
+  telegramId: number,
+  stateType: string,
+  payloadJson: string | null = null
+): Promise<boolean> {
+  return upstashSetJson(
+    env,
+    buildTelegramWizardRedisKey(telegramId),
+    {
+      state_type: stateType,
+      payload_json: payloadJson,
+      updated_at: new Date().toISOString(),
+    } satisfies RedisTelegramWizardState,
+    UPSTASH_WIZARD_TTL_SEC
+  );
+}
+
+export async function getTelegramWizardStateRedis(
+  env: UpstashEnv,
+  telegramId: number
+): Promise<RedisTelegramWizardState | null> {
+  const state = await upstashGetJson<RedisTelegramWizardState>(
+    env,
+    buildTelegramWizardRedisKey(telegramId)
+  );
+  if (!state || typeof state.state_type !== 'string' || !state.state_type) {
+    return null;
+  }
+  return state;
+}
+
+export async function clearTelegramWizardStateRedis(
+  env: UpstashEnv,
+  telegramId: number
+): Promise<boolean> {
+  return upstashDel(env, buildTelegramWizardRedisKey(telegramId));
+}
+
+export async function setTelegram2faCodeRedis(
+  env: UpstashEnv,
+  scopeKey: string,
+  entry: Omit<RedisTelegram2faEntry, 'created_at'>
+): Promise<boolean> {
+  return upstashSetJson(
+    env,
+    buildTelegram2faRedisKey(scopeKey),
+    {
+      ...entry,
+      created_at: new Date().toISOString(),
+    } satisfies RedisTelegram2faEntry,
+    UPSTASH_2FA_CODE_TTL_SEC
+  );
+}
+
+export async function getTelegram2faCodeRedis(
+  env: UpstashEnv,
+  scopeKey: string
+): Promise<RedisTelegram2faEntry | null> {
+  const entry = await upstashGetJson<RedisTelegram2faEntry>(
+    env,
+    buildTelegram2faRedisKey(scopeKey)
+  );
+  if (!entry || typeof entry.code !== 'string' || !entry.code) {
+    return null;
+  }
+  return entry;
+}
+
+export async function clearTelegram2faCodeRedis(
+  env: UpstashEnv,
+  scopeKey: string
+): Promise<boolean> {
+  return upstashDel(env, buildTelegram2faRedisKey(scopeKey));
+}
+
+/**
+ * Retrieves the current subscription payload cache epoch from Upstash Redis.
+ * Bumping this single key invalidates all cached `/sub/:code` payloads in O(1).
+ */
+export async function getSubCacheEpochRedis(env: UpstashEnv): Promise<string> {
+  const val = await upstashGet(env, UPSTASH_SUB_CACHE_VERSION_KEY);
+  return val && val.trim() ? val.trim() : 'v1';
+}
+
+export async function bumpSubCacheEpochRedis(env: UpstashEnv): Promise<boolean> {
+  const creds = getUpstashCredentials(env);
+  if (!creds) return false;
+  const res = await executeUpstashPipeline(creds, [['INCR', UPSTASH_SUB_CACHE_VERSION_KEY]]);
+  return Boolean(res && res.length > 0 && !res[0]?.error);
+}
+
+export async function getCachedSubPayloadRedis(
+  env: UpstashEnv,
+  cacheKeySuffix: string
+): Promise<RedisCachedSubPayload | null> {
+  if (!getUpstashCredentials(env)) return null;
+  const epoch = await getSubCacheEpochRedis(env);
+  const fullKey = `cache:sub:${epoch}:${cacheKeySuffix}`;
+  const cached = await upstashGetJson<RedisCachedSubPayload>(env, fullKey);
+  if (!cached || typeof cached.body !== 'string' || typeof cached.contentType !== 'string') {
+    return null;
+  }
+  return cached;
+}
+
+export async function setCachedSubPayloadRedis(
+  env: UpstashEnv,
+  cacheKeySuffix: string,
+  payload: Omit<RedisCachedSubPayload, 'cachedAtMs'>,
+  ttlSeconds: number = UPSTASH_SUB_PAYLOAD_TTL_SEC
+): Promise<boolean> {
+  if (!getUpstashCredentials(env)) return false;
+  const epoch = await getSubCacheEpochRedis(env);
+  const fullKey = `cache:sub:${epoch}:${cacheKeySuffix}`;
+  return upstashSetJson(
+    env,
+    fullKey,
+    {
+      ...payload,
+      cachedAtMs: Date.now(),
+    } satisfies RedisCachedSubPayload,
+    ttlSeconds
+  );
+}
+

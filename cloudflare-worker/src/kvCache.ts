@@ -81,6 +81,7 @@ export interface CompiledPlanConfigSnapshot {
 export const DEFAULT_FREE_WEB_QUOTA_GB = 2;
 export const DEFAULT_FREE_DOWNLOAD_QUOTA_GB = 3;
 export const DEFAULT_WG_GAMING_ENABLED = '0';
+export const DEFAULT_FIREFOX_SUB_ENABLED = '1';
 
 export interface CachedTopicRoutingConfig {
   logGroupId: string | null;
@@ -92,6 +93,7 @@ export interface CachedTopicRoutingConfig {
   freeWebQuotaGb?: number;
   freeDownloadQuotaGb?: number;
   wgGamingEnabled?: string;
+  firefoxSubEnabled?: string;
 }
 
 interface ActiveNodesKvPayload {
@@ -125,6 +127,7 @@ interface SystemSettingsKvPayload {
   freeWebQuotaGb?: number;
   freeDownloadQuotaGb?: number;
   wgGamingEnabled?: string;
+  firefoxSubEnabled?: string;
 }
 
 interface L1KvStore {
@@ -483,6 +486,8 @@ export async function getOrLoadSystemSettingsCache(
           ? kvPayload.freeDownloadQuotaGb
           : DEFAULT_FREE_DOWNLOAD_QUOTA_GB,
       wgGamingEnabled: kvPayload.wgGamingEnabled === '1' ? '1' : DEFAULT_WG_GAMING_ENABLED,
+      firefoxSubEnabled:
+        kvPayload.firefoxSubEnabled === '0' ? '0' : DEFAULT_FIREFOX_SUB_ENABLED,
     };
     l1.systemSettings = { fetchedAtMs: nowMs, config };
     return { config, source: 'l2' };
@@ -503,6 +508,8 @@ export async function getOrLoadSystemSettingsCache(
         ? config.freeDownloadQuotaGb
         : DEFAULT_FREE_DOWNLOAD_QUOTA_GB,
     wgGamingEnabled: config.wgGamingEnabled === '1' ? '1' : DEFAULT_WG_GAMING_ENABLED,
+    firefoxSubEnabled:
+      config.firefoxSubEnabled === '0' ? '0' : DEFAULT_FIREFOX_SUB_ENABLED,
   };
   l1.systemSettings = { fetchedAtMs: nowMs, config: normalizedConfig };
 
@@ -518,6 +525,7 @@ export async function getOrLoadSystemSettingsCache(
     freeWebQuotaGb: normalizedConfig.freeWebQuotaGb,
     freeDownloadQuotaGb: normalizedConfig.freeDownloadQuotaGb,
     wgGamingEnabled: normalizedConfig.wgGamingEnabled,
+    firefoxSubEnabled: normalizedConfig.firefoxSubEnabled,
   };
   await safeKvPutJson(kv, KV_KEY_SYSTEM_SETTINGS, toStore, L2_SYSTEM_SETTINGS_TTL_SEC);
 
@@ -547,6 +555,8 @@ export async function updateSystemSettingsKvCache(
         ? config.freeDownloadQuotaGb
         : DEFAULT_FREE_DOWNLOAD_QUOTA_GB,
     wgGamingEnabled: config.wgGamingEnabled === '1' ? '1' : DEFAULT_WG_GAMING_ENABLED,
+    firefoxSubEnabled:
+      config.firefoxSubEnabled === '0' ? '0' : DEFAULT_FIREFOX_SUB_ENABLED,
   };
   const l1 = getL1Store(db);
   l1.systemSettings = { fetchedAtMs: nowMs, config: normalizedConfig };
@@ -563,6 +573,7 @@ export async function updateSystemSettingsKvCache(
     freeWebQuotaGb: normalizedConfig.freeWebQuotaGb,
     freeDownloadQuotaGb: normalizedConfig.freeDownloadQuotaGb,
     wgGamingEnabled: normalizedConfig.wgGamingEnabled,
+    firefoxSubEnabled: normalizedConfig.firefoxSubEnabled,
   };
   await safeKvPutJson(kv, KV_KEY_SYSTEM_SETTINGS, toStore, L2_SYSTEM_SETTINGS_TTL_SEC);
 }

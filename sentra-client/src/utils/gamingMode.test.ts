@@ -9,7 +9,7 @@ import gamingDnsDefault, {
   loadCustomGamingDns,
   removeCustomGamingDns,
 } from '../data/gamingDns';
-import { GAME_PROFILES, GAME_SERVER_REGIONS, getGameProfileById } from '../data/gameProfiles';
+import { CATALOG_GAMES, GAME_PROFILES, GAME_SERVER_REGIONS, getGameProfileById } from '../data/gameProfiles';
 import {
   analyzeGamingConnection,
   classifySinkholeIpv4,
@@ -17,6 +17,7 @@ import {
   probeDualHopLatency,
   probeGameServerRegions,
   resolveEffectiveSecondaryDns,
+  runAdaptiveConnectionProbe,
 } from '../services/gamingAnalyzer';
 import { buildHybridGamingSingboxConfig } from './hybridGamingConfig';
 import { validateSingbox114Config } from './singboxConfig';
@@ -36,6 +37,7 @@ import {
   applyIspTuningToSingboxConfig,
   matchIranIsp,
   resolveCanonicalGamingDnsId,
+  resolveIranIspOrAdaptive,
 } from '../../../shared/iranIsps';
 
 function createMemoryLocalStorage() {
@@ -171,8 +173,9 @@ test('analyzeGamingConnection bounds concurrency, detects sinkholes, and resolve
   assert.equal(secondary.secondaryDns, '78.157.42.100');
 });
 
-test('Iranian ISP Intelligence registry covers 10 operators, matches ASNs accurately, and tunes sing-box configs cleanly', () => {
-  assert.equal(IRAN_ISP_PROFILES.length, 10);
+test('Iranian ISP Intelligence registry covers 20 operators, matches ASNs + adaptive_unknown fallback, and tunes sing-box configs cleanly', async () => {
+  assert.equal(IRAN_ISP_PROFILES.length, 20);
+  assert.ok(CATALOG_GAMES.length >= 20, 'Expected >= 20 multiplayer game titles in catalog');
 
   // Shatel Mobile (34369) vs Shatel Fixed (31549) distinction
   const shatelMobile = matchIranIsp({ asn: 34369, asOrganization: 'Shatel Mobile' });
@@ -183,6 +186,26 @@ test('Iranian ISP Intelligence registry covers 10 operators, matches ASNs accura
   const shatelFixed = matchIranIsp({ asn: 31549, asOrganization: 'Aria Shatel' });
   assert.equal(shatelFixed.profile?.id, 'shatel');
   assert.equal(shatelFixed.matchedBy, 'asn');
+
+  // New major Iranian ISPs
+  assert.equal(matchIranIsp({ asn: 25124 }).profile?.id, 'hiweb');
+  assert.equal(matchIranIsp({ asn: 202468 }).profile?.id, 'zitel');
+  assert.equal(matchIranIsp({ asn: 48159 }).profile?.id, 'pishgaman');
+  assert.equal(matchIranIsp({ asn: 50530 }).profile?.id, 'fdc');
+
+  // Unknown ASN -> adaptive_unknown fallback with MTU 1360
+  const adaptive = resolveIranIspOrAdaptive({ asn: 64512, asOrganization: 'Local Fiber', country: 'IR' });
+  assert.equal(adaptive.isAdaptiveFallback, true);
+  assert.equal(adaptive.profile.id, 'adaptive_unknown');
+  assert.equal(adaptive.profile.tuning.mtu, 1360);
+
+  // Adaptive connection probe picks TLS fragment when high latency/timeouts detected
+  const adaptiveProbe = await runAdaptiveConnectionProbe({
+    baseProfile: adaptive.profile,
+    probeUrlFn: async () => 340,
+  });
+  assert.equal(adaptiveProbe.profile.tuning.mtu, 1360);
+  assert.equal(adaptiveProbe.tlsFragmentRecommended, true);
 
   const mci = matchIranIsp({ asn: 197207 });
   assert.equal(mci.profile?.id, 'mci');

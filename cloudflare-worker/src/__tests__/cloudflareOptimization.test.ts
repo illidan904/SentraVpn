@@ -164,8 +164,12 @@ test('002_add_indexes.sql creates all required D1 indexes and worker src has zer
   for (const entry of fs.readdirSync(srcDir)) {
     if (!entry.endsWith('.ts')) continue;
     const content = fs.readFileSync(path.join(srcDir, entry), 'utf8');
-    if (entry === 'tursoClient.ts') {
-      assert.equal(/\benv\.DB\b/.test(content), false, 'tursoClient.ts must never touch Cloudflare D1 (env.DB)');
+    if (entry === 'tursoClient.ts' || entry === 'turso.ts') {
+      assert.equal(
+        /\benv\.DB\b/.test(content),
+        false,
+        `${entry} must never touch Cloudflare D1 (env.DB)`
+      );
       continue;
     }
     if (entry === 'supportSessions.ts') {

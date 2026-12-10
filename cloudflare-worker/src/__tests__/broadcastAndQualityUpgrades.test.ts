@@ -568,7 +568,7 @@ test('Referral system: /start ref_<ID> credits +3 days once for brand-new users 
 
   const baseExpiryMs = Date.UTC(new Date().getUTCFullYear() + 2, 0, 10, 0, 0, 0);
   const initialExpiresAt = new Date(baseExpiryMs).toISOString();
-  const expectedExpiresAt = new Date(baseExpiryMs + 3 * 86_400_000).toISOString();
+  const expectedExpiresAt = new Date(baseExpiryMs + 5 * 86_400_000).toISOString();
 
   sqlite
     .prepare(
@@ -615,7 +615,7 @@ test('Referral system: /start ref_<ID> credits +3 days once for brand-new users 
       .prepare('SELECT referral_count, referral_bonus_days FROM users WHERE telegram_id = 50001')
       .get() as { referral_count: number; referral_bonus_days: number };
     assert.equal(referrerUser.referral_count, 1);
-    assert.equal(referrerUser.referral_bonus_days, 3);
+    assert.equal(referrerUser.referral_bonus_days, 5);
 
     const referrerSub = sqlite
       .prepare('SELECT expires_at, account_rev FROM subscriptions WHERE user_id = 1')
@@ -623,8 +623,8 @@ test('Referral system: /start ref_<ID> credits +3 days once for brand-new users 
     assert.equal(referrerSub.expires_at, expectedExpiresAt);
     assert.equal(referrerSub.account_rev, 2);
     assert.ok(
-      sentMessages.some((m) => m.chat_id === 50001 && m.text.includes('+3 روز')),
-      'Expected referrer to receive a quiet notification about +3 bonus days'
+      sentMessages.some((m) => m.chat_id === 50001 && m.text.includes('+5 روز')),
+      'Expected referrer to receive a quiet notification about +5 bonus days'
     );
 
     // 2. Duplicate /start ref_50001 by already-registered user 50002 does NOT double-credit
@@ -659,7 +659,7 @@ test('Referral system: /start ref_<ID> credits +3 days once for brand-new users 
       .prepare('SELECT referral_count, referral_bonus_days FROM users WHERE telegram_id = 50001')
       .get() as { referral_count: number; referral_bonus_days: number };
     assert.equal(referrerAfter.referral_count, 1);
-    assert.equal(referrerAfter.referral_bonus_days, 3);
+    assert.equal(referrerAfter.referral_bonus_days, 5);
   } finally {
     globalThis.fetch = originalFetch;
     sqlite.close();

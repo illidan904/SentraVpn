@@ -16,7 +16,7 @@ import { computeCompositeScore } from './tester.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_WORKER_BASE_URL = 'https://pol.cyberservice.sbs';
-const DEFAULT_TOP_LIMIT = 25;
+const DEFAULT_TOP_LIMIT = 40;
 export const LOW_YIELD_THRESHOLD = 5;
 
 export function parseSentryDsn(dsn) {
@@ -166,10 +166,12 @@ export function rankTopHarvestedNodes(passedNodes, topLimit = DEFAULT_TOP_LIMIT)
     .map((n) => {
       const avgLatencyMs = Math.max(1, Math.round(Number(n.avg_latency_ms)));
       const jitterMs = Math.max(0, Math.round(Number(n.jitter_ms || 0)));
+      const packetLossPct = Math.max(0, Math.min(100, Math.round(Number(n.packet_loss_pct || 0))));
       const speedMbps = Math.max(0, Number(n.speed_mbps || 0));
       const { speedBonus, score } = computeCompositeScore({
         avgLatencyMs,
         jitterMs,
+        packetLossPct,
         speedMbps,
       });
 
@@ -182,18 +184,22 @@ export function rankTopHarvestedNodes(passedNodes, topLimit = DEFAULT_TOP_LIMIT)
         server_port: Number(n.outbound.server_port || 443),
         avg_latency_ms: avgLatencyMs,
         jitter_ms: jitterMs,
+        packet_loss_pct: packetLossPct,
         speed_mbps: speedMbps,
         speed_bonus: speedBonus,
         quality_score: score,
+        quality_tier: n.quality_tier || 'singbox_verified',
         outbound_json: n.outbound,
         raw_link: n.raw_link || null,
         verified_at: n.verified_at || new Date().toISOString(),
       };
     });
 
+  // Sort primarily by lowest packet loss, then lowest measured latency, then highest composite score
   scored.sort((a, b) => {
-    if (b.quality_score !== a.quality_score) return b.quality_score - a.quality_score;
+    if (a.packet_loss_pct !== b.packet_loss_pct) return a.packet_loss_pct - b.packet_loss_pct;
     if (a.avg_latency_ms !== b.avg_latency_ms) return a.avg_latency_ms - b.avg_latency_ms;
+    if (b.quality_score !== a.quality_score) return b.quality_score - a.quality_score;
     return a.jitter_ms - b.jitter_ms;
   });
 
@@ -302,7 +308,11 @@ export async function syncHarvestedNodesToWorker({
       : [],
     tested_count: verifiedData?.tested_count ?? 0,
     passed_count: passedNodes.length,
+    singbox_passed_count:
+      verifiedData?.singbox_passed_count ?? verifiedData?.strict_passed_count ?? passedNodes.length,
     strict_passed_count: verifiedData?.strict_passed_count ?? passedNodes.length,
+    fallback_tcp_count:
+      verifiedData?.fallback_tcp_count ?? verifiedData?.fallback_passed_count ?? 0,
     fallback_passed_count: verifiedData?.fallback_passed_count ?? 0,
     fallback_triggered: Boolean(verifiedData?.fallback_triggered),
     failed_count: verifiedData?.failed_count ?? 0,
@@ -322,6 +332,18 @@ export async function syncHarvestedNodesToWorker({
   }
 
   const isLowYield = passedNodes.length < lowYieldThreshold;
+
+  if (!String(workerBaseUrl || '').trim()) {
+    const errMsg = '[Harvester Stage 3] ERROR: WORKER_URL is missing. Set WORKER_URL secret to sync nodes.';
+    console.error(errMsg);
+    throw new Error(errMsg);
+  }
+  if (!String(harvesterSecret || '').trim()) {
+    const errMsg =
+      '[Harvester Stage 3] ERROR: HARVESTER_SECRET is missing. Set HARVESTER_SECRET secret to push verified nodes to Cloudflare Worker.';
+    console.error(errMsg);
+    throw new Error(errMsg);
+  }
 
   if (topNodes.length === 0) {
     console.warn('[Harvester Stage 3] Zero passing nodes to sync; skipping Worker push to preserve active pool.');
@@ -343,10 +365,6 @@ export async function syncHarvestedNodesToWorker({
       worker_response: null,
       low_yield_alert_sent: lowYieldAlertSent,
     };
-  }
-
-  if (!harvesterSecret) {
-    throw new Error('HARVESTER_SECRET is required to push verified nodes to Cloudflare Worker.');
   }
 
   const endpoint = `${workerBaseUrl.replace(/\/+$/, '')}/api/admin/sync-harvested-nodes`;

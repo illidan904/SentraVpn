@@ -184,18 +184,25 @@ jobs:
           npm install --prefer-offline --no-audit --no-fund --legacy-peer-deps
           npm install --prefer-offline --no-save --no-audit --no-fund --legacy-peer-deps @tauri-apps/cli@2
 
-      - name: Sync version into client manifests
+      - name: Sync version & updater public key into client manifests
         shell: bash
         env:
           APP_VER: ${{ needs.prepare.outputs.app_version }}
+          TAURI_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
         run: |
           set -euo pipefail
           node -e '
             const fs = require("fs");
             const ver = process.env.APP_VER;
+            const pubkey = (process.env.TAURI_UPDATER_PUBKEY || "").trim();
             for (const p of ["sentra-client/package.json", "sentra-client/src-tauri/tauri.conf.json"]) {
               const data = JSON.parse(fs.readFileSync(p, "utf8"));
               data.version = ver;
+              if (p.endsWith("tauri.conf.json") && pubkey) {
+                data.plugins = data.plugins || {};
+                data.plugins.updater = data.plugins.updater || {};
+                data.plugins.updater.pubkey = pubkey;
+              }
               fs.writeFileSync(p, JSON.stringify(data, null, 2) + "\n");
             }
             const cargoPath = "sentra-client/src-tauri/Cargo.toml";
@@ -258,16 +265,18 @@ jobs:
           rm -rf "$TMP_DIR"
           ls -lh "$TARGET_BIN"
 
-      - name: Build Tauri v2 desktop installers (${{ matrix.bundles }})
+      - name: Build Tauri v2 desktop installers & signed updater artifacts (${{ matrix.bundles }})
         working-directory: sentra-client
         shell: bash
         env:
           NO_STRIP: true
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           npx tauri build --bundles "${{ matrix.bundles }}" --target "${{ matrix.target }}"
 
-      - name: Collect desktop installer bundles
+      - name: Collect desktop installer & updater bundles
         shell: bash
         env:
           TARGET_TRIPLE: ${{ matrix.target }}
@@ -288,6 +297,10 @@ jobs:
               if [ -n "$found" ] && [ -s "$found" ]; then
                 cp "$found" "${OUT_DIR}/${dest_name}"
                 echo "Collected ${dest_name} from ${found}"
+                if [ -f "${found}.sig" ]; then
+                  cp "${found}.sig" "${OUT_DIR}/${dest_name}.sig"
+                  echo "Collected updater signature ${dest_name}.sig"
+                fi
               fi
             fi
           }
@@ -297,6 +310,7 @@ jobs:
           copy_first_match "appimage" "*.AppImage" "SentraConnect-${RELEASE_TAG}-linux-x64.AppImage"
           copy_first_match "deb" "*.deb" "SentraConnect-${RELEASE_TAG}-linux-x64.deb"
           copy_first_match "dmg" "*.dmg" "SentraConnect-${RELEASE_TAG}-macos-arm64.dmg"
+          copy_first_match "macos" "*.app.tar.gz" "SentraConnect-${RELEASE_TAG}-macos-arm64.app.tar.gz"
 
           ls -lh "$OUT_DIR"
 
@@ -337,6 +351,45 @@ jobs:
           sha256sum *.exe *.msi *.AppImage *.deb *.dmg > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Generate Tauri Updater latest.json manifest
+        working-directory: release-dist
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          APP_VER: ${{ needs.prepare.outputs.app_version }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          node -e '
+            const fs = require("fs");
+            const tag = process.env.RELEASE_TAG;
+            const ver = process.env.APP_VER;
+            const repo = process.env.REPO_SLUG || "illidan904/SentraVPN";
+            const base = `https://github.com/${repo}/releases/download/${tag}`;
+            const platforms = {};
+            const candidates = [
+              { key: "windows-x86_64", file: `SentraConnect-${tag}-windows-x64-setup.exe` },
+              { key: "linux-x86_64", file: `SentraConnect-${tag}-linux-x64.AppImage` },
+              { key: "darwin-aarch64", file: `SentraConnect-${tag}-macos-arm64.app.tar.gz` },
+            ];
+            for (const c of candidates) {
+              if (fs.existsSync(c.file) && fs.existsSync(`${c.file}.sig`)) {
+                platforms[c.key] = {
+                  signature: fs.readFileSync(`${c.file}.sig`, "utf8").trim(),
+                  url: `${base}/${c.file}`,
+                };
+              }
+            }
+            const manifest = {
+              version: ver,
+              notes: `Sentra Connect ${tag}`,
+              pub_date: new Date().toISOString(),
+              platforms,
+            };
+            fs.writeFileSync("latest.json", JSON.stringify(manifest, null, 2) + "\n");
+            console.log("Generated latest.json:", JSON.stringify(manifest, null, 2));
+          '
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -346,8 +399,13 @@ jobs:
           generate_release_notes: true
           files: |
             release-dist/*.exe
+            release-dist/*.exe.sig
             release-dist/*.msi
             release-dist/*.AppImage
+            release-dist/*.AppImage.sig
             release-dist/*.deb
             release-dist/*.dmg
+            release-dist/*.app.tar.gz
+            release-dist/*.app.tar.gz.sig
+            release-dist/latest.json
             release-dist/SHA256SUMS.txt

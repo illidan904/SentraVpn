@@ -30,6 +30,7 @@ export interface Env {
   SENTRA_TEST_CODE?: string;
   UPSTASH_REDIS_REST_URL?: string;
   UPSTASH_REDIS_REST_TOKEN?: string;
+  FIREFOX_RELAY_CREDENTIALS?: string;
 }
 
 export type ClientPlatform = 'windows' | 'android' | 'ios';
@@ -108,9 +109,11 @@ export interface UserRow {
   link_code: string | null;
   link_code_expires_at: string | null;
   outbound_reward_banned: number;
+  referral_code?: string | null;
   referred_by?: number | null;
   referral_count?: number;
   referral_bonus_days?: number;
+  referral_rewarded_at?: string | null;
   panel_id?: number | null;
   core_username?: string | null;
   core_sub_url?: string | null;

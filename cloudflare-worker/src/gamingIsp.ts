@@ -1,11 +1,17 @@
 import {
   IRAN_ISP_PROFILES,
+  buildAdaptiveUnknownIspProfile,
   getIranIspById,
   matchIranIsp,
   resolveCanonicalGamingDnsId,
   type IranIspProfile,
 } from '../../shared/iranIsps.js';
 import { ensureSchemaColumns } from './supportSessions.ts';
+import {
+  dispatchTursoBackgroundWrite,
+  isTursoConfigured,
+  logGamingTelemetryToTurso,
+} from './turso.ts';
 import type { Env } from './types.ts';
 import { checkUpstashRateLimit, upstashDel, upstashGetJson, upstashSetJson } from './upstash.ts';
 import { extractClientIp } from './workerCache.ts';
@@ -103,9 +109,12 @@ export function serializeIspProfileSummary(
     name_en: detection.profile.nameEn,
     name_fa: detection.profile.nameFa,
     type: detection.profile.type,
+    network_type: detection.profile.networkType,
+    mtu: detection.profile.mtu,
     dpi_profile: detection.profile.dpiProfile,
     asn: detection.asn,
     matched_by: detection.matchedBy,
+    is_adaptive_fallback: Boolean(detection.profile.isAdaptiveFallback),
     tuning: detection.profile.tuning,
     recommended_dns: detection.profile.recommendedDns,
   };
@@ -142,15 +151,17 @@ export async function handleNetworkIspRequest(
   const gameId = normalizeGameId(url.searchParams.get('game_id') || 'all');
   const detected = detectRequestIsp(request, overrideId);
 
-  const profile = detected.profile;
-  const ispName = profile?.nameEn || detected.rawOrg || 'Unknown ISP';
-  const defaultDnsIds = profile?.recommendedDns || ['radar-game', 'electro', 'shecan', 'cloudflare'];
-  const ispCacheId =
-    profile?.id ||
-    (detected.rawOrg
-      ? detected.rawOrg.toLowerCase().replace(/[^a-z0-9_-]+/g, '_').slice(0, 48)
-      : 'unknown') ||
-    'unknown';
+  const isAdaptiveFallback = !detected.profile;
+  const profile: IranIspProfile =
+    detected.profile ||
+    buildAdaptiveUnknownIspProfile({
+      asn: detected.asn,
+      asOrganization: detected.rawOrg,
+    });
+  const matchedBy = isAdaptiveFallback ? 'adaptive_fallback' : detected.matchedBy;
+  const ispName = profile.nameEn || detected.rawOrg || 'Adaptive Network Profile';
+  const defaultDnsIds = profile.recommendedDns || ['radar-game', 'electro', 'shecan', 'cloudflare'];
+  const ispCacheId = isAdaptiveFallback ? 'adaptive_unknown' : profile.id;
   const ispRedisKey = `cache:isp:${ispCacheId}`;
 
   let telemetryRows: TelemetryRecommendationRow[] = [];
@@ -231,18 +242,21 @@ export async function handleNetworkIspRequest(
 
   return ispJsonResponse({
     success: true,
-    id: profile?.id ?? null,
-    nameEn: profile?.nameEn ?? ispName,
-    nameFa: profile?.nameFa ?? (detected.rawOrg || 'سرویس‌دهنده اینترنت'),
-    type: profile?.type ?? null,
+    id: profile.id,
+    nameEn: profile.nameEn,
+    nameFa: profile.nameFa,
+    type: profile.type,
+    network_type: profile.networkType,
+    mtu: profile.mtu,
+    is_adaptive_fallback: isAdaptiveFallback,
     isp_name: ispName,
-    dpi_profile: profile?.dpiProfile ?? null,
+    dpi_profile: profile.dpiProfile,
     asn: detected.asn,
     country: detected.country,
     raw_org: detected.rawOrg,
-    matched_by: detected.matchedBy,
+    matched_by: matchedBy,
     game_id: gameId,
-    tuning: profile?.tuning ?? null,
+    tuning: profile.tuning,
     recommendedDns: defaultDnsIds,
     recommended_dns: defaultDnsIds,
     recommended_dns_ids: defaultDnsIds,
@@ -252,6 +266,8 @@ export async function handleNetworkIspRequest(
       nameEn: p.nameEn,
       nameFa: p.nameFa,
       type: p.type,
+      networkType: p.networkType,
+      mtu: p.mtu,
       asns: p.asns,
     })),
   });
@@ -263,7 +279,8 @@ export async function handleNetworkIspRequest(
  */
 export async function handleGamingTelemetryPost(
   request: Request,
-  env: Env
+  env: Env,
+  ctx?: ExecutionContext
 ): Promise<Response> {
   const clientIp = extractClientIp(request);
   const rate = await checkUpstashRateLimit(env, {
@@ -318,23 +335,31 @@ export async function handleGamingTelemetryPost(
   }
 
   const cleanPing = Math.round(pingNum);
-  const matchedPreset = getIranIspById(rawIspName) || matchIranIsp({ asOrganization: rawIspName }).profile;
+  const jitterNum = Number(body.jitter_ms);
+  const packetLossNum = Number(body.packet_loss_pct);
+  const detectedReqIsp = detectRequestIsp(request);
+  const matchedPreset =
+    getIranIspById(rawIspName) || matchIranIsp({ asOrganization: rawIspName }).profile;
   const canonicalIspName = matchedPreset?.nameEn || rawIspName;
 
-  try {
-    await env.DB.prepare(
-      `INSERT INTO gaming_isp_telemetry (isp_name, game_id, dns_id, avg_ping_ms, success_count, updated_at)
-       VALUES (?, ?, ?, ?, 1, CURRENT_TIMESTAMP)
-       ON CONFLICT(isp_name, game_id, dns_id) DO UPDATE SET
-         avg_ping_ms = ROUND((avg_ping_ms * success_count + excluded.avg_ping_ms) * 1.0 / (success_count + 1), 1),
-         success_count = success_count + 1,
-         updated_at = CURRENT_TIMESTAMP`
-    )
-      .bind(canonicalIspName, gameId, dnsId, cleanPing)
-      .run();
-  } catch (err) {
-    if (isMissingTelemetryTableError(err)) {
-      await ensureSchemaColumns(env.DB);
+  if (isTursoConfigured(env)) {
+    // Offload high-write gaming telemetry asynchronously to Turso via ctx.waitUntil
+    // so D1 write quota is preserved and user response latency is zero.
+    dispatchTursoBackgroundWrite(ctx, () =>
+      logGamingTelemetryToTurso(env, {
+        ispId: matchedPreset?.id || rawIspName,
+        ispName: canonicalIspName,
+        ispAsn: matchedPreset?.asns?.[0] ?? detectedReqIsp.asn,
+        gameId,
+        dnsId,
+        pingMs: cleanPing,
+        jitterMs: Number.isFinite(jitterNum) ? jitterNum : undefined,
+        packetLossPct: Number.isFinite(packetLossNum) ? packetLossNum : undefined,
+        country: detectedReqIsp.country,
+      })
+    );
+  } else {
+    try {
       await env.DB.prepare(
         `INSERT INTO gaming_isp_telemetry (isp_name, game_id, dns_id, avg_ping_ms, success_count, updated_at)
          VALUES (?, ?, ?, ?, 1, CURRENT_TIMESTAMP)
@@ -345,8 +370,22 @@ export async function handleGamingTelemetryPost(
       )
         .bind(canonicalIspName, gameId, dnsId, cleanPing)
         .run();
-    } else {
-      throw err;
+    } catch (err) {
+      if (isMissingTelemetryTableError(err)) {
+        await ensureSchemaColumns(env.DB);
+        await env.DB.prepare(
+          `INSERT INTO gaming_isp_telemetry (isp_name, game_id, dns_id, avg_ping_ms, success_count, updated_at)
+           VALUES (?, ?, ?, ?, 1, CURRENT_TIMESTAMP)
+           ON CONFLICT(isp_name, game_id, dns_id) DO UPDATE SET
+             avg_ping_ms = ROUND((avg_ping_ms * success_count + excluded.avg_ping_ms) * 1.0 / (success_count + 1), 1),
+             success_count = success_count + 1,
+             updated_at = CURRENT_TIMESTAMP`
+        )
+          .bind(canonicalIspName, gameId, dnsId, cleanPing)
+          .run();
+      } else {
+        throw err;
+      }
     }
   }
 

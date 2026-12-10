@@ -1,5 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { getIranIspById, type IranIspProfile } from '../../../shared/iranIsps.js';
+import {
+  buildAdaptiveUnknownIspProfile,
+  getIranIspById,
+  type IranIspProfile,
+} from '../../../shared/iranIsps.js';
 import { detectNetworkIsp } from '../services/gamingAnalyzer.js';
 import { loadCachedProfileV1, saveCachedProfileV1 } from '../utils/offlineCache';
 
@@ -10,18 +14,28 @@ export interface DetectedIspPayload {
   id?: string | null;
   isp_id?: string | null;
   isp_name?: string | null;
+  nameEn?: string | null;
+  nameFa?: string | null;
   asn?: number | null;
   type?: string | null;
+  network_type?: string | null;
+  mtu?: number | null;
+  is_adaptive_fallback?: boolean;
+  matched_by?: string | null;
   tuning?: IranIspProfile['tuning'];
   recommendedDns?: string[];
-  recommended_dns?: {
-    dns_id?: string;
-    avg_ping_ms?: number;
-    success_count?: number;
-  } | null;
+  recommended_dns?:
+    | string[]
+    | {
+        dns_id?: string;
+        avg_ping_ms?: number;
+        success_count?: number;
+      }
+    | null;
+  recommended_dns_ids?: string[];
   recommendations?: Array<{
     dns_id?: string;
-    avg_ping_ms?: number;
+    avg_ping_ms?: number | null;
     success_count?: number;
   }>;
   available_isps?: IranIspProfile[];
@@ -29,7 +43,6 @@ export interface DetectedIspPayload {
 
 export interface UseNetworkRoamingOptions {
   gameId: string;
-  ispOverride: string;
   intervalMs?: number;
   onIspChanged?: (next: DetectedIspPayload, previous: DetectedIspPayload | null, reason: string) => void;
 }
@@ -53,19 +66,20 @@ function resolveIspIdentity(payload: DetectedIspPayload | null): string {
   if (!payload) return '';
   const id = payload.id || payload.isp_id || '';
   const asn = payload.asn ? String(payload.asn) : '';
-  const name = payload.isp_name || '';
+  const name = payload.isp_name || payload.nameEn || '';
   return `${id}|${asn}|${name}`.toLowerCase();
 }
 
 /**
+ * Strictly automatic ISP & network roaming detector:
  * Listens for browser/OS network transitions (`online`, `navigator.connection.change`,
- * and periodic lightweight IP/ASN refresh) so roaming between fixed Wi-Fi (e.g. TCI/Shatel)
- * and mobile data (e.g. Irancell/MCI) automatically refreshes ISP tuning & DNS recommendations,
- * while hydrating immediately from `sentra_cached_profile_v1` if offline.
+ * and periodic lightweight IP/ASN refresh via `GET /api/network/isp`) so roaming between
+ * fixed Wi-Fi and mobile data automatically refreshes ISP tuning & internal DNS routing.
+ * Hydrates immediately from `sentra_cached_profile_v1` if offline and synthesizes an
+ * `adaptive_unknown` profile (`mtu: 1360`) if the ASN is unrecognized.
  */
 export function useNetworkRoaming({
   gameId,
-  ispOverride,
   intervalMs = DEFAULT_ROAMING_CHECK_INTERVAL_MS,
   onIspChanged,
 }: UseNetworkRoamingOptions): UseNetworkRoamingResult {
@@ -77,8 +91,13 @@ export function useNetworkRoaming({
       id: cached.ispProfile.id,
       isp_id: cached.ispProfile.id,
       isp_name: cached.ispProfile.nameEn,
+      nameEn: cached.ispProfile.nameEn,
+      nameFa: cached.ispProfile.nameFa,
       asn: cached.ispProfile.asns?.[0] ?? null,
       type: cached.ispProfile.type,
+      network_type: cached.ispProfile.networkType || cached.ispProfile.type,
+      mtu: cached.ispProfile.mtu ?? 1360,
+      is_adaptive_fallback: cached.ispProfile.id === 'adaptive_unknown',
       tuning: cached.ispProfile.tuning,
       recommendedDns: cached.ispProfile.recommendedDns,
     };
@@ -102,9 +121,8 @@ export function useNetworkRoaming({
         setIspLoading(true);
       }
 
-      const overrideParam = ispOverride && ispOverride !== 'auto' ? ispOverride : null;
       try {
-        const res = (await detectNetworkIsp(gameId, overrideParam)) as DetectedIspPayload | null;
+        const res = (await detectNetworkIsp(gameId)) as DetectedIspPayload | null;
         if (res) {
           const prev = prevIspRef.current;
           const prevKey = resolveIspIdentity(prev);
@@ -117,7 +135,10 @@ export function useNetworkRoaming({
 
           const matchedProfile =
             (res.id ? getIranIspById(res.id) : null) ||
-            (overrideParam ? getIranIspById(overrideParam) : null);
+            buildAdaptiveUnknownIspProfile({
+              asn: res.asn ?? null,
+              asOrganization: res.isp_name ?? null,
+            });
           if (matchedProfile) {
             saveCachedProfileV1({
               ispProfile: matchedProfile,
@@ -137,10 +158,10 @@ export function useNetworkRoaming({
         setIspLoading(false);
       }
     },
-    [gameId, ispOverride]
+    [gameId]
   );
 
-  // Initial fetch and re-fetch on game/override changes
+  // Initial fetch and re-fetch on active game change
   useEffect(() => {
     void refreshIsp('init');
   }, [refreshIsp]);
