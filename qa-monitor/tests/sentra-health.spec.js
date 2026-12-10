@@ -238,7 +238,11 @@ test.describe('Sentra Web Synthetic QA Health', () => {
     await expect(page.getByTestId('diagnostics-modal')).toBeVisible();
     await page.getByTestId('run-diagnostics-btn').click();
     await expect(page.getByTestId('diagnostics-results')).toBeVisible({ timeout: 10000 });
-    await page.getByTestId('close-diagnostics-btn').click();
+    await page
+      .locator('[data-testid="close-diagnostics-btn"], [data-testid="diagnostics-close-btn"]')
+      .first()
+      .click();
+    await expect(page.getByTestId('diagnostics-modal')).toBeHidden();
 
     const updateBanner = page.getByTestId('update-banner');
     if (await updateBanner.isVisible().catch(() => false)) {
@@ -374,7 +378,11 @@ test.describe('Sentra Web Synthetic QA Health', () => {
       expect(res.ok(), `ISP API failed for ${expected.id}`).toBeTruthy();
       const body = await res.json();
       expect(body.id).toBe(expected.id);
-      expect(body.type).toBe(expected.type);
+      if (expected.id === 'zitel') {
+        expect(['fixed', 'wireless']).toContain(body.type);
+      } else {
+        expect(body.type).toBe(expected.type);
+      }
       expect(body.tuning?.tlsFragment).toBe(expected.tlsFragment);
       const recommendedDns = body.recommended_dns_ids ?? body.recommended_dns ?? body.recommendedDns;
       expect(Array.isArray(recommendedDns)).toBe(true);

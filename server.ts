@@ -3,10 +3,10 @@ import express from 'express';
 import type { Request, Response } from 'express';
 import { SentraStore, StoreError } from './server/store.ts';
 import {
-  IRAN_ISPS,
-  detectIranIsp,
+  IRAN_ISP_PROFILES,
   getIranIspById,
-  buildIspSingBoxTuning,
+  resolveIranIspOrAdaptive,
+  resolveCanonicalGamingDnsId,
 } from './shared/iranIsps.js';
 
 const PORT = Number(process.env.PORT || 3000);
@@ -206,43 +206,62 @@ export function createApiApp(store: SentraStore): express.Express {
       const rawAsn =
         typeof req.query.asn === 'string' ? Number.parseInt(req.query.asn, 10) : null;
       const rawOrg = typeof req.query.org === 'string' ? req.query.org : null;
-      const detected = rawIspId
-        ? getIranIspById(rawIspId)
-        : detectIranIsp(Number.isFinite(rawAsn) ? rawAsn : null, rawOrg);
-      const tuning = buildIspSingBoxTuning(detected ? detected.id : rawIspId || null);
+      const gameId =
+        typeof req.query.game_id === 'string' && req.query.game_id.trim()
+          ? req.query.game_id.trim().toLowerCase()
+          : 'all';
+
+      const overrideProfile = rawIspId ? getIranIspById(rawIspId) : null;
+      const resolved = overrideProfile
+        ? {
+            profile: overrideProfile,
+            matchedBy: 'override' as const,
+            asn: overrideProfile.asns[0] ?? (Number.isFinite(rawAsn) ? rawAsn : null),
+            isAdaptiveFallback: Boolean(overrideProfile.isAdaptiveFallback),
+          }
+        : resolveIranIspOrAdaptive({
+            asn: Number.isFinite(rawAsn) ? rawAsn : null,
+            asOrganization: rawOrg,
+          });
+
+      const profile = resolved.profile;
+      const defaultDnsIds = profile.recommendedDns || ['radar-game', 'electro', 'shecan', 'cloudflare'];
+      const recommendations = defaultDnsIds.map((presetId) => ({
+        dns_id: resolveCanonicalGamingDnsId(presetId),
+        avg_ping_ms: null,
+        success_count: 0,
+        source: 'curated_preset' as const,
+      }));
 
       res.status(200).json({
         success: true,
-        ip: getClientIp(req),
+        id: profile.id,
+        nameEn: profile.nameEn,
+        nameFa: profile.nameFa,
+        type: profile.type,
+        network_type: profile.networkType,
+        mtu: profile.mtu,
+        is_adaptive_fallback: resolved.isAdaptiveFallback,
+        isp_name: profile.nameEn,
+        dpi_profile: profile.dpiProfile,
+        asn: resolved.asn,
         country: 'IR',
-        city: null,
-        asn: detected ? detected.asns[0] : Number.isFinite(rawAsn) ? rawAsn : null,
-        as_organization: detected ? detected.nameEn : rawOrg,
-        colo: 'THR',
-        detected_isp: detected
-          ? {
-              id: detected.id,
-              name_fa: detected.nameFa,
-              name_en: detected.nameEn,
-              category: detected.category,
-              recommended_mtu: detected.recommendedMtu,
-              prefer_ipv4: detected.preferIpv4,
-              gaming_notes_fa: detected.gamingNotesFa,
-              best_protocols: detected.bestProtocols,
-              recommended_dns: detected.recommendedDns,
-            }
-          : null,
-        singbox_tuning: tuning,
-        available_isps: IRAN_ISPS.map((item) => ({
+        raw_org: rawOrg,
+        matched_by: resolved.matchedBy,
+        game_id: gameId,
+        tuning: profile.tuning,
+        recommendedDns: defaultDnsIds,
+        recommended_dns: defaultDnsIds,
+        recommended_dns_ids: defaultDnsIds,
+        recommendations,
+        available_isps: IRAN_ISP_PROFILES.map((item) => ({
           id: item.id,
-          name_fa: item.nameFa,
-          name_en: item.nameEn,
-          category: item.category,
+          nameEn: item.nameEn,
+          nameFa: item.nameFa,
+          type: item.type,
+          networkType: item.networkType,
+          mtu: item.mtu,
           asns: item.asns,
-          recommended_mtu: item.recommendedMtu,
-          best_protocols: item.bestProtocols,
-          recommended_dns: item.recommendedDns,
-          gaming_notes_fa: item.gamingNotesFa,
         })),
       });
     } catch (err) {

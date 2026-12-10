@@ -226,7 +226,7 @@ export const GamingView = ({
   const [selectedGameId, setSelectedGameId] = useState(
     () => activeGamingDns?.game_id || 'valorant'
   );
-  const [viewMode, setViewMode] = useState('my_games');
+  const [viewMode, setViewMode] = useState(() => (isTauri ? 'my_games' : 'all_games'));
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedRegion, setSelectedRegion] = useState(getInitialTargetRegion);
 
@@ -914,9 +914,11 @@ export const GamingView = ({
     const pinnedSet = new Set(pinnedGameIds);
 
     let list = CATALOG_GAMES;
-    if (viewMode === 'my_games' && !q) {
+    if (viewMode === 'my_games' && !q && installedIds.size > 0) {
       const mySubset = CATALOG_GAMES.filter((g) => installedIds.has(g.id) || pinnedSet.has(g.id));
-      list = mySubset.length > 0 ? mySubset : CATALOG_GAMES.slice(0, 8);
+      if (mySubset.length > 0) {
+        list = mySubset;
+      }
     }
 
     if (q) {

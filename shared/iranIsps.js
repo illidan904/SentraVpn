@@ -249,8 +249,8 @@ export const IRAN_ISP_PROFILES = [
     nameEn: 'Zitel',
     nameFa: 'زی‌تل (Zitel)',
     asns: [202468],
-    type: 'wireless',
-    networkType: 'TD-LTE',
+    type: 'fixed',
+    networkType: 'TD-LTE / Fixed Wireless',
     mtu: 1400,
     dpiProfile: 'High-bandwidth fixed TD-LTE network favoring clean Reality & Hysteria2 routes',
     tuning: {

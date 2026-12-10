@@ -171,6 +171,7 @@ export const DiagnosticsModal: React.FC<DiagnosticsModalProps> = ({
         <div className="flex items-center justify-end gap-2.5 border-t border-[#262A34] px-5 py-3.5">
           <button
             type="button"
+            data-testid="close-diagnostics-btn"
             onClick={onClose}
             className="rounded-lg border border-[#262A34] bg-[#0B0C0F] px-3.5 py-2 text-xs font-medium text-slate-300 hover:text-white transition-colors"
           >
