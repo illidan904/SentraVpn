@@ -12,6 +12,9 @@
     "db:migrate:local": "wrangler d1 migrations apply sentra-db --local",
     "db:migrate:remote": "wrangler d1 migrations apply sentra-db --remote"
   },
+  "dependencies": {
+    "@libsql/client": "^0.14.0"
+  },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261127.1",
     "typescript": "^5.7.3",

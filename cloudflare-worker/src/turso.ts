@@ -1,4 +1,4 @@
-import { createClient, type Client, type InArgs, type ResultSet } from '@libsql/client/web';
+import { createClient, type Client, type InArgs, type ResultSet, type Row } from '@libsql/client/web';
 import type { DonatedOutboundRow, Env } from './types.ts';
 
 export type TursoEnvLike = Pick<Env, 'TURSO_DATABASE_URL' | 'TURSO_AUTH_TOKEN'>;
@@ -341,7 +341,7 @@ export async function fetchActiveHarvestedNodesFromTurso(
       args: [Math.max(1, Math.min(200, Math.floor(limit)))],
     });
     const rows = Array.isArray(res?.rows) ? res.rows : [];
-    return rows.map((row, idx) =>
+    return rows.map((row: Row, idx: number) =>
       mapTursoRowToDonatedOutbound(row as unknown as Record<string, unknown>, idx)
     );
   } catch (err) {
@@ -394,7 +394,7 @@ export async function syncHarvestedNodesToTurso(
       updated_at: string | null;
     }
 
-    const existingRows: ExistingTursoRow[] = (existingRes?.rows || []).map((raw) => {
+    const existingRows: ExistingTursoRow[] = (existingRes?.rows || []).map((raw: Row) => {
       const r = raw as unknown as Record<string, unknown>;
       return {
         id: Number(r.id || 0),
