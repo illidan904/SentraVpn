@@ -1890,7 +1890,19 @@ function buildCorePanelInboundMarkup(): Record<string, unknown> {
 function buildCorePanelAuthRetryMarkup(): Record<string, unknown> {
   return {
     inline_keyboard: [
-      [{ text: '👤 تغییر نام کاربری', callback_data: 'admin_add_panel_retry_username' }],
+      [
+        { text: '👤 تغییر نام کاربری', callback_data: 'admin_add_panel_retry_username' },
+        { text: '🌐 تغییر آدرس پنل (URL)', callback_data: 'admin_add_panel_retry_url' },
+      ],
+      [{ text: '❌ انصراف', callback_data: 'admin_add_panel_cancel' }],
+    ],
+  };
+}
+
+function buildCorePanelApiKeyRetryMarkup(): Record<string, unknown> {
+  return {
+    inline_keyboard: [
+      [{ text: '🌐 تغییر آدرس پنل (URL)', callback_data: 'admin_add_panel_retry_url' }],
       [{ text: '❌ انصراف', callback_data: 'admin_add_panel_cancel' }],
     ],
   };
@@ -1926,10 +1938,13 @@ async function verifyAndSaveWizardCorePanel(
     inboundId: number;
   }
 ): Promise<void> {
+  const renormalized = normalizeCorePanelBaseUrl(params.baseUrl);
+  const effectiveBaseUrl = renormalized.ok ? renormalized.baseUrl : params.baseUrl.replace(/\/+$/, '');
+
   const liveTest = await testCorePanelConnection(env, {
     id: 0,
     panel_type: params.panelType,
-    base_url: params.baseUrl,
+    base_url: effectiveBaseUrl,
     username: params.username,
     secret: params.secret,
     inbound_id: params.inboundId,
@@ -1940,15 +1955,16 @@ async function verifyAndSaveWizardCorePanel(
       await setBotState(env.DB, params.telegramId, 'awaiting_panel_api_key', {
         panelType: params.panelType,
         name: params.name,
-        baseUrl: params.baseUrl,
+        baseUrl: effectiveBaseUrl,
       });
       await tgSendMessage(
         env,
         params.chatId,
         `❌ <b>احراز هویت / اتصال به پنل ناموفق بود!</b>\n` +
-          `🔍 خطا: <code>${escapeHtml(sanitizeTelegramText(liveTest.error || 'Auth failed', 220))}</code>\n\n` +
-          `لطفاً کلید API صحیح را دوباره ارسال کنید یا انصراف دهید:`,
-        buildCorePanelCancelMarkup()
+          `🌐 آدرس تست‌شده: <code>${escapeHtml(sanitizeTelegramText(effectiveBaseUrl, 140))}</code>\n` +
+          `🔍 خطا: <code>${escapeHtml(sanitizeTelegramText(liveTest.error || 'Auth failed', 280))}</code>\n\n` +
+          `لطفاً کلید API صحیح را دوباره ارسال کنید، آدرس پنل را اصلاح کنید یا انصراف دهید:`,
+        buildCorePanelApiKeyRetryMarkup()
       );
       return;
     }
@@ -1956,7 +1972,7 @@ async function verifyAndSaveWizardCorePanel(
     await setBotState(env.DB, params.telegramId, 'awaiting_panel_password', {
       panelType: params.panelType,
       name: params.name,
-      baseUrl: params.baseUrl,
+      baseUrl: effectiveBaseUrl,
       username: params.username,
       inboundId: params.inboundId,
     });
@@ -1964,8 +1980,9 @@ async function verifyAndSaveWizardCorePanel(
       env,
       params.chatId,
       `❌ <b>احراز هویت / اتصال به پنل ناموفق بود!</b>\n` +
-        `🔍 خطا: <code>${escapeHtml(sanitizeTelegramText(liveTest.error || 'Auth failed', 220))}</code>\n\n` +
-        `لطفاً رمز عبور (Password) صحیح را دوباره وارد کنید، نام کاربری را تغییر دهید یا انصراف دهید:`,
+        `🌐 آدرس تست‌شده: <code>${escapeHtml(sanitizeTelegramText(effectiveBaseUrl, 140))}</code>\n` +
+        `🔍 خطا: <code>${escapeHtml(sanitizeTelegramText(liveTest.error || 'Auth failed', 280))}</code>\n\n` +
+        `لطفاً رمز عبور (Password) صحیح را دوباره وارد کنید، نام کاربری یا آدرس پنل را تغییر دهید یا انصراف دهید:`,
       buildCorePanelAuthRetryMarkup()
     );
     return;
@@ -1974,7 +1991,7 @@ async function verifyAndSaveWizardCorePanel(
   const created = await createCorePanelRecord(env.DB, {
     name: params.name,
     panelType: params.panelType,
-    baseUrl: params.baseUrl,
+    baseUrl: liveTest.normalizedBaseUrl || effectiveBaseUrl,
     username: params.username,
     secret: params.secret,
     inboundId: params.inboundId,
@@ -5231,6 +5248,7 @@ async function handleCallbackQuery(
         data === 'admin_add_panel_cancel' ||
         data === 'admin_add_panel_inbound_default' ||
         data === 'admin_add_panel_retry_username' ||
+        data === 'admin_add_panel_retry_url' ||
         data.startsWith('admin_add_panel_type:') ||
         data.startsWith('admin_panel_view:') ||
         data.startsWith('admin_panel_test:') ||
@@ -5304,6 +5322,33 @@ async function handleCallbackQuery(
           return;
         }
 
+        if (data === 'admin_add_panel_retry_url') {
+          const state = await getBotState(env.DB, telegramId);
+          const draft = state
+            ? (JSON.parse(state.payload_json || '{}') as {
+                panelType?: string;
+                name?: string;
+              })
+            : {};
+          if (!isCorePanelType(draft.panelType) || !draft.name) {
+            await clearBotState(env.DB, telegramId);
+            await tgSendMessage(env, chatId, '❌ وضعیت گفتگو منقضی شد. لطفاً دوباره شروع کنید.');
+            return;
+          }
+          await setBotState(env.DB, telegramId, 'awaiting_panel_url', {
+            panelType: draft.panelType,
+            name: draft.name,
+          });
+          await sendOrEditView(env, chatId, messageId, {
+            text:
+              `🌐 <b>نام پنل:</b> <b>${escapeHtml(draft.name)}</b>\n\n` +
+              `🔗 آدرس اصلی پنل را همراه با پورت ارسال کنید (مثلاً: <code>https://sub.domain.com:2053</code>)\n` +
+              `💡 <i>بدون پسوندهایی مثل <code>/dashboard</code> یا <code>/login</code> (در صورت وجود به صورت خودکار پاک می‌شوند).</i>`,
+            replyMarkup: buildCorePanelCancelMarkup(),
+          });
+          return;
+        }
+
         if (data === 'admin_add_panel_inbound_default') {
           const state = await getBotState(env.DB, telegramId);
           const draft = state
@@ -5367,7 +5412,7 @@ async function handleCallbackQuery(
           }
           const notice = testRes.ok
             ? `✅ <b>اتصال به پنل با موفقیت برقرار شد</b> (<code>${testRes.latencyMs}ms</code>)`
-            : `❌ <b>تست اتصال ناموفق بود:</b> <code>${escapeHtml(sanitizeTelegramText(testRes.error || 'Error', 200))}</code>`;
+            : `❌ <b>تست اتصال ناموفق بود:</b> <code>${escapeHtml(sanitizeTelegramText(testRes.error || 'Error', 280))}</code>`;
           const detailView = await buildAdminPanelDetailView(env, panel.id, notice);
           if (detailView) {
             await sendOrEditView(env, chatId, messageId, detailView);
@@ -8662,7 +8707,8 @@ async function handleTextMessage(
             env,
             chatId,
             `🌐 <b>نام پنل:</b> <b>${escapeHtml(cleanName)}</b>\n\n` +
-              `🔗 آدرس کامل پنل (URL) را وارد کنید (مثلاً: https://panel.example.com:2053):`,
+              `🔗 آدرس اصلی پنل را همراه با پورت ارسال کنید (مثلاً: <code>https://sub.domain.com:2053</code>)\n` +
+              `💡 <i>بدون پسوندهایی مثل <code>/dashboard</code> یا <code>/login</code> (در صورت وجود به صورت خودکار پاک می‌شوند).</i>`,
             buildCorePanelCancelMarkup()
           );
           return;
@@ -8688,11 +8734,17 @@ async function handleTextMessage(
             await tgSendMessage(
               env,
               chatId,
-              `❌ ${escapeHtml(normalized.error)}\nلطفاً آدرس معتبر با <code>http://</code> یا <code>https://</code> ارسال کنید:`,
+              `❌ ${escapeHtml(normalized.error)}\nلطفاً آدرس اصلی پنل را با <code>http://</code> یا <code>https://</code> همراه با پورت ارسال کنید (مثلاً <code>https://sub.domain.com:2053</code>):`,
               buildCorePanelCancelMarkup()
             );
             return;
           }
+
+          const rawCleaned = text.trim().replace(/^`+|`+$/g, '').trim().replace(/\/+$/, '');
+          const normalizedNote =
+            rawCleaned !== normalized.baseUrl
+              ? `✅ آدرس پنل نرمال‌سازی شد: <code>${escapeHtml(normalized.baseUrl)}</code>\n\n`
+              : '';
 
           if (draft.panelType === 'hiddify') {
             await setBotState(env.DB, telegramId, 'awaiting_panel_api_key', {
@@ -8703,7 +8755,7 @@ async function handleTextMessage(
             await tgSendMessage(
               env,
               chatId,
-              '🔑 کلید API پنل هیدیفای (Hiddify-API-Key) را وارد کنید:',
+              `${normalizedNote}🔑 کلید API پنل هیدیفای (Hiddify-API-Key) را وارد کنید:`,
               buildCorePanelCancelMarkup()
             );
             return;
@@ -8717,7 +8769,7 @@ async function handleTextMessage(
           await tgSendMessage(
             env,
             chatId,
-            '👤 نام کاربری (Username) ادمین پنل را وارد کنید:',
+            `${normalizedNote}👤 نام کاربری (Username) ادمین پنل را وارد کنید:`,
             buildCorePanelCancelMarkup()
           );
           return;

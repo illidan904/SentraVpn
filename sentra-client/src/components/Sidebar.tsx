@@ -55,7 +55,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       {/* Desktop Sidebar (flips automatically via logical border-e) */}
       <aside
         aria-label={t(lang, 'mainMenuAria')}
-        className="hidden md:flex md:w-60 lg:w-[260px] shrink-0 flex-col justify-between border-e border-slate-200/80 dark:border-slate-800/90 bg-white/95 dark:bg-[#0B1220]"
+        className="sentra-sidebar hidden md:flex md:w-60 lg:w-[260px] shrink-0 flex-col justify-between border-e border-slate-200/80 dark:border-slate-800/90 bg-white/95 dark:bg-[#0B1220]"
       >
         <div>
           {/* Brand Header */}
@@ -87,7 +87,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   aria-current={active ? 'page' : undefined}
                   className={`flex w-full items-center justify-between gap-3 rounded-xl px-3.5 py-2.5 text-start text-[13px] font-medium transition duration-150 active:scale-[0.98] ${
                     active
-                      ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-400 font-semibold'
+                      ? item.id === 'gaming'
+                        ? 'sentra-nav-active-gaming bg-emerald-500/12 text-emerald-700 dark:text-emerald-400 font-semibold'
+                        : 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-400 font-semibold'
                       : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/70 hover:text-slate-900 dark:hover:text-slate-100'
                   }`}
                 >
@@ -96,7 +98,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       size={19}
                       className={
                         active
-                          ? 'shrink-0 text-emerald-600 dark:text-emerald-400'
+                          ? item.id === 'gaming'
+                            ? 'shrink-0 sentra-gaming-accent-text text-emerald-600 dark:text-emerald-400'
+                            : 'shrink-0 text-emerald-600 dark:text-emerald-400'
                           : 'shrink-0 text-slate-400 dark:text-slate-500'
                       }
                     />
@@ -148,7 +152,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       {/* Mobile Bottom Tab Bar */}
       <nav
         aria-label={t(lang, 'mobileNavAria')}
-        className="fixed inset-x-0 bottom-0 z-30 flex md:hidden items-center justify-around border-t border-slate-200/90 dark:border-slate-800 bg-white dark:bg-[#0B1220] px-1 py-1.5"
+        className="sentra-mobile-nav fixed inset-x-0 bottom-0 z-30 flex md:hidden items-center justify-around border-t border-slate-200/90 dark:border-slate-800 bg-white dark:bg-[#0B1220] px-1 py-1.5"
       >
         {NAV_ITEMS.map((item) => {
           const Icon = item.icon;
@@ -161,7 +165,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
               aria-current={active ? 'page' : undefined}
               className={`flex flex-1 flex-col items-center justify-center gap-1 rounded-lg py-1.5 text-[10px] font-medium transition duration-150 active:scale-95 ${
                 active
-                  ? 'text-emerald-600 dark:text-emerald-400 font-semibold'
+                  ? item.id === 'gaming'
+                    ? 'sentra-gaming-accent-text text-emerald-600 dark:text-emerald-400 font-semibold'
+                    : 'text-emerald-600 dark:text-emerald-400 font-semibold'
                   : 'text-slate-500 dark:text-slate-400'
               }`}
             >

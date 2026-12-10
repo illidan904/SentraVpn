@@ -19,6 +19,7 @@ import {
   Zap,
 } from 'lucide-react';
 import type {
+  ActiveGamingDnsState,
   ActiveServerSelection,
   BootstrapSubscription,
   ConnectionModeId,
@@ -26,6 +27,8 @@ import type {
   ConnectionStatus,
   TelemetrySnapshot,
 } from '../types/sentra';
+import { detectNetworkIsp } from '../services/gamingAnalyzer.js';
+import { matchIranIsp } from '../../../shared/iranIsps.js';
 import { type Language, type TranslationKey, t } from '../i18n/translations';
 import {
   computeUsagePercent,
@@ -69,6 +72,9 @@ interface HomeViewProps {
   onSelectMode: (mode: ConnectionModeId) => void;
   onOpenProfiles: () => void;
   onOpenUpgrade: () => void;
+  onOpenGaming?: () => void;
+  wgGamingEnabled?: boolean;
+  activeGamingDns?: ActiveGamingDnsState | null;
   onPingActiveServer: () => void;
   onLogEvent?: (level: 'INFO' | 'WARN' | 'ERROR', message: string) => void;
 }
@@ -107,10 +113,60 @@ export const HomeView: React.FC<HomeViewProps> = ({
   onSelectMode,
   onOpenProfiles,
   onOpenUpgrade,
+  onOpenGaming,
+  wgGamingEnabled = false,
+  activeGamingDns = null,
   onPingActiveServer,
   onLogEvent,
 }) => {
   const [copiedCode, setCopiedCode] = React.useState(false);
+  const [gamingIspName, setGamingIspName] = React.useState<string | null>(null);
+  const [gamingIspAsn, setGamingIspAsn] = React.useState<number | null>(null);
+  const [gamingRecommendedPingMs, setGamingRecommendedPingMs] = React.useState<number | null>(null);
+
+  React.useEffect(() => {
+    let cancelled = false;
+    void detectNetworkIsp('all')
+      .then(
+        (
+          info: {
+            asn?: number | null;
+            isp_name?: string | null;
+            isp?: { asn?: number | null; name_en?: string; name_fa?: string; id?: string } | null;
+            recommended_dns?: { avg_ping_ms?: number | null } | null;
+          } | null
+        ) => {
+          if (cancelled || !info) return;
+          const asnValue = info.asn ?? info.isp?.asn ?? null;
+          const rawIspName = info.isp_name || info.isp?.name_en || '';
+          const matched = matchIranIsp({
+            asn: asnValue,
+            asOrganization: rawIspName,
+          });
+          if (matched.profile) {
+            setGamingIspName(lang === 'fa' ? matched.profile.nameFa : matched.profile.nameEn);
+            setGamingIspAsn(matched.asn || matched.profile.asns[0] || null);
+          } else if (info.isp?.name_fa || info.isp?.name_en || rawIspName) {
+            setGamingIspName(
+              lang === 'fa'
+                ? info.isp?.name_fa || rawIspName
+                : info.isp?.name_en || rawIspName
+            );
+            setGamingIspAsn(asnValue);
+          }
+          if (typeof info.recommended_dns?.avg_ping_ms === 'number') {
+            setGamingRecommendedPingMs(Math.round(info.recommended_dns.avg_ping_ms));
+          }
+        }
+      )
+      .catch(() => {
+        // Silent fallback — Home view stays responsive even if ISP probe is unreachable
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [lang]);
+
   const isConnected = connectionStatus === 'connected';
   const isConnecting = connectionStatus === 'connecting' || autoResolving;
   const isRtl = lang === 'fa';
@@ -643,6 +699,118 @@ export const HomeView: React.FC<HomeViewProps> = ({
             nowMs={trafficNowMs}
             isConnected={isConnected}
           />
+        </div>
+
+        {/* Home Gaming Mode Slide (Smart Gaming DNS Active · WireGuard Locked by Default) */}
+        <div
+          data-testid="home-gaming-slide"
+          className="rounded-2xl border border-[#00F5D4]/25 bg-[#0D1322] text-slate-100 p-4 sm:p-5 shadow-[0_12px_32px_-16px_rgba(0,245,212,0.18)]"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3.5">
+            <div className="min-w-0 space-y-1.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-[#00F5D4]/30 bg-[#00F5D4]/10 text-[#00F5D4]">
+                  <Gamepad2 size={17} />
+                </span>
+                <div className="min-w-0">
+                  <h2 className="text-sm font-bold tracking-tight text-white">
+                    {t(lang, 'homeGamingTitle')}
+                  </h2>
+                  <p className="text-[11px] leading-snug text-slate-400">
+                    {t(lang, 'homeGamingSubtitle')}
+                  </p>
+                </div>
+              </div>
+
+              {/* Clean unboxed telemetry line: Detected Iranian ISP · Live Gaming Ping · DNS / WG status */}
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-1 text-[11px] text-slate-300">
+                <span data-testid="home-gaming-isp" className="inline-flex items-center gap-1">
+                  <span className="text-slate-400">{t(lang, 'homeGamingIspLabel')}:</span>
+                  <strong className="font-semibold text-white">
+                    {gamingIspName || t(lang, 'gamingIspUnknown')}
+                  </strong>
+                  {gamingIspAsn ? (
+                    <span className="font-mono text-[10px] text-slate-400 tabular-nums" dir="ltr">
+                      AS{gamingIspAsn}
+                    </span>
+                  ) : null}
+                </span>
+
+                <span aria-hidden="true" className="text-slate-600">·</span>
+
+                <span data-testid="home-gaming-ping" className="inline-flex items-center gap-1">
+                  <span className="text-slate-400">{t(lang, 'homeGamingPingLabel')}:</span>
+                  <strong className="font-mono font-semibold tabular-nums text-[#00F5D4]" dir="ltr">
+                    {typeof telemetry.ping_ms === 'number' && telemetry.ping_ms > 0
+                      ? `${telemetry.ping_ms} ms`
+                      : typeof gamingRecommendedPingMs === 'number'
+                      ? `~${gamingRecommendedPingMs} ms`
+                      : '—'}
+                  </strong>
+                </span>
+
+                {activeGamingDns && (
+                  <>
+                    <span aria-hidden="true" className="text-slate-600">·</span>
+                    <span className="inline-flex items-center gap-1 text-[#00F5D4] font-semibold">
+                      <span>{t(lang, 'homeGamingLiveDnsActive')}:</span>
+                      <span>{activeGamingDns.provider_name}</span>
+                    </span>
+                  </>
+                )}
+              </div>
+            </div>
+
+            <button
+              type="button"
+              data-testid="home-gaming-open-btn"
+              onClick={() => onOpenGaming?.()}
+              className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl bg-[#00F5D4] hover:bg-[#26FFE1] px-4 py-2.5 text-xs font-bold text-[#061014] whitespace-nowrap transition-colors duration-150 active:scale-[0.98]"
+            >
+              <Zap size={14} />
+              <span>{t(lang, 'homeGamingOpenBtn')}</span>
+              <ChevronIcon size={14} />
+            </button>
+          </div>
+
+          {/* Two-Column Gaming Capabilities Strip: Smart Gaming DNS (Active) vs WireGuard Gaming (Locked/Active) */}
+          <div className="mt-3.5 grid grid-cols-1 sm:grid-cols-2 gap-2.5 border-t border-slate-800/90 pt-3">
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-[#00F5D4]/22 bg-[#10141F] px-3 py-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <ShieldCheck size={15} className="shrink-0 text-[#00F5D4]" />
+                <span className="truncate text-xs font-semibold text-slate-100">
+                  {t(lang, 'homeGamingDnsLabel')}
+                </span>
+              </div>
+              <span
+                data-testid="home-gaming-dns-status"
+                className="shrink-0 font-mono text-[11px] font-bold text-[#00F5D4] whitespace-nowrap"
+              >
+                {t(lang, 'homeGamingDnsActive')}
+              </span>
+            </div>
+
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-[#8B5CF6]/28 bg-[#10141F] px-3 py-2">
+              <div className="flex items-center gap-2 min-w-0">
+                {wgGamingEnabled ? (
+                  <Zap size={15} className="shrink-0 text-[#8B5CF6]" />
+                ) : (
+                  <Lock size={14} className="shrink-0 text-slate-400" />
+                )}
+                <span className="truncate text-xs font-semibold text-slate-100">
+                  {t(lang, 'homeGamingWgLabel')}
+                </span>
+              </div>
+              <span
+                data-testid="home-gaming-wg-status"
+                className={`shrink-0 font-mono text-[11px] font-bold whitespace-nowrap ${
+                  wgGamingEnabled ? 'text-[#00F5D4]' : 'text-violet-300'
+                }`}
+              >
+                {wgGamingEnabled ? t(lang, 'homeGamingWgActive') : `🔒 ${t(lang, 'homeGamingWgLocked')}`}
+              </span>
+            </div>
+          </div>
         </div>
 
         {/* Site Accessibility / Site Ping Card (Gemini, TradingView, Binance, YouTube & Custom) */}

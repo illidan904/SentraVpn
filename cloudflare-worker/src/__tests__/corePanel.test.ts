@@ -11,10 +11,12 @@ import {
   getCoreUserUsage,
   listCorePanels,
   normalizeCorePanelBaseUrl,
+  normalizePanelBaseUrl,
   parseCorePanelCredentialsInput,
   provisionCoreUserForAccount,
   renewCoreUser,
   revokeCoreUser,
+  testCorePanelConnection,
 } from '../corePanel.ts';
 import { handleTelegramWebhook } from '../telegramWebhook.ts';
 import type { CorePanelRow, Env } from '../types.ts';
@@ -940,4 +942,257 @@ test('Telegram Add-Panel wizard handles separate username & password steps (with
     globalThis.fetch = originalFetch;
   }
 });
+
+test('normalizePanelBaseUrl strips UI/API suffixes, trailing slashes, and query/hash while preserving custom reverse-proxy subpaths', () => {
+  assert.equal(
+    normalizePanelBaseUrl('https://panel.domain.com:2053/dashboard/'),
+    'https://panel.domain.com:2053'
+  );
+  assert.equal(
+    normalizePanelBaseUrl('https://panel.domain.com/dashboard/users?tab=active#top'),
+    'https://panel.domain.com'
+  );
+  assert.equal(
+    normalizePanelBaseUrl('https://panel.domain.com/login'),
+    'https://panel.domain.com'
+  );
+  assert.equal(
+    normalizePanelBaseUrl('https://panel.domain.com:8443/panel/inbounds/'),
+    'https://panel.domain.com:8443'
+  );
+  assert.equal(
+    normalizePanelBaseUrl('https://panel.domain.com/api/docs/'),
+    'https://panel.domain.com'
+  );
+  assert.equal(
+    normalizePanelBaseUrl('https://panel.domain.com/docs'),
+    'https://panel.domain.com'
+  );
+  assert.equal(
+    normalizePanelBaseUrl('https://panel.domain.com/api/'),
+    'https://panel.domain.com'
+  );
+  assert.equal(
+    normalizePanelBaseUrl('https://panel.domain.com/api/admin/token'),
+    'https://panel.domain.com'
+  );
+  // Preserves genuine custom reverse-proxy subpath while stripping trailing UI suffix
+  assert.equal(
+    normalizePanelBaseUrl('https://proxy.domain.com/secret-prefix/dashboard/'),
+    'https://proxy.domain.com/secret-prefix'
+  );
+  assert.equal(
+    normalizePanelBaseUrl('https://proxy.domain.com:8080/xui/'),
+    'https://proxy.domain.com:8080/xui'
+  );
+});
+
+test('PasarGuard/Marzban falls back on HTTP 405/404 across auth endpoints & body types and remembers /api/users for createCoreUser', async () => {
+  const attempted: Array<{ method: string; path: string; contentType: string }> = [];
+  const originalFetch = globalThis.fetch;
+
+  globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+    const parsed = new URL(String(url));
+    const headers = new Headers(init?.headers);
+    const contentType = headers.get('content-type') || '';
+    attempted.push({
+      method: (init?.method || 'GET').toUpperCase(),
+      path: parsed.pathname,
+      contentType,
+    });
+
+    // Simulate a PasarGuard deployment where /api/admin/token returns 405,
+    // /api/admins/token rejects form-urlencoded with 405, and accepts JSON!
+    if (parsed.pathname === '/api/admin/token') {
+      return new Response('Method Not Allowed', { status: 405 });
+    }
+    if (parsed.pathname === '/api/admins/token') {
+      if (contentType.includes('application/json')) {
+        return new Response(JSON.stringify({ access_token: 'pg-json-jwt-405-fallback' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response('Method Not Allowed', { status: 405 });
+    }
+    // User creation endpoint follows plural /api/users when /api/admins/token succeeded
+    if (parsed.pathname === '/api/users' && (init?.method || 'GET').toUpperCase() === 'POST') {
+      assert.equal(headers.get('authorization'), 'Bearer pg-json-jwt-405-fallback');
+      return new Response(
+        JSON.stringify({ username: 'sentra_pg405', subscription_url: '/sub/pg405_tok' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response('Method Not Allowed', { status: 405 });
+  }) as typeof fetch;
+
+  try {
+    const env = {} as Env;
+    const panel: CorePanelRow = {
+      id: 4051,
+      name: 'PasarGuard Fallback DE',
+      panel_type: 'pasarguard',
+      base_url: 'https://pg405.example.com:8443/dashboard/',
+      username: 'root',
+      secret: 'secret405',
+      inbound_id: 1,
+      is_active: 1,
+      priority: 10,
+      last_health_ms: null,
+      created_at: 1700000000,
+    };
+
+    const probe = await testCorePanelConnection(env, panel);
+    assert.equal(probe.ok, true);
+    assert.ok(
+      attempted.some((a) => a.path === '/api/admin/token'),
+      'Must try /api/admin/token first'
+    );
+    assert.ok(
+      attempted.some(
+        (a) => a.path === '/api/admins/token' && a.contentType.includes('application/json')
+      ),
+      'Must fall back to JSON /api/admins/token after 405'
+    );
+
+    const created = await createCoreUser(env, panel, {
+      username: 'sentra_pg405',
+      dataLimitBytes: 5 * 1024 ** 3,
+      expireTimestampSec: 1850000000,
+    });
+    assert.equal(created.ok, true);
+    assert.equal(created.subUrl, 'https://pg405.example.com:8443/sub/pg405_tok');
+    assert.ok(
+      attempted.some((a) => a.method === 'POST' && a.path === '/api/users'),
+      'Must use plural /api/users endpoint remembered from /api/admins/token'
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('Telegram Add-Panel wizard normalizes pasted /dashboard URL, reports exact HTTP 405 endpoint diagnostic, and supports retry-URL button', async () => {
+  const { db, sqlite } = createSqliteD1Adapter();
+  const ADMIN_ID = 999405;
+  const tgCalls: Array<{ method: string; body: Record<string, unknown> }> = [];
+  const originalFetch = globalThis.fetch;
+
+  globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+    const urlStr = String(url);
+    if (urlStr.includes('api.telegram.org')) {
+      const method = urlStr.split('/').pop() || 'unknown';
+      const body =
+        typeof init?.body === 'string'
+          ? (JSON.parse(init.body) as Record<string, unknown>)
+          : {};
+      tgCalls.push({ method, body });
+      return new Response(JSON.stringify({ ok: true, result: { message_id: tgCalls.length } }), {
+        status: 200,
+      });
+    }
+
+    // Wrong host returns HTTP 405 on all token endpoints
+    if (urlStr.startsWith('https://wrong-host.example.com/')) {
+      return new Response('Method Not Allowed', { status: 405 });
+    }
+    // Corrected host succeeds
+    if (urlStr === 'https://fixed-panel.example.com:2053/api/admin/token') {
+      return new Response(JSON.stringify({ access_token: 'jwt-fixed-ok' }), { status: 200 });
+    }
+    return new Response('Not Found', { status: 404 });
+  }) as typeof fetch;
+
+  const env = {
+    DB: db,
+    TELEGRAM_BOT_TOKEN: 'bot-token-405',
+    ADMIN_TELEGRAM_ID: String(ADMIN_ID),
+  } as Env;
+
+  async function sendCb(data: string) {
+    tgCalls.length = 0;
+    const res = await handleTelegramWebhook(
+      new Request('https://worker.test/telegram/webhook', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          update_id: Math.floor(Math.random() * 100000),
+          callback_query: {
+            id: `cb-${Date.now()}`,
+            from: { id: ADMIN_ID, is_bot: false, first_name: 'Admin' },
+            message: { message_id: 90, chat: { id: ADMIN_ID, type: 'private' } },
+            data,
+          },
+        }),
+      }),
+      env
+    );
+    assert.equal(res.status, 200);
+  }
+
+  async function sendMsg(text: string) {
+    tgCalls.length = 0;
+    const res = await handleTelegramWebhook(
+      new Request('https://worker.test/telegram/webhook', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          update_id: Math.floor(Math.random() * 100000),
+          message: {
+            message_id: 100 + Math.floor(Math.random() * 500),
+            from: { id: ADMIN_ID, is_bot: false, first_name: 'Admin' },
+            chat: { id: ADMIN_ID, type: 'private' },
+            date: Math.floor(Date.now() / 1000),
+            text,
+          },
+        }),
+      }),
+      env
+    );
+    assert.equal(res.status, 200);
+  }
+
+  try {
+    await sendCb('admin_add_panel_type:pasarguard');
+    await sendMsg('پاسارگارد تست ۴۰۵');
+    // Paste URL with /dashboard/ suffix -> normalized automatically
+    await sendMsg('https://wrong-host.example.com/dashboard/');
+    assert.ok(
+      tgCalls.some((c) => String(c.body.text || '').includes('https://wrong-host.example.com')),
+      'Wizard must show normalized URL without /dashboard'
+    );
+    await sendMsg('pgadmin');
+    await sendMsg('pgpass');
+
+    // Verify exact endpoint path & 405 hint + retry URL button in Telegram error message
+    const errMsg = tgCalls.find((c) => c.method === 'sendMessage');
+    assert.ok(errMsg);
+    const errText = String(errMsg.body.text || '');
+    assert.ok(errText.includes('HTTP 405 on POST /api/admin/token'), `Unexpected error text: ${errText}`);
+    assert.ok(errText.includes('/dashboard'), 'Error must remind admin about /dashboard');
+    assert.ok(
+      JSON.stringify(errMsg.body.reply_markup || {}).includes('admin_add_panel_retry_url'),
+      'Error markup must include retry-URL button'
+    );
+
+    // Click retry-URL button, enter corrected URL with /login suffix -> saves cleanly
+    await sendCb('admin_add_panel_retry_url');
+    const st = sqlite
+      .prepare('SELECT state_type FROM telegram_states WHERE telegram_id = ?')
+      .get(ADMIN_ID) as { state_type: string } | undefined;
+    assert.equal(st?.state_type, 'awaiting_panel_url');
+
+    await sendMsg('https://fixed-panel.example.com:2053/login');
+    await sendMsg('pgadmin');
+    await sendMsg('pgpass');
+    assert.ok(tgCalls.some((c) => String(c.body.text || '').includes('✅ پنل با موفقیت متصل و ذخیره شد')));
+
+    const panels = await listCorePanels(db);
+    assert.equal(panels.length, 1);
+    assert.equal(panels[0].base_url, 'https://fixed-panel.example.com:2053');
+  } finally {
+    globalThis.fetch = originalFetch;
+    sqlite.close();
+  }
+});
+
 

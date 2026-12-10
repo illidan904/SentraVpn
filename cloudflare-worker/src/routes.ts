@@ -43,6 +43,7 @@ import {
   subscriptionCanAccessSpecialMode,
   type IosExportTier,
 } from './singboxCompiler.ts';
+import { buildIosV2BoxSubscription } from './iosV2Box.ts';
 import {
   hasAdminPermission,
   redeemLicenseKeyAtomic,
@@ -480,36 +481,49 @@ function renderIosConnectPageHtml(params: {
     </div>
 
     <div class="copy-wrap">
+      <label class="copy-label" for="v2box-url-input">لینک اشتراک مخصوص V2Box آیفون (با نام‌گذاری تمیز لوکیشن‌ها):</label>
+      <input id="v2box-url-input" class="url-box" type="text" readonly value="${escapeTelegramHtml(`${params.origin!}/sub/${params.code!}?platform=ios&client=v2box`)}" />
+      <div class="store-grid" style="margin-bottom:0">
+        <a id="btn-ios-v2box-import" class="btn-tier-primary" href="${escapeTelegramHtml(`v2box://install-sub?url=${encodeURIComponent(`${params.origin!}/sub/${params.code!}?platform=ios&client=v2box`)}&name=SentraVPN`)}">📱 افزودن به V2Box</a>
+        <button id="btn-copy-v2box" class="btn-copy" type="button">📋 کپی لینک V2Box</button>
+      </div>
+    </div>
+
+    <div class="copy-wrap" style="margin-top:12px">
       <label class="copy-label" for="profile-url-input">آدرس پروفایل هوشمند (برای افزودن دستی در Hiddify یا sing-box):</label>
       <input id="profile-url-input" class="url-box" type="text" readonly value="${escapeTelegramHtml(params.profileUrl!)}" />
       <button id="btn-copy-profile" class="btn-copy" type="button">📋 کپی آدرس پروفایل</button>
     </div>
 
-    <p class="note">نکته: ابتدا یکی از برنامه‌های Hiddify یا sing-box را از App Store نصب کنید.</p>
+    <p class="note">نکته: ابتدا یکی از برنامه‌های V2Box، Hiddify یا sing-box را از App Store نصب کنید.</p>
   </main>
 
   <script>
     (function () {
       var deepLink = ${JSON.stringify(autoLaunchUrl)};
       var profileUrl = ${JSON.stringify(params.profileUrl!)};
-      var copyBtn = document.getElementById('btn-copy-profile');
-      if (copyBtn) {
-        copyBtn.addEventListener('click', function () {
+      var v2boxUrl = ${JSON.stringify(`${params.origin!}/sub/${params.code!}?platform=ios&client=v2box`)};
+      function bindCopy(btnId, inputId, value, defaultLabel, doneLabel) {
+        var btn = document.getElementById(btnId);
+        if (!btn) return;
+        btn.addEventListener('click', function () {
           var done = function () {
-            copyBtn.textContent = '✅ آدرس پروفایل کپی شد';
-            setTimeout(function () { copyBtn.textContent = '📋 کپی آدرس پروفایل'; }, 2200);
+            btn.textContent = doneLabel;
+            setTimeout(function () { btn.textContent = defaultLabel; }, 2200);
           };
           if (navigator.clipboard && navigator.clipboard.writeText) {
-            navigator.clipboard.writeText(profileUrl).then(done).catch(function () {
-              var input = document.getElementById('profile-url-input');
+            navigator.clipboard.writeText(value).then(done).catch(function () {
+              var input = document.getElementById(inputId);
               if (input) { input.select(); document.execCommand('copy'); done(); }
             });
           } else {
-            var input = document.getElementById('profile-url-input');
+            var input = document.getElementById(inputId);
             if (input) { input.select(); document.execCommand('copy'); done(); }
           }
         });
       }
+      bindCopy('btn-copy-profile', 'profile-url-input', profileUrl, '📋 کپی آدرس پروفایل', '✅ آدرس پروفایل کپی شد');
+      bindCopy('btn-copy-v2box', 'v2box-url-input', v2boxUrl, '📋 کپی لینک V2Box', '✅ لینک V2Box کپی شد');
       setTimeout(function () {
         try { window.location.href = deepLink; } catch (_) {}
       }, 150);
@@ -592,11 +606,11 @@ function errorResponse(status: number, message: string, code?: string): Response
 }
 
 const SUB_SELECT_COLS =
-  'id, user_id, tier, plan_tier, plan_type, gaming_trial_started_at, gaming_dns_expires_at, connect_code, token, status, upload_bytes, download_bytes, used_bytes, quota_bytes, traffic_limit_bytes, speed_limit_bps, max_concurrent_devices, web_browsing_used_mb, download_used_mb, static_ip_used_mb, web_used_bytes, download_used_bytes, special_quota_bytes, special_used_bytes, has_used_special_trial, account_rev, quota_exceeded_warned_at, last_devices_reset_at, expires_at';
+  'id, user_id, tier, plan_tier, plan_type, gaming_trial_started_at, gaming_dns_expires_at, connect_code, token, status, upload_bytes, download_bytes, used_bytes, quota_bytes, traffic_limit_bytes, speed_limit_bps, max_concurrent_devices, web_browsing_used_mb, download_used_mb, static_ip_used_mb, web_used_bytes, download_used_bytes, special_quota_bytes, special_used_bytes, has_used_special_trial, account_rev, quota_exceeded_warned_at, last_devices_reset_at, panel_id, core_username, core_sub_url, expires_at';
 const SUB_SELECT_COLS_LEGACY =
   'id, user_id, tier, plan_tier, connect_code, token, status, upload_bytes, download_bytes, traffic_limit_bytes, speed_limit_bps, max_concurrent_devices, web_browsing_used_mb, download_used_mb, static_ip_used_mb, web_used_bytes, download_used_bytes, special_quota_bytes, special_used_bytes, has_used_special_trial, expires_at';
 const USER_SELECT_COLS =
-  'id, user_uuid, telegram_id, username, email, password_hash, first_name, last_name, role, status, outbound_reward_banned, referred_by, referral_count, referral_bonus_days';
+  'id, user_uuid, telegram_id, username, email, password_hash, first_name, last_name, role, status, outbound_reward_banned, referred_by, referral_count, referral_bonus_days, panel_id, core_username, core_sub_url';
 const USER_SELECT_COLS_LEGACY =
   'id, user_uuid, telegram_id, username, email, password_hash, first_name, last_name, role, status, outbound_reward_banned';
 
@@ -2483,14 +2497,305 @@ export async function routeRequest(
     });
   }
 
-  // 6. Public V2Ray/Subscription Routes Permanently Disabled (403 Forbidden)
-  const subMatch = /^\/(?:api\/v1\/)?sub(?:\/.*)?$/.exec(path);
+  // 6. V2Box-Compatible iOS Subscription (`/sub/:code?platform=ios` or `?client=v2box`)
+  //    Non-iOS / generic public V2Ray subscription routes remain disabled (403 PUBLIC_SUB_DISABLED).
+  const subMatch = /^\/(?:api\/v1\/)?sub(?:\/([^/?#]+))?\/?$/.exec(path);
   if (subMatch) {
-    return errorResponse(
-      403,
-      'دریافت لینک اشتراک عمومی (V2Ray/Subscription) غیرفعال شده است. لطفاً کد اتصال ۸ رقمی خود را از ربات تلگرام دریافت کرده و فقط در اپلیکیشن رسمی SentraVPN وارد کنید.',
-      'PUBLIC_SUB_DISABLED'
+    const subClient = (url.searchParams.get('client') || '').trim().toLowerCase();
+    const subPlatform = (url.searchParams.get('platform') || '').trim().toLowerCase();
+    const isIosV2BoxRequest =
+      subClient === 'v2box' || subClient === 'ios' || subPlatform === 'ios';
+
+    if (!isIosV2BoxRequest) {
+      return errorResponse(
+        403,
+        'دریافت لینک اشتراک عمومی (V2Ray/Subscription) غیرفعال شده است. لطفاً کد اتصال ۸ رقمی خود را از ربات تلگرام دریافت کرده و فقط در اپلیکیشن رسمی SentraVPN وارد کنید.',
+        'PUBLIC_SUB_DISABLED'
+      );
+    }
+
+    if (method !== 'GET' && method !== 'HEAD') {
+      return errorResponse(405, 'فقط متد GET پشتیبانی می‌شود.', 'METHOD_NOT_ALLOWED');
+    }
+
+    const rate = checkPublicIpRateLimit('sub', extractClientIp(request));
+    if (!rate.allowed) {
+      return jsonResponse(
+        {
+          success: false,
+          code: 'RATE_LIMITED',
+          error: 'تعداد درخواست‌های شما بیش از حد مجاز است. لطفاً کمی بعد تلاش کنید.',
+        },
+        429,
+        { 'Retry-After': String(rate.retryAfterSec) }
+      );
+    }
+
+    const rawPathCode = subMatch[1] ? decodeURIComponent(subMatch[1]) : '';
+    const rawCode = (
+      rawPathCode ||
+      url.searchParams.get('code') ||
+      url.searchParams.get('connect_code') ||
+      ''
+    )
+      .trim()
+      .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+      .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+      .replace(/[\s\-_]+/g, '');
+
+    if (!isValidEightDigitConnectCode(rawCode)) {
+      return errorResponse(400, 'کد اتصال باید دقیقاً ۸ رقم عددی باشد.', 'INVALID_CONNECT_CODE');
+    }
+
+    const found = await getSubscriptionWithUserByConnectCode(env.DB, rawCode);
+    if (!found) {
+      return errorResponse(403, 'کد اتصال ۸ رقمی نامعتبر است.', 'INVALID_CONNECT_CODE');
+    }
+
+    if (found.user.status !== 'active' || found.sub.status !== 'active') {
+      return errorResponse(
+        403,
+        'حساب کاربری یا اشتراک شما غیرفعال است.',
+        'SUBSCRIPTION_INACTIVE'
+      );
+    }
+
+    const expiresMs = Date.parse(found.sub.expires_at);
+    if (Number.isFinite(expiresMs) && expiresMs <= Date.now()) {
+      return errorResponse(
+        403,
+        'اشتراک شما منقضی شده است. لطفاً از ربات تلگرام اشتراک خود را تمدید کنید.',
+        'SUBSCRIPTION_EXPIRED'
+      );
+    }
+
+    const freeQuotas = await getFreeQuotaSettings(env.DB, env.SENTRA_KV);
+    const quotaSnap = resolveUnifiedQuotaSnapshot(found.sub, freeQuotas);
+    if (quotaSnap.quotaExceeded) {
+      return errorResponse(
+        403,
+        'حجم اشتراک شما به پایان رسیده است. لطفاً از ربات تلگرام اشتراک خود را تمدید یا حجم اضافه کنید.',
+        'QUOTA_EXCEEDED'
+      );
+    }
+
+    // Serve the full shared pool of active donated/admin outbounds + verified harvested nodes
+    // with V2Box-compatible URI formatting and clean official location-only remarks (`#Location`).
+    const pool = await getCachedActiveNodesPool(env.DB, env.SENTRA_KV, undefined, env);
+    const sortedDonated = [...pool.donated].sort((a, b) => {
+      const scoreA = computeEffectiveNodeScore(a.health_score, a.client_fail_reports);
+      const scoreB = computeEffectiveNodeScore(b.health_score, b.client_fail_reports);
+      if (scoreB !== scoreA) return scoreB - scoreA;
+      if ((b.is_official || 0) !== (a.is_official || 0)) {
+        return (b.is_official || 0) - (a.is_official || 0);
+      }
+      const pingA = Number(a.latency_ms) > 0 ? Number(a.latency_ms) : 9999;
+      const pingB = Number(b.latency_ms) > 0 ? Number(b.latency_ms) : 9999;
+      return pingA - pingB;
+    });
+
+    const v2boxBundle = buildIosV2BoxSubscription(
+      sortedDonated
+        .filter((row) => Boolean(row.raw_link && row.raw_link.trim()))
+        .slice(0, 100)
+        .map((row) => ({
+          uri: row.raw_link!,
+          countryCode: row.country_code,
+          countryName: row.country_name,
+          fallbackName: row.display_name || row.label || row.tag,
+        }))
     );
+
+    const planTier = resolvePlanTier(found.sub);
+    const tierLabel = planTier === 'flow_plus' ? 'Flow+' : planTier === 'pro' ? 'Pro' : 'Lite';
+    const wantRaw =
+      (url.searchParams.get('format') || '').trim().toLowerCase() === 'raw' ||
+      url.searchParams.get('raw') === '1';
+
+    const headers: Record<string, string> = {
+      ...buildIosSubscriptionHeaders({
+        titleLabel: `SentraVPN - ${tierLabel}`,
+        usedBytes: quotaSnap.usedBytes,
+        quotaBytes: quotaSnap.quotaBytes,
+        expiresAt: found.sub.expires_at,
+      }),
+      'Content-Type': 'text/plain; charset=utf-8',
+      'X-V2Box-Nodes-Count': String(v2boxBundle.entries.length),
+    };
+
+    const bodyText = wantRaw ? v2boxBundle.rawText : v2boxBundle.base64Text;
+    return new Response(method === 'HEAD' ? null : bodyText, {
+      status: 200,
+      headers,
+    });
+  }
+
+  // 6b. Multi-User Authenticated Profile & Active Nodes Endpoints (`/api/profile`, `/api/nodes`)
+  //     Serves every active subscription/trial user the complete pool of active shared donated/outbound
+  //     and verified harvested nodes alongside their personal core-panel subscription (if provisioned),
+  //     enforcing `max_concurrent_devices` strictly per subscription without single-user node locks.
+  if (
+    method === 'GET' &&
+    (path === '/api/profile' ||
+      path === '/api/v1/profile' ||
+      path === '/api/nodes' ||
+      path === '/api/v1/nodes')
+  ) {
+    const rawCodeParam = (
+      url.searchParams.get('code') ||
+      url.searchParams.get('connect_code') ||
+      request.headers.get('X-Connect-Code') ||
+      ''
+    )
+      .trim()
+      .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+      .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+      .replace(/[\s\-_]+/g, '');
+    const authToken = extractAuthToken(request);
+
+    let found: { user: UserRow; sub: SubscriptionRow } | null = null;
+    if (authToken) {
+      found = await getSubscriptionWithUser(env.DB, authToken);
+    } else if (rawCodeParam && isValidEightDigitConnectCode(rawCodeParam)) {
+      found = await getSubscriptionWithUserByConnectCode(env.DB, rawCodeParam);
+    } else {
+      return errorResponse(401, 'توکن احراز هویت یا کد اتصال ارسال نشده است.', 'MISSING_TOKEN');
+    }
+
+    if (!found) {
+      return errorResponse(401, 'توکن اشتراک یا کد اتصال معتبر نیست.', 'INVALID_TOKEN');
+    }
+    if (found.user.status !== 'active' || found.sub.status !== 'active') {
+      return errorResponse(403, 'حساب کاربری یا اشتراک شما غیرفعال است.', 'ACCOUNT_SUSPENDED');
+    }
+
+    const expiresMs = Date.parse(found.sub.expires_at);
+    if (Number.isFinite(expiresMs) && expiresMs <= Date.now()) {
+      return errorResponse(403, 'اشتراک شما منقضی شده است.', 'SUBSCRIPTION_EXPIRED');
+    }
+
+    const revCheck = await assertDeviceSessionNotRevoked(env.DB, found.sub.id, request);
+    if (!revCheck.ok) {
+      return errorResponse(revCheck.status, revCheck.error, revCheck.code);
+    }
+
+    const incomingDevice = extractDeviceMetadataFromRequest(request);
+    if (incomingDevice.deviceId.length >= 4) {
+      const regResult = await registerOrUpdateDeviceSession(env.DB, found.sub, incomingDevice, {
+        enforceLimit: true,
+      });
+      if (!regResult.allowed && regResult.code === 'DEVICE_REVOKED') {
+        return errorResponse(401, 'این دستگاه مسدود شده است.', 'DEVICE_REVOKED');
+      }
+      if (!regResult.allowed) {
+        return jsonResponse(
+          {
+            success: false,
+            code: 'MAX_DEVICES_REACHED',
+            error: 'ظرفیت دستگاه‌های هم‌زمان اشتراک شما تکمیل شده است.',
+            active_devices_count: regResult.activeCount,
+            max_concurrent_devices: regResult.maxDevices,
+          },
+          403
+        );
+      }
+    }
+
+    const pool = await getCachedActiveNodesPool(env.DB, env.SENTRA_KV, undefined, env);
+    const sortedDonated = [...pool.donated].sort((a, b) => {
+      const scoreA = computeEffectiveNodeScore(a.health_score, a.client_fail_reports);
+      const scoreB = computeEffectiveNodeScore(b.health_score, b.client_fail_reports);
+      if (scoreB !== scoreA) return scoreB - scoreA;
+      if ((b.is_official || 0) !== (a.is_official || 0)) {
+        return (b.is_official || 0) - (a.is_official || 0);
+      }
+      const pingA = Number(a.latency_ms) > 0 ? Number(a.latency_ms) : 9999;
+      const pingB = Number(b.latency_ms) > 0 ? Number(b.latency_ms) : 9999;
+      return pingA - pingB;
+    });
+
+    const uriNameAllocator = createUniqueTagAllocator();
+    const sharedNodes = assignStandardizedNodeNames(
+      sortedDonated.slice(0, 100).map((row) => {
+        const brandedDisplayName = uriNameAllocator.reserveForNode({
+          displayName: row.display_name,
+          countryCode: row.country_code,
+          countryName: row.country_name,
+        })!;
+        return {
+          id: `donated_${row.id}`,
+          db_id: row.id,
+          name: '',
+          display_name: brandedDisplayName,
+          tag: row.tag,
+          protocol: row.protocol,
+          category: row.assigned_tier || 'web_browsing',
+          country_code: (row.country_code || 'XX').toUpperCase(),
+          country_name: row.country_name || 'Global 🌐',
+          flag: (row.country_name || '🌍').split(' ').pop() || '🌍',
+          latency_ms: row.latency_ms,
+          health_score: computeEffectiveNodeScore(row.health_score, row.client_fail_reports),
+          is_official: row.is_official === 1,
+          is_online: row.status === 'active',
+          server_address: row.server_address,
+          server_port: row.server_port,
+          uri: row.raw_link ? renameUriNonDestructively(row.raw_link, brandedDisplayName) : null,
+        };
+      })
+    );
+
+    const personalCoreSubUrl = found.sub.core_sub_url || found.user.core_sub_url || null;
+    const personalCoreUsername = found.sub.core_username || found.user.core_username || null;
+    const personalPanelId = found.sub.panel_id ?? found.user.panel_id ?? null;
+
+    if (path === '/api/nodes' || path === '/api/v1/nodes') {
+      return jsonResponse({
+        success: true,
+        nodes: sharedNodes,
+        outbounds: sharedNodes,
+        total: sharedNodes.length,
+        core_panel: personalCoreSubUrl
+          ? {
+              panel_id: personalPanelId,
+              core_username: personalCoreUsername,
+              core_sub_url: personalCoreSubUrl,
+            }
+          : null,
+      });
+    }
+
+    const listedDevices = await listSubscriptionDevices(env.DB, found.sub.id);
+    const wgGamingEnabled = await isWgGamingEnabled(env.DB, env.SENTRA_KV);
+    const gamingEntitlement = evaluateGamingDnsAccess(found.sub);
+
+    return jsonResponse({
+      success: true,
+      user: {
+        id: found.user.id,
+        user_uuid: found.user.user_uuid,
+        username: found.user.username,
+        first_name: found.user.first_name,
+        role: found.user.role,
+        status: found.user.status,
+      },
+      subscription: {
+        id: found.sub.id,
+        tier: found.sub.tier,
+        plan_tier: resolvePlanTier(found.sub),
+        connect_code: found.sub.connect_code || null,
+        status: found.sub.status,
+        max_concurrent_devices: found.sub.max_concurrent_devices,
+        active_devices_count: listedDevices.length,
+        panel_id: personalPanelId,
+        core_username: personalCoreUsername,
+        core_sub_url: personalCoreSubUrl,
+        expires_at: found.sub.expires_at,
+      },
+      wg_gaming_enabled: wgGamingEnabled,
+      gaming_access: gamingEntitlement,
+      nodes: sharedNodes,
+      outbounds: sharedNodes,
+    });
   }
 
   // 7. Official SentraVPN Client Config & Connect Endpoint:
@@ -4515,6 +4820,9 @@ export async function routeRequest(
         static_ip_used_mb: specialUsedMb,
         active_devices_count: activeDevices.length,
         max_concurrent_devices: found.sub.max_concurrent_devices,
+        panel_id: found.sub.panel_id ?? found.user.panel_id ?? null,
+        core_username: found.sub.core_username || found.user.core_username || null,
+        core_sub_url: found.sub.core_sub_url || found.user.core_sub_url || null,
         remaining_days: remainingDays,
         expires_at: found.sub.expires_at,
       },

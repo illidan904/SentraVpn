@@ -2573,6 +2573,8 @@ export interface WebSubscriptionLinks {
   exportTier: 'lite' | 'pro' | 'flow_plus';
   iosProfileUrl: string | null;
   iosExportUrl: string | null;
+  iosV2BoxSubUrl: string | null;
+  v2boxImportUrl: string | null;
   hiddifyImportUrl: string | null;
   singboxImportUrl: string | null;
   iosConnectPageUrl: string | null;
@@ -2603,6 +2605,12 @@ export function resolveWebSubscriptionLinks(options: {
   const iosExportUrl = validCode
     ? `${base}/api/v1/ios/export?code=${validCode}&tier=${exportTier}`
     : null;
+  const iosV2BoxSubUrl = validCode
+    ? `${base}/sub/${validCode}?platform=ios&client=v2box`
+    : null;
+  const v2boxImportUrl = iosV2BoxSubUrl
+    ? `v2box://install-sub?url=${encodeURIComponent(iosV2BoxSubUrl)}&name=SentraVPN`
+    : null;
   const hiddifyImportUrl = iosExportUrl ? `hiddify://import/${iosExportUrl}#SentraVPN` : null;
   const singboxImportUrl = iosExportUrl
     ? `sing-box://import-remote-profile?url=${iosExportUrl}#SentraVPN`
@@ -2617,6 +2625,8 @@ export function resolveWebSubscriptionLinks(options: {
     exportTier,
     iosProfileUrl,
     iosExportUrl,
+    iosV2BoxSubUrl,
+    v2boxImportUrl,
     hiddifyImportUrl,
     singboxImportUrl,
     iosConnectPageUrl,

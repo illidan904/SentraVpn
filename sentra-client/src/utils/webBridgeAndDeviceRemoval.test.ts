@@ -267,6 +267,14 @@ test('resolveWebSubscriptionLinks constructs live Hiddify, iOS profile, and app 
     links.iosConnectPageUrl,
     'https://pol.cyberservice.sbs/ios/connect?code=48291034&tier=flow_plus'
   );
+  assert.equal(
+    links.iosV2BoxSubUrl,
+    'https://pol.cyberservice.sbs/sub/48291034?platform=ios&client=v2box'
+  );
+  assert.equal(
+    links.v2boxImportUrl,
+    `v2box://install-sub?url=${encodeURIComponent('https://pol.cyberservice.sbs/sub/48291034?platform=ios&client=v2box')}&name=SentraVPN`
+  );
   assert.equal(links.windowsDownloadUrl, 'https://pol.cyberservice.sbs/api/v1/download/windows');
   assert.equal(links.androidDownloadUrl, 'https://pol.cyberservice.sbs/api/v1/download/android');
 });

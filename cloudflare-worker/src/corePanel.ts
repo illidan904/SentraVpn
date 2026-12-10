@@ -21,8 +21,14 @@ const CORE_PANEL_REQUEST_TIMEOUT_MS = 8500;
 const CORE_PANEL_TOKEN_TTL_SEC = 3600;
 const GIB_BYTES = 1024 * 1024 * 1024;
 
+const CORE_PANEL_META_TTL_SEC = 86400;
+
 export function corePanelTokenCacheKey(panelId: number): string {
   return `cache:core_panel:token:${panelId}`;
+}
+
+export function corePanelMetaCacheKey(panelId: number): string {
+  return `cache:core_panel:meta:${panelId}`;
 }
 
 export function isCorePanelType(raw: unknown): raw is CorePanelType {
@@ -37,24 +43,85 @@ export async function ensureCorePanelsSchema(db: D1Database): Promise<void> {
   await ensureSchemaColumns(db);
 }
 
+const PANEL_UI_AND_API_SUFFIX_PATTERNS: readonly RegExp[] = [
+  /\/api\/v\d+\/admins?\/token$/i,
+  /\/api\/admins?\/token$/i,
+  /\/api\/docs(?:\/.*)?$/i,
+  /\/api\/redoc(?:\/.*)?$/i,
+  /\/dashboard(?:\/.*)?$/i,
+  /\/panel\/inbounds(?:\/.*)?$/i,
+  /\/panel(?:\/.*)?$/i,
+  /\/login(?:\/.*)?$/i,
+  /\/docs(?:\/.*)?$/i,
+  /\/redoc(?:\/.*)?$/i,
+  /\/api$/i,
+];
+
+function stripPanelPathSuffixes(rawPathname: string): string {
+  let cleanPath = rawPathname.replace(/\/{2,}/g, '/').replace(/\/+$/, '');
+  if (!cleanPath || cleanPath === '/') return '';
+
+  let changed = true;
+  while (changed && cleanPath) {
+    changed = false;
+    for (const pattern of PANEL_UI_AND_API_SUFFIX_PATTERNS) {
+      const next = cleanPath.replace(pattern, '').replace(/\/+$/, '');
+      if (next !== cleanPath) {
+        cleanPath = next;
+        changed = true;
+        break;
+      }
+    }
+  }
+
+  return cleanPath === '/' ? '' : cleanPath;
+}
+
+/**
+ * Normalizes a panel URL by trimming whitespace, dropping query/hash fragments,
+ * removing trailing slashes, and stripping common browser UI or API suffixes
+ * (`/dashboard`, `/login`, `/panel`, `/api/docs`, `/docs`, `/api`) while
+ * preserving genuine custom reverse-proxy subpaths.
+ */
+export function normalizePanelBaseUrl(rawUrl: string): string {
+  const cleanedInput = String(rawUrl || '')
+    .trim()
+    .replace(/^`+|`+$/g, '')
+    .trim();
+  const parsed = new URL(cleanedInput);
+  const cleanPath = stripPanelPathSuffixes(parsed.pathname);
+  const normalized = cleanPath ? `${parsed.origin}${cleanPath}` : parsed.origin;
+  return normalized.replace(/\/+$/, '');
+}
+
+function safeNormalizeStoredPanelBaseUrl(rawUrl: string): string {
+  try {
+    return normalizePanelBaseUrl(rawUrl);
+  } catch {
+    return String(rawUrl || '').trim().replace(/\/+$/, '');
+  }
+}
+
 /**
  * Validates and normalizes an upstream panel base URL (`http://` or `https://`),
- * blocking SSRF targets and stripping any trailing slash.
+ * blocking SSRF targets and stripping UI/API suffixes and trailing slashes.
  */
 export function normalizeCorePanelBaseUrl(
   rawUrl: string
 ): { ok: true; baseUrl: string } | { ok: false; error: string } {
   try {
-    const parsed = validateExternalHttpsUrl(rawUrl);
+    const cleanedInput = String(rawUrl || '')
+      .trim()
+      .replace(/^`+|`+$/g, '')
+      .trim();
+    const parsed = validateExternalHttpsUrl(cleanedInput);
     if (parsed.username || parsed.password) {
       return {
         ok: false,
         error: 'نام کاربری و رمز عبور نباید داخل URL قرار بگیرند؛ در مرحله بعدی ارسال کنید.',
       };
     }
-    const cleanPath = parsed.pathname.replace(/\/+$/, '');
-    const normalized = cleanPath ? `${parsed.origin}${cleanPath}` : parsed.origin;
-    return { ok: true, baseUrl: normalized.replace(/\/+$/, '') };
+    return { ok: true, baseUrl: normalizePanelBaseUrl(parsed.toString()) };
   } catch (err) {
     return {
       ok: false,
@@ -200,7 +267,11 @@ async function safeParseJson(resp: Response): Promise<Record<string, unknown> | 
   }
 }
 
-function extractResponseError(resp: Response, data: Record<string, unknown> | null): string {
+function extractResponseError(
+  resp: Response,
+  data: Record<string, unknown> | null,
+  context?: { method: string; path: string }
+): string {
   const detail =
     (typeof data?.detail === 'string' && data.detail) ||
     (typeof data?.msg === 'string' && data.msg) ||
@@ -208,8 +279,12 @@ function extractResponseError(resp: Response, data: Record<string, unknown> | nu
     (typeof data?.error === 'string' && data.error) ||
     (typeof data?._raw === 'string' && data._raw) ||
     '';
+  const endpointPart = context ? ` on ${context.method.toUpperCase()} ${context.path}` : '';
+  if (resp.status === 405) {
+    return `HTTP 405${endpointPart} — مطمئن شوید آدرس اصلی پنل همراه با پورت را بدون /dashboard وارد کرده‌اید`;
+  }
   const suffix = detail ? ` — ${detail.slice(0, 180)}` : '';
-  return `HTTP ${resp.status}${suffix}`;
+  return `HTTP ${resp.status}${endpointPart}${suffix}`;
 }
 
 function extractSessionCookie(resp: Response): string | null {
@@ -224,12 +299,132 @@ function extractSessionCookie(resp: Response): string | null {
   return generic ? `${generic[1]}=${generic[2]}` : null;
 }
 
+type MarzbanUserBasePath = '/api/user' | '/api/users' | '/api/v1/user';
+
+interface MarzbanLikeAuthCandidate {
+  path: string;
+  contentType: 'form' | 'json';
+  userBasePath: MarzbanUserBasePath;
+}
+
+const MARZBAN_LIKE_AUTH_CANDIDATES: readonly MarzbanLikeAuthCandidate[] = [
+  { path: '/api/admin/token', contentType: 'form', userBasePath: '/api/user' },
+  { path: '/api/admins/token', contentType: 'form', userBasePath: '/api/users' },
+  { path: '/api/admin/token', contentType: 'json', userBasePath: '/api/user' },
+  { path: '/api/admins/token', contentType: 'json', userBasePath: '/api/users' },
+  { path: '/api/v1/admin/token', contentType: 'form', userBasePath: '/api/v1/user' },
+];
+
+interface RememberedPanelEndpointPreference {
+  authPath: string;
+  authContentType: 'form' | 'json';
+  userBasePath: MarzbanUserBasePath;
+}
+
+const rememberedPanelEndpointMap = new Map<string, RememberedPanelEndpointPreference>();
+
+function panelPreferenceKey(panelType: CorePanelType, cleanBase: string): string {
+  return `${panelType}:${cleanBase.toLowerCase()}`;
+}
+
+function parseRememberedPreference(raw: string | null): RememberedPanelEndpointPreference | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<RememberedPanelEndpointPreference>;
+    if (
+      typeof parsed.authPath === 'string' &&
+      (parsed.authContentType === 'form' || parsed.authContentType === 'json') &&
+      (parsed.userBasePath === '/api/user' ||
+        parsed.userBasePath === '/api/users' ||
+        parsed.userBasePath === '/api/v1/user')
+    ) {
+      return {
+        authPath: parsed.authPath,
+        authContentType: parsed.authContentType,
+        userBasePath: parsed.userBasePath,
+      };
+    }
+  } catch {
+    // Ignore malformed cache payloads
+  }
+  return null;
+}
+
+async function getRememberedPanelEndpointPreference(
+  env: Pick<Env, 'UPSTASH_REDIS_REST_URL' | 'UPSTASH_REDIS_REST_TOKEN'>,
+  panel: CorePanelCredentialsShape,
+  cleanBase: string
+): Promise<RememberedPanelEndpointPreference | null> {
+  const key = panelPreferenceKey(panel.panel_type, cleanBase);
+  const inMemory = rememberedPanelEndpointMap.get(key);
+  if (inMemory) return inMemory;
+
+  if (panel.id > 0) {
+    const cached = await upstashGet(env, corePanelMetaCacheKey(panel.id));
+    const parsed = parseRememberedPreference(cached);
+    if (parsed) {
+      rememberedPanelEndpointMap.set(key, parsed);
+      return parsed;
+    }
+  }
+  return null;
+}
+
+async function rememberPanelEndpointPreference(
+  env: Pick<Env, 'UPSTASH_REDIS_REST_URL' | 'UPSTASH_REDIS_REST_TOKEN'>,
+  panel: CorePanelCredentialsShape,
+  cleanBase: string,
+  pref: RememberedPanelEndpointPreference
+): Promise<void> {
+  rememberedPanelEndpointMap.set(panelPreferenceKey(panel.panel_type, cleanBase), pref);
+  if (panel.id > 0) {
+    await upstashSet(
+      env,
+      corePanelMetaCacheKey(panel.id),
+      JSON.stringify(pref),
+      CORE_PANEL_META_TTL_SEC
+    );
+  }
+}
+
+function buildOrderedMarzbanAuthCandidates(
+  preferred: RememberedPanelEndpointPreference | null
+): MarzbanLikeAuthCandidate[] {
+  if (!preferred) return [...MARZBAN_LIKE_AUTH_CANDIDATES];
+  const first: MarzbanLikeAuthCandidate = {
+    path: preferred.authPath,
+    contentType: preferred.authContentType,
+    userBasePath: preferred.userBasePath,
+  };
+  const rest = MARZBAN_LIKE_AUTH_CANDIDATES.filter(
+    (c) => !(c.path === first.path && c.contentType === first.contentType)
+  );
+  return [first, ...rest];
+}
+
+function buildOrderedMarzbanUserPaths(
+  preferred: RememberedPanelEndpointPreference | null
+): MarzbanUserBasePath[] {
+  const all: MarzbanUserBasePath[] = ['/api/user', '/api/users', '/api/v1/user'];
+  if (!preferred) return ['/api/user', '/api/users'];
+  const ordered: MarzbanUserBasePath[] = [preferred.userBasePath];
+  for (const p of all) {
+    if (!ordered.includes(p)) {
+      if (p === '/api/v1/user' && preferred.userBasePath !== '/api/v1/user') continue;
+      ordered.push(p);
+    }
+  }
+  return ordered;
+}
+
 export interface CorePanelAuthResult {
   ok: boolean;
   tokenOrCookie?: string;
   latencyMs: number;
   error?: string;
   fromCache?: boolean;
+  authEndpoint?: string;
+  normalizedBaseUrl?: string;
 }
 
 export type CorePanelCredentialsShape = Pick<
@@ -246,7 +441,7 @@ export async function authenticateCorePanel(
   panel: CorePanelCredentialsShape,
   options?: { bypassCache?: boolean }
 ): Promise<CorePanelAuthResult> {
-  const cleanBase = panel.base_url.replace(/\/+$/, '');
+  const cleanBase = safeNormalizeStoredPanelBaseUrl(panel.base_url);
   const startedAt = Date.now();
 
   if (
@@ -261,45 +456,130 @@ export async function authenticateCorePanel(
         tokenOrCookie: cached,
         latencyMs: Math.max(1, Date.now() - startedAt),
         fromCache: true,
+        normalizedBaseUrl: cleanBase,
       };
     }
   }
 
   try {
     if (panel.panel_type === 'pasarguard' || panel.panel_type === 'marzban') {
+      const remembered = await getRememberedPanelEndpointPreference(env, panel, cleanBase);
+      const candidates = buildOrderedMarzbanAuthCandidates(remembered);
       const formBody = new URLSearchParams({
         username: panel.username || '',
         password: panel.secret,
       }).toString();
-
-      const resp = await fetchWithTimeout(`${cleanBase}/api/admin/token`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-          Accept: 'application/json',
-        },
-        body: formBody,
+      const jsonBody = JSON.stringify({
+        username: panel.username || '',
+        password: panel.secret,
       });
-      const latencyMs = Math.max(1, Date.now() - startedAt);
-      const data = await safeParseJson(resp);
-      const accessToken = typeof data?.access_token === 'string' ? data.access_token.trim() : '';
-      if (!resp.ok || !accessToken) {
+
+      const failedAttempts: Array<{ status: number; path: string; error: string }> = [];
+
+      for (const candidate of candidates) {
+        const resp = await fetchWithTimeout(`${cleanBase}${candidate.path}`, {
+          method: 'POST',
+          headers: {
+            'Content-Type':
+              candidate.contentType === 'form'
+                ? 'application/x-www-form-urlencoded'
+                : 'application/json',
+            Accept: 'application/json',
+          },
+          body: candidate.contentType === 'form' ? formBody : jsonBody,
+        });
+        const latencyMs = Math.max(1, Date.now() - startedAt);
+        const data = await safeParseJson(resp);
+        const accessToken =
+          typeof data?.access_token === 'string' && data.access_token.trim()
+            ? data.access_token.trim()
+            : typeof data?.token === 'string' && data.token.trim()
+              ? data.token.trim()
+              : '';
+
+        if (resp.ok && accessToken) {
+          const nextUserBasePath: MarzbanUserBasePath =
+            remembered && remembered.authPath === candidate.path
+              ? remembered.userBasePath
+              : candidate.userBasePath;
+          await rememberPanelEndpointPreference(env, panel, cleanBase, {
+            authPath: candidate.path,
+            authContentType: candidate.contentType,
+            userBasePath: nextUserBasePath,
+          });
+          if (panel.id > 0) {
+            await upstashSet(
+              env,
+              corePanelTokenCacheKey(panel.id),
+              accessToken,
+              CORE_PANEL_TOKEN_TTL_SEC
+            );
+          }
+          return {
+            ok: true,
+            tokenOrCookie: accessToken,
+            latencyMs,
+            authEndpoint: candidate.path,
+            normalizedBaseUrl: cleanBase,
+          };
+        }
+
+        if (!resp.ok) {
+          const errMsg = extractResponseError(resp, data, {
+            method: 'POST',
+            path: candidate.path,
+          });
+          failedAttempts.push({ status: resp.status, path: candidate.path, error: errMsg });
+
+          const shouldFallback =
+            resp.status === 404 ||
+            resp.status === 405 ||
+            (candidate.contentType === 'form' && (resp.status === 415 || resp.status === 422));
+          if (shouldFallback) {
+            continue;
+          }
+          return {
+            ok: false,
+            latencyMs,
+            error: errMsg,
+            normalizedBaseUrl: cleanBase,
+          };
+        }
+
+        // HTTP 200 without access_token (e.g. HTML SPA page caught by reverse proxy)
+        failedAttempts.push({
+          status: resp.status,
+          path: candidate.path,
+          error: `توکن دسترسی (access_token) در پاسخ POST ${candidate.path} یافت نشد.`,
+        });
+        if (typeof data?._raw === 'string') {
+          continue;
+        }
         return {
           ok: false,
           latencyMs,
-          error: !resp.ok
-            ? extractResponseError(resp, data)
-            : 'توکن دسترسی (access_token) در پاسخ پنل یافت نشد.',
+          error: `توکن دسترسی (access_token) در پاسخ POST ${candidate.path} یافت نشد.`,
+          normalizedBaseUrl: cleanBase,
         };
       }
-      if (panel.id > 0) {
-        await upstashSet(env, corePanelTokenCacheKey(panel.id), accessToken, CORE_PANEL_TOKEN_TTL_SEC);
-      }
-      return { ok: true, tokenOrCookie: accessToken, latencyMs };
+
+      const latencyMs = Math.max(1, Date.now() - startedAt);
+      const preferredError =
+        failedAttempts.find((a) => a.status === 405) ||
+        failedAttempts[0];
+      return {
+        ok: false,
+        latencyMs,
+        error:
+          preferredError?.error ||
+          'HTTP 405 on POST /api/admin/token — مطمئن شوید آدرس اصلی پنل همراه با پورت را بدون /dashboard وارد کرده‌اید',
+        normalizedBaseUrl: cleanBase,
+      };
     }
 
     if (panel.panel_type === '3xui') {
-      const resp = await fetchWithTimeout(`${cleanBase}/login`, {
+      const loginPath = '/login';
+      const resp = await fetchWithTimeout(`${cleanBase}${loginPath}`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -316,7 +596,8 @@ export async function authenticateCorePanel(
         return {
           ok: false,
           latencyMs,
-          error: extractResponseError(resp, data),
+          error: extractResponseError(resp, data, { method: 'POST', path: loginPath }),
+          normalizedBaseUrl: cleanBase,
         };
       }
       const cookie = extractSessionCookie(resp);
@@ -325,16 +606,24 @@ export async function authenticateCorePanel(
           ok: false,
           latencyMs,
           error: 'کوکی نشست (Set-Cookie) از پنل 3x-ui دریافت نشد.',
+          normalizedBaseUrl: cleanBase,
         };
       }
       if (panel.id > 0) {
         await upstashSet(env, corePanelTokenCacheKey(panel.id), cookie, CORE_PANEL_TOKEN_TTL_SEC);
       }
-      return { ok: true, tokenOrCookie: cookie, latencyMs };
+      return {
+        ok: true,
+        tokenOrCookie: cookie,
+        latencyMs,
+        authEndpoint: loginPath,
+        normalizedBaseUrl: cleanBase,
+      };
     }
 
     // Hiddify uses static Hiddify-API-Key header verified via Admin User API
-    const resp = await fetchWithTimeout(`${cleanBase}/api/v2/admin/user/`, {
+    const hiddifyPath = '/api/v2/admin/user/';
+    const resp = await fetchWithTimeout(`${cleanBase}${hiddifyPath}`, {
       method: 'GET',
       headers: {
         'Hiddify-API-Key': panel.secret,
@@ -347,10 +636,17 @@ export async function authenticateCorePanel(
       return {
         ok: false,
         latencyMs,
-        error: extractResponseError(resp, data),
+        error: extractResponseError(resp, data, { method: 'GET', path: hiddifyPath }),
+        normalizedBaseUrl: cleanBase,
       };
     }
-    return { ok: true, tokenOrCookie: panel.secret, latencyMs };
+    return {
+      ok: true,
+      tokenOrCookie: panel.secret,
+      latencyMs,
+      authEndpoint: hiddifyPath,
+      normalizedBaseUrl: cleanBase,
+    };
   } catch (err) {
     const latencyMs = Math.max(1, Date.now() - startedAt);
     const message = err instanceof Error ? err.message : String(err || 'Network error');
@@ -358,6 +654,7 @@ export async function authenticateCorePanel(
       ok: false,
       latencyMs,
       error: `خطای اتصال به سرور پنل: ${message.slice(0, 180)}`,
+      normalizedBaseUrl: cleanBase,
     };
   }
 }
@@ -374,8 +671,8 @@ async function authorizedPanelFetch(
   panel: CorePanelCredentialsShape,
   path: string,
   init: RequestInit
-): Promise<{ ok: true; resp: Response } | { ok: false; error: string }> {
-  const cleanBase = panel.base_url.replace(/\/+$/, '');
+): Promise<{ ok: true; resp: Response; path: string } | { ok: false; error: string }> {
+  const cleanBase = safeNormalizeStoredPanelBaseUrl(panel.base_url);
   const cleanPath = path.startsWith('/') ? path : `/${path}`;
 
   let auth = await authenticateCorePanel(env, panel);
@@ -419,13 +716,62 @@ async function authorizedPanelFetch(
       });
     }
 
-    return { ok: true, resp };
+    return { ok: true, resp, path: cleanPath };
   } catch (err) {
     return {
       ok: false,
       error: `خطای شبکه در ارتباط با پنل: ${err instanceof Error ? err.message : String(err)}`,
     };
   }
+}
+
+/**
+ * Executes a PasarGuard / Marzban user endpoint request using the remembered
+ * user path (`/api/user` vs `/api/users` vs `/api/v1/user`), with automatic
+ * fallback on `405` (and `404` when `fallbackOn404` is true, e.g. `POST` create).
+ */
+async function authorizedMarzbanUserFetch(
+  env: Pick<Env, 'UPSTASH_REDIS_REST_URL' | 'UPSTASH_REDIS_REST_TOKEN'>,
+  panel: CorePanelCredentialsShape,
+  suffix: string,
+  init: RequestInit,
+  options?: { fallbackOn404?: boolean }
+): Promise<{ ok: true; resp: Response; path: string } | { ok: false; error: string }> {
+  const cleanBase = safeNormalizeStoredPanelBaseUrl(panel.base_url);
+  // Authenticate first so remembered endpoint preference is populated on cold start
+  const auth = await authenticateCorePanel(env, panel);
+  if (!auth.ok || !auth.tokenOrCookie) {
+    return { ok: false, error: auth.error || 'احراز هویت پنل ناموفق بود.' };
+  }
+
+  const remembered = await getRememberedPanelEndpointPreference(env, panel, cleanBase);
+  const candidateBasePaths = buildOrderedMarzbanUserPaths(remembered);
+
+  let lastCall: { ok: true; resp: Response; path: string } | null = null;
+  for (let i = 0; i < candidateBasePaths.length; i += 1) {
+    const basePath = candidateBasePaths[i];
+    const fullPath = suffix ? `${basePath}${suffix}` : basePath;
+    const call = await authorizedPanelFetch(env, panel, fullPath, init);
+    if (!call.ok) return call;
+    lastCall = call;
+
+    const shouldTryNext =
+      i < candidateBasePaths.length - 1 &&
+      (call.resp.status === 405 || (options?.fallbackOn404 === true && call.resp.status === 404));
+    if (shouldTryNext) {
+      continue;
+    }
+
+    if (call.resp.ok && remembered && remembered.userBasePath !== basePath) {
+      await rememberPanelEndpointPreference(env, panel, cleanBase, {
+        ...remembered,
+        userBasePath: basePath,
+      });
+    }
+    return call;
+  }
+
+  return lastCall || { ok: false, error: 'احراز هویت پنل ناموفق بود.' };
 }
 
 export interface CoreUserMutationParams {
@@ -495,7 +841,7 @@ export async function createCoreUser(
   panel: CorePanelCredentialsShape,
   params: CoreUserMutationParams
 ): Promise<CoreUserCreateResult> {
-  const cleanBase = panel.base_url.replace(/\/+$/, '');
+  const cleanBase = safeNormalizeStoredPanelBaseUrl(panel.base_url);
   const safeUsername = params.username.trim();
   const limitBytes = Math.max(0, Math.floor(params.dataLimitBytes));
   const expireSec = Math.max(0, Math.floor(params.expireTimestampSec));
@@ -511,11 +857,17 @@ export async function createCoreUser(
       bodyPayload.proxies = { vless: {} };
     }
 
-    const call = await authorizedPanelFetch(env, panel, '/api/user', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(bodyPayload),
-    });
+    const call = await authorizedMarzbanUserFetch(
+      env,
+      panel,
+      '',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(bodyPayload),
+      },
+      { fallbackOn404: true }
+    );
     if (!call.ok) {
       return { ok: false, username: safeUsername, error: call.error };
     }
@@ -524,7 +876,11 @@ export async function createCoreUser(
       return await renewCoreUser(env, panel, params);
     }
     if (!call.resp.ok) {
-      return { ok: false, username: safeUsername, error: extractResponseError(call.resp, data) };
+      return {
+        ok: false,
+        username: safeUsername,
+        error: extractResponseError(call.resp, data, { method: 'POST', path: call.path }),
+      };
     }
     const subUrl = normalizeCoreSubUrl(
       cleanBase,
@@ -567,7 +923,7 @@ export async function createCoreUser(
     }
     const data = await safeParseJson(call.resp);
     if (!call.resp.ok || data?.success === false) {
-      const errText = extractResponseError(call.resp, data);
+      const errText = extractResponseError(call.resp, data, { method: 'POST', path: call.path });
       if (/duplicate|already exist/i.test(errText)) {
         return await renewCoreUser(env, panel, params);
       }
@@ -607,7 +963,11 @@ export async function createCoreUser(
   }
   const data = await safeParseJson(call.resp);
   if (!call.resp.ok) {
-    return { ok: false, username: safeUsername, error: extractResponseError(call.resp, data) };
+    return {
+      ok: false,
+      username: safeUsername,
+      error: extractResponseError(call.resp, data, { method: 'POST', path: call.path }),
+    };
   }
   const effectiveIdentifier =
     typeof data?.uuid === 'string' && data.uuid.trim() ? data.uuid.trim() : safeUsername;
@@ -631,16 +991,16 @@ export async function renewCoreUser(
   panel: CorePanelCredentialsShape,
   params: CoreUserMutationParams
 ): Promise<CoreUserCreateResult> {
-  const cleanBase = panel.base_url.replace(/\/+$/, '');
+  const cleanBase = safeNormalizeStoredPanelBaseUrl(panel.base_url);
   const safeUsername = params.username.trim();
   const limitBytes = Math.max(0, Math.floor(params.dataLimitBytes));
   const expireSec = Math.max(0, Math.floor(params.expireTimestampSec));
 
   if (panel.panel_type === 'pasarguard' || panel.panel_type === 'marzban') {
-    const call = await authorizedPanelFetch(
+    const call = await authorizedMarzbanUserFetch(
       env,
       panel,
-      `/api/user/${encodeURIComponent(safeUsername)}`,
+      `/${encodeURIComponent(safeUsername)}`,
       {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
@@ -659,7 +1019,11 @@ export async function renewCoreUser(
       return await createCoreUser(env, panel, params);
     }
     if (!call.resp.ok) {
-      return { ok: false, username: safeUsername, error: extractResponseError(call.resp, data) };
+      return {
+        ok: false,
+        username: safeUsername,
+        error: extractResponseError(call.resp, data, { method: 'PUT', path: call.path }),
+      };
     }
     const subUrl = normalizeCoreSubUrl(
       cleanBase,
@@ -703,7 +1067,11 @@ export async function renewCoreUser(
     }
     const data = await safeParseJson(call.resp);
     if (!call.resp.ok || data?.success === false) {
-      return { ok: false, username: safeUsername, error: extractResponseError(call.resp, data) };
+      return {
+        ok: false,
+        username: safeUsername,
+        error: extractResponseError(call.resp, data, { method: 'POST', path: call.path }),
+      };
     }
     return {
       ok: true,
@@ -743,7 +1111,11 @@ export async function renewCoreUser(
     return await createCoreUser(env, panel, params);
   }
   if (!call.resp.ok) {
-    return { ok: false, username: safeUsername, error: extractResponseError(call.resp, data) };
+    return {
+      ok: false,
+      username: safeUsername,
+      error: extractResponseError(call.resp, data, { method: 'PATCH', path: call.path }),
+    };
   }
   const effectiveIdentifier =
     typeof data?.uuid === 'string' && data.uuid.trim() ? data.uuid.trim() : safeUsername;
@@ -766,10 +1138,10 @@ export async function getCoreUserUsage(
   const safeUsername = username.trim();
 
   if (panel.panel_type === 'pasarguard' || panel.panel_type === 'marzban') {
-    const call = await authorizedPanelFetch(
+    const call = await authorizedMarzbanUserFetch(
       env,
       panel,
-      `/api/user/${encodeURIComponent(safeUsername)}`,
+      `/${encodeURIComponent(safeUsername)}`,
       { method: 'GET' }
     );
     if (!call.ok) {
@@ -781,7 +1153,7 @@ export async function getCoreUserUsage(
         ok: false,
         usedBytes: 0,
         dataLimitBytes: 0,
-        error: extractResponseError(call.resp, data),
+        error: extractResponseError(call.resp, data, { method: 'GET', path: call.path }),
       };
     }
     return {
@@ -809,7 +1181,7 @@ export async function getCoreUserUsage(
         ok: false,
         usedBytes: 0,
         dataLimitBytes: 0,
-        error: extractResponseError(call.resp, data),
+        error: extractResponseError(call.resp, data, { method: 'GET', path: call.path }),
       };
     }
     const obj = data?.obj && typeof data.obj === 'object' ? (data.obj as Record<string, unknown>) : {};
@@ -842,7 +1214,7 @@ export async function getCoreUserUsage(
       ok: false,
       usedBytes: 0,
       dataLimitBytes: 0,
-      error: extractResponseError(call.resp, data),
+      error: extractResponseError(call.resp, data, { method: 'GET', path: call.path }),
     };
   }
   const usedBytes = Math.max(0, Math.round(Number(data?.current_usage_GB || 0) * GIB_BYTES));
@@ -866,16 +1238,19 @@ export async function revokeCoreUser(
   const safeUsername = username.trim();
 
   if (panel.panel_type === 'pasarguard' || panel.panel_type === 'marzban') {
-    const call = await authorizedPanelFetch(
+    const call = await authorizedMarzbanUserFetch(
       env,
       panel,
-      `/api/user/${encodeURIComponent(safeUsername)}`,
+      `/${encodeURIComponent(safeUsername)}`,
       { method: 'DELETE' }
     );
     if (!call.ok) return { ok: false, error: call.error };
     if (call.resp.status === 404 || call.resp.ok) return { ok: true };
     const data = await safeParseJson(call.resp);
-    return { ok: false, error: extractResponseError(call.resp, data) };
+    return {
+      ok: false,
+      error: extractResponseError(call.resp, data, { method: 'DELETE', path: call.path }),
+    };
   }
 
   if (panel.panel_type === '3xui') {
@@ -893,7 +1268,10 @@ export async function revokeCoreUser(
     if (!call.ok) return { ok: false, error: call.error };
     const data = await safeParseJson(call.resp);
     if (!call.resp.ok || data?.success === false) {
-      return { ok: false, error: extractResponseError(call.resp, data) };
+      return {
+        ok: false,
+        error: extractResponseError(call.resp, data, { method: 'POST', path: call.path }),
+      };
     }
     return { ok: true };
   }
@@ -907,7 +1285,10 @@ export async function revokeCoreUser(
   if (!call.ok) return { ok: false, error: call.error };
   if (call.resp.status === 404 || call.resp.ok) return { ok: true };
   const data = await safeParseJson(call.resp);
-  return { ok: false, error: extractResponseError(call.resp, data) };
+  return {
+    ok: false,
+    error: extractResponseError(call.resp, data, { method: 'DELETE', path: call.path }),
+  };
 }
 
 export async function listCorePanels(db: D1Database): Promise<CorePanelRow[]> {
@@ -944,6 +1325,7 @@ export async function createCorePanelRecord(
   }
 ): Promise<CorePanelRow> {
   await ensureCorePanelsSchema(db);
+  const normalizedBaseUrl = safeNormalizeStoredPanelBaseUrl(input.baseUrl);
   const res = await db
     .prepare(
       `INSERT INTO core_panels (
@@ -954,7 +1336,7 @@ export async function createCorePanelRecord(
     .bind(
       input.name.trim(),
       input.panelType,
-      input.baseUrl.replace(/\/+$/, ''),
+      normalizedBaseUrl,
       input.username,
       input.secret,
       Math.max(1, Math.floor(input.inboundId ?? 1)),
@@ -1009,6 +1391,7 @@ export async function deleteCorePanelRecord(
   panelId: number
 ): Promise<boolean> {
   await ensureCorePanelsSchema(env.DB);
+  const existing = await getCorePanelById(env.DB, panelId);
   const res = await env.DB
     .prepare('DELETE FROM core_panels WHERE id = ?')
     .bind(panelId)
@@ -1027,7 +1410,12 @@ export async function deleteCorePanelRecord(
         )
         .bind(panelId),
     ]);
-    await upstashDel(env, corePanelTokenCacheKey(panelId));
+    await upstashDel(env, corePanelTokenCacheKey(panelId), corePanelMetaCacheKey(panelId));
+    if (existing) {
+      rememberedPanelEndpointMap.delete(
+        panelPreferenceKey(existing.panel_type, safeNormalizeStoredPanelBaseUrl(existing.base_url))
+      );
+    }
   }
   return deleted;
 }

@@ -1056,10 +1056,10 @@ export const GamingView = ({
     >
       <div className="mx-auto max-w-6xl space-y-4">
         {/* Header Row + Access Tier / Trial Countdown + IPv6 + Detected ISP */}
-        <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-200 dark:border-slate-800 pb-4">
+        <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-200 dark:border-[#00F5D4]/20 pb-4">
           <div className="min-w-0">
             <div className="flex items-center gap-2.5">
-              <Gamepad2 size={20} className="shrink-0 text-emerald-500" />
+              <Gamepad2 size={20} className="shrink-0 sentra-gaming-accent-text text-emerald-500" />
               <h1 className="text-lg font-bold tracking-tight text-slate-900 dark:text-white">
                 {t(lang, 'gamingTitle')}
               </h1>
@@ -1432,7 +1432,7 @@ export const GamingView = ({
         {/* Control Bar: Game, Operator, Target Region, Process Split-Tunneling + ISP Rec + Hybrid */}
         <div className="grid grid-cols-1 gap-3 lg:grid-cols-12">
           {/* Left: Game + ISP Selector + Target Region + Scan Launcher */}
-          <div className="lg:col-span-7 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1628] p-4 space-y-3">
+          <div className="sentra-gaming-card lg:col-span-7 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#10141F] p-4 space-y-3">
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-12 sm:items-end">
               <div className="sm:col-span-5">
                 <label
@@ -1490,10 +1490,10 @@ export const GamingView = ({
                   type="button"
                   data-testid="gaming-analyze-btn"
                   onClick={() => void handleStartScan()}
-                  className={`inline-flex w-full items-center justify-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors duration-75 ${
+                  className={`inline-flex w-full items-center justify-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold whitespace-nowrap transition-colors duration-75 ${
                     scanning
                       ? 'border border-rose-500/40 bg-rose-500/15 text-rose-700 dark:text-rose-300 hover:bg-rose-500/25'
-                      : 'bg-emerald-600 text-white hover:bg-emerald-500'
+                      : 'sentra-gaming-cta bg-emerald-600 text-white hover:bg-emerald-500'
                   }`}
                 >
                   {scanning ? (
@@ -1671,7 +1671,7 @@ export const GamingView = ({
             {/* Recommended for Your ISP Card */}
             <div
               data-testid="gaming-recommended-isp-card"
-              className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1628] p-3.5"
+              className="sentra-gaming-card rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#10141F] p-3.5"
             >
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
@@ -1719,7 +1719,7 @@ export const GamingView = ({
             </div>
 
             {/* Hybrid Gaming Mode Toggle Card */}
-            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1628] p-3.5 space-y-2.5">
+            <div className="sentra-gaming-card rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#10141F] p-3.5 space-y-2.5">
               <div className="flex items-start justify-between gap-3">
                 <div className="min-w-0">
                   <div className="text-xs font-bold text-slate-900 dark:text-white">
@@ -1782,35 +1782,35 @@ export const GamingView = ({
         {/* Dedicated WireGuard Gaming Tunnel Section (Admin-Controlled Lock/Unlock) */}
         <div
           data-testid="gaming-wg-section"
-          className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1628] p-4 space-y-3"
+          className="sentra-gaming-card rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#10141F] p-4 space-y-3"
         >
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
                 {wgLockedByServer ? (
-                  <Lock size={15} className="shrink-0 text-slate-400" />
+                  <Lock size={15} className="shrink-0 text-violet-400" />
                 ) : (
-                  <Shield size={15} className="shrink-0 text-emerald-500" />
+                  <Shield size={15} className="shrink-0 sentra-gaming-accent-text text-emerald-500" />
                 )}
                 <h2 className="text-xs font-bold text-slate-900 dark:text-white">
                   {t(lang, 'gamingWgTabTitle')}
                 </h2>
                 <span
                   data-testid="gaming-wg-lock-status"
-                  className={`rounded border px-2 py-0.5 font-mono text-[10px] font-semibold ${
+                  className={`rounded border px-2 py-0.5 text-[10px] font-semibold ${
                     wgLockedByServer
-                      ? 'border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-                      : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                      ? 'sentra-gaming-violet-accent border-violet-500/35 bg-violet-500/12 text-violet-700 dark:text-violet-300'
+                      : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 font-mono'
                   }`}
                 >
                   {wgLockedByServer
-                    ? t(lang, 'gamingWgLockedTitle')
+                    ? t(lang, 'gamingWgLockedBadge')
                     : `MTU ${effectiveCarrierMtu}`}
                 </span>
               </div>
               <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
                 {wgLockedByServer
-                  ? t(lang, 'gamingWgLockedDesc')
+                  ? t(lang, 'gamingWgLockedCardsDesc')
                   : t(lang, 'gamingWgUnlockedDesc')}
               </p>
             </div>
@@ -1822,9 +1822,9 @@ export const GamingView = ({
                   data-testid="gaming-wg-benchmark-btn"
                   disabled={wgBenchmarking || trialExpired}
                   onClick={() => void handleBenchmarkWireguard()}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#09101E] px-3 py-1.5 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors duration-75 disabled:opacity-50"
+                  className="sentra-gaming-inset inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F1A] px-3 py-1.5 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap transition-colors duration-75 disabled:opacity-50"
                 >
-                  <Zap size={13} className="text-emerald-500" />
+                  <Zap size={13} className="sentra-gaming-accent-text text-emerald-500" />
                   <span>
                     {wgBenchmarking
                       ? t(lang, 'gamingWgBenchmarkingBtn')
@@ -1838,7 +1838,7 @@ export const GamingView = ({
                     data-testid="gaming-wg-connect-best-btn"
                     disabled={trialExpired || wgApplyingNodeId === bestWgNode.node.id}
                     onClick={() => void handleConnectWireguardNode(bestWgNode.node)}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 transition-colors duration-75 disabled:opacity-50"
+                    className="sentra-gaming-cta inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 whitespace-nowrap transition-colors duration-75 disabled:opacity-50"
                   >
                     <Play size={13} />
                     <span>{t(lang, 'gamingWgConnectBestBtn')}</span>
@@ -1847,6 +1847,53 @@ export const GamingView = ({
               </div>
             )}
           </div>
+
+          {/* Locked WireGuard Server Preview Cards (Bahrain, Dubai, Frankfurt, Istanbul) — Zero secrets exposed */}
+          {wgLockedByServer && (
+            <div
+              data-testid="gaming-wg-locked-cards"
+              className="grid grid-cols-1 gap-2.5 border-t border-slate-200/80 dark:border-[#00F5D4]/15 pt-3 sm:grid-cols-2 lg:grid-cols-4"
+            >
+              {[
+                { id: 'bahrain', flag: '🇧🇭', nameEn: 'Bahrain', nameFa: 'بحرین', route: 'MENA · ME-South' },
+                { id: 'dubai', flag: '🇦🇪', nameEn: 'Dubai', nameFa: 'دبی (امارات)', route: 'MENA · Gulf' },
+                { id: 'frankfurt', flag: '🇩🇪', nameEn: 'Frankfurt', nameFa: 'فرانکفورت (آلمان)', route: 'EU-Central' },
+                { id: 'istanbul', flag: '🇹🇷', nameEn: 'Istanbul', nameFa: 'استانبول (ترکیه)', route: 'TR · EU-East' },
+              ].map((srv) => (
+                <div
+                  key={srv.id}
+                  data-testid={`gaming-wg-locked-card-${srv.id}`}
+                  className="sentra-gaming-inset flex flex-col justify-between gap-2.5 rounded-xl border border-slate-200/80 dark:border-[#8B5CF6]/25 bg-slate-50/70 dark:bg-[#0B0F1A] p-3 opacity-90"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 text-xs font-bold text-slate-900 dark:text-white">
+                        <span aria-hidden="true">{srv.flag}</span>
+                        <span className="truncate">{lang === 'fa' ? srv.nameFa : srv.nameEn}</span>
+                      </div>
+                      <div className="mt-0.5 font-mono text-[10px] text-slate-500 dark:text-slate-400" dir="ltr">
+                        {srv.route} · MTU {effectiveCarrierMtu}
+                      </div>
+                    </div>
+                    <Lock size={14} className="shrink-0 text-violet-400" />
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 border-t border-slate-200/70 dark:border-slate-800/80 pt-2">
+                    <span className="text-[10px] font-semibold text-violet-600 dark:text-violet-300">
+                      {t(lang, 'gamingWgLockedBadge')}
+                    </span>
+                    <button
+                      type="button"
+                      disabled
+                      className="rounded-md border border-slate-300/80 dark:border-slate-700 bg-slate-100 dark:bg-slate-900 px-2 py-0.5 text-[10px] font-semibold text-slate-400 cursor-not-allowed whitespace-nowrap"
+                    >
+                      {t(lang, 'gamingWgLockedAction')}
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
 
           {!wgLockedByServer && wgBenchmarks.length > 0 && (
             <div className="divide-y divide-slate-100 dark:divide-slate-800/80 border-t border-slate-200 dark:border-slate-800 pt-2">
@@ -1935,7 +1982,7 @@ export const GamingView = ({
         </div>
 
         {/* Category Filter Tabs + Search + Compact Custom DNS Form */}
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1628] p-3.5 space-y-3">
+        <div className="sentra-gaming-card rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#10141F] p-3.5 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-1.5">
               {[
@@ -2039,7 +2086,7 @@ export const GamingView = ({
         </div>
 
         {/* High-Density Live Ranked DNS Table */}
-        <div className="overflow-hidden rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1628]">
+        <div className="sentra-gaming-card overflow-hidden rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#10141F]">
           <div className="overflow-x-auto">
             <table data-testid="gaming-dns-table" className="w-full border-collapse text-start text-xs">
               <thead>

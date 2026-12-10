@@ -881,6 +881,7 @@ export function filterDonatedForPlanTier(
         row.allow_web === 1 ||
         row.allow_download === 1 ||
         row.allow_static_ip === 1 ||
+        row.assigned_tier === 'all' ||
         row.assigned_tier === 'web_browsing' ||
         row.assigned_tier === 'download' ||
         row.assigned_tier === 'static_ip'
@@ -890,6 +891,7 @@ export function filterDonatedForPlanTier(
     (row) =>
       row.allow_web === 1 ||
       row.allow_download === 1 ||
+      row.assigned_tier === 'all' ||
       row.assigned_tier === 'web_browsing' ||
       row.assigned_tier === 'download'
   );

@@ -424,6 +424,15 @@ export const App: React.FC = () => {
     }
   }, [theme]);
 
+  // Dynamic Gaming Theme: switch `data-theme="gaming"` on Gaming Hub and restore `"classic"` elsewhere
+  useEffect(() => {
+    const root = document.documentElement;
+    root.dataset.theme = session && activeTab === 'gaming' ? 'gaming' : 'classic';
+    return () => {
+      root.dataset.theme = 'classic';
+    };
+  }, [activeTab, session]);
+
   // Apply Lite Mode / Reduce Motion class to <html> and persist
   useEffect(() => {
     const root = document.documentElement;
@@ -2149,7 +2158,7 @@ export const App: React.FC = () => {
   const totalProfilesCount = outbounds.length + personalConfigs.length;
 
   return (
-    <div className="flex h-screen w-full overflow-hidden bg-slate-50 dark:bg-[#090E1A] text-slate-900 dark:text-slate-100">
+    <div className="sentra-app-shell flex h-screen w-full overflow-hidden bg-slate-50 dark:bg-[#090E1A] text-slate-900 dark:text-slate-100">
       <Sidebar
         lang={lang}
         activeTab={activeTab}
@@ -2266,6 +2275,9 @@ export const App: React.FC = () => {
               onSelectMode={(m) => void handleSelectMode(m)}
               onOpenProfiles={() => setActiveTab('profiles')}
               onOpenUpgrade={() => setUpgradeModalOpen(true)}
+              onOpenGaming={() => setActiveTab('gaming')}
+              wgGamingEnabled={Boolean(bootstrap?.wg_gaming_enabled)}
+              activeGamingDns={activeGamingDns}
               onPingActiveServer={() => {
                 if (activeServer) {
                   void handlePingNode(
@@ -2449,6 +2461,7 @@ export const App: React.FC = () => {
         connectCode={bootstrap?.subscription?.connect_code ?? session?.connect_code ?? null}
         planTier={bootstrap?.subscription?.plan_tier ?? session?.plan_tier ?? null}
         activeServer={activeServer}
+        outbounds={outbounds}
         onClose={() => setWebConnectModalOpen(false)}
       />
 
