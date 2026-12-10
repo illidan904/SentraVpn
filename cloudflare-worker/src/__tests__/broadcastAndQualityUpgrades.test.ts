@@ -566,12 +566,22 @@ test('Referral system: /start ref_<ID> credits +3 days once for brand-new users 
   const originalFetch = globalThis.fetch;
   const sentMessages: Array<{ chat_id: number; text: string }> = [];
 
-  sqlite.exec(`
-    INSERT INTO users (id, user_uuid, telegram_id, username, first_name, role, status)
-    VALUES (1, 'uuid-ref-1', 50001, 'referrer_ali', 'Ali', 'user', 'active');
-    INSERT INTO subscriptions (user_id, tier, plan_tier, connect_code, token, status, traffic_limit_bytes, expires_at, account_rev)
-    VALUES (1, 'Sentra Pro', 'pro', '50001111', 'tok-ref-1', 'active', 21474836480, '2026-12-10T00:00:00.000Z', 1);
-  `);
+  const baseExpiryMs = Date.UTC(new Date().getUTCFullYear() + 2, 0, 10, 0, 0, 0);
+  const initialExpiresAt = new Date(baseExpiryMs).toISOString();
+  const expectedExpiresAt = new Date(baseExpiryMs + 3 * 86_400_000).toISOString();
+
+  sqlite
+    .prepare(
+      `INSERT INTO users (id, user_uuid, telegram_id, username, first_name, role, status)
+       VALUES (1, 'uuid-ref-1', 50001, 'referrer_ali', 'Ali', 'user', 'active')`
+    )
+    .run();
+  sqlite
+    .prepare(
+      `INSERT INTO subscriptions (user_id, tier, plan_tier, connect_code, token, status, traffic_limit_bytes, expires_at, account_rev)
+       VALUES (1, 'Sentra Pro', 'pro', '50001111', 'tok-ref-1', 'active', 21474836480, ?, 1)`
+    )
+    .run(initialExpiresAt);
 
   globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
     const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
@@ -610,7 +620,7 @@ test('Referral system: /start ref_<ID> credits +3 days once for brand-new users 
     const referrerSub = sqlite
       .prepare('SELECT expires_at, account_rev FROM subscriptions WHERE user_id = 1')
       .get() as { expires_at: string; account_rev: number };
-    assert.equal(referrerSub.expires_at, '2026-12-13T00:00:00.000Z');
+    assert.equal(referrerSub.expires_at, expectedExpiresAt);
     assert.equal(referrerSub.account_rev, 2);
     assert.ok(
       sentMessages.some((m) => m.chat_id === 50001 && m.text.includes('+3 روز')),
