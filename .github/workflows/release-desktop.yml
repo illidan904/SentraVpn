@@ -248,7 +248,14 @@ jobs:
           fi
 
           if [ "${SB_EXT}" = "zip" ]; then
-            unzip -q "$ARCHIVE" -d "$TMP_DIR"
+            if command -v pwsh >/dev/null 2>&1 || command -v powershell >/dev/null 2>&1; then
+              WIN_ARCHIVE="$(cygpath -w "$ARCHIVE" 2>/dev/null || printf '%s' "$ARCHIVE")"
+              WIN_TMP_DIR="$(cygpath -w "$TMP_DIR" 2>/dev/null || printf '%s' "$TMP_DIR")"
+              PS_BIN="$(command -v pwsh || command -v powershell)"
+              "$PS_BIN" -NoProfile -NonInteractive -Command "Expand-Archive -LiteralPath '$WIN_ARCHIVE' -DestinationPath '$WIN_TMP_DIR' -Force"
+            else
+              unzip -q "$ARCHIVE" -d "$TMP_DIR"
+            fi
           else
             tar -xzf "$ARCHIVE" -C "$TMP_DIR"
           fi
@@ -265,46 +272,113 @@ jobs:
           rm -rf "$TMP_DIR"
           ls -lh "$TARGET_BIN"
 
-      - name: Build Tauri v2 desktop installers & signed updater artifacts (${{ matrix.bundles }})
-        working-directory: sentra-client
+      - name: Normalize Tauri updater signing key (Linux / macOS)
+        if: runner.os != 'Windows'
         shell: bash
         env:
-          NO_STRIP: true
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          TAURI_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
+          RAW_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          RAW_SIGNING_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
 
-          RAW_KEY="${TAURI_SIGNING_PRIVATE_KEY:-}"
+          RAW_KEY="${RAW_SIGNING_KEY:-}"
           if [ -z "$(printf '%s' "$RAW_KEY" | tr -d '[:space:]')" ]; then
             echo "::error::TAURI_SIGNING_PRIVATE_KEY secret is empty. Run .github/workflows/generate-signing-key.yml and paste its single-line base64 output into GitHub Secrets."
             exit 1
           fi
 
-          if ! printf '%s' "$RAW_KEY" | grep -q 'untrusted comment:'; then
+          for _ in 1 2; do
+            if printf '%s' "$RAW_KEY" | grep -q 'untrusted comment:'; then
+              break
+            fi
             COMPACT_KEY="$(printf '%s' "$RAW_KEY" | tr -d '[:space:]')"
             DECODED_KEY="$(printf '%s' "$COMPACT_KEY" | (base64 -d 2>/dev/null || base64 -D 2>/dev/null) || true)"
-            if printf '%s' "$DECODED_KEY" | grep -q 'untrusted comment:'; then
+            if [ -n "$DECODED_KEY" ]; then
               RAW_KEY="$DECODED_KEY"
+            else
+              break
             fi
-          fi
+          done
 
-          NORMALIZED_KEY="$(printf '%s' "$RAW_KEY" | tr -d '\r')"
+          NORMALIZED_KEY="$(printf '%s\n' "$RAW_KEY" | awk '{ gsub(/\\n/, "\n"); gsub(/\r/, ""); print }')"
           if ! printf '%s' "$NORMALIZED_KEY" | grep -q 'untrusted comment:'; then
             echo "::error::TAURI_SIGNING_PRIVATE_KEY is invalid: missing 'untrusted comment:' header even after base64 decoding. Re-generate via .github/workflows/generate-signing-key.yml."
             exit 1
           fi
 
-          KEY_FILE="${RUNNER_TEMP}/sentra-tauri-updater.key"
-          trap 'rm -f "$KEY_FILE"' EXIT
-          printf '%s\n' "$NORMALIZED_KEY" > "$KEY_FILE"
-          chmod 600 "$KEY_FILE" || true
-          export TAURI_SIGNING_PRIVATE_KEY="$KEY_FILE"
+          while IFS= read -r line; do
+            [ -n "$line" ] && echo "::add-mask::$line"
+          done <<< "$NORMALIZED_KEY"
 
-          if [ -z "${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" ]; then
-            unset TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+          {
+            echo "TAURI_SIGNING_PRIVATE_KEY<<SENTRA_TAURI_KEY_EOF"
+            printf '%s\n' "$NORMALIZED_KEY"
+            echo "SENTRA_TAURI_KEY_EOF"
+          } >> "$GITHUB_ENV"
+
+          if [ -n "${RAW_SIGNING_PASSWORD:-}" ]; then
+            {
+              echo "TAURI_SIGNING_PRIVATE_KEY_PASSWORD<<SENTRA_TAURI_PASS_EOF"
+              printf '%s\n' "$RAW_SIGNING_PASSWORD"
+              echo "SENTRA_TAURI_PASS_EOF"
+            } >> "$GITHUB_ENV"
           fi
+
+      - name: Normalize Tauri updater signing key (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          RAW_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          RAW_SIGNING_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $rawKey = [string]$env:RAW_SIGNING_KEY
+          if ([string]::IsNullOrWhiteSpace($rawKey)) {
+            throw "TAURI_SIGNING_PRIVATE_KEY secret is empty. Run .github/workflows/generate-signing-key.yml and paste its PRIVATE_KEY_BASE64 output into GitHub Secrets."
+          }
+
+          for ($i = 0; $i -lt 2; $i++) {
+            if ($rawKey -match 'untrusted comment:') { break }
+            try {
+              $compact = ($rawKey -replace '\s+', '')
+              $decoded = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($compact))
+              if (-not [string]::IsNullOrWhiteSpace($decoded)) {
+                $rawKey = $decoded
+              } else {
+                break
+              }
+            } catch {
+              break
+            }
+          }
+
+          $normalizedKey = ($rawKey -replace '\\n', "`n" -replace "`r`n", "`n" -replace "`r", "`n").Trim()
+          if ($normalizedKey -notmatch 'untrusted comment:') {
+            throw "TAURI_SIGNING_PRIVATE_KEY is invalid: missing 'untrusted comment:' header even after base64 decoding. Re-generate via .github/workflows/generate-signing-key.yml."
+          }
+
+          foreach ($line in ($normalizedKey -split "`n")) {
+            if (-not [string]::IsNullOrWhiteSpace($line)) {
+              Write-Output "::add-mask::$line"
+            }
+          }
+
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          $envBlock = "TAURI_SIGNING_PRIVATE_KEY<<SENTRA_TAURI_KEY_EOF`n$normalizedKey`nSENTRA_TAURI_KEY_EOF`n"
+          if (-not [string]::IsNullOrEmpty($env:RAW_SIGNING_PASSWORD)) {
+            $envBlock += "TAURI_SIGNING_PRIVATE_KEY_PASSWORD<<SENTRA_TAURI_PASS_EOF`n$($env:RAW_SIGNING_PASSWORD)`nSENTRA_TAURI_PASS_EOF`n"
+          }
+          [System.IO.File]::AppendAllText($env:GITHUB_ENV, $envBlock, $utf8NoBom)
+
+      - name: Build Tauri v2 desktop installers & signed updater artifacts (${{ matrix.bundles }})
+        working-directory: sentra-client
+        shell: bash
+        env:
+          NO_STRIP: true
+          TAURI_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
+        run: |
+          set -euo pipefail
 
           if [ -n "${TAURI_UPDATER_PUBKEY:-}" ]; then
             node -e '
