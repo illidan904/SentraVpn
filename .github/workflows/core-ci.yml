@@ -57,6 +57,14 @@ jobs:
             echo '<!doctype html><html><body>Sentra Connect</body></html>' > sentra-client/dist/index.html
           fi
 
+      - name: Create placeholder sing-box sidecar for Linux CI tests
+        run: |
+          mkdir -p sentra-client/src-tauri/binaries
+          if [ ! -f sentra-client/src-tauri/binaries/sing-box-x86_64-unknown-linux-gnu ]; then
+            touch sentra-client/src-tauri/binaries/sing-box-x86_64-unknown-linux-gnu
+            chmod +x sentra-client/src-tauri/binaries/sing-box-x86_64-unknown-linux-gnu
+          fi
+
       - name: Run cargo test --workspace
         run: cargo test --workspace --verbose
 
