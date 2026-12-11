@@ -1,0 +1,118 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+)
+
+func firstNonEmptyEnv(keys ...string) string {
+	for _, k := range keys {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func main() {
+	var (
+		sourcesPath    = flag.String("sources", "../node-harvester/sources.json", "Path to sources.json manifest")
+		maxCandidates  = flag.Int("max-candidates", 300, "Maximum deduplicated candidates to probe")
+		topN           = flag.Int("top", 40, "Maximum top-ranked nodes to sync to Worker")
+		workers        = flag.Int("workers", 64, "Concurrent goroutine workers for probing")
+		batchSize      = flag.Int("batch-size", 60, "Candidates per sing-box verification batch")
+		probeTimeoutMs = flag.Int("probe-timeout-ms", 4500, "Per-probe HTTP timeout in milliseconds")
+		maxLatencyMs   = flag.Int("max-latency-ms", 1800, "Maximum acceptable average latency in milliseconds")
+		singboxBin     = flag.String("singbox-bin", "", "Path to sing-box binary (defaults to SINGBOX_BIN or sing-box in PATH)")
+		reportJSON     = flag.String("report-json", "", "Optional output path for JSON summary report")
+		reportMD       = flag.String("report-md", "", "Optional output path for Markdown summary report")
+		dryRun         = flag.Bool("dry-run", false, "Harvest and probe without POSTing to Worker")
+	)
+	flag.Parse()
+
+	workerURL := firstNonEmptyEnv("WORKER_URL", "WORKER_BASE_URL", "SENTRA_WORKER_URL")
+	harvesterSecret := firstNonEmptyEnv("HARVESTER_SECRET", "QUALITY_SECRET", "QUALITY_ENGINE_SECRET")
+
+	if !*dryRun {
+		if workerURL == "" {
+			fmt.Fprintln(os.Stderr, "ERROR: WORKER_URL (or WORKER_BASE_URL / SENTRA_WORKER_URL) is required unless --dry-run is set.")
+			os.Exit(1)
+		}
+		if harvesterSecret == "" {
+			fmt.Fprintln(os.Stderr, "ERROR: HARVESTER_SECRET (or QUALITY_SECRET / QUALITY_ENGINE_SECRET) is required unless --dry-run is set.")
+			os.Exit(1)
+		}
+	}
+
+	resolvedSingbox := strings.TrimSpace(*singboxBin)
+	if resolvedSingbox == "" {
+		resolvedSingbox = firstNonEmptyEnv("SINGBOX_BIN")
+	}
+	if resolvedSingbox == "" {
+		resolvedSingbox = "sing-box"
+	}
+
+	started := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+
+	manifest, err := LoadSourcesManifest(*sourcesPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
+		os.Exit(1)
+	}
+
+	fmt.Printf("[sentra-harvester-go] Fetching %d sources with concurrent goroutines...\n", len(manifest.Sources))
+	rawCandidates, sourceStats := FetchAllSources(ctx, manifest, *workers)
+	capLimit := *maxCandidates
+	if capLimit <= 0 {
+		capLimit = manifest.Defaults.MaxCandidates
+	}
+	candidates := DeduplicateAndCap(rawCandidates, capLimit)
+	fmt.Printf("[sentra-harvester-go] Extracted %d raw candidates -> %d unique prioritized candidates.\n",
+		len(rawCandidates), len(candidates))
+
+	probeOpts := DefaultProbeOptions()
+	probeOpts.Workers = *workers
+	probeOpts.BatchSize = *batchSize
+	probeOpts.ProbeTimeoutMs = *probeTimeoutMs
+	probeOpts.MaxLatencyMs = *maxLatencyMs
+	probeOpts.TopN = *topN
+
+	topNodes, metrics := ProbeCandidates(ctx, resolvedSingbox, candidates, probeOpts)
+	fmt.Printf("[sentra-harvester-go] Probe complete: sing-box=%d, fallback=%d (triggered=%v), sanctioned=%d, ranked=%d.\n",
+		metrics.SingboxPassed, metrics.FallbackPassed, metrics.FallbackTriggered, metrics.SanctionedBlocked, len(topNodes))
+
+	summary := PipelineSummary{
+		Runner:        HarvesterRunnerID,
+		CheckedAt:     time.Now().UTC().Format(time.RFC3339),
+		DurationMs:    time.Since(started).Milliseconds(),
+		SourcesTotal:  len(manifest.Sources),
+		SourceStats:   sourceStats,
+		Metrics:       metrics,
+		TopNodesCount: len(topNodes),
+	}
+
+	if !*dryRun && len(topNodes) > 0 {
+		syncResp, err := SyncHarvestedNodes(ctx, workerURL, harvesterSecret, topNodes)
+		if syncResp != nil {
+			summary.SyncHTTPCode = syncResp.StatusCode
+		}
+		if err != nil {
+			WriteReports(*reportJSON, *reportMD, summary, topNodes)
+			fmt.Fprintf(os.Stderr, "ERROR: Worker sync failed: %v\n", err)
+			os.Exit(1)
+		}
+		summary.Synced = true
+		fmt.Printf("[sentra-harvester-go] Synced %d verified nodes to Worker (HTTP %d).\n",
+			len(topNodes), summary.SyncHTTPCode)
+	} else if !*dryRun && len(topNodes) == 0 {
+		fmt.Fprintln(os.Stderr, "[sentra-harvester-go] WARN: Zero nodes passed probing; skipping Worker sync to preserve existing pool.")
+	}
+
+	WriteReports(*reportJSON, *reportMD, summary, topNodes)
+}

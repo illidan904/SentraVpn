@@ -301,7 +301,12 @@ pub fn run() {
             commands::start_singbox_profile,
             commands::stop_singbox_profile,
             commands::scan_installed_games,
-            commands::run_connection_diagnostics
+            commands::run_connection_diagnostics,
+            commands::get_iran_isp_profiles,
+            commands::detect_iran_isp,
+            commands::build_singbox_profile_native,
+            commands::race_server_latencies_native,
+            commands::fastpath_self_test
         ])
         .on_window_event(move |window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {

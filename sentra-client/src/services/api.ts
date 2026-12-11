@@ -167,7 +167,7 @@ export function isTauriRuntime(): boolean {
   return Boolean(w.__TAURI_INTERNALS__?.invoke || w.__TAURI__?.core?.invoke);
 }
 
-async function invokeTauri<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+export async function invokeTauri<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   const w = getTauriBridge();
   const invoker = w.__TAURI__?.core?.invoke || w.__TAURI_INTERNALS__?.invoke;
   if (!invoker) {

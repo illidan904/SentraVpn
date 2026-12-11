@@ -174,7 +174,7 @@ jobs:
       - name: Cache Rust dependencies (${{ matrix.platform }})
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: sentra-client/src-tauri
+          workspaces: .
           shared-key: desktop-${{ matrix.platform }}
 
       - name: Install npm dependencies & Tauri CLI v2
@@ -284,7 +284,11 @@ jobs:
         run: |
           set -euo pipefail
           OUT_DIR="${GITHUB_WORKSPACE}/release-desktop"
-          BUNDLE_DIR="sentra-client/src-tauri/target/${TARGET_TRIPLE}/release/bundle"
+          if [ -d "target/${TARGET_TRIPLE}/release/bundle" ]; then
+            BUNDLE_DIR="target/${TARGET_TRIPLE}/release/bundle"
+          else
+            BUNDLE_DIR="sentra-client/src-tauri/target/${TARGET_TRIPLE}/release/bundle"
+          fi
           mkdir -p "$OUT_DIR"
 
           copy_first_match() {

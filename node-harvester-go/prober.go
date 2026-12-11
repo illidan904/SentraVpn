@@ -1,0 +1,614 @@
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+var (
+	probeTargets = []string{
+		"https://cp.cloudflare.com/generate_204",
+		"https://www.gstatic.com/generate_204",
+	}
+	sanctionedCountries = map[string]bool{
+		"IR": true,
+		"CN": true,
+		"KP": true,
+		"SY": true,
+		"CU": true,
+	}
+)
+
+func DefaultProbeOptions() ProbeOptions {
+	return ProbeOptions{
+		Workers:           64,
+		BatchSize:         60,
+		ProbeTimeoutMs:    4500,
+		MaxLatencyMs:      1800,
+		FallbackThreshold: 10,
+		FallbackMaxNodes:  20,
+		FallbackTimeoutMs: 1200,
+		TopN:              40,
+	}
+}
+
+// EvaluateProbeQuality enforces the SentraVPN harvester quality gate:
+// >= 1/2 probes pass, average latency <= MaxLatencyMs (1800ms), and non-sanctioned country.
+func EvaluateProbeQuality(latenciesMs []int, totalRounds int, countryCode string, maxLatencyMs int, proto string, tier string) (TestedNode, bool) {
+	code := strings.ToUpper(strings.TrimSpace(countryCode))
+	if len(code) != 2 {
+		code = "XX"
+	}
+	if sanctionedCountries[code] {
+		return TestedNode{CountryCode: code, Passed: false}, false
+	}
+	if len(latenciesMs) == 0 || totalRounds <= 0 {
+		return TestedNode{CountryCode: code, Passed: false}, false
+	}
+
+	sum := 0
+	minL := latenciesMs[0]
+	maxL := latenciesMs[0]
+	for _, l := range latenciesMs {
+		if l < 1 {
+			l = 1
+		}
+		sum += l
+		if l < minL {
+			minL = l
+		}
+		if l > maxL {
+			maxL = l
+		}
+	}
+	avg := int(math.Round(float64(sum) / float64(len(latenciesMs))))
+	if maxLatencyMs <= 0 {
+		maxLatencyMs = 1800
+	}
+	if avg > maxLatencyMs {
+		return TestedNode{AvgLatencyMs: avg, CountryCode: code, Passed: false}, false
+	}
+
+	jitter := maxL - minL
+	lossPct := math.Round((float64(totalRounds-len(latenciesMs))/float64(totalRounds))*1000) / 10
+	speedMbps := estimateSpeedMbps(avg, tier)
+	speedBonus := math.Min(10, speedMbps*0.6)
+	protoBonus := 0.0
+	switch proto {
+	case "vless":
+		protoBonus = 6.0
+	case "hysteria2":
+		protoBonus = 5.0
+	case "tuic":
+		protoBonus = 4.0
+	case "trojan":
+		protoBonus = 2.0
+	}
+
+	score := 100.0 - (float64(avg) / 22.0) - (float64(jitter) / 35.0) - (lossPct * 0.45) + speedBonus + protoBonus
+	if tier == "tcp_tls_fallback" {
+		score -= 18.0
+	}
+	if score < 1 {
+		score = 1
+	}
+	if score > 100 {
+		score = 100
+	}
+	score = math.Round(score*10) / 10
+
+	return TestedNode{
+		AvgLatencyMs:  avg,
+		JitterMs:      jitter,
+		PacketLossPct: lossPct,
+		SpeedMbps:     speedMbps,
+		SpeedBonus:    math.Round(speedBonus*10) / 10,
+		QualityScore:  score,
+		QualityTier:   tier,
+		CountryCode:   code,
+		VerifiedAt:    time.Now().UTC().Format(time.RFC3339),
+		Passed:        true,
+	}, true
+}
+
+func estimateSpeedMbps(avgMs int, tier string) float64 {
+	if tier == "tcp_tls_fallback" {
+		return 4.0
+	}
+	switch {
+	case avgMs <= 180:
+		return 15.0
+	case avgMs <= 350:
+		return 11.0
+	case avgMs <= 700:
+		return 7.5
+	case avgMs <= 1200:
+		return 4.5
+	default:
+		return 2.5
+	}
+}
+
+// RankTestedNodes sorts verified nodes strictly by tier (singbox_verified first),
+// packet loss ascending, average latency ascending, and quality score descending.
+func RankTestedNodes(nodes []TestedNode, topN int) []TestedNode {
+	copied := make([]TestedNode, 0, len(nodes))
+	for _, n := range nodes {
+		if n.Passed && !sanctionedCountries[strings.ToUpper(n.CountryCode)] {
+			copied = append(copied, n)
+		}
+	}
+
+	sort.Slice(copied, func(i, j int) bool {
+		tierI := 0
+		if copied[i].QualityTier != "singbox_verified" {
+			tierI = 1
+		}
+		tierJ := 0
+		if copied[j].QualityTier != "singbox_verified" {
+			tierJ = 1
+		}
+		if tierI != tierJ {
+			return tierI < tierJ
+		}
+		if copied[i].PacketLossPct != copied[j].PacketLossPct {
+			return copied[i].PacketLossPct < copied[j].PacketLossPct
+		}
+		if copied[i].AvgLatencyMs != copied[j].AvgLatencyMs {
+			return copied[i].AvgLatencyMs < copied[j].AvgLatencyMs
+		}
+		return copied[i].QualityScore > copied[j].QualityScore
+	})
+
+	if topN > 0 && len(copied) > topN {
+		copied = copied[:topN]
+	}
+	return copied
+}
+
+// ProbeCandidates runs concurrent sing-box verification in batches, falling back to
+// fast parallel TCP/TLS probing when fewer than opts.FallbackThreshold nodes pass.
+func ProbeCandidates(ctx context.Context, singboxBin string, candidates []Candidate, opts ProbeOptions) ([]TestedNode, ProbeMetrics) {
+	metrics := ProbeMetrics{TotalCandidates: len(candidates)}
+	if len(candidates) == 0 {
+		return nil, metrics
+	}
+	if opts.Workers < 8 {
+		opts.Workers = 64
+	}
+	if opts.BatchSize < 10 {
+		opts.BatchSize = 60
+	}
+	if opts.ProbeTimeoutMs <= 0 {
+		opts.ProbeTimeoutMs = 4500
+	}
+	if opts.MaxLatencyMs <= 0 {
+		opts.MaxLatencyMs = 1800
+	}
+	if opts.FallbackThreshold <= 0 {
+		opts.FallbackThreshold = 10
+	}
+	if opts.FallbackMaxNodes <= 0 {
+		opts.FallbackMaxNodes = 20
+	}
+	if opts.FallbackTimeoutMs <= 0 {
+		opts.FallbackTimeoutMs = 1200
+	}
+	if opts.TopN <= 0 {
+		opts.TopN = 40
+	}
+
+	var passed []TestedNode
+	passedFPs := make(map[string]bool)
+	var sanctionedCount atomic.Int64
+
+	if singboxBin != "" {
+		if _, err := exec.LookPath(singboxBin); err == nil {
+			for start := 0; start < len(candidates); start += opts.BatchSize {
+				if ctx.Err() != nil {
+					break
+				}
+				end := start + opts.BatchSize
+				if end > len(candidates) {
+					end = len(candidates)
+				}
+				batch := candidates[start:end]
+				batchPassed := probeBatchWithSingbox(ctx, singboxBin, batch, opts, &sanctionedCount)
+				for _, node := range batchPassed {
+					passed = append(passed, node)
+					passedFPs[node.Fingerprint] = true
+				}
+			}
+		}
+	}
+
+	metrics.SingboxPassed = len(passed)
+	metrics.SanctionedBlocked = int(sanctionedCount.Load())
+
+	// Trigger fast TCP/TLS fallback if real sing-box passes < FallbackThreshold (10)
+	if len(passed) < opts.FallbackThreshold {
+		metrics.FallbackTriggered = true
+		var remaining []Candidate
+		for _, c := range candidates {
+			if !passedFPs[c.Fingerprint] {
+				remaining = append(remaining, c)
+			}
+		}
+		fallbackNodes := probeTCPTLSFallback(ctx, remaining, opts)
+		metrics.FallbackPassed = len(fallbackNodes)
+		passed = append(passed, fallbackNodes...)
+	}
+
+	ranked := RankTestedNodes(passed, opts.TopN)
+	metrics.RankedCount = len(ranked)
+	return ranked, metrics
+}
+
+func probeBatchWithSingbox(ctx context.Context, singboxBin string, batch []Candidate, opts ProbeOptions, sanctionedCount *atomic.Int64) []TestedNode {
+	basePort, err := reserveBasePort(len(batch))
+	if err != nil {
+		return nil
+	}
+
+	tmpDir, err := os.MkdirTemp("", "sentra-harvester-go-*")
+	if err != nil {
+		return nil
+	}
+	defer os.RemoveAll(tmpDir)
+
+	// Filter out any individual malformed outbound before launching batch
+	inbounds := make([]map[string]any, 0, len(batch))
+	outbounds := make([]map[string]any, 0, len(batch)+1)
+	rules := make([]map[string]any, 0, len(batch))
+
+	for i, c := range batch {
+		inTag := fmt.Sprintf("in-%d", i)
+		outTag := fmt.Sprintf("node-%d", i)
+		port := basePort + i
+
+		inbounds = append(inbounds, map[string]any{
+			"type":        "http",
+			"tag":         inTag,
+			"listen":      "127.0.0.1",
+			"listen_port": port,
+		})
+
+		obCopy := cloneMap(c.Outbound)
+		obCopy["tag"] = outTag
+		outbounds = append(outbounds, obCopy)
+
+		rules = append(rules, map[string]any{
+			"inbound":  []string{inTag},
+			"outbound": outTag,
+		})
+	}
+	outbounds = append(outbounds, map[string]any{"type": "direct", "tag": "direct"})
+
+	cfg := map[string]any{
+		"log": map[string]any{"level": "error"},
+		"inbounds": inbounds,
+		"outbounds": outbounds,
+		"route": map[string]any{
+			"rules": rules,
+			"final": "direct",
+		},
+	}
+
+	cfgPath := filepath.Join(tmpDir, "batch.json")
+	cfgBytes, err := json.Marshal(cfg)
+	if err != nil {
+		return nil
+	}
+	if err := os.WriteFile(cfgPath, cfgBytes, 0o600); err != nil {
+		return nil
+	}
+
+	checkCmd := exec.CommandContext(ctx, singboxBin, "check", "-c", cfgPath)
+	if err := checkCmd.Run(); err != nil {
+		return nil
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	cmd := exec.CommandContext(runCtx, singboxBin, "run", "-c", cfgPath)
+	if err := cmd.Start(); err != nil {
+		return nil
+	}
+	defer func() {
+		cancel()
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+	}()
+
+	if !waitForPortReady(fmt.Sprintf("127.0.0.1:%d", basePort), 3*time.Second) {
+		return nil
+	}
+
+	type job struct {
+		idx  int
+		port int
+		cand Candidate
+	}
+
+	jobs := make(chan job, len(batch))
+	for i, c := range batch {
+		jobs <- job{idx: i, port: basePort + i, cand: c}
+	}
+	close(jobs)
+
+	var (
+		mu      sync.Mutex
+		wg      sync.WaitGroup
+		results []TestedNode
+	)
+
+	workers := opts.Workers
+	if workers > len(batch) {
+		workers = len(batch)
+	}
+	if workers < 1 {
+		workers = 1
+	}
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := range jobs {
+				if runCtx.Err() != nil {
+					return
+				}
+				proxyURL, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", j.port))
+				transport := &http.Transport{
+					Proxy:                 http.ProxyURL(proxyURL),
+					DisableKeepAlives:     true,
+					TLSHandshakeTimeout:   time.Duration(opts.ProbeTimeoutMs) * time.Millisecond,
+					ResponseHeaderTimeout: time.Duration(opts.ProbeTimeoutMs) * time.Millisecond,
+				}
+				client := &http.Client{
+					Transport: transport,
+					Timeout:   time.Duration(opts.ProbeTimeoutMs) * time.Millisecond,
+				}
+
+				var latencies []int
+				for _, target := range probeTargets {
+					start := time.Now()
+					req, err := http.NewRequestWithContext(runCtx, http.MethodGet, target, nil)
+					if err != nil {
+						continue
+					}
+					resp, err := client.Do(req)
+					if err != nil {
+						continue
+					}
+					_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 256))
+					_ = resp.Body.Close()
+					if resp.StatusCode == http.StatusNoContent || (resp.StatusCode >= 200 && resp.StatusCode < 400) {
+						latencies = append(latencies, int(time.Since(start).Milliseconds()))
+					}
+				}
+
+				if len(latencies) == 0 {
+					transport.CloseIdleConnections()
+					continue
+				}
+
+				country := j.cand.CountryHint
+				if !opts.SkipGeoTrace {
+					if traced := detectProxyCountry(runCtx, client); traced != "" {
+						country = traced
+					}
+				}
+				transport.CloseIdleConnections()
+
+				if sanctionedCountries[strings.ToUpper(country)] {
+					sanctionedCount.Add(1)
+					continue
+				}
+
+				evaluated, ok := EvaluateProbeQuality(
+					latencies,
+					len(probeTargets),
+					country,
+					opts.MaxLatencyMs,
+					j.cand.Protocol,
+					"singbox_verified",
+				)
+				if !ok {
+					continue
+				}
+				evaluated.Candidate = j.cand
+				mu.Lock()
+				results = append(results, evaluated)
+				mu.Unlock()
+			}
+		}()
+	}
+
+	wg.Wait()
+	return results
+}
+
+func detectProxyCountry(ctx context.Context, client *http.Client) string {
+	traceCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(traceCtx, http.MethodGet, "https://www.cloudflare.com/cdn-cgi/trace", nil)
+	if err != nil {
+		return ""
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2048))
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(body), "\n") {
+		if strings.HasPrefix(line, "loc=") {
+			loc := strings.ToUpper(strings.TrimSpace(strings.TrimPrefix(line, "loc=")))
+			if len(loc) == 2 {
+				return loc
+			}
+		}
+	}
+	return ""
+}
+
+// probeTCPTLSFallback performs fast concurrent TCP + TLS handshakes when sing-box yields < 10 nodes.
+func probeTCPTLSFallback(ctx context.Context, candidates []Candidate, opts ProbeOptions) []TestedNode {
+	if len(candidates) == 0 || opts.FallbackMaxNodes <= 0 {
+		return nil
+	}
+
+	jobs := make(chan Candidate, len(candidates))
+	for _, c := range candidates {
+		jobs <- c
+	}
+	close(jobs)
+
+	var (
+		mu      sync.Mutex
+		wg      sync.WaitGroup
+		results []TestedNode
+	)
+
+	workers := opts.Workers
+	if workers > len(candidates) {
+		workers = len(candidates)
+	}
+	if workers < 1 {
+		workers = 1
+	}
+
+	timeout := time.Duration(opts.FallbackTimeoutMs) * time.Millisecond
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			dialer := &net.Dialer{Timeout: timeout}
+			for c := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				mu.Lock()
+				if len(results) >= opts.FallbackMaxNodes {
+					mu.Unlock()
+					return
+				}
+				mu.Unlock()
+
+				if sanctionedCountries[strings.ToUpper(c.CountryHint)] {
+					continue
+				}
+
+				addr := net.JoinHostPort(c.Server, fmt.Sprintf("%d", c.Port))
+				start := time.Now()
+				conn, err := dialer.DialContext(ctx, "tcp", addr)
+				if err != nil {
+					continue
+				}
+
+				if c.Protocol != "hysteria2" && c.Protocol != "tuic" && c.SNI != "" {
+					_ = conn.SetDeadline(time.Now().Add(timeout))
+					tlsConn := tls.Client(conn, &tls.Config{
+						ServerName:         c.SNI,
+						InsecureSkipVerify: true,
+					})
+					if err := tlsConn.Handshake(); err != nil {
+						_ = tlsConn.Close()
+						continue
+					}
+					_ = tlsConn.Close()
+				} else {
+					_ = conn.Close()
+				}
+
+				elapsed := int(time.Since(start).Milliseconds())
+				if elapsed < 1 {
+					elapsed = 1
+				}
+				if elapsed > opts.FallbackTimeoutMs {
+					continue
+				}
+
+				evaluated, ok := EvaluateProbeQuality(
+					[]int{elapsed},
+					1,
+					c.CountryHint,
+					opts.FallbackTimeoutMs,
+					c.Protocol,
+					"tcp_tls_fallback",
+				)
+				if !ok {
+					continue
+				}
+				evaluated.Candidate = c
+
+				mu.Lock()
+				if len(results) < opts.FallbackMaxNodes {
+					results = append(results, evaluated)
+				}
+				mu.Unlock()
+			}
+		}()
+	}
+
+	wg.Wait()
+	return results
+}
+
+func reserveBasePort(count int) (int, error) {
+	if count < 1 {
+		count = 1
+	}
+	for base := 31000; base <= 45000; base += count + 10 {
+		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", base))
+		if err == nil {
+			_ = ln.Close()
+			return base, nil
+		}
+	}
+	return 0, fmt.Errorf("unable to reserve local port range for batch size %d", count)
+}
+
+func waitForPortReady(addr string, maxWait time.Duration) bool {
+	deadline := time.Now().Add(maxWait)
+	for time.Now().Before(deadline) {
+		conn, err := net.DialTimeout("tcp", addr, 150*time.Millisecond)
+		if err == nil {
+			_ = conn.Close()
+			return true
+		}
+		time.Sleep(80 * time.Millisecond)
+	}
+	return false
+}
+
+func cloneMap(src map[string]any) map[string]any {
+	dst := make(map[string]any, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}

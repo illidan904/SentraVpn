@@ -5,6 +5,7 @@ import {
   type IranIspProfile,
 } from '../../../shared/iranIsps.js';
 import { detectNetworkIsp } from '../services/gamingAnalyzer.js';
+import { detectIranIspNative } from '../services/nativeCore';
 import { loadCachedProfileV1, saveCachedProfileV1 } from '../utils/offlineCache';
 
 export const DEFAULT_ROAMING_CHECK_INTERVAL_MS = 90_000;
@@ -133,7 +134,13 @@ export function useNetworkRoaming({
           setIspInfo(res);
           setLastCheckedAt(new Date().toISOString());
 
+          const nativeResolution = await detectIranIspNative({
+            asn: res.asn ?? null,
+            asOrganization: res.isp_name ?? null,
+            ispId: res.id ?? res.isp_id ?? null,
+          });
           const matchedProfile =
+            nativeResolution.profile ||
             (res.id ? getIranIspById(res.id) : null) ||
             buildAdaptiveUnknownIspProfile({
               asn: res.asn ?? null,

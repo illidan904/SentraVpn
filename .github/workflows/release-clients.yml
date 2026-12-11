@@ -281,7 +281,7 @@ jobs:
       - name: Cache Rust dependencies (Android targets)
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: sentra-client/src-tauri
+          workspaces: .
           shared-key: android-rust-release
           save-if: ${{ github.ref_type == 'tag' || github.ref == 'refs/heads/main' }}
 
@@ -674,7 +674,7 @@ jobs:
       - name: Cache Rust dependencies (Windows x64)
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: sentra-client/src-tauri
+          workspaces: .
           shared-key: windows-rust-release
           save-if: ${{ github.ref_type == 'tag' || github.ref == 'refs/heads/main' }}
 
@@ -812,7 +812,10 @@ jobs:
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
           # 1. Setup x64 (NSIS installer)
-          $nsisDir = "sentra-client/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis"
+          $workspaceReleaseDir = "target/x86_64-pc-windows-msvc/release"
+          $legacyReleaseDir = "sentra-client/src-tauri/target/x86_64-pc-windows-msvc/release"
+          $releaseDir = if (Test-Path $workspaceReleaseDir) { $workspaceReleaseDir } else { $legacyReleaseDir }
+          $nsisDir = Join-Path $releaseDir "bundle/nsis"
           $installer = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe" | Select-Object -First 1
           if (-not $installer) {
             $installer = Get-ChildItem -Path $nsisDir -Filter "*.exe" | Select-Object -First 1
@@ -826,7 +829,6 @@ jobs:
           Write-Host "Prepared SentraVPN-Windows-Setup-x64.exe ($((Get-Item $setupOut).Length) bytes)"
 
           # 2. Portable x64 ZIP (self-contained exe + bundled sing-box.exe)
-          $releaseDir = "sentra-client/src-tauri/target/x86_64-pc-windows-msvc/release"
           $mainExe = Get-ChildItem -Path $releaseDir -Filter "*.exe" | Where-Object { $_.Name -notlike "*uninstall*" -and $_.Name -notlike "sing-box*" } | Select-Object -First 1
           if (-not $mainExe) {
             "Compiled Windows executable not found in $releaseDir" | Out-File -FilePath $env:BUILD_LOG_FILE -Append -Encoding utf8

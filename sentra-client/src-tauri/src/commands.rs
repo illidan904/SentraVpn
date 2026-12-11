@@ -1920,6 +1920,120 @@ pub async fn run_connection_diagnostics(
     Ok(report)
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RaceLatencyTarget {
+    pub id: String,
+    pub host: String,
+    pub port: u16,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RaceLatencyResult {
+    pub id: String,
+    pub host: String,
+    pub port: u16,
+    pub latency_ms: Option<u64>,
+    pub reachable: bool,
+}
+
+#[tauri::command]
+pub fn get_iran_isp_profiles() -> Vec<sentra_core::isp::IranIspProfile> {
+    sentra_core::isp::all_iran_isp_profiles()
+}
+
+#[tauri::command]
+pub fn detect_iran_isp(
+    asn: Option<u32>,
+    as_organization: Option<String>,
+    isp_id: Option<String>,
+) -> sentra_core::isp::IspMatchResult {
+    sentra_core::isp::resolve_iran_isp_or_adaptive(
+        asn,
+        as_organization.as_deref(),
+        isp_id.as_deref(),
+        None,
+    )
+}
+
+#[tauri::command]
+pub fn build_singbox_profile_native(
+    request: sentra_core::config_gen::ProfileBuildRequest,
+) -> Result<serde_json::Value, String> {
+    sentra_core::config_gen::build_singbox_profile(&request)
+}
+
+#[tauri::command]
+pub async fn race_server_latencies_native(
+    targets: Vec<RaceLatencyTarget>,
+    timeout_ms: Option<u64>,
+) -> Result<Vec<RaceLatencyResult>, String> {
+    let clamped_timeout = timeout_ms.unwrap_or(1800).clamp(250, 5000);
+    let timeout_dur = std::time::Duration::from_millis(clamped_timeout);
+    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(32));
+
+    let mut handles = Vec::with_capacity(targets.len());
+    for target in targets {
+        let sem = std::sync::Arc::clone(&semaphore);
+        handles.push(tokio::spawn(async move {
+            let _permit = sem.acquire_owned().await.ok();
+            let host = target.host.trim().to_string();
+            if host.is_empty() || target.port == 0 {
+                return RaceLatencyResult {
+                    id: target.id,
+                    host,
+                    port: target.port,
+                    latency_ms: None,
+                    reachable: false,
+                };
+            }
+
+            let start = std::time::Instant::now();
+            let res = tokio::time::timeout(
+                timeout_dur,
+                tokio::net::TcpStream::connect((host.as_str(), target.port)),
+            )
+            .await;
+
+            match res {
+                Ok(Ok(_stream)) => {
+                    let ms = start.elapsed().as_millis().max(1) as u64;
+                    RaceLatencyResult {
+                        id: target.id,
+                        host,
+                        port: target.port,
+                        latency_ms: Some(ms),
+                        reachable: true,
+                    }
+                }
+                _ => RaceLatencyResult {
+                    id: target.id,
+                    host,
+                    port: target.port,
+                    latency_ms: None,
+                    reachable: false,
+                },
+            }
+        }));
+    }
+
+    let mut results = Vec::with_capacity(handles.len());
+    for handle in handles {
+        if let Ok(item) = handle.await {
+            results.push(item);
+        }
+    }
+
+    results.sort_by_key(|r| r.latency_ms.unwrap_or(u64::MAX));
+    Ok(results)
+}
+
+#[tauri::command]
+pub fn fastpath_self_test() -> sentra_core::fastpath::FastPathSelfTestReport {
+    sentra_core::fastpath::run_self_test()
+}
+
 #[cfg(test)]
 mod site_ping_tests {
     use super::*;

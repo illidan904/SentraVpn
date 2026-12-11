@@ -2,14 +2,15 @@ name: Node Harvester & Quality Pipeline
 
 on:
   schedule:
-    # Run every 30 minutes to harvest, fast-test via sing-box (+ TCP/TLS fallback), and sync top 40 nodes to D1
+    # Run every 30 minutes to harvest, fast-test via sing-box (+ TCP/TLS fallback), and sync top 40 nodes
     - cron: '*/30 * * * *'
   workflow_dispatch:
   push:
     branches:
       - main
     paths:
-      - 'node-harvester/**'
+      - 'node-harvester-go/**'
+      - 'node-harvester/sources.json'
       - '.github/workflows/node-harvester.yml'
 
 concurrency:
@@ -25,7 +26,7 @@ env:
 
 jobs:
   node-harvester:
-    name: Harvest, sing-box Probe & Sync Top 40 Nodes
+    name: Harvest, sing-box Probe & Sync Top 40 Nodes (Go)
     runs-on: ubuntu-latest
     timeout-minutes: 12
 
@@ -33,13 +34,19 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+      - name: Setup Go 1.22
+        uses: actions/setup-go@v5
         with:
-          node-version: '22'
+          go-version: '1.22'
+          cache-dependency-path: node-harvester-go/go.mod
 
-      - name: Run Node Harvester unit tests
-        run: npm --prefix node-harvester test
+      - name: Vet, Test & Build Go Node Harvester
+        working-directory: node-harvester-go
+        run: |
+          set -euo pipefail
+          go vet ./...
+          go test -v -race ./...
+          go build -trimpath -ldflags="-s -w" -o /tmp/sentra-harvester .
 
       - name: Cache Linux amd64 sing-box binary
         id: cache-singbox
@@ -60,7 +67,7 @@ jobs:
             if ! curl -fsSL "${URL}" -o "/tmp/${ARCHIVE}"; then
               echo "Version v${TARGET_VER} archive not found; resolving latest 1.14+ release from GitHub API..."
               LATEST_TAG="$(curl -fsSL https://api.github.com/repos/SagerNet/sing-box/releases \
-                | node -e "const d = JSON.parse(require('fs').readFileSync(0,'utf8')); const r = d.find(x => /^v1\.1[4-9]\./.test(x.tag_name) && !x.draft) || d.find(x => !x.draft && !x.prerelease); console.log((r?.tag_name || 'v1.14.0').replace(/^v/, ''));")"
+                | jq -r '([.[] | select((.draft | not) and (.tag_name | test("^v1\\.1[4-9]\\.")))][0].tag_name // [.[] | select((.draft | not) and (.prerelease | not))][0].tag_name // "v1.14.0") | ltrimstr("v")')"
               TARGET_VER="${LATEST_TAG}"
               ARCHIVE="sing-box-${TARGET_VER}-linux-amd64.tar.gz"
               curl -fsSL "https://github.com/SagerNet/sing-box/releases/download/v${TARGET_VER}/${ARCHIVE}" -o "/tmp/${ARCHIVE}"
@@ -72,20 +79,12 @@ jobs:
           sudo install -m 0755 "${CACHED_BIN}" /usr/local/bin/sing-box
           sing-box version
 
-      - name: Run Node Harvester Pipeline & Sync Top 40 Nodes
+      - name: Run Go Node Harvester Pipeline & Sync Top 40 Nodes
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         env:
           WORKER_URL: ${{ secrets.WORKER_URL || secrets.WORKER_BASE_URL || secrets.SENTRA_WORKER_URL }}
           HARVESTER_SECRET: ${{ secrets.HARVESTER_SECRET || secrets.QUALITY_SECRET || secrets.QUALITY_ENGINE_SECRET }}
-          SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
-          GITHUB_SERVER_URL: ${{ github.server_url }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
-          GITHUB_RUN_ID: ${{ github.run_id }}
           SINGBOX_BIN: /usr/local/bin/sing-box
-          HARVESTER_MAX_TEST_CANDIDATES: '300'
-          HARVESTER_BATCH_SIZE: '40'
-          HARVESTER_TOP_LIMIT: '40'
-          HARVESTER_PROBE_TIMEOUT_MS: '4000'
         run: |
           set -euo pipefail
           if [ -z "${WORKER_URL:-}" ]; then
@@ -96,4 +95,13 @@ jobs:
             echo "::error::Missing required GitHub secret HARVESTER_SECRET (or QUALITY_SECRET / QUALITY_ENGINE_SECRET). Aborting harvester sync instead of silently skipping."
             exit 1
           fi
-          node node-harvester/run-harvester.mjs
+          /tmp/sentra-harvester \
+            --sources node-harvester/sources.json \
+            --max-candidates 300 \
+            --top 40 \
+            --workers 64 \
+            --batch-size 60 \
+            --probe-timeout-ms 4500 \
+            --max-latency-ms 1800 \
+            --report-json /tmp/harvester-report.json \
+            --report-md /tmp/harvester-report.md

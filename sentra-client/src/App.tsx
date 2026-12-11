@@ -123,6 +123,7 @@ import {
   setUseWarpNative,
   subscribeNativeTelemetry,
 } from './services/api';
+import { raceServerLatenciesNative } from './services/nativeCore';
 import { SplashScreen } from './components/SplashScreen';
 import { AuthView } from './components/AuthView';
 import { Sidebar } from './components/Sidebar';
@@ -1754,23 +1755,20 @@ export const App: React.FC = () => {
       const mergedPings: Record<string, number | null> = { ...livePingsRef.current };
 
       if (isTauriRuntime()) {
-        const probeTargets = nodes.filter((node) => node.is_online !== false);
-        const results = await Promise.all(
-          probeTargets.map(async (node) => {
-            try {
-              const ms = await pingServerNode(node.server_address, node.server_port);
-              return [node.id, ms] as const;
-            } catch {
-              return [node.id, null] as const;
-            }
-          })
-        );
+        const probeTargets = nodes
+          .filter((node) => node.is_online !== false)
+          .map((node) => ({
+            id: node.id,
+            host: node.server_address,
+            port: node.server_port,
+          }));
+        const raced = await raceServerLatenciesNative(probeTargets, 1800);
 
         // Abort committing if user signed out mid-sweep
         if (!sessionRef.current) return;
 
-        for (const [id, ms] of results) {
-          mergedPings[id] = ms;
+        for (const item of raced) {
+          mergedPings[item.id] = item.latencyMs;
         }
 
         livePingsRef.current = mergedPings;
