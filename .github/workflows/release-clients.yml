@@ -172,6 +172,7 @@ jobs:
           cache-dependency-path: |
             package.json
             sentra-client/package.json
+            cloudflare-worker/package.json
             **/package-lock.json
 
       - name: Install workspace dependencies
@@ -181,6 +182,7 @@ jobs:
           set -euo pipefail
           echo "Install workspace dependencies" > "$STEP_TRACKER_FILE"
           npm install --prefer-offline --no-audit --no-fund --legacy-peer-deps 2>&1 | tee -a "$BUILD_LOG_FILE"
+          npm --prefix cloudflare-worker install --prefer-offline --no-audit --no-fund 2>&1 | tee -a "$BUILD_LOG_FILE"
 
       - name: Typecheck & Lint Sentra Client
         if: steps.resolve-version.outputs.should_release == 'true'
