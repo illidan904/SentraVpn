@@ -272,8 +272,54 @@ jobs:
           NO_STRIP: true
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TAURI_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
         run: |
           set -euo pipefail
+
+          RAW_KEY="${TAURI_SIGNING_PRIVATE_KEY:-}"
+          if [ -z "$(printf '%s' "$RAW_KEY" | tr -d '[:space:]')" ]; then
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY secret is empty. Run .github/workflows/generate-signing-key.yml and paste its single-line base64 output into GitHub Secrets."
+            exit 1
+          fi
+
+          if ! printf '%s' "$RAW_KEY" | grep -q 'untrusted comment:'; then
+            COMPACT_KEY="$(printf '%s' "$RAW_KEY" | tr -d '[:space:]')"
+            DECODED_KEY="$(printf '%s' "$COMPACT_KEY" | (base64 -d 2>/dev/null || base64 -D 2>/dev/null) || true)"
+            if printf '%s' "$DECODED_KEY" | grep -q 'untrusted comment:'; then
+              RAW_KEY="$DECODED_KEY"
+            fi
+          fi
+
+          NORMALIZED_KEY="$(printf '%s' "$RAW_KEY" | tr -d '\r')"
+          if ! printf '%s' "$NORMALIZED_KEY" | grep -q 'untrusted comment:'; then
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY is invalid: missing 'untrusted comment:' header even after base64 decoding. Re-generate via .github/workflows/generate-signing-key.yml."
+            exit 1
+          fi
+
+          KEY_FILE="${RUNNER_TEMP}/sentra-tauri-updater.key"
+          trap 'rm -f "$KEY_FILE"' EXIT
+          printf '%s\n' "$NORMALIZED_KEY" > "$KEY_FILE"
+          chmod 600 "$KEY_FILE" || true
+          export TAURI_SIGNING_PRIVATE_KEY="$KEY_FILE"
+
+          if [ -z "${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" ]; then
+            unset TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+          fi
+
+          if [ -n "${TAURI_UPDATER_PUBKEY:-}" ]; then
+            node -e '
+              const fs = require("fs");
+              const confPath = "src-tauri/tauri.conf.json";
+              const conf = JSON.parse(fs.readFileSync(confPath, "utf8"));
+              conf.bundle = conf.bundle || {};
+              conf.bundle.createUpdaterArtifacts = true;
+              conf.plugins = conf.plugins || {};
+              conf.plugins.updater = conf.plugins.updater || {};
+              conf.plugins.updater.pubkey = process.env.TAURI_UPDATER_PUBKEY.trim();
+              fs.writeFileSync(confPath, JSON.stringify(conf, null, 2) + "\n");
+            '
+          fi
+
           npx tauri build --bundles "${{ matrix.bundles }}" --target "${{ matrix.target }}"
 
       - name: Collect desktop installer & updater bundles

@@ -786,8 +786,39 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           "Build Windows Setup x64 (NSIS) via Tauri v2" | Set-Content -Path $env:STEP_TRACKER_FILE -Encoding utf8
-          if ($env:TAURI_SIGNING_PRIVATE_KEY -and $env:TAURI_UPDATER_PUBKEY) {
-            Write-Host "Tauri updater signing secrets detected — enabling createUpdaterArtifacts and pubkey."
+
+          $rawKey = [string]$env:TAURI_SIGNING_PRIVATE_KEY
+          if ([string]::IsNullOrWhiteSpace($rawKey)) {
+            throw "TAURI_SIGNING_PRIVATE_KEY secret is empty. Run .github/workflows/generate-signing-key.yml and paste its single-line base64 output into GitHub Secrets."
+          }
+
+          if ($rawKey -notmatch 'untrusted comment:') {
+            try {
+              $compact = ($rawKey -replace '\s+', '')
+              $decoded = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($compact))
+              if ($decoded -match 'untrusted comment:') {
+                $rawKey = $decoded
+              }
+            } catch {
+              # Handled by strict header check below
+            }
+          }
+
+          $normalizedKey = ($rawKey -replace "`r`n", "`n" -replace "`r", "`n").Trim()
+          if ($normalizedKey -notmatch 'untrusted comment:') {
+            throw "TAURI_SIGNING_PRIVATE_KEY is invalid: missing 'untrusted comment:' header even after base64 decoding. Re-generate via .github/workflows/generate-signing-key.yml."
+          }
+
+          $keyFile = Join-Path $env:RUNNER_TEMP "sentra-tauri-updater.key"
+          [System.IO.File]::WriteAllText($keyFile, $normalizedKey + "`n", (New-Object System.Text.UTF8Encoding($false)))
+          $env:TAURI_SIGNING_PRIVATE_KEY = $keyFile
+
+          if ([string]::IsNullOrEmpty($env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD)) {
+            Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD -ErrorAction SilentlyContinue
+          }
+
+          if (-not [string]::IsNullOrWhiteSpace($env:TAURI_UPDATER_PUBKEY)) {
+            Write-Host "Applying TAURI_UPDATER_PUBKEY to src-tauri/tauri.conf.json."
             node -e '
               const fs = require("fs");
               const confPath = "src-tauri/tauri.conf.json";
@@ -799,11 +830,14 @@ jobs:
               conf.plugins.updater.pubkey = process.env.TAURI_UPDATER_PUBKEY.trim();
               fs.writeFileSync(confPath, JSON.stringify(conf, null, 2) + "\n");
             '
-          } else {
-            Write-Host "TAURI_SIGNING_PRIVATE_KEY / TAURI_UPDATER_PUBKEY not set — building unsigned NSIS installer without updater .sig."
           }
-          npx tauri build --bundles nsis --target x86_64-pc-windows-msvc 2>&1 | Tee-Object -FilePath $env:BUILD_LOG_FILE -Append
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          try {
+            npx tauri build --bundles nsis --target x86_64-pc-windows-msvc 2>&1 | Tee-Object -FilePath $env:BUILD_LOG_FILE -Append
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-Item -Path $keyFile -Force -ErrorAction SilentlyContinue
+          }
 
       - name: Package exact Windows Setup x64 & Portable x64 artifacts
         shell: pwsh
