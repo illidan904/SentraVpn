@@ -62,7 +62,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEM4NkM2Njc3NzVGQUUyQjUKUldTMTR2cDFkMlpzeUs4YXRzUlNxaXBIdHV0UnZWRlNkM3NUMmZmSWxuTCtpYlVVTHhDcG1WeGEK",
       "endpoints": [
         "https://github.com/illidan904/SentraVPN/releases/latest/download/latest.json",
         "https://pol.cyberservice.sbs/api/v1/app/updater/windows.json"
