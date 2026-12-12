@@ -900,30 +900,22 @@ jobs:
           $ErrorActionPreference = "Stop"
           "Normalize Tauri updater signing key (Windows)" | Set-Content -Path $env:STEP_TRACKER_FILE -Encoding utf8
 
-          if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
+          $raw = $env:TAURI_SIGNING_PRIVATE_KEY
+          if ([string]::IsNullOrWhiteSpace($raw)) {
             Write-Output "::error::TAURI_SIGNING_PRIVATE_KEY secret is empty"
             exit 1
           }
 
-          $decoded = $env:TAURI_SIGNING_PRIVATE_KEY.Trim()
-          for ($i = 0; $i -lt 2; $i++) {
-            if ($decoded.StartsWith('untrusted comment:')) { break }
-            try {
-              $trimmed = ($decoded -replace '\s+', '')
-              $candidate = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($trimmed))
-              if (-not [string]::IsNullOrWhiteSpace($candidate)) {
-                $decoded = $candidate.Trim()
-              } else {
-                break
-              }
-            } catch {
-              break
-            }
+          $trimmed = $raw.Trim()
+          if (-not $trimmed.StartsWith("untrusted comment:")) {
+            $decoded = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($trimmed))
+          } else {
+            $decoded = $trimmed
           }
 
-          $decoded = ($decoded -replace '\\n', "`n" -replace "`r`n", "`n" -replace "`r", "`n").Trim()
-          if (-not $decoded.StartsWith('untrusted comment:')) {
-            Write-Output "::error::TAURI_SIGNING_PRIVATE_KEY is invalid: missing leading 'untrusted comment:' header even after base64 decoding."
+          $decoded = ($decoded -replace "`r`n", "`n" -replace "`r", "`n").Trim()
+          if (-not $decoded.StartsWith("untrusted comment:")) {
+            Write-Output "::error::TAURI_SIGNING_PRIVATE_KEY is invalid: missing leading 'untrusted comment:' header"
             exit 1
           }
 
