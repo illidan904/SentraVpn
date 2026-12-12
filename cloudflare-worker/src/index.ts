@@ -56,6 +56,37 @@ export function resolveAllowedOrigin(request: Request, env: Env): string | null 
   return defaultOrigins.has(origin) ? origin : null;
 }
 
+const ALLOWED_CORS_HEADERS = [
+  'Content-Type',
+  'Authorization',
+  'Cache-Control',
+  'Pragma',
+  'X-Telegram-Init-Data',
+  'X-Subscription-Token',
+  'X-Sentra-Client',
+  'X-Client-Version',
+  'X-App-Version',
+  'X-Supported-Protocols',
+  'X-Connect-Code',
+  'X-Subscription-Code',
+  'X-Device-Id',
+  'X-Device-Name',
+  'X-Device-Session-Token',
+  'X-Quality-Secret',
+  'X-QA-Bypass-Secret',
+  'X-Sentra-Isp',
+  'If-None-Match',
+].join(', ');
+
+const EXPOSED_CORS_HEADERS = [
+  'ETag',
+  'Subscription-Userinfo',
+  'Profile-Update-Interval',
+  'X-Sentra-Cache',
+  'X-Sentra-Config-Hash',
+  'X-Sentra-Release-Version',
+].join(', ');
+
 function applySecurityAndCorsHeaders(
   response: Response,
   allowedOrigin: string | null
@@ -66,16 +97,19 @@ function applySecurityAndCorsHeaders(
 
   if (allowedOrigin) {
     headers.set('Access-Control-Allow-Origin', allowedOrigin);
-    headers.set('Vary', 'Origin');
+    const existingVary = headers.get('Vary');
+    if (!existingVary) {
+      headers.set('Vary', 'Origin');
+    } else if (
+      !existingVary
+        .split(',')
+        .some((token) => token.trim().toLowerCase() === 'origin')
+    ) {
+      headers.set('Vary', `${existingVary}, Origin`);
+    }
     headers.set('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-    headers.set(
-      'Access-Control-Allow-Headers',
-      'Content-Type, Authorization, Cache-Control, Pragma, X-Telegram-Init-Data, X-Subscription-Token, X-Sentra-Client, X-Connect-Code, X-Subscription-Code, X-Device-Id, X-Device-Name, X-Device-Session-Token, X-Quality-Secret, X-QA-Bypass-Secret, X-App-Version, If-None-Match'
-    );
-    headers.set(
-      'Access-Control-Expose-Headers',
-      'ETag, Subscription-Userinfo, Profile-Update-Interval, X-Sentra-Cache'
-    );
+    headers.set('Access-Control-Allow-Headers', ALLOWED_CORS_HEADERS);
+    headers.set('Access-Control-Expose-Headers', EXPOSED_CORS_HEADERS);
     headers.set('Access-Control-Max-Age', '86400');
   }
 

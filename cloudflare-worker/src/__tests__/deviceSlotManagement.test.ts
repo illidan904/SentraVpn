@@ -1027,24 +1027,79 @@ test('POST /api/v1/auth/code-login bypasses Telegram 2FA only when valid X-QA-By
       SENTRA_TEST_CODE: '80281109',
     };
 
-    // 1. CORS OPTIONS preflight permits X-QA-Bypass-Secret from GitHub Pages origin
+    // 1. CORS OPTIONS preflight permits X-QA-Bypass-Secret and all client compatibility headers from GitHub Pages origin
+    const requiredLoginHeaders = [
+      'Content-Type',
+      'X-Sentra-Client',
+      'X-Client-Version',
+      'X-App-Version',
+      'X-Supported-Protocols',
+      'X-Device-Id',
+      'X-Device-Name',
+      'X-QA-Bypass-Secret',
+    ];
     const preflight = await worker.fetch(
-      new Request('https://pol.cyberservice.sbs/api/v1/auth/code-login', {
+      new Request('https://pol.cyberservice.sbs/api/auth/login', {
         method: 'OPTIONS',
         headers: {
           Origin: 'https://illidan904.github.io',
           'Access-Control-Request-Method': 'POST',
-          'Access-Control-Request-Headers': 'Content-Type, X-QA-Bypass-Secret',
+          'Access-Control-Request-Headers': requiredLoginHeaders.join(', '),
         },
       }),
       env,
       dummyCtx
     );
     assert.equal(preflight.status, 204);
-    assert.match(
-      preflight.headers.get('Access-Control-Allow-Headers') || '',
-      /X-QA-Bypass-Secret/
+    assert.equal(
+      preflight.headers.get('Access-Control-Allow-Origin'),
+      'https://illidan904.github.io'
     );
+    const allowedHeadersLower = new Set(
+      (preflight.headers.get('Access-Control-Allow-Headers') || '')
+        .split(',')
+        .map((h) => h.trim().toLowerCase())
+    );
+    for (const reqHeader of requiredLoginHeaders) {
+      assert.ok(
+        allowedHeadersLower.has(reqHeader.toLowerCase()),
+        `Expected Access-Control-Allow-Headers to allow ${reqHeader}`
+      );
+    }
+
+    // 1b. End-to-end POST /api/auth/login with GitHub Pages Origin + compatibility headers + QA bypass succeeds
+    const webQaLoginRes = await worker.fetch(
+      new Request('https://pol.cyberservice.sbs/api/auth/login', {
+        method: 'POST',
+        headers: {
+          Origin: 'https://illidan904.github.io',
+          'Content-Type': 'application/json',
+          'X-Sentra-Client': 'SentraVPN/1.0.27',
+          'X-Client-Version': '1.0.27',
+          'X-App-Version': '1.0.27',
+          'X-Supported-Protocols': 'vless,vmess,trojan,ss,hy2,tuic',
+          'X-Device-Id': 'pw-qa-browser-01',
+          'X-Device-Name': 'Chromium QA',
+          'X-QA-Bypass-Secret': 'super-secret-qa-bypass-header',
+        },
+        body: JSON.stringify({ connect_code: '80281109', code: '80281109' }),
+      }),
+      env,
+      dummyCtx
+    );
+    assert.equal(webQaLoginRes.status, 200);
+    assert.equal(
+      webQaLoginRes.headers.get('Access-Control-Allow-Origin'),
+      'https://illidan904.github.io'
+    );
+    const webQaLoginJson = (await webQaLoginRes.json()) as {
+      success: boolean;
+      requires_2fa: boolean;
+      access_token?: string;
+    };
+    assert.equal(webQaLoginJson.success, true);
+    assert.equal(webQaLoginJson.requires_2fa, false);
+    assert.equal(webQaLoginJson.access_token, 'jwt_sentra_sentra_qa_tok_101');
 
     // 2. Without X-QA-Bypass-Secret, even SENTRA_TEST_CODE strictly requires Telegram 2FA
     const noHeaderRes = await worker.fetch(

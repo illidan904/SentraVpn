@@ -406,7 +406,7 @@ func TestTursoBatchedPipelineAnd48hStalePruning(t *testing.T) {
 					SQL  string `json:"sql"`
 					Args []struct {
 						Type  string `json:"type"`
-						Value string `json:"value"`
+						Value any    `json:"value"`
 					} `json:"args"`
 				} `json:"stmt"`
 			} `json:"requests"`
@@ -418,7 +418,11 @@ func TestTursoBatchedPipelineAnd48hStalePruning(t *testing.T) {
 			if item.Type == "execute" {
 				capturedSQL = append(capturedSQL, item.Stmt.SQL)
 				if strings.HasPrefix(item.Stmt.SQL, "DELETE FROM harvested_nodes") && len(item.Stmt.Args) == 1 {
-					capturedDeleteArg = item.Stmt.Args[0].Value
+					if s, ok := item.Stmt.Args[0].Value.(string); ok {
+						capturedDeleteArg = s
+					} else {
+						capturedDeleteArg = fmt.Sprint(item.Stmt.Args[0].Value)
+					}
 				}
 			}
 		}
