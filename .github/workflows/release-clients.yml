@@ -902,33 +902,32 @@ jobs:
 
           $raw = $env:TAURI_SIGNING_PRIVATE_KEY
           if ([string]::IsNullOrWhiteSpace($raw)) {
-            Write-Output "::error::TAURI_SIGNING_PRIVATE_KEY secret is empty"
+            Write-Output "::error::TAURI_SIGNING_PRIVATE_KEY secret is empty."
             exit 1
           }
 
           $trimmed = $raw.Trim()
-          if (-not $trimmed.StartsWith("untrusted comment:")) {
-            $decoded = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($trimmed))
-          } else {
-            $decoded = $trimmed
+          $decoded = $trimmed
+          for ($i = 0; $i -lt 2; $i++) {
+            if ($decoded.StartsWith("untrusted comment:")) { break }
+            $decoded = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String(($decoded -replace '\s+', ''))).Trim()
           }
 
-          $decoded = ($decoded -replace "`r`n", "`n" -replace "`r", "`n").Trim()
-          if (-not $decoded.StartsWith("untrusted comment:")) {
-            Write-Output "::error::TAURI_SIGNING_PRIVATE_KEY is invalid: missing leading 'untrusted comment:' header"
+          $normalized = ($decoded -replace '\\n', "`n" -replace "`r`n", "`n" -replace "`r", "`n").Trim() + "`n"
+          if (-not $normalized.StartsWith("untrusted comment:")) {
+            Write-Output "::error::TAURI_SIGNING_PRIVATE_KEY is invalid: missing leading 'untrusted comment:' header."
             exit 1
           }
 
-          foreach ($line in ($decoded -split "`n")) {
+          foreach ($line in ($normalized -split "`n")) {
             if (-not [string]::IsNullOrWhiteSpace($line)) {
               Write-Output "::add-mask::$line"
             }
           }
 
-          $delimiter = "TAURI_KEY_EOF_$([guid]::NewGuid().ToString('N'))"
-          Add-Content -Path $env:GITHUB_ENV -Value "TAURI_SIGNING_PRIVATE_KEY<<$delimiter"
-          Add-Content -Path $env:GITHUB_ENV -Value $decoded
-          Add-Content -Path $env:GITHUB_ENV -Value $delimiter
+          $keyPath = Join-Path $env:RUNNER_TEMP "tauri-updater.key"
+          [System.IO.File]::WriteAllText($keyPath, $normalized, (New-Object System.Text.UTF8Encoding($false)))
+          "TAURI_SIGNING_PRIVATE_KEY=$keyPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
           if (-not [string]::IsNullOrEmpty($env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD)) {
             $passDelimiter = "TAURI_PASS_EOF_$([guid]::NewGuid().ToString('N'))"
