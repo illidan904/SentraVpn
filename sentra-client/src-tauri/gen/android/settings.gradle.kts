@@ -15,6 +15,7 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "Sentra Connect"
+gradle.startParameter.showStacktrace = org.gradle.api.logging.configuration.ShowStacktrace.ALWAYS
 include(":app")
 if (file("tauri.settings.gradle").exists()) {
     apply(from = "tauri.settings.gradle")

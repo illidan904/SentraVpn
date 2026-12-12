@@ -278,7 +278,7 @@ jobs:
       - name: Setup Rust with Android targets
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+          targets: aarch64-linux-android,armv7-linux-androideabi
 
       - name: Cache Rust dependencies (Android targets)
         uses: Swatinem/rust-cache@v2
@@ -318,7 +318,7 @@ jobs:
             fs.writeFileSync(cargoPath, cargo);
           ' 2>&1 | tee -a "$BUILD_LOG_FILE"
 
-      - name: Bundle sing-box native Android binaries (arm64-v8a, armeabi-v7a, x86_64)
+      - name: Bundle sing-box native Android binaries (arm64-v8a, armeabi-v7a)
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -327,7 +327,8 @@ jobs:
           echo "Bundle sing-box native Android binaries" > "$STEP_TRACKER_FILE"
           JNI_BASE="sentra-client/src-tauri/gen/android/app/src/main/jniLibs"
           SIDECAR_DIR="sentra-client/src-tauri/binaries"
-          mkdir -p "$JNI_BASE/arm64-v8a" "$JNI_BASE/armeabi-v7a" "$JNI_BASE/x86_64" "$SIDECAR_DIR"
+          rm -rf "$JNI_BASE/x86_64" "$SIDECAR_DIR/sing-box-x86_64-linux-android"
+          mkdir -p "$JNI_BASE/arm64-v8a" "$JNI_BASE/armeabi-v7a" "$SIDECAR_DIR"
 
           LATEST_TAG=$(curl -fsSL --retry 3 --retry-delay 2 \
             -H "Authorization: Bearer ${GH_TOKEN}" \
@@ -394,22 +395,19 @@ jobs:
 
           download_arch "arm64" "arm64-v8a" "aarch64-linux-android" 2>&1 | tee -a "$BUILD_LOG_FILE"
           download_arch "armv7" "armeabi-v7a" "armv7-linux-androideabi" 2>&1 | tee -a "$BUILD_LOG_FILE"
-          download_arch "amd64" "x86_64" "x86_64-linux-android" 2>&1 | tee -a "$BUILD_LOG_FILE"
 
           for check_file in \
             "$JNI_BASE/arm64-v8a/libsingbox.so" \
             "$JNI_BASE/armeabi-v7a/libsingbox.so" \
-            "$JNI_BASE/x86_64/libsingbox.so" \
             "$SIDECAR_DIR/sing-box-aarch64-linux-android" \
-            "$SIDECAR_DIR/sing-box-armv7-linux-androideabi" \
-            "$SIDECAR_DIR/sing-box-x86_64-linux-android"; do
+            "$SIDECAR_DIR/sing-box-armv7-linux-androideabi"; do
             if [ ! -s "$check_file" ]; then
               echo "::error::Required Android sing-box binary missing or empty: $check_file" | tee -a "$BUILD_LOG_FILE"
               exit 1
             fi
           done
 
-      - name: Bundle tun2socks native Android binaries (arm64-v8a, armeabi-v7a, x86_64)
+      - name: Bundle tun2socks native Android binaries (arm64-v8a, armeabi-v7a)
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -417,7 +415,7 @@ jobs:
           set -euo pipefail
           echo "Bundle tun2socks native Android binaries" > "$STEP_TRACKER_FILE"
           JNI_BASE="sentra-client/src-tauri/gen/android/app/src/main/jniLibs"
-          mkdir -p "$JNI_BASE/arm64-v8a" "$JNI_BASE/armeabi-v7a" "$JNI_BASE/x86_64"
+          mkdir -p "$JNI_BASE/arm64-v8a" "$JNI_BASE/armeabi-v7a"
 
           T2S_LATEST=$(curl -fsSL --retry 3 --retry-delay 2 \
             -H "Authorization: Bearer ${GH_TOKEN}" \
@@ -465,29 +463,55 @@ jobs:
 
           download_tun2socks "arm64" "arm64-v8a" 2>&1 | tee -a "$BUILD_LOG_FILE"
           download_tun2socks "armv7" "armeabi-v7a" 2>&1 | tee -a "$BUILD_LOG_FILE"
-          download_tun2socks "amd64" "x86_64" 2>&1 | tee -a "$BUILD_LOG_FILE"
 
-      - name: Verify arm64-v8a native ELF binaries before APK packaging
+      - name: Verify Android native ELF & sidecar binaries (no duplicates)
         shell: bash
         run: |
           set -euo pipefail
-          echo "Verify arm64-v8a native ELF binaries" > "$STEP_TRACKER_FILE"
-          JNI_ARM64="sentra-client/src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a"
-          for bin_name in libsingbox.so libtun2socks.so; do
-            bin_path="$JNI_ARM64/$bin_name"
-            if [ ! -s "$bin_path" ]; then
-              echo "::error::Missing or empty $bin_path" | tee -a "$BUILD_LOG_FILE"
-              exit 1
-            fi
-            file_info=$(file "$bin_path")
-            elf_info=$(readelf -h "$bin_path" | grep -E "Class:|Machine:" || true)
-            echo "[ELF Check] $bin_name -> $file_info" | tee -a "$BUILD_LOG_FILE"
-            echo "$elf_info" | tee -a "$BUILD_LOG_FILE"
-            if ! echo "$file_info $elf_info" | grep -qiE "aarch64|ARM aarch64"; then
-              echo "::error::$bin_name in arm64-v8a is NOT ARM64/aarch64 ELF!" | tee -a "$BUILD_LOG_FILE"
+          echo "Verify Android native ELF & sidecar binaries" > "$STEP_TRACKER_FILE"
+          JNI_BASE="sentra-client/src-tauri/gen/android/app/src/main/jniLibs"
+          SIDECAR_DIR="sentra-client/src-tauri/binaries"
+
+          for abi_dir in arm64-v8a armeabi-v7a; do
+            for bin_name in libsingbox.so libtun2socks.so; do
+              bin_path="$JNI_BASE/$abi_dir/$bin_name"
+              if [ ! -s "$bin_path" ]; then
+                echo "::error::Missing or empty $bin_path" | tee -a "$BUILD_LOG_FILE"
+                exit 1
+              fi
+              file_info=$(file "$bin_path")
+              elf_info=$(readelf -h "$bin_path" | grep -E "Class:|Machine:" || true)
+              echo "[ELF Check] $abi_dir/$bin_name -> $file_info" | tee -a "$BUILD_LOG_FILE"
+              echo "$elf_info" | tee -a "$BUILD_LOG_FILE"
+              if [ "$abi_dir" = "arm64-v8a" ]; then
+                if ! echo "$file_info $elf_info" | grep -qiE "aarch64|ARM aarch64"; then
+                  echo "::error::$bin_name in arm64-v8a is NOT ARM64/aarch64 ELF!" | tee -a "$BUILD_LOG_FILE"
+                  exit 1
+                fi
+              else
+                if ! echo "$file_info $elf_info" | grep -qiE "ELF 32-bit.*ARM|ARM, EABI5"; then
+                  echo "::error::$bin_name in armeabi-v7a is NOT 32-bit ARM ELF!" | tee -a "$BUILD_LOG_FILE"
+                  exit 1
+                fi
+              fi
+            done
+          done
+
+          for sidecar_file in \
+            "$SIDECAR_DIR/sing-box-aarch64-linux-android" \
+            "$SIDECAR_DIR/sing-box-armv7-linux-androideabi"; do
+            if [ ! -s "$sidecar_file" ]; then
+              echo "::error::Required Tauri externalBin sidecar missing or empty: $sidecar_file" | tee -a "$BUILD_LOG_FILE"
               exit 1
             fi
           done
+
+          dups=$(find sentra-client/src-tauri/resources sentra-client/src-tauri/gen/android/app/src/main/assets \
+            -type f \( -name "*sing-box*" -o -name "*singbox*" -o -name "*tun2socks*" \) 2>/dev/null || true)
+          if [ -n "$dups" ]; then
+            echo "::error::Duplicate native sidecar binaries found in resources/assets (must reside only in jniLibs and binaries/): $dups" | tee -a "$BUILD_LOG_FILE"
+            exit 1
+          fi
 
       - name: Prepare Android release signing keystore
         shell: bash
@@ -512,16 +536,54 @@ jobs:
               rm -f "$KEYSTORE_FILE"
               exit 1
             fi
+            if ! keytool -list -keystore "$KEYSTORE_FILE" -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" >/dev/null 2>&1; then
+              echo "::error::Decoded ANDROID_KEYSTORE_BASE64 failed keytool validation (invalid keystore, password, or alias '${KEY_ALIAS}')." | tee -a "$BUILD_LOG_FILE"
+              rm -f "$KEYSTORE_FILE"
+              exit 1
+            fi
+            RESOLVED_KEY_PASSWORD="${KEY_PASSWORD:-$KEYSTORE_PASSWORD}"
             {
               echo "ANDROID_KEYSTORE_PATH=${KEYSTORE_FILE}"
               echo "ANDROID_KEYSTORE_PASSWORD=${KEYSTORE_PASSWORD}"
               echo "ANDROID_KEY_ALIAS=${KEY_ALIAS}"
-              echo "ANDROID_KEY_PASSWORD=${KEY_PASSWORD:-$KEYSTORE_PASSWORD}"
+              echo "ANDROID_KEY_PASSWORD=${RESOLVED_KEY_PASSWORD}"
             } >> "$GITHUB_ENV"
-            echo "Decoded persistent release keystore to ${KEYSTORE_FILE} and exported ANDROID_KEYSTORE_* to GITHUB_ENV."
+            echo "Decoded and validated persistent release keystore at ${KEYSTORE_FILE} (alias=${KEY_ALIAS})."
           else
-            echo "::notice::ANDROID_KEYSTORE_BASE64 secret is not configured; falling back to default local/debug signing config."
+            FALLBACK_PASS="sentra-ci-$(head -c 12 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 16)"
+            FALLBACK_ALIAS="sentra-ci-release"
+            echo "::add-mask::${FALLBACK_PASS}"
+            keytool -genkeypair \
+              -keystore "$KEYSTORE_FILE" \
+              -storetype PKCS12 \
+              -storepass "$FALLBACK_PASS" \
+              -alias "$FALLBACK_ALIAS" \
+              -keypass "$FALLBACK_PASS" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 365 \
+              -dname "CN=SentraVPN CI, OU=Release, O=SentraVPN, L=Cloud, ST=CI, C=US" >/dev/null
+            if [ ! -s "$KEYSTORE_FILE" ] || ! keytool -list -keystore "$KEYSTORE_FILE" -storepass "$FALLBACK_PASS" -alias "$FALLBACK_ALIAS" >/dev/null 2>&1; then
+              echo "::error::Failed to generate or validate fallback Android release keystore." | tee -a "$BUILD_LOG_FILE"
+              exit 1
+            fi
+            {
+              echo "ANDROID_KEYSTORE_PATH=${KEYSTORE_FILE}"
+              echo "ANDROID_KEYSTORE_PASSWORD=${FALLBACK_PASS}"
+              echo "ANDROID_KEY_ALIAS=${FALLBACK_ALIAS}"
+              echo "ANDROID_KEY_PASSWORD=${FALLBACK_PASS}"
+            } >> "$GITHUB_ENV"
+            echo "::warning::ANDROID_KEYSTORE_BASE64 secret is not configured; generated fallback PKCS12 release keystore at ${KEYSTORE_FILE}."
           fi
+
+      - name: Configure Gradle stacktrace logging
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.gradle/init.d"
+          cat <<'EOF' > "$HOME/.gradle/init.d/stacktrace.gradle"
+          gradle.startParameter.showStacktrace = org.gradle.api.logging.configuration.ShowStacktrace.ALWAYS
+          EOF
 
       - name: Build production frontend bundle
         shell: bash
@@ -530,7 +592,7 @@ jobs:
           echo "Build production frontend bundle" > "$STEP_TRACKER_FILE"
           npm run build --workspace=sentra-connect 2>&1 | tee -a "$BUILD_LOG_FILE"
 
-      - name: Compile Rust Android libraries & Gradle APKs (Universal, ARMv8, ARMv7, x64)
+      - name: Compile Rust Android libraries & Gradle APKs (Universal, ARMv8, ARMv7)
         working-directory: sentra-client
         shell: bash
         env:
@@ -542,17 +604,33 @@ jobs:
           set -euo pipefail
           echo "Compile Rust Android libraries & Gradle APKs" > "$STEP_TRACKER_FILE"
           npm run tauri -- android build \
+            --verbose \
             --apk \
             --target aarch64 \
-            --target armv7 \
-            --target x86_64 2>&1 | tee -a "$BUILD_LOG_FILE"
+            --target armv7 2>&1 | tee -a "$BUILD_LOG_FILE"
 
           npm run tauri -- android build \
+            --verbose \
             --apk \
             --split-per-abi \
             --target aarch64 \
-            --target armv7 \
-            --target x86_64 2>&1 | tee -a "$BUILD_LOG_FILE"
+            --target armv7 2>&1 | tee -a "$BUILD_LOG_FILE"
+
+      - name: Diagnose Android Gradle failure (--stacktrace --info)
+        if: failure()
+        working-directory: sentra-client/src-tauri/gen/android
+        shell: bash
+        env:
+          ORG_GRADLE_PROJECT_versionName: ${{ needs.health-checks.outputs.app_version }}
+          ORG_GRADLE_PROJECT_versionCode: ${{ needs.health-checks.outputs.version_code }}
+          ORG_GRADLE_PROJECT_abiList: "arm64-v8a,armeabi-v7a"
+          ORG_GRADLE_PROJECT_archList: "arm64,arm"
+          ORG_GRADLE_PROJECT_targetList: "aarch64,armv7"
+        run: |
+          set +e
+          echo "=== Re-running Android Gradle release tasks with --stacktrace --info ===" | tee -a "$BUILD_LOG_FILE"
+          ./gradlew :app:assembleUniversalRelease :app:assembleArm64Release :app:assembleArmRelease --stacktrace --info 2>&1 | tee -a "$BUILD_LOG_FILE"
+          exit 0
 
       - name: Collect and rename exact Android release APKs
         shell: bash
@@ -587,34 +665,46 @@ jobs:
           copy_apk "SentraVPN-Android-Universal.apk" "universal"
           copy_apk "SentraVPN-Android-ARMv8.apk" "arm64" "arm64-v8a"
           copy_apk "SentraVPN-Android-ARMv7.apk" "arm" "armeabi-v7a"
-          copy_apk "SentraVPN-Android-x64.apk" "x86_64"
 
           ls -lh "$OUT_DIR"
 
-      - name: Verify arm64-v8a native .so entries inside final release APKs
+      - name: Verify arm64-v8a & armeabi-v7a native .so entries inside final release APKs
         shell: bash
         run: |
           set -euo pipefail
           echo "Verify native .so entries inside release APKs" > "$STEP_TRACKER_FILE"
           OUT_DIR="${GITHUB_WORKSPACE}/release-android"
-          for apk_name in SentraVPN-Android-Universal.apk SentraVPN-Android-ARMv8.apk; do
-            apk_path="$OUT_DIR/$apk_name"
+
+          check_apk_libs() {
+            local apk_name="$1"
+            shift
+            local apk_path="$OUT_DIR/$apk_name"
             echo "Inspecting $apk_name native libraries:" | tee -a "$BUILD_LOG_FILE"
+            local listing
             listing=$(unzip -l "$apk_path")
-            for so_entry in "lib/arm64-v8a/libsingbox.so" "lib/arm64-v8a/libtun2socks.so"; do
-              matched=$(echo "$listing" | grep -F "$so_entry" || true)
-              if [ -z "$matched" ]; then
-                echo "::error::$apk_name is missing $so_entry!" | tee -a "$BUILD_LOG_FILE"
-                exit 1
-              fi
-              size_bytes=$(echo "$matched" | awk '{print $1}' | head -n 1)
-              if [ -z "$size_bytes" ] || [ "$size_bytes" -le 0 ]; then
-                echo "::error::$so_entry inside $apk_name has zero size!" | tee -a "$BUILD_LOG_FILE"
-                exit 1
-              fi
-              echo "  OK: $matched" | tee -a "$BUILD_LOG_FILE"
+            for abi_dir in "$@"; do
+              for so_name in libsingbox.so libtun2socks.so; do
+                local so_entry="lib/${abi_dir}/${so_name}"
+                local matched
+                matched=$(echo "$listing" | grep -F "$so_entry" || true)
+                if [ -z "$matched" ]; then
+                  echo "::error::$apk_name is missing $so_entry!" | tee -a "$BUILD_LOG_FILE"
+                  exit 1
+                fi
+                local size_bytes
+                size_bytes=$(echo "$matched" | awk '{print $1}' | head -n 1)
+                if [ -z "$size_bytes" ] || [ "$size_bytes" -le 0 ]; then
+                  echo "::error::$so_entry inside $apk_name has zero size!" | tee -a "$BUILD_LOG_FILE"
+                  exit 1
+                fi
+                echo "  OK: $matched" | tee -a "$BUILD_LOG_FILE"
+              done
             done
-          done
+          }
+
+          check_apk_libs "SentraVPN-Android-Universal.apk" "arm64-v8a" "armeabi-v7a"
+          check_apk_libs "SentraVPN-Android-ARMv8.apk" "arm64-v8a"
+          check_apk_libs "SentraVPN-Android-ARMv7.apk" "armeabi-v7a"
 
       - name: Upload Android APK artifacts
         uses: actions/upload-artifact@v4
@@ -791,7 +881,7 @@ jobs:
           }
 
           for ($i = 0; $i -lt 2; $i++) {
-            if ($rawKey -match 'untrusted comment:') { break }
+            if ($rawKey.TrimStart().StartsWith('untrusted comment:')) { break }
             try {
               $compact = ($rawKey -replace '\s+', '')
               $decoded = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($compact))
@@ -806,8 +896,8 @@ jobs:
           }
 
           $normalizedKey = ($rawKey -replace '\\n', "`n" -replace "`r`n", "`n" -replace "`r", "`n").Trim()
-          if ($normalizedKey -notmatch 'untrusted comment:') {
-            throw "TAURI_SIGNING_PRIVATE_KEY is invalid: missing 'untrusted comment:' header even after base64 decoding. Re-generate via .github/workflows/generate-signing-key.yml."
+          if (-not $normalizedKey.StartsWith('untrusted comment:')) {
+            throw "TAURI_SIGNING_PRIVATE_KEY is invalid: missing leading 'untrusted comment:' header even after base64 decoding. Re-generate via .github/workflows/generate-signing-key.yml."
           }
 
           foreach ($line in ($normalizedKey -split "`n")) {
@@ -986,17 +1076,16 @@ jobs:
           name: sentravpn-windows-x64
           path: release-dist
 
-      - name: Verify all 6 release binaries & generate SHA256SUMS.txt
+      - name: Verify all 5 release binaries & generate SHA256SUMS.txt
         working-directory: release-dist
         shell: bash
         run: |
           set -euo pipefail
-          echo "Verify all 6 release binaries & generate SHA256SUMS.txt" > "$STEP_TRACKER_FILE"
+          echo "Verify all 5 release binaries & generate SHA256SUMS.txt" > "$STEP_TRACKER_FILE"
           REQUIRED_FILES=(
             "SentraVPN-Android-Universal.apk"
             "SentraVPN-Android-ARMv8.apk"
             "SentraVPN-Android-ARMv7.apk"
-            "SentraVPN-Android-x64.apk"
             "SentraVPN-Windows-Setup-x64.exe"
             "SentraVPN-Windows-Portable-x64.zip"
           )
@@ -1026,7 +1115,6 @@ jobs:
             - `SentraVPN-Android-Universal.apk` — مناسب تمام گوشی‌ها و تبلت‌های اندروید (پیشنهادی)
             - `SentraVPN-Android-ARMv8.apk` — مناسب گوشی‌های ۶۴ بیتی جدید (حجم کمتر)
             - `SentraVPN-Android-ARMv7.apk` — مناسب گوشی‌های ۳۲ بیتی قدیمی‌تر
-            - `SentraVPN-Android-x64.apk` — مناسب دستگاه‌ها و شبیه‌سازهای x86_64
 
             ### 💻 Windows
             - `SentraVPN-Windows-Setup-x64.exe` — نسخه نصبی رسمی ویندوز ۶۴ بیتی
@@ -1040,7 +1128,6 @@ jobs:
             release-dist/SentraVPN-Android-Universal.apk
             release-dist/SentraVPN-Android-ARMv8.apk
             release-dist/SentraVPN-Android-ARMv7.apk
-            release-dist/SentraVPN-Android-x64.apk
             release-dist/SentraVPN-Windows-Setup-x64.exe
             release-dist/SentraVPN-Windows-Portable-x64.zip
             release-dist/SentraVPN-Windows-Setup-x64.exe.sig

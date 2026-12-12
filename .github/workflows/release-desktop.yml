@@ -283,26 +283,27 @@ jobs:
 
           RAW_KEY="${RAW_SIGNING_KEY:-}"
           if [ -z "$(printf '%s' "$RAW_KEY" | tr -d '[:space:]')" ]; then
-            echo "::error::TAURI_SIGNING_PRIVATE_KEY secret is empty. Run .github/workflows/generate-signing-key.yml and paste its single-line base64 output into GitHub Secrets."
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY secret is empty. Run .github/workflows/generate-signing-key.yml and paste its PRIVATE_KEY_BASE64 output into GitHub Secrets."
             exit 1
           fi
 
+          RAW_KEY="$(printf '%s' "$RAW_KEY" | sed 's/^[[:space:]]*//')"
           for _ in 1 2; do
-            if printf '%s' "$RAW_KEY" | grep -q 'untrusted comment:'; then
+            if [[ "$RAW_KEY" == "untrusted comment:"* ]]; then
               break
             fi
             COMPACT_KEY="$(printf '%s' "$RAW_KEY" | tr -d '[:space:]')"
-            DECODED_KEY="$(printf '%s' "$COMPACT_KEY" | (base64 -d 2>/dev/null || base64 -D 2>/dev/null) || true)"
+            DECODED_KEY="$(printf '%s' "$COMPACT_KEY" | base64 -d 2>/dev/null || printf '%s' "$COMPACT_KEY" | base64 -D 2>/dev/null || true)"
             if [ -n "$DECODED_KEY" ]; then
-              RAW_KEY="$DECODED_KEY"
+              RAW_KEY="$(printf '%s' "$DECODED_KEY" | sed 's/^[[:space:]]*//')"
             else
               break
             fi
           done
 
           NORMALIZED_KEY="$(printf '%s\n' "$RAW_KEY" | awk '{ gsub(/\\n/, "\n"); gsub(/\r/, ""); print }')"
-          if ! printf '%s' "$NORMALIZED_KEY" | grep -q 'untrusted comment:'; then
-            echo "::error::TAURI_SIGNING_PRIVATE_KEY is invalid: missing 'untrusted comment:' header even after base64 decoding. Re-generate via .github/workflows/generate-signing-key.yml."
+          if [[ "$NORMALIZED_KEY" != "untrusted comment:"* ]]; then
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY is invalid: missing leading 'untrusted comment:' header even after base64 decoding. Re-generate via .github/workflows/generate-signing-key.yml."
             exit 1
           fi
 
@@ -339,7 +340,7 @@ jobs:
           }
 
           for ($i = 0; $i -lt 2; $i++) {
-            if ($rawKey -match 'untrusted comment:') { break }
+            if ($rawKey.TrimStart().StartsWith('untrusted comment:')) { break }
             try {
               $compact = ($rawKey -replace '\s+', '')
               $decoded = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($compact))
@@ -354,8 +355,8 @@ jobs:
           }
 
           $normalizedKey = ($rawKey -replace '\\n', "`n" -replace "`r`n", "`n" -replace "`r", "`n").Trim()
-          if ($normalizedKey -notmatch 'untrusted comment:') {
-            throw "TAURI_SIGNING_PRIVATE_KEY is invalid: missing 'untrusted comment:' header even after base64 decoding. Re-generate via .github/workflows/generate-signing-key.yml."
+          if (-not $normalizedKey.StartsWith('untrusted comment:')) {
+            throw "TAURI_SIGNING_PRIVATE_KEY is invalid: missing leading 'untrusted comment:' header even after base64 decoding. Re-generate via .github/workflows/generate-signing-key.yml."
           }
 
           foreach ($line in ($normalizedKey -split "`n")) {

@@ -19,11 +19,21 @@ val releaseStoreFilePath = resolveSigningProp("storeFile", "ANDROID_KEYSTORE_PAT
 val releaseStorePassword = resolveSigningProp("storePassword", "ANDROID_KEYSTORE_PASSWORD")
 val releaseKeyAlias = resolveSigningProp("keyAlias", "ANDROID_KEY_ALIAS")
 val releaseKeyPassword = resolveSigningProp("keyPassword", "ANDROID_KEY_PASSWORD")
-val hasReleaseSigning = !releaseStoreFilePath.isNullOrEmpty()
-    && file(releaseStoreFilePath).exists()
+val releaseStoreFile = releaseStoreFilePath?.let { file(it) }
+val hasReleaseSigning = releaseStoreFile != null
+    && releaseStoreFile.exists()
+    && releaseStoreFile.length() > 0L
     && !releaseStorePassword.isNullOrEmpty()
     && !releaseKeyAlias.isNullOrEmpty()
     && !releaseKeyPassword.isNullOrEmpty()
+
+val isCiReleaseBuild = System.getenv("CI").equals("true", ignoreCase = true)
+    && gradle.startParameter.taskNames.any { it.contains("Release", ignoreCase = true) }
+if (isCiReleaseBuild && !hasReleaseSigning) {
+    throw GradleException(
+        "CI release build requires valid ANDROID_KEYSTORE_PATH, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, and ANDROID_KEY_PASSWORD."
+    )
+}
 
 val resolvedVersionName = (findProperty("versionName") as? String)?.trim()?.removePrefix("v")?.ifEmpty { null } ?: "1.0.15"
 val resolvedVersionCode = (findProperty("versionCode") as? String)?.trim()?.toIntOrNull() ?: 10015
@@ -48,14 +58,14 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
     }
 
     signingConfigs {
         if (hasReleaseSigning) {
             create("release") {
-                storeFile = file(releaseStoreFilePath!!)
+                storeFile = releaseStoreFile!!
                 storePassword = releaseStorePassword
                 keyAlias = releaseKeyAlias
                 keyPassword = releaseKeyPassword
