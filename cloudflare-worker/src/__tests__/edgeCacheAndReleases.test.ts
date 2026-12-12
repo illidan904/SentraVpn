@@ -558,3 +558,261 @@ test('Telegram auto-captures APK/EXE/ZIP file_id from admin private chat, manage
     sqlite.close();
   }
 });
+
+test('GET /nodes & /api/v1/nodes/snapshot hit Cloudflare Edge Cache with 0 D1 reads, SWR 60/300, deterministic ETag/304, and 50-node diversity cap', async () => {
+  const sqlite = setupTestDb();
+  const { db, getReadCount, resetReadCount } = createCountingSqliteD1(sqlite);
+  const { cache } = createInMemoryEdgeCache();
+
+  setEdgeCacheOverrideForTests(cache);
+  resetEdgeOriginForTests();
+  resetAllWorkerCachesForTests();
+
+  const env: Env = {
+    DB: db,
+    JWT_SECRET: 'pub-nodes-jwt-secret',
+  };
+
+  try {
+    // Seed 72 active donated nodes across 4 countries and multiple protocols
+    const countries = [
+      { code: 'DE', name: 'آلمان 🇩🇪' },
+      { code: 'NL', name: 'هلند 🇳🇱' },
+      { code: 'FI', name: 'فنلاند 🇫🇮' },
+      { code: 'US', name: 'آمریکا 🇺🇸' },
+    ];
+    const protocols = ['vless', 'trojan', 'shadowsocks', 'hysteria2', 'tuic'];
+    const insertStmt = sqlite.prepare(
+      `INSERT INTO donated_outbounds
+         (tag, protocol, server_address, server_port, config_json, country_code, country_name, status, latency_ms, health_score, is_official, allow_web, allow_download, fingerprint_sha256)
+       VALUES
+         (?, ?, ?, ?, ?, ?, ?, 'active', ?, 95, 0, 1, 1, ?)`
+    );
+
+    for (let i = 0; i < 72; i += 1) {
+      const country = countries[i % countries.length];
+      const proto = protocols[i % protocols.length];
+      const tag = `${country.code}-${proto}-${i + 1}`;
+      const server = `10.20.${Math.floor(i / 250)}.${(i % 200) + 1}`;
+      const cfg = JSON.stringify({
+        type: proto,
+        tag,
+        server,
+        server_port: 443,
+      });
+      insertStmt.run(
+        tag,
+        proto,
+        server,
+        443,
+        cfg,
+        country.code,
+        country.name,
+        40 + i,
+        `fp-pub-${i + 1}`
+      );
+    }
+
+    // 1. First GET /nodes -> Edge Cache MISS, returns capped <= 50 diverse healthy nodes + SWR headers + ETag
+    resetReadCount();
+    const missRes = await routeRequest(
+      new Request('https://sentra-core.kziepr.workers.dev/nodes'),
+      env
+    );
+    assert.equal(missRes.status, 200);
+    assert.equal(missRes.headers.get('X-Sentra-Cache'), 'MISS');
+    assert.equal(
+      missRes.headers.get('Cache-Control'),
+      'public, max-age=60, stale-while-revalidate=300'
+    );
+    const etag1 = missRes.headers.get('ETag') || '';
+    assert.ok(etag1.startsWith('"sn-'), `Expected deterministic fnv1a ETag, got ${etag1}`);
+    assert.ok(getReadCount() > 0);
+
+    const body1 = (await missRes.json()) as {
+      success: boolean;
+      count: number;
+      max_cap: number;
+      nodes: Array<{ country_code: string; protocol: string }>;
+    };
+    assert.equal(body1.success, true);
+    assert.equal(body1.max_cap, 50);
+    assert.equal(body1.count, 50);
+    assert.equal(body1.nodes.length, 50);
+    const distinctCountries = new Set(body1.nodes.map((n) => n.country_code));
+    assert.equal(distinctCountries.size, 4, 'Diversity selector must represent all 4 countries');
+
+    // 2. Second GET /nodes -> Edge Cache HIT with 0 D1 reads and identical ETag
+    resetReadCount();
+    const hitRes = await routeRequest(
+      new Request('https://sentra-core.kziepr.workers.dev/nodes'),
+      env
+    );
+    assert.equal(hitRes.status, 200);
+    assert.equal(hitRes.headers.get('X-Sentra-Cache'), 'HIT');
+    assert.equal(hitRes.headers.get('ETag'), etag1);
+    assert.equal(getReadCount(), 0, 'GET /nodes Edge Cache HIT must perform ZERO D1 reads');
+
+    // 3. Conditional GET /nodes with matching If-None-Match -> 304 Not Modified with 0 D1 reads
+    resetReadCount();
+    const notModRes = await routeRequest(
+      new Request('https://sentra-core.kziepr.workers.dev/nodes', {
+        headers: { 'If-None-Match': etag1 },
+      }),
+      env
+    );
+    assert.equal(notModRes.status, 304);
+    assert.equal(notModRes.headers.get('X-Sentra-Cache'), 'HIT-304');
+    assert.equal(getReadCount(), 0);
+
+    // 4. Restricted client (`X-Supported-Protocols: vless,trojan`) filters out hy2/tuic/ss cleanly
+    const filteredRes = await routeRequest(
+      new Request('https://sentra-core.kziepr.workers.dev/api/v1/nodes/snapshot', {
+        headers: {
+          'X-Client-Version': '1.0.27',
+          'X-Supported-Protocols': 'vless,trojan',
+        },
+      }),
+      env
+    );
+    assert.equal(filteredRes.status, 200);
+    const filteredBody = (await filteredRes.json()) as {
+      nodes: Array<{ protocol: string }>;
+    };
+    assert.ok(filteredBody.nodes.length > 0);
+    assert.ok(
+      filteredBody.nodes.every((n) => n.protocol === 'vless' || n.protocol === 'trojan'),
+      'Restricted client must only receive compatible protocols'
+    );
+
+    // 5. Legacy pre-1.0 client (`X-Client-Version: 0.9.5` with no X-Supported-Protocols) omits hy2/tuic
+    const legacyRes = await routeRequest(
+      new Request('https://sentra-core.kziepr.workers.dev/nodes', {
+        headers: { 'X-Client-Version': '0.9.5' },
+      }),
+      env
+    );
+    assert.equal(legacyRes.status, 200);
+    const legacyBody = (await legacyRes.json()) as {
+      nodes: Array<{ protocol: string }>;
+    };
+    assert.ok(legacyBody.nodes.length > 0);
+    assert.ok(
+      legacyBody.nodes.every((n) => n.protocol !== 'hysteria2' && n.protocol !== 'tuic'),
+      'Legacy 0.x clients without capability header must not receive hy2/tuic nodes'
+    );
+  } finally {
+    setEdgeCacheOverrideForTests(undefined);
+    resetEdgeOriginForTests();
+    resetAllWorkerCachesForTests();
+    sqlite.close();
+  }
+});
+
+test('syncHarvestedNodesToTurso batches multi-row upserts in a single write transaction and hard-prunes 48h stale nodes', async () => {
+  const {
+    syncHarvestedNodesToTurso,
+    setTursoClientFactoryForTests,
+    resetTursoClientForTests,
+  } = await import('../turso.ts');
+
+  const executedSql: string[] = [];
+  let writeBatchCalls = 0;
+  let lastWriteBatchStmtCount = 0;
+  const staleIso = new Date(Date.now() - 60 * 60 * 60 * 1000).toISOString();
+
+  setTursoClientFactoryForTests(() => ({
+    async execute(stmt) {
+      const sql = typeof stmt === 'string' ? stmt : stmt.sql;
+      executedSql.push(sql);
+      if (sql.includes('FROM harvested_nodes')) {
+        return {
+          rows: [
+            {
+              id: 99,
+              fingerprint_sha256: 'stale-fp-99',
+              protocol: 'vless',
+              server_address: '198.51.100.99',
+              server_port: 443,
+              status: 'inactive',
+              consecutive_passes: 0,
+              consecutive_failures: 10,
+              last_verified_at: staleIso,
+              last_checked_at: staleIso,
+              updated_at: staleIso,
+            },
+          ] as unknown as Array<Record<string, unknown>>,
+          rowsAffected: 0,
+        };
+      }
+      return { rows: [], rowsAffected: 0 };
+    },
+    async batch(stmts) {
+      const sqls = stmts.map((s) => (typeof s === 'string' ? s : s.sql));
+      executedSql.push(...sqls);
+      const isSchemaInit = sqls.some((sql) => sql.includes('CREATE TABLE'));
+      if (!isSchemaInit) {
+        writeBatchCalls += 1;
+        lastWriteBatchStmtCount = stmts.length;
+      }
+      return [];
+    },
+  }) as unknown as ReturnType<NonNullable<Parameters<typeof setTursoClientFactoryForTests>[0]>>);
+
+  try {
+    const nowIso = new Date().toISOString();
+    const nodes = Array.from({ length: 25 }, (_, i) => ({
+      fingerprint_sha256: `fp-batch-${i}`,
+      tag: `NL-${i}`,
+      label: `NL-${i}`,
+      display_name: `NL-${i}`,
+      protocol: 'vless',
+      server_address: `203.0.113.${i + 1}`,
+      server_port: 443,
+      config_json: '{}',
+      compiled_outbound_json: '{}',
+      raw_link: `vless://11111111-1111-1111-1111-111111111111@203.0.113.${i + 1}:443`,
+      country_code: 'NL',
+      country_name: 'هلند 🇳🇱',
+      latency_ms: 80 + i,
+      avg_latency_ms: 80 + i,
+      jitter_ms: 5,
+      speed_mbps: 10,
+      speed_score: 90,
+      quality_score: 90,
+      health_score: 90,
+      verified_at: nowIso,
+    }));
+
+    const summary = await syncHarvestedNodesToTurso(
+      {
+        TURSO_DATABASE_URL: 'libsql://sentra-test.turso.io',
+        TURSO_AUTH_TOKEN: 'test-token',
+      },
+      nodes,
+      {
+        runner: 'test-runner',
+        checkedAtIso: nowIso,
+        nowMs: Date.now(),
+        inputCount: 25,
+        rejectedCount: 0,
+      }
+    );
+
+    assert.equal(summary.ok, true);
+    if (summary.ok) {
+      assert.equal(summary.inserted, 25);
+      assert.equal(summary.deletedStale, 1);
+    }
+    assert.equal(writeBatchCalls, 1, 'All chunked upserts + 48h delete + history must run in 1 write batch');
+    assert.ok(lastWriteBatchStmtCount >= 4, 'Expected 2 chunked upsert statements + delete + run history');
+    assert.ok(
+      executedSql.some((s) => s.includes('DELETE FROM harvested_nodes')),
+      'Expected hard 48h stale deletion SQL statement'
+    );
+  } finally {
+    setTursoClientFactoryForTests(null);
+    resetTursoClientForTests();
+  }
+});
+

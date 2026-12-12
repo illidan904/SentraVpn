@@ -34,13 +34,12 @@ pub fn get_backend_urls() -> Vec<String> {
     ApiEndpointResolver::ordered_base_urls()
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(default)]
 pub struct SessionData {
     pub auth_token: String,
     pub subscription_token: String,
-    #[serde(default)]
     pub connect_code: Option<String>,
-    #[serde(default)]
     pub plan_tier: Option<String>,
     pub tier: String,
     pub username: String,
@@ -52,10 +51,7 @@ pub struct AuthManager;
 
 impl AuthManager {
     fn build_http_client() -> Result<reqwest::Client, String> {
-        reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(6))
-            .timeout(std::time::Duration::from_secs(12))
-            .build()
+        ApiEndpointResolver::build_control_plane_client(6, 12)
             .map_err(|e| format!("خطا در ساخت کلاینت ارتباطی HTTP: {}", e))
     }
 
@@ -279,14 +275,20 @@ impl AuthManager {
         let mut last_err = None;
         let initial_urls = get_backend_urls();
 
-        for base_url in &initial_urls {
+        for (idx, base_url) in initial_urls.iter().enumerate() {
             let url = format!("{}/api/v1/auth/register", base_url);
             info!("Registering user via endpoint: {}", url);
             match client.post(&url).json(&request_payload).send().await {
                 Ok(resp) => {
-                    if resp.status().is_server_error() {
-                        warn!("Backend {} returned HTTP {} on register; trying next fallback...", base_url, resp.status());
+                    if ApiEndpointResolver::should_failover_status(resp.status()) {
+                        warn!(
+                            "Backend {} returned HTTP {} on register; backing off before fallback...",
+                            base_url,
+                            resp.status()
+                        );
                         resp_opt = Some(resp);
+                        let backoff_ms = ApiEndpointResolver::compute_backoff_with_jitter_ms(idx);
+                        tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
                         continue;
                     }
                     mark_backend_url_working(base_url);
@@ -386,14 +388,20 @@ impl AuthManager {
         let mut last_err = None;
         let initial_urls = get_backend_urls();
 
-        for base_url in &initial_urls {
+        for (idx, base_url) in initial_urls.iter().enumerate() {
             let url = format!("{}/api/v1/auth/login", base_url);
             info!("Logging in via endpoint: {}", url);
             match client.post(&url).json(&request_payload).send().await {
                 Ok(resp) => {
-                    if resp.status().is_server_error() {
-                        warn!("Backend {} returned HTTP {} on login; trying next fallback...", base_url, resp.status());
+                    if ApiEndpointResolver::should_failover_status(resp.status()) {
+                        warn!(
+                            "Backend {} returned HTTP {} on login; backing off before fallback...",
+                            base_url,
+                            resp.status()
+                        );
                         resp_opt = Some(resp);
+                        let backoff_ms = ApiEndpointResolver::compute_backoff_with_jitter_ms(idx);
+                        tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
                         continue;
                     }
                     mark_backend_url_working(base_url);
@@ -407,7 +415,11 @@ impl AuthManager {
             }
         }
 
-        if resp_opt.as_ref().map(|r| r.status().is_server_error()).unwrap_or(true) {
+        if resp_opt
+            .as_ref()
+            .map(|r| ApiEndpointResolver::should_failover_status(r.status()))
+            .unwrap_or(true)
+        {
             for base_url in discover_untried_fallback_urls(&initial_urls).await {
                 let url = format!("{}/api/v1/auth/login", base_url);
                 info!("Retrying login via GitHub fallback endpoint: {}", url);
@@ -524,14 +536,20 @@ impl AuthManager {
         let mut last_err = None;
         let initial_urls = get_backend_urls();
 
-        for base_url in &initial_urls {
+        for (idx, base_url) in initial_urls.iter().enumerate() {
             let url = format!("{}/api/v1/auth/code-login", base_url);
             info!("Attempting authentication via endpoint: {}", url);
             match client.post(&url).json(&request_payload).send().await {
                 Ok(resp) => {
-                    if resp.status().is_server_error() {
-                        warn!("Backend {} returned HTTP {} on code-login; trying next fallback...", base_url, resp.status());
+                    if ApiEndpointResolver::should_failover_status(resp.status()) {
+                        warn!(
+                            "Backend {} returned HTTP {} on code-login; backing off before fallback...",
+                            base_url,
+                            resp.status()
+                        );
                         resp_opt = Some(resp);
+                        let backoff_ms = ApiEndpointResolver::compute_backoff_with_jitter_ms(idx);
+                        tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
                         continue;
                     }
                     mark_backend_url_working(base_url);
@@ -545,7 +563,11 @@ impl AuthManager {
             }
         }
 
-        if resp_opt.as_ref().map(|r| r.status().is_server_error()).unwrap_or(true) {
+        if resp_opt
+            .as_ref()
+            .map(|r| ApiEndpointResolver::should_failover_status(r.status()))
+            .unwrap_or(true)
+        {
             for base_url in discover_untried_fallback_urls(&initial_urls).await {
                 let url = format!("{}/api/v1/auth/code-login", base_url);
                 info!("Retrying code-login via GitHub fallback endpoint: {}", url);
@@ -617,14 +639,13 @@ impl AuthManager {
         let mut last_err = String::new();
 
         let initial_urls = get_backend_urls();
-        for base_url in &initial_urls {
+        for (idx, base_url) in initial_urls.iter().enumerate() {
             let url = format!("{}/api/v1/client/bootstrap", base_url);
             match client
                 .get(&url)
                 .header("X-Subscription-Token", subscription_token)
                 .header("X-Device-Id", &device_id)
                 .header("X-Device-Name", &device_name)
-                .header("X-App-Version", app_ver)
                 .send()
                 .await
             {
@@ -634,6 +655,15 @@ impl AuthManager {
                         .json()
                         .await
                         .map_err(|e| format!("خطا در پردازش پاسخ سرور: {}", e))?;
+                    if let Some(arr) = data.get("outbounds").and_then(|v| v.as_array()) {
+                        if !arr.is_empty() {
+                            let _ = crate::config_manager::ConfigManager::save_cached_nodes(
+                                &Self::app_data_dir(),
+                                arr,
+                                base_url,
+                            );
+                        }
+                    }
                     return Ok(data);
                 }
                 Ok(resp) => {
@@ -643,6 +673,10 @@ impl AuthManager {
                         return Err(format!("AUTH_EXPIRED: {}", body));
                     }
                     last_err = format!("HTTP {} از {}", status, base_url);
+                    if ApiEndpointResolver::should_failover_status(status) {
+                        let backoff_ms = ApiEndpointResolver::compute_backoff_with_jitter_ms(idx);
+                        tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                    }
                 }
                 Err(e) => {
                     last_err = format!("{} ({})", base_url, e);

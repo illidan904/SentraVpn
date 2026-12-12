@@ -1,25 +1,38 @@
+use rand::Rng;
+use reqwest::header::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::{info, warn};
 
+pub const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const SUPPORTED_PROTOCOLS_HEADER: &str = "vless,vmess,trojan,ss,hy2,tuic";
+
 pub const DEFAULT_PRIMARY_API_BASE: &str = "https://pol.cyberservice.sbs";
+pub const DEFAULT_SECONDARY_API_BASE: &str = "https://sentra-core.kziepr.workers.dev";
 
 pub const ENDPOINTS_MANIFEST_URLS: &[&str] = &[
     "https://raw.githubusercontent.com/illidan904/SentraVpn/main/endpoints.json",
     "https://cdn.jsdelivr.net/gh/illidan904/SentraVpn@main/endpoints.json",
 ];
 
+pub const STATIC_NODES_SNAPSHOT_URLS: &[&str] = &[
+    "https://raw.githubusercontent.com/illidan904/SentraVpn/main/nodes-snapshot.json",
+    "https://cdn.jsdelivr.net/gh/illidan904/SentraVpn@main/nodes-snapshot.json",
+];
+
 const ENDPOINTS_TTL_SECS: u64 = 15 * 60;
 const MAX_FALLBACK_APIS: usize = 8;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct EndpointsManifest {
+    #[serde(default)]
     pub schema_version: u32,
     #[serde(default)]
     pub updated_at: String,
+    #[serde(default)]
     pub primary_api: String,
     #[serde(default)]
     pub fallback_apis: Vec<String>,
@@ -29,10 +42,13 @@ pub struct EndpointsManifest {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct CachedEndpointsState {
-    #[serde(alias = "working_api")]
+    #[serde(default, alias = "working_api")]
     active_api_base: Option<String>,
+    #[serde(default)]
     primary_api: Option<String>,
+    #[serde(default)]
     fallback_apis: Vec<String>,
+    #[serde(default)]
     fetched_at_secs: u64,
 }
 
@@ -50,6 +66,61 @@ impl ApiEndpointResolver {
 
     fn cache_file_path() -> PathBuf {
         crate::auth::AuthManager::app_data_dir().join("endpoints_cache.json")
+    }
+
+    /// Returns true if an HTTP status warrants immediate domain failover (HTTP 429 or any 5xx).
+    pub fn should_failover_status(status: reqwest::StatusCode) -> bool {
+        status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+    }
+
+    /// Computes exponential backoff (base 250ms, capped at 4000ms) with +/-20% randomized jitter.
+    pub fn compute_backoff_with_jitter_ms(attempt: usize) -> u64 {
+        let shift = (attempt as u32).min(4);
+        let base_ms = 250u64.saturating_mul(1u64 << shift).min(4000);
+        let spread = ((base_ms as f64) * 0.2).round() as i64;
+        if spread <= 0 {
+            return base_ms;
+        }
+        let delta = rand::thread_rng().gen_range(-spread..=spread);
+        (base_ms as i64 + delta).max(50) as u64
+    }
+
+    /// Applies +/-20% randomized jitter to a background polling interval in seconds.
+    pub fn compute_jittered_interval_secs(base_secs: u64) -> u64 {
+        let safe_base = base_secs.max(1);
+        let spread = ((safe_base as f64) * 0.2).round() as i64;
+        if spread <= 0 {
+            return safe_base;
+        }
+        let delta = rand::thread_rng().gen_range(-spread..=spread);
+        (safe_base as i64 + delta).max(1) as u64
+    }
+
+    /// Builds a standard `reqwest::Client` carrying SentraVPN compatibility and capability
+    /// headers (`X-Client-Version`, `X-App-Version`, `X-Supported-Protocols`, `X-Sentra-Client`)
+    /// on all outgoing control-plane requests.
+    pub fn build_control_plane_client(
+        connect_secs: u64,
+        timeout_secs: u64,
+    ) -> Result<reqwest::Client, reqwest::Error> {
+        let mut headers = HeaderMap::new();
+        if let Ok(val) = HeaderValue::from_str(CLIENT_VERSION) {
+            headers.insert("X-Client-Version", val.clone());
+            headers.insert("X-App-Version", val);
+        }
+        headers.insert(
+            "X-Supported-Protocols",
+            HeaderValue::from_static(SUPPORTED_PROTOCOLS_HEADER),
+        );
+        if let Ok(ua_val) = HeaderValue::from_str(&format!("SentraVPN/{}", CLIENT_VERSION)) {
+            headers.insert("X-Sentra-Client", ua_val);
+        }
+
+        reqwest::Client::builder()
+            .default_headers(headers)
+            .connect_timeout(Duration::from_secs(connect_secs.max(1)))
+            .timeout(Duration::from_secs(timeout_secs.max(1)))
+            .build()
     }
 
     fn is_blocked_api_host(raw_host: &str) -> bool {
@@ -159,7 +230,7 @@ impl ApiEndpointResolver {
     }
 
     /// Returns deduplicated, priority-ordered API origins:
-    /// env overrides -> cached `active_api_base` -> manifest `primary_api` -> `fallback_apis` -> default.
+    /// env overrides -> cached `active_api_base` -> manifest `primary_api` -> `fallback_apis` -> primary -> secondary Worker.
     pub fn ordered_base_urls() -> Vec<String> {
         let mut urls: Vec<String> = Vec::new();
         for env_key in ["SENTRA_API_BASE_URL", "VITE_API_BASE_URL"] {
@@ -195,6 +266,9 @@ impl ApiEndpointResolver {
 
         if !urls.iter().any(|u| u == DEFAULT_PRIMARY_API_BASE) {
             urls.push(DEFAULT_PRIMARY_API_BASE.to_string());
+        }
+        if !urls.iter().any(|u| u == DEFAULT_SECONDARY_API_BASE) {
+            urls.push(DEFAULT_SECONDARY_API_BASE.to_string());
         }
         urls
     }
@@ -263,10 +337,7 @@ impl ApiEndpointResolver {
             }
         }
 
-        let client = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(4))
-            .timeout(std::time::Duration::from_secs(6))
-            .build()
+        let client = Self::build_control_plane_client(4, 6)
             .map_err(|e| format!("Failed to build ApiEndpointResolver HTTP client: {}", e))?;
 
         let mut fetched_primary: Option<String> = None;
@@ -288,7 +359,11 @@ impl ApiEndpointResolver {
             {
                 Ok(r) if r.status().is_success() => r,
                 Ok(r) => {
-                    warn!("Endpoints manifest {} returned HTTP {}", manifest_url, r.status());
+                    warn!(
+                        "Endpoints manifest {} returned HTTP {}",
+                        manifest_url,
+                        r.status()
+                    );
                     continue;
                 }
                 Err(e) => {
@@ -343,13 +418,15 @@ impl ApiEndpointResolver {
                 }
             }
 
-            // Probe `<candidate>/api/v1/health` to find and persist the first healthy domain
             let mut healthy_active: Option<String> = None;
             if force {
                 for candidate in &candidates {
                     if Self::probe_health(&client, candidate).await {
                         healthy_active = Some(candidate.clone());
-                        info!("ApiEndpointResolver verified healthy domain via /api/v1/health: {}", candidate);
+                        info!(
+                            "ApiEndpointResolver verified healthy domain via /api/v1/health: {}",
+                            candidate
+                        );
                         break;
                     }
                 }
@@ -374,7 +451,7 @@ impl ApiEndpointResolver {
         Ok(Self::ordered_base_urls())
     }
 
-    /// On network/DNS/TLS/timeout failure, fetches `endpoints.json` from GitHub Raw,
+    /// On network/DNS/TLS/429/5xx failure, fetches `endpoints.json` from GitHub Raw,
     /// probes `<candidate>/api/v1/health`, persists the first healthy domain, and returns
     /// any untried origins for immediate request retry.
     pub async fn discover_untried_fallback_urls(attempted: &[String]) -> Vec<String> {
@@ -385,5 +462,189 @@ impl ApiEndpointResolver {
             .into_iter()
             .filter(|u| !attempted.iter().any(|a| a == u))
             .collect()
+    }
+
+    fn extract_nodes_array(payload: &serde_json::Value) -> Option<Vec<serde_json::Value>> {
+        if let Some(arr) = payload.as_array() {
+            if !arr.is_empty() {
+                return Some(arr.clone());
+            }
+        }
+        for key in ["nodes", "outbounds"] {
+            if let Some(arr) = payload.get(key).and_then(|v| v.as_array()) {
+                if !arr.is_empty() {
+                    return Some(arr.clone());
+                }
+            }
+        }
+        None
+    }
+
+    /// Fetches healthy public proxy nodes with full multi-domain failover, HTTP 429/5xx
+    /// exponential backoff + jitter, static `nodes-snapshot.json` CDN fallback, and
+    /// local `cached_nodes.json` offline persistence.
+    pub async fn fetch_public_nodes_with_failover(
+        app_dir: &Path,
+    ) -> Result<Vec<serde_json::Value>, String> {
+        let client = Self::build_control_plane_client(5, 10)
+            .map_err(|e| format!("Failed to initialize nodes HTTP client: {}", e))?;
+
+        let mut attempted: Vec<String> = Self::ordered_base_urls();
+        let mut attempt_idx = 0usize;
+
+        for base_url in &attempted {
+            for path in ["/nodes", "/api/v1/nodes/snapshot"] {
+                let url = format!("{}{}", base_url.trim_end_matches('/'), path);
+                match client.get(&url).header("Accept", "application/json").send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        if let Ok(json) = resp.json::<serde_json::Value>().await {
+                            if let Some(nodes) = Self::extract_nodes_array(&json) {
+                                Self::mark_working(base_url);
+                                let _ = crate::config_manager::ConfigManager::save_cached_nodes(
+                                    app_dir, &nodes, base_url,
+                                );
+                                return Ok(nodes);
+                            }
+                        }
+                    }
+                    Ok(resp) if Self::should_failover_status(resp.status()) => {
+                        warn!(
+                            "Public nodes endpoint {} returned HTTP {}; backing off before failover...",
+                            url,
+                            resp.status()
+                        );
+                        let backoff_ms = Self::compute_backoff_with_jitter_ms(attempt_idx);
+                        attempt_idx = attempt_idx.saturating_add(1);
+                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        break;
+                    }
+                    Ok(_) => continue,
+                    Err(e) => {
+                        warn!("Failed fetching {}: {}", url, e);
+                        let backoff_ms = Self::compute_backoff_with_jitter_ms(attempt_idx);
+                        attempt_idx = attempt_idx.saturating_add(1);
+                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Dynamic fallback discovery via GitHub/CDN endpoints.json
+        for base_url in Self::discover_untried_fallback_urls(&attempted).await {
+            attempted.push(base_url.clone());
+            let url = format!("{}/nodes", base_url.trim_end_matches('/'));
+            if let Ok(resp) = client.get(&url).header("Accept", "application/json").send().await {
+                if resp.status().is_success() {
+                    if let Ok(json) = resp.json::<serde_json::Value>().await {
+                        if let Some(nodes) = Self::extract_nodes_array(&json) {
+                            Self::mark_working(&base_url);
+                            let _ = crate::config_manager::ConfigManager::save_cached_nodes(
+                                app_dir, &nodes, &base_url,
+                            );
+                            return Ok(nodes);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Static JSON fallback mirrors (GitHub Raw / jsDelivr)
+        for &snapshot_url in STATIC_NODES_SNAPSHOT_URLS {
+            if let Ok(resp) = client
+                .get(snapshot_url)
+                .header("Accept", "application/json")
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(json) = resp.json::<serde_json::Value>().await {
+                        if let Some(nodes) = Self::extract_nodes_array(&json) {
+                            let _ = crate::config_manager::ConfigManager::save_cached_nodes(
+                                app_dir,
+                                &nodes,
+                                snapshot_url,
+                            );
+                            return Ok(nodes);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Offline local cache fallback
+        if let Some(cached) = crate::config_manager::ConfigManager::load_cached_nodes(app_dir) {
+            if !cached.nodes.is_empty() {
+                warn!(
+                    "Serving {} offline cached nodes from cached_nodes.json (source={})",
+                    cached.nodes.len(),
+                    cached.source
+                );
+                return Ok(cached.nodes);
+            }
+        }
+
+        Err("امکان دریافت لیست سرورها از منابع اصلی، پشتیبان و کش محلی وجود ندارد.".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failover_triggers_on_429_and_5xx_only() {
+        assert!(ApiEndpointResolver::should_failover_status(
+            reqwest::StatusCode::TOO_MANY_REQUESTS
+        ));
+        assert!(ApiEndpointResolver::should_failover_status(
+            reqwest::StatusCode::BAD_GATEWAY
+        ));
+        assert!(ApiEndpointResolver::should_failover_status(
+            reqwest::StatusCode::SERVICE_UNAVAILABLE
+        ));
+        assert!(!ApiEndpointResolver::should_failover_status(
+            reqwest::StatusCode::OK
+        ));
+        assert!(!ApiEndpointResolver::should_failover_status(
+            reqwest::StatusCode::UNAUTHORIZED
+        ));
+        assert!(!ApiEndpointResolver::should_failover_status(
+            reqwest::StatusCode::BAD_REQUEST
+        ));
+    }
+
+    #[test]
+    fn jittered_interval_stays_within_plus_minus_20_percent() {
+        for _ in 0..50 {
+            let jittered = ApiEndpointResolver::compute_jittered_interval_secs(300);
+            assert!(
+                (240..=360).contains(&jittered),
+                "Jittered 300s interval out of +-20% bounds: {}",
+                jittered
+            );
+        }
+    }
+
+    #[test]
+    fn ordered_base_urls_includes_secondary_worker_fallback() {
+        let urls = ApiEndpointResolver::ordered_base_urls();
+        assert!(urls.iter().any(|u| u == DEFAULT_PRIMARY_API_BASE));
+        assert!(urls.iter().any(|u| u == DEFAULT_SECONDARY_API_BASE));
+    }
+
+    #[test]
+    fn endpoints_manifest_tolerates_unknown_and_missing_fields() {
+        let raw = r#"{
+            "schema_version": 2,
+            "primary_api": "https://pol.cyberservice.sbs",
+            "future_rollout_flag": true,
+            "canary_weights": [1, 2, 3]
+        }"#;
+        let parsed: EndpointsManifest =
+            serde_json::from_str(raw).expect("manifest must deserialize safely");
+        assert_eq!(parsed.schema_version, 2);
+        assert_eq!(parsed.primary_api, "https://pol.cyberservice.sbs");
+        assert!(parsed.fallback_apis.is_empty());
     }
 }

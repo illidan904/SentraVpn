@@ -12,6 +12,7 @@ pub enum ConnectionStatus {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TelemetryMetrics {
     pub download_speed_bps: u64, // Bytes per second
     pub upload_speed_bps: u64,   // Bytes per second
@@ -22,6 +23,7 @@ pub struct TelemetryMetrics {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AntiDpiSettings {
     pub preset: String, // "normal" | "severe_filtering" | "national_disruption" | "custom"
     pub tls_fragment: bool,
@@ -46,14 +48,16 @@ impl Default for AntiDpiSettings {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CustomDnsEntry {
     pub id: String,
     pub name: String,
     pub address: String, // IPv4 or DoH URL
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DnsPingItem {
     pub id: String,
     pub name: String,
@@ -64,6 +68,7 @@ pub struct DnsPingItem {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DnsConfig {
     pub selected_dns_id: String,
     pub selected_dns_address: String,
@@ -80,7 +85,8 @@ impl Default for DnsConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ActiveGamingDnsState {
     pub provider_id: String,
     pub provider_name: String,
@@ -93,6 +99,7 @@ pub struct ActiveGamingDnsState {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ClientState {
     pub is_authenticated: bool,
     pub auth_token: Option<String>,

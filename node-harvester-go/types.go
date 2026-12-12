@@ -154,3 +154,40 @@ type PipelineSummary struct {
 	SyncHTTPCode  int           `json:"sync_http_code,omitempty"`
 	TopNodesCount int           `json:"top_nodes_count"`
 }
+
+// TursoSyncResult summarizes a batched Hrana /v2/pipeline transaction upsert + 48h stale prune.
+type TursoSyncResult struct {
+	OK             bool   `json:"ok"`
+	BatchedChunks  int    `json:"batched_chunks"`
+	UpsertedCount  int    `json:"upserted_count"`
+	StaleDeleted   int    `json:"stale_deleted"`
+	HTTPStatusCode int    `json:"http_status_code,omitempty"`
+	Error          string `json:"error,omitempty"`
+}
+
+// SnapshotNodeEntry is a sanitized, compact node record written to static fallback nodes-snapshot.json.
+type SnapshotNodeEntry struct {
+	ID            string         `json:"id"`
+	Name          string         `json:"name"`
+	Tag           string         `json:"tag"`
+	Protocol      string         `json:"protocol"`
+	CountryCode   string         `json:"country_code"`
+	ServerAddress string         `json:"server_address"`
+	ServerPort    int            `json:"server_port"`
+	LatencyMs     int            `json:"latency_ms"`
+	JitterMs      int            `json:"jitter_ms"`
+	QualityScore  float64        `json:"quality_score"`
+	QualityTier   string         `json:"quality_tier"`
+	IsOnline      bool           `json:"is_online"`
+	VerifiedAt    string         `json:"verified_at"`
+	OutboundJSON  map[string]any `json:"outbound_json,omitempty"`
+}
+
+// StaticNodesSnapshot represents the GitHub/CDN/R2 static fallback nodes-snapshot.json payload.
+type StaticNodesSnapshot struct {
+	SchemaVersion int                 `json:"schema_version"`
+	Runner        string              `json:"runner"`
+	UpdatedAt     string              `json:"updated_at"`
+	TotalNodes    int                 `json:"total_nodes"`
+	Nodes         []SnapshotNodeEntry `json:"nodes"`
+}

@@ -582,6 +582,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          echo "Configure Gradle stacktrace & Maven repository resilience" > "$STEP_TRACKER_FILE"
           mkdir -p "$HOME/.gradle/init.d"
           cat <<'EOF' > "$HOME/.gradle/init.d/stacktrace.gradle"
           gradle.startParameter.showStacktrace = org.gradle.api.logging.configuration.ShowStacktrace.ALWAYS
@@ -591,11 +592,13 @@ jobs:
                   google()
                   mavenCentral()
                   gradlePluginPortal()
+                  maven { url = "https://jitpack.io" }
               }
               settings.dependencyResolutionManagement.repositories {
                   google()
                   mavenCentral()
                   gradlePluginPortal()
+                  maven { url = "https://jitpack.io" }
               }
           }
 
@@ -605,10 +608,88 @@ jobs:
                       google()
                       mavenCentral()
                       gradlePluginPortal()
+                      maven { url = "https://jitpack.io" }
                   }
               }
           }
           EOF
+
+      - name: Ensure Android Maven repositories & resolve release dependencies
+        working-directory: sentra-client/src-tauri/gen/android
+        shell: bash
+        env:
+          ORG_GRADLE_PROJECT_versionName: ${{ needs.health-checks.outputs.app_version }}
+          ORG_GRADLE_PROJECT_versionCode: ${{ needs.health-checks.outputs.version_code }}
+        run: |
+          set -euo pipefail
+          echo "Ensure Android Maven repositories & resolve release dependencies" > "$STEP_TRACKER_FILE"
+          node -e '
+            const fs = require("fs");
+            const settingsPath = "settings.gradle.kts";
+            let content = fs.readFileSync(settingsPath, "utf8");
+            const requiredRepos = [
+              "google()",
+              "mavenCentral()",
+              "gradlePluginPortal()",
+              "maven { url = uri(\"https://jitpack.io\") }"
+            ];
+            if (!content.includes("jitpack.io") || !content.includes("gradlePluginPortal()")) {
+              const bodyStart = content.indexOf("rootProject.name");
+              const tail = bodyStart >= 0 ? content.slice(bodyStart) : content;
+              const header = [
+                "pluginManagement {",
+                "    repositories {",
+                "        google()",
+                "        mavenCentral()",
+                "        gradlePluginPortal()",
+                "        maven { url = uri(\"https://jitpack.io\") }",
+                "    }",
+                "}",
+                "dependencyResolutionManagement {",
+                "    repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)",
+                "    repositories {",
+                "        google()",
+                "        mavenCentral()",
+                "        gradlePluginPortal()",
+                "        maven { url = uri(\"https://jitpack.io\") }",
+                "    }",
+                "}",
+                ""
+              ].join("\n");
+              content = header + tail;
+              fs.writeFileSync(settingsPath, content);
+            } else {
+              // Ensure pluginManagement also has all 4 repos
+              const pmMatch = content.match(/pluginManagement\s*\{[\s\S]*?repositories\s*\{([\s\S]*?)\}/);
+              if (pmMatch) {
+                let block = pmMatch[1];
+                for (const repo of requiredRepos) {
+                  if (!block.includes(repo.split("(")[0]) && !block.includes("jitpack.io")) {
+                    block += `\n        ${repo}`;
+                  }
+                }
+                if (!pmMatch[1].includes("jitpack.io")) {
+                  content = content.replace(pmMatch[1], `${pmMatch[1].trimEnd()}\n        maven { url = uri("https://jitpack.io") }\n    `);
+                  fs.writeFileSync(settingsPath, content);
+                }
+              }
+            }
+            console.log("Verified settings.gradle.kts repositories:\n" + fs.readFileSync(settingsPath, "utf8"));
+          ' | tee -a "$BUILD_LOG_FILE"
+
+          chmod +x ./gradlew
+          ANDROID_DEPS_LOG="${RUNNER_TEMP}/android-deps.log"
+          : > "$ANDROID_DEPS_LOG"
+          if ! ./gradlew :app:dependencies --configuration universalReleaseRuntimeClasspath --stacktrace > "$ANDROID_DEPS_LOG" 2>&1; then
+            echo "Fallback: checking generic releaseRuntimeClasspath..." | tee -a "$ANDROID_DEPS_LOG"
+            if ! ./gradlew :app:dependencies --configuration releaseRuntimeClasspath --stacktrace --info >> "$ANDROID_DEPS_LOG" 2>&1; then
+              echo "=== Gradle Dependency Resolution Failure Root Causes ===" | tee -a "$BUILD_LOG_FILE"
+              grep -E "Caused by:|Could not resolve|Could not find|Could not GET" "$ANDROID_DEPS_LOG" | tail -n 30 | tee -a "$BUILD_LOG_FILE" || true
+              tail -n 60 "$ANDROID_DEPS_LOG" | tee -a "$BUILD_LOG_FILE" || true
+              exit 1
+            fi
+          fi
+          tail -n 20 "$ANDROID_DEPS_LOG" | tee -a "$BUILD_LOG_FILE"
 
       - name: Build production frontend bundle
         shell: bash
@@ -628,18 +709,30 @@ jobs:
         run: |
           set -euo pipefail
           echo "Compile Rust Android libraries & Gradle APKs" > "$STEP_TRACKER_FILE"
-          npm run tauri -- android build \
+          ANDROID_BUILD_LOG="android-build.log"
+          : > "$ANDROID_BUILD_LOG"
+
+          run_android_tauri() {
+            set -o pipefail
+            if ! npm run tauri -- "$@" 2>&1 | tee -a "$ANDROID_BUILD_LOG" | tee -a "$BUILD_LOG_FILE"; then
+              echo "=== Android Gradle Root Cause Summary ===" | tee -a "$BUILD_LOG_FILE"
+              grep -E "Caused by:|Could not resolve|Could not find|Could not GET" "$ANDROID_BUILD_LOG" | tail -n 30 | tee -a "$BUILD_LOG_FILE" || true
+              return 1
+            fi
+          }
+
+          run_android_tauri android build \
             --verbose \
             --apk \
             --target aarch64 \
-            --target armv7 2>&1 | tee -a "$BUILD_LOG_FILE"
+            --target armv7
 
-          npm run tauri -- android build \
+          run_android_tauri android build \
             --verbose \
             --apk \
             --split-per-abi \
             --target aarch64 \
-            --target armv7 2>&1 | tee -a "$BUILD_LOG_FILE"
+            --target armv7
 
       - name: Diagnose Android Gradle failure (--stacktrace --info)
         if: failure()
@@ -653,8 +746,14 @@ jobs:
           ORG_GRADLE_PROJECT_targetList: "aarch64,armv7"
         run: |
           set +e
-          echo "=== Re-running Android Gradle release tasks with --stacktrace --info ===" | tee -a "$BUILD_LOG_FILE"
-          ./gradlew :app:assembleUniversalRelease :app:assembleArm64Release :app:assembleArmRelease --stacktrace --info 2>&1 | tee -a "$BUILD_LOG_FILE"
+          DIAG_LOG="${RUNNER_TEMP}/android-gradle-diagnose.log"
+          echo "=== Re-running Android Gradle release tasks with --stacktrace --info ===" > "$DIAG_LOG"
+          ./gradlew :app:assembleUniversalRelease :app:assembleArm64Release :app:assembleArmRelease --stacktrace --info >> "$DIAG_LOG" 2>&1
+          echo "=== Matching Gradle Caused by / Could not resolve lines ===" | tee -a "$BUILD_LOG_FILE"
+          {
+            [ -f "../../../android-build.log" ] && cat "../../../android-build.log"
+            cat "$DIAG_LOG"
+          } | grep -E "Caused by:|Could not resolve|Could not find|Could not GET" | tail -n 30 | tee -a "$BUILD_LOG_FILE"
           exit 0
 
       - name: Collect and rename exact Android release APKs
@@ -930,11 +1029,26 @@ jobs:
           Write-Output "::add-mask::$singleLineBase64"
           "TAURI_SIGNING_PRIVATE_KEY=$singleLineBase64" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-          if (-not [string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD)) {
+          $keyLines = $lfKey -split "`n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+          $isUnencryptedKey = $false
+          if ($keyLines.Count -ge 2) {
+            try {
+              $boxBytes = [System.Convert]::FromBase64String($keyLines[1].Trim())
+              if ($boxBytes.Length -ge 4 -and $boxBytes[2] -eq 0 -and $boxBytes[3] -eq 0) {
+                $isUnencryptedKey = $true
+              }
+            } catch {
+              $isUnencryptedKey = $false
+            }
+          }
+
+          if (-not $isUnencryptedKey -and -not [string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD)) {
             $passDelimiter = "TAURI_PASS_EOF_$([guid]::NewGuid().ToString('N'))"
             Add-Content -Path $env:GITHUB_ENV -Value "TAURI_SIGNING_PRIVATE_KEY_PASSWORD<<$passDelimiter"
             Add-Content -Path $env:GITHUB_ENV -Value $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD
             Add-Content -Path $env:GITHUB_ENV -Value $passDelimiter
+          } else {
+            Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD -ErrorAction SilentlyContinue
           }
 
       - name: Build Windows Setup x64 (NSIS) via Tauri v2
@@ -945,6 +1059,10 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           "Build Windows Setup x64 (NSIS) via Tauri v2" | Set-Content -Path $env:STEP_TRACKER_FILE -Encoding utf8
+
+          if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD)) {
+            Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD -ErrorAction SilentlyContinue
+          }
 
           if (-not [string]::IsNullOrWhiteSpace($env:TAURI_UPDATER_PUBKEY)) {
             Write-Host "Applying TAURI_UPDATER_PUBKEY to src-tauri/tauri.conf.json."

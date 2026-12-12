@@ -306,9 +306,7 @@ pub async fn open_battery_optimization_settings(app: AppHandle) -> Result<bool, 
 pub async fn get_connection_modes(
     token: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(8))
-        .build()
+    let client = crate::api_endpoint_resolver::ApiEndpointResolver::build_control_plane_client(5, 8)
         .map_err(|e| e.to_string())?;
 
     for base_url in crate::auth::get_backend_urls() {
@@ -412,9 +410,7 @@ pub async fn set_routing_mode(
 
 #[tauri::command]
 pub async fn test_api_connection(state: State<'_, AppState>) -> Result<String, String> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(6))
-        .build()
+    let client = crate::api_endpoint_resolver::ApiEndpointResolver::build_control_plane_client(4, 6)
         .map_err(|e| e.to_string())?;
 
     let mut last_error = String::new();
@@ -523,9 +519,7 @@ pub async fn get_user_devices(
         return Err("کاربر وارد نشده است.".to_string());
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(8))
-        .build()
+    let client = crate::api_endpoint_resolver::ApiEndpointResolver::build_control_plane_client(5, 8)
         .map_err(|e| e.to_string())?;
 
     for base_url in crate::auth::get_backend_urls() {
@@ -533,12 +527,7 @@ pub async fn get_user_devices(
         if let Some(ref code) = connect_code {
             url = format!("{}?connect_code={}", url, code);
         }
-        let mut req = client
-            .get(&url)
-            .header(
-                "X-Sentra-Client",
-                format!("SentraVPN/{}", env!("CARGO_PKG_VERSION")),
-            );
+        let mut req = client.get(&url);
         if let Some(ref bearer) = auth_token {
             if !bearer.trim().is_empty() {
                 req = req.header("Authorization", format!("Bearer {}", bearer.trim()));
@@ -620,9 +609,7 @@ pub async fn remove_user_device(
         return Err("کاربر وارد نشده است.".to_string());
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(8))
-        .build()
+    let client = crate::api_endpoint_resolver::ApiEndpointResolver::build_control_plane_client(5, 8)
         .map_err(|e| e.to_string())?;
 
     let mut body = serde_json::json!({
@@ -638,12 +625,7 @@ pub async fn remove_user_device(
 
     for base_url in crate::auth::get_backend_urls() {
         let url = format!("{}/api/v1/client/devices/remove", base_url);
-        let mut req = client
-            .post(&url)
-            .header(
-                "X-Sentra-Client",
-                format!("SentraVPN/{}", env!("CARGO_PKG_VERSION")),
-            );
+        let mut req = client.post(&url);
         if let Some(ref bearer) = bearer_token {
             req = req.header("Authorization", format!("Bearer {}", bearer));
         }
@@ -659,6 +641,8 @@ pub async fn remove_user_device(
                 if let Ok(json) = resp.json::<serde_json::Value>().await {
                     return Ok(json);
                 }
+            } else if crate::api_endpoint_resolver::ApiEndpointResolver::should_failover_status(resp.status()) {
+                continue;
             } else {
                 let err_text = resp.text().await.unwrap_or_default();
                 let parsed_msg = serde_json::from_str::<serde_json::Value>(&err_text)
@@ -680,23 +664,13 @@ pub async fn remove_user_device(
 
 #[tauri::command]
 pub async fn check_client_version() -> Result<serde_json::Value, String> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(6))
-        .build()
+    let client = crate::api_endpoint_resolver::ApiEndpointResolver::build_control_plane_client(4, 6)
         .map_err(|e| e.to_string())?;
 
     for base_url in crate::auth::get_backend_urls() {
         for path in ["/api/v1/app/version", "/api/v1/client/version"] {
             let url = format!("{}{}", base_url, path);
-            if let Ok(resp) = client
-                .get(&url)
-                .header(
-                    "X-Sentra-Client",
-                    format!("SentraVPN/{}", env!("CARGO_PKG_VERSION")),
-                )
-                .send()
-                .await
-            {
+            if let Ok(resp) = client.get(&url).send().await {
                 if resp.status().is_success() {
                     if let Ok(val) = resp.json::<serde_json::Value>().await {
                         return Ok(val);
@@ -938,9 +912,7 @@ pub async fn set_connection_location(
 pub async fn get_available_locations(
     token: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(8))
-        .build()
+    let client = crate::api_endpoint_resolver::ApiEndpointResolver::build_control_plane_client(5, 8)
         .map_err(|e| e.to_string())?;
 
     for base_url in crate::auth::get_backend_urls() {
@@ -1552,7 +1524,8 @@ pub async fn check_singbox_health(app: AppHandle) -> Result<serde_json::Value, S
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct SitePingResult {
     pub url: String,
     pub ok: bool,
@@ -1920,16 +1893,16 @@ pub async fn run_connection_diagnostics(
     Ok(report)
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct RaceLatencyTarget {
     pub id: String,
     pub host: String,
     pub port: u16,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct RaceLatencyResult {
     pub id: String,
     pub host: String,
@@ -2032,6 +2005,19 @@ pub async fn race_server_latencies_native(
 #[tauri::command]
 pub fn fastpath_self_test() -> sentra_core::fastpath::FastPathSelfTestReport {
     sentra_core::fastpath::run_self_test()
+}
+
+#[tauri::command]
+pub async fn get_cached_nodes() -> Result<crate::config_manager::CachedNodesEnvelope, String> {
+    let app_dir = AuthManager::app_data_dir();
+    Ok(crate::config_manager::ConfigManager::load_cached_nodes(&app_dir).unwrap_or_default())
+}
+
+#[tauri::command]
+pub async fn refresh_nodes_pool() -> Result<Vec<serde_json::Value>, String> {
+    let app_dir = AuthManager::app_data_dir();
+    crate::api_endpoint_resolver::ApiEndpointResolver::fetch_public_nodes_with_failover(&app_dir)
+        .await
 }
 
 #[cfg(test)]

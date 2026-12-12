@@ -33,6 +33,7 @@ func main() {
 		singboxBin      = flag.String("singbox-bin", "", "Path to sing-box binary (defaults to SINGBOX_BIN or sing-box in PATH)")
 		reportJSON      = flag.String("report-json", "", "Optional output path for JSON summary report")
 		reportMD        = flag.String("report-md", "", "Optional output path for Markdown summary report")
+		snapshotOut     = flag.String("snapshot-out", "", "Optional output path for static fallback nodes-snapshot.json (max 50 diverse nodes)")
 		dryRun          = flag.Bool("dry-run", false, "Harvest and probe without POSTing to Worker")
 	)
 	flag.Parse()
@@ -118,6 +119,25 @@ func main() {
 
 	if !*dryRun {
 		ReportTelegramSourceStats(ctx, workerURL, harvesterSecret, sourceStats, checkedAt)
+	}
+
+	if strings.TrimSpace(*snapshotOut) != "" && len(topNodes) > 0 {
+		snapshot := BuildStaticNodesSnapshot(topNodes, checkedAt, MaxStaticSnapshotNodes)
+		if err := WriteStaticNodesSnapshot(*snapshotOut, snapshot); err != nil {
+			fmt.Fprintf(os.Stderr, "[sentra-harvester-go] WARN: Failed to write static snapshot %s: %v\n", *snapshotOut, err)
+		} else {
+			fmt.Printf("[sentra-harvester-go] Wrote static fallback snapshot (%d diverse nodes) to %s.\n", snapshot.TotalNodes, *snapshotOut)
+		}
+	}
+
+	if !*dryRun && len(topNodes) > 0 && tursoURL != "" && tursoToken != "" {
+		tursoRes := SyncNodesToTursoBatched(ctx, tursoURL, tursoToken, topNodes, checkedAt)
+		if tursoRes.OK {
+			fmt.Printf("[sentra-harvester-go] Turso batch sync OK: %d nodes in %d chunk(s), pruned %d stale (>48h) node(s).\n",
+				tursoRes.UpsertedCount, tursoRes.BatchedChunks, tursoRes.StaleDeleted)
+		} else {
+			fmt.Fprintf(os.Stderr, "[sentra-harvester-go] WARN: Turso batch sync skipped/failed: %s\n", tursoRes.Error)
+		}
 	}
 
 	if !*dryRun && len(topNodes) > 0 {

@@ -66,6 +66,7 @@ export interface TursoHarvesterSyncSummary {
   inserted: number;
   updated: number;
   pruned: number;
+  deletedStale: number;
   missedMarked: number;
 }
 
@@ -93,6 +94,8 @@ export interface TursoSecurityAuditEntry {
 }
 
 const HARVESTED_FRESH_WINDOW_MS = 90 * 60 * 1000;
+const HARVESTED_STALE_PRUNE_WINDOW_MS = 48 * 60 * 60 * 1000;
+const TURSO_MULTIROW_UPSERT_CHUNK = 20;
 const TURSO_HARVESTED_ID_OFFSET = 1_000_000;
 
 const TURSO_DDL_STATEMENTS: readonly string[] = [
@@ -481,14 +484,23 @@ export async function syncHarvestedNodesToTurso(
 
     const writeStmts: Array<{ sql: string; args: InArgs }> = [];
     const seenExistingIds = new Set<number>();
+    const multiRowUpserts: TursoHarvestedNodeUpsert[] = [];
     let inserted = 0;
     let updated = 0;
 
     for (const node of nodes) {
       const hostKey = `${node.protocol.toLowerCase()}|${node.server_address.toLowerCase()}|${node.server_port}`;
-      const existing = existingByFp.get(node.fingerprint_sha256) || existingByHost.get(hostKey);
+      const existingByFingerprint = existingByFp.get(node.fingerprint_sha256);
+      const existingByHostMatch = existingByHost.get(hostKey);
+      const existing = existingByFingerprint || existingByHostMatch;
 
-      if (existing && !seenExistingIds.has(existing.id)) {
+      if (
+        existing &&
+        !existingByFingerprint &&
+        existingByHostMatch &&
+        !seenExistingIds.has(existing.id)
+      ) {
+        // Host/port matched under a rotated fingerprint -> update row by id
         seenExistingIds.add(existing.id);
         updated += 1;
         const nextPasses = Math.max(1, existing.consecutive_passes + 1);
@@ -536,86 +548,109 @@ export async function syncHarvestedNodesToTurso(
             existing.id,
           ],
         });
-      } else if (!existing) {
-        inserted += 1;
-        writeStmts.push({
-          sql: `INSERT INTO harvested_nodes (
-                  fingerprint_sha256, tag, label, display_name, protocol,
-                  server_address, server_port, config_json, compiled_outbound_json,
-                  raw_link, country_code, country_name, source_id, source_type, source_channel,
-                  latency_ms, avg_latency_ms, jitter_ms, speed_mbps, speed_score,
-                  quality_score, health_score,
-                  status, consecutive_passes, consecutive_failures,
-                  allow_web, allow_download, allow_gaming, allow_static_ip,
-                  last_verified_at, last_online_at, last_checked_at
-                ) VALUES (
-                  ?, ?, ?, ?, ?,
-                  ?, ?, ?, ?,
-                  ?, ?, ?, ?, ?, ?,
-                  ?, ?, ?, ?, ?,
-                  ?, ?,
-                  'active', 1, 0,
-                  1, 1, 0, 0,
-                  ?, ?, ?
-                )
-                ON CONFLICT(fingerprint_sha256) DO UPDATE SET
-                  tag = excluded.tag,
-                  label = excluded.label,
-                  display_name = excluded.display_name,
-                  config_json = excluded.config_json,
-                  compiled_outbound_json = excluded.compiled_outbound_json,
-                  raw_link = COALESCE(excluded.raw_link, harvested_nodes.raw_link),
-                  source_id = COALESCE(excluded.source_id, harvested_nodes.source_id),
-                  source_type = COALESCE(excluded.source_type, harvested_nodes.source_type),
-                  source_channel = COALESCE(excluded.source_channel, harvested_nodes.source_channel),
-                  latency_ms = excluded.latency_ms,
-                  avg_latency_ms = excluded.avg_latency_ms,
-                  jitter_ms = excluded.jitter_ms,
-                  speed_mbps = excluded.speed_mbps,
-                  speed_score = excluded.speed_score,
-                  quality_score = excluded.quality_score,
-                  health_score = excluded.health_score,
-                  status = 'active',
-                  consecutive_passes = harvested_nodes.consecutive_passes + 1,
-                  consecutive_failures = 0,
-                  last_verified_at = excluded.last_verified_at,
-                  last_online_at = excluded.last_online_at,
-                  last_checked_at = excluded.last_checked_at,
-                  offline_since = NULL,
-                  updated_at = CURRENT_TIMESTAMP`,
-          args: [
-            node.fingerprint_sha256,
-            node.tag,
-            node.label,
-            node.display_name,
-            node.protocol,
-            node.server_address,
-            node.server_port,
-            node.config_json,
-            node.compiled_outbound_json,
-            node.raw_link,
-            node.country_code,
-            node.country_name,
-            node.source_id ?? null,
-            node.source_type ?? 'feed',
-            node.source_channel ?? null,
-            node.latency_ms,
-            node.avg_latency_ms,
-            node.jitter_ms,
-            node.speed_mbps,
-            node.speed_score,
-            node.quality_score,
-            node.health_score,
-            node.verified_at,
-            node.verified_at,
-            meta.checkedAtIso,
-          ],
-        });
+      } else {
+        if (existingByFingerprint) {
+          seenExistingIds.add(existingByFingerprint.id);
+          updated += 1;
+        } else {
+          inserted += 1;
+        }
+        multiRowUpserts.push(node);
       }
+    }
+
+    // Batch multi-row INSERT ... ON CONFLICT(fingerprint_sha256) DO UPDATE statements inside the write transaction
+    for (let i = 0; i < multiRowUpserts.length; i += TURSO_MULTIROW_UPSERT_CHUNK) {
+      const chunk = multiRowUpserts.slice(i, i + TURSO_MULTIROW_UPSERT_CHUNK);
+      const placeholders = chunk
+        .map(
+          () => `(
+            ?, ?, ?, ?, ?,
+            ?, ?, ?, ?,
+            ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?,
+            ?, ?,
+            'active', 1, 0,
+            1, 1, 0, 0,
+            ?, ?, ?
+          )`
+        )
+        .join(', ');
+      const args: InArgs = [];
+      for (const node of chunk) {
+        args.push(
+          node.fingerprint_sha256,
+          node.tag,
+          node.label,
+          node.display_name,
+          node.protocol,
+          node.server_address,
+          node.server_port,
+          node.config_json,
+          node.compiled_outbound_json,
+          node.raw_link,
+          node.country_code,
+          node.country_name,
+          node.source_id ?? null,
+          node.source_type ?? 'feed',
+          node.source_channel ?? null,
+          node.latency_ms,
+          node.avg_latency_ms,
+          node.jitter_ms,
+          node.speed_mbps,
+          node.speed_score,
+          node.quality_score,
+          node.health_score,
+          node.verified_at,
+          node.verified_at,
+          meta.checkedAtIso
+        );
+      }
+      writeStmts.push({
+        sql: `INSERT INTO harvested_nodes (
+                fingerprint_sha256, tag, label, display_name, protocol,
+                server_address, server_port, config_json, compiled_outbound_json,
+                raw_link, country_code, country_name, source_id, source_type, source_channel,
+                latency_ms, avg_latency_ms, jitter_ms, speed_mbps, speed_score,
+                quality_score, health_score,
+                status, consecutive_passes, consecutive_failures,
+                allow_web, allow_download, allow_gaming, allow_static_ip,
+                last_verified_at, last_online_at, last_checked_at
+              ) VALUES ${placeholders}
+              ON CONFLICT(fingerprint_sha256) DO UPDATE SET
+                tag = excluded.tag,
+                label = excluded.label,
+                display_name = excluded.display_name,
+                config_json = excluded.config_json,
+                compiled_outbound_json = excluded.compiled_outbound_json,
+                raw_link = COALESCE(excluded.raw_link, harvested_nodes.raw_link),
+                source_id = COALESCE(excluded.source_id, harvested_nodes.source_id),
+                source_type = COALESCE(excluded.source_type, harvested_nodes.source_type),
+                source_channel = COALESCE(excluded.source_channel, harvested_nodes.source_channel),
+                latency_ms = excluded.latency_ms,
+                avg_latency_ms = excluded.avg_latency_ms,
+                jitter_ms = excluded.jitter_ms,
+                speed_mbps = excluded.speed_mbps,
+                speed_score = excluded.speed_score,
+                quality_score = excluded.quality_score,
+                health_score = excluded.health_score,
+                status = 'active',
+                consecutive_passes = harvested_nodes.consecutive_passes + 1,
+                consecutive_failures = 0,
+                last_verified_at = excluded.last_verified_at,
+                last_online_at = excluded.last_online_at,
+                last_checked_at = excluded.last_checked_at,
+                offline_since = NULL,
+                updated_at = CURRENT_TIMESTAMP`,
+        args,
+      });
     }
 
     let pruned = 0;
     let missedMarked = 0;
+    let deletedStale = 0;
+    const stale48hCutoffIso = new Date(meta.nowMs - HARVESTED_STALE_PRUNE_WINDOW_MS).toISOString();
+
     for (const row of existingRows) {
       if (seenExistingIds.has(row.id) || row.status !== 'active') continue;
       const verifiedStr = row.last_verified_at || row.last_checked_at || row.updated_at || '';
@@ -650,6 +685,22 @@ export async function syncHarvestedNodesToTurso(
       }
     }
 
+    // Hard-prune stale inactive nodes older than 48 hours to keep Turso storage compact
+    for (const row of existingRows) {
+      if (row.status === 'active' || seenExistingIds.has(row.id)) continue;
+      const checkStr = row.last_checked_at || row.last_verified_at || row.updated_at || '';
+      const checkMs = Date.parse(checkStr);
+      if (Number.isFinite(checkMs) && meta.nowMs - checkMs > HARVESTED_STALE_PRUNE_WINDOW_MS) {
+        deletedStale += 1;
+      }
+    }
+    writeStmts.push({
+      sql: `DELETE FROM harvested_nodes
+            WHERE status != 'active'
+              AND COALESCE(offline_since, last_checked_at, last_verified_at, updated_at) < ?`,
+      args: [stale48hCutoffIso],
+    });
+
     // Record summary row in harvester_run_history
     writeStmts.push({
       sql: `INSERT INTO harvester_run_history (
@@ -663,7 +714,7 @@ export async function syncHarvestedNodesToTurso(
         inserted + updated,
         inserted,
         updated,
-        pruned,
+        pruned + deletedStale,
         missedMarked,
         meta.rejectedCount,
         Math.max(0, Math.round(meta.durationMs || 0)),
@@ -678,7 +729,7 @@ export async function syncHarvestedNodesToTurso(
       }
     }
 
-    return { ok: true, inserted, updated, pruned, missedMarked };
+    return { ok: true, inserted, updated, pruned, deletedStale, missedMarked };
   } catch (err) {
     console.warn('[Sentra Turso Harvester Sync Fallback]', err instanceof Error ? err.message : err);
     return { ok: false };

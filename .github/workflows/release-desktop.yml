@@ -315,12 +315,28 @@ jobs:
           echo "::add-mask::$SINGLE_LINE_B64"
           echo "TAURI_SIGNING_PRIVATE_KEY=$SINGLE_LINE_B64" >> "$GITHUB_ENV"
 
-          if [ -n "${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" ]; then
+          IS_UNENCRYPTED_KEY=0
+          KEY_LINE2="$(printf '%s\n' "$DECODED" | sed -n '2p' | tr -d '[:space:]')"
+          if [ -n "$KEY_LINE2" ]; then
+            IS_UNENCRYPTED_KEY="$(node -e '
+              const b64 = process.argv[1] || "";
+              try {
+                const buf = Buffer.from(b64, "base64");
+                process.stdout.write(buf.length >= 4 && buf[2] === 0 && buf[3] === 0 ? "1" : "0");
+              } catch {
+                process.stdout.write("0");
+              }
+            ' "$KEY_LINE2")"
+          fi
+
+          if [ "$IS_UNENCRYPTED_KEY" -eq 0 ] && [ -n "$(printf '%s' "${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" | tr -d '[:space:]')" ]; then
             {
               echo "TAURI_SIGNING_PRIVATE_KEY_PASSWORD<<TAURI_PASS_EOF"
               printf '%s\n' "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD"
               echo "TAURI_PASS_EOF"
             } >> "$GITHUB_ENV"
+          else
+            unset TAURI_SIGNING_PRIVATE_KEY_PASSWORD || true
           fi
 
       - name: Normalize Tauri updater signing key (Windows)
@@ -362,11 +378,26 @@ jobs:
           Write-Output "::add-mask::$singleLineBase64"
           "TAURI_SIGNING_PRIVATE_KEY=$singleLineBase64" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-          if (-not [string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD)) {
+          $keyLines = $lfKey -split "`n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+          $isUnencryptedKey = $false
+          if ($keyLines.Count -ge 2) {
+            try {
+              $boxBytes = [System.Convert]::FromBase64String($keyLines[1].Trim())
+              if ($boxBytes.Length -ge 4 -and $boxBytes[2] -eq 0 -and $boxBytes[3] -eq 0) {
+                $isUnencryptedKey = $true
+              }
+            } catch {
+              $isUnencryptedKey = $false
+            }
+          }
+
+          if (-not $isUnencryptedKey -and -not [string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD)) {
             $passDelimiter = "TAURI_PASS_EOF_$([guid]::NewGuid().ToString('N'))"
             Add-Content -Path $env:GITHUB_ENV -Value "TAURI_SIGNING_PRIVATE_KEY_PASSWORD<<$passDelimiter"
             Add-Content -Path $env:GITHUB_ENV -Value $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD
             Add-Content -Path $env:GITHUB_ENV -Value $passDelimiter
+          } else {
+            Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD -ErrorAction SilentlyContinue
           }
 
       - name: Build Tauri v2 desktop installers & signed updater artifacts (${{ matrix.bundles }})
@@ -377,6 +408,10 @@ jobs:
           TAURI_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
         run: |
           set -euo pipefail
+
+          if [ -z "$(printf '%s' "${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" | tr -d '[:space:]')" ]; then
+            unset TAURI_SIGNING_PRIVATE_KEY_PASSWORD || true
+          fi
 
           if [ -n "${TAURI_UPDATER_PUBKEY:-}" ]; then
             node -e '

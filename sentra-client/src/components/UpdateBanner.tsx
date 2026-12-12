@@ -109,7 +109,7 @@ export function resolveBannerUpdate(
     version,
     url: resolvedUrl,
     changelogFa: update?.changelogFa,
-    forceUpdate: Boolean(update?.forceUpdate),
+    forceUpdate: false,
   };
 }
 
@@ -224,7 +224,7 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({
               </>
             )}
           </button>
-          {!resolved.forceUpdate && !isDownloading && (
+          {!isDownloading && (
             <button
               type="button"
               data-testid="update-banner-dismiss-btn"

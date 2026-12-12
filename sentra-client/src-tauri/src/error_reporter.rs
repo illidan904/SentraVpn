@@ -142,11 +142,7 @@ pub fn report_native_error(
         .filter(|t| !t.trim().is_empty());
 
     let send_future = async move {
-        let client = match reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(4))
-            .timeout(Duration::from_secs(5))
-            .build()
-        {
+        let client = match crate::api_endpoint_resolver::ApiEndpointResolver::build_control_plane_client(4, 5) {
             Ok(c) => c,
             Err(_) => return,
         };
@@ -244,11 +240,7 @@ pub fn report_rollback_error(singbox_error: &str, mode: &str, rolled_back: bool)
     });
 
     let send_future = async move {
-        let client = match reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(4))
-            .timeout(Duration::from_secs(5))
-            .build()
-        {
+        let client = match crate::api_endpoint_resolver::ApiEndpointResolver::build_control_plane_client(4, 5) {
             Ok(c) => c,
             Err(_) => return,
         };

@@ -113,16 +113,27 @@ import {
 } from './turso.ts';
 import {
   EDGE_CACHE_PATHS,
+  EDGE_SWR_PUBLIC_NODES_SECONDS,
   EDGE_TTL_METADATA_SECONDS,
   EDGE_TTL_NODES_SECONDS,
+  EDGE_TTL_PUBLIC_NODES_SECONDS,
   SINGBOX_RULE_SETS,
   buildNotModifiedResponse,
+  buildProtocolAwareCachePath,
   buildRevisionEtag,
+  computeDeterministicPayloadEtag,
   invalidateEdgeNodesCache,
   invalidateEdgeVersionCache,
   matchesWeakEtag,
   withEdgeCache,
 } from './edgeCache.ts';
+import {
+  PUBLIC_NODES_MAX_CAP,
+  filterCompatibleProtocols,
+  filterSingboxConfigByProtocols,
+  parseClientProtocolCapabilities,
+  selectDiverseLowestLatencyNodes,
+} from './nodeFilters.ts';
 import {
   ensureMiniAppUserAndSubscription,
   verifyTelegramInitData,
@@ -1012,6 +1023,83 @@ export async function routeRequest(
     );
   }
 
+  // 1a-ii. Public Edge-Cached Active Nodes Pool (`GET /nodes` & `GET /api/v1/nodes/snapshot`)
+  // Hits Cloudflare Edge Cache (`caches.default`) BEFORE touching Upstash Redis or Turso/D1.
+  // Caps at 50 diverse lowest-latency healthy nodes, attaches deterministic ETag (`304 Not Modified`),
+  // and caches for 60s with `stale-while-revalidate=300`.
+  if (method === 'GET' && (path === '/nodes' || path === '/api/v1/nodes/snapshot')) {
+    const caps = parseClientProtocolCapabilities(request);
+    const cachePath = buildProtocolAwareCachePath(
+      path === '/api/v1/nodes/snapshot' ? EDGE_CACHE_PATHS.NODES_SNAPSHOT : EDGE_CACHE_PATHS.PUBLIC_NODES,
+      caps.canonicalKey
+    );
+
+    return await withEdgeCache({
+      cachePath,
+      ttlSeconds: EDGE_TTL_PUBLIC_NODES_SECONDS,
+      staleWhileRevalidateSeconds: EDGE_SWR_PUBLIC_NODES_SECONDS,
+      origin: request,
+      request,
+      ctx,
+      producer: async () => {
+        const pool = await getCachedActiveNodesPool(env.DB, env.SENTRA_KV, undefined, env);
+        const compatible = filterCompatibleProtocols(pool.donated, caps.allowedProtocols);
+        const capped = selectDiverseLowestLatencyNodes(compatible, PUBLIC_NODES_MAX_CAP);
+        const allocator = createUniqueTagAllocator();
+
+        const publicNodes = assignStandardizedNodeNames(
+          capped.map((row) => {
+            const brandedDisplayName = allocator.reserveForNode({
+              displayName: row.display_name,
+              countryCode: row.country_code,
+              countryName: row.country_name,
+            })!;
+            return {
+              id: `donated_${row.id}`,
+              db_id: row.id,
+              name: '',
+              display_name: brandedDisplayName,
+              tag: row.tag,
+              protocol: row.protocol,
+              category: row.assigned_tier || 'web_browsing',
+              country_code: (row.country_code || 'XX').toUpperCase(),
+              country_name: row.country_name || 'Global 🌐',
+              flag: (row.country_name || '🌍').split(' ').pop() || '🌍',
+              latency_ms: row.latency_ms,
+              health_score: computeEffectiveNodeScore(row.health_score, row.client_fail_reports),
+              is_official: row.is_official === 1,
+              is_online: !row.status || row.status === 'active',
+              server_address: row.server_address,
+              server_port: row.server_port,
+              uri: row.raw_link ? renameUriNonDestructively(row.raw_link, brandedDisplayName) : null,
+            };
+          })
+        );
+
+        const bodyJson = JSON.stringify({
+          success: true,
+          schema_version: 1,
+          nodes_rev: pool.version,
+          generated_at: new Date().toISOString(),
+          count: publicNodes.length,
+          total: publicNodes.length,
+          max_cap: PUBLIC_NODES_MAX_CAP,
+          nodes: publicNodes,
+          outbounds: publicNodes,
+        });
+        const etag = computeDeterministicPayloadEtag(bodyJson);
+
+        return new Response(bodyJson, {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+            ETag: etag,
+          },
+        });
+      },
+    });
+  }
+
   // 1b. Iranian ISP ASN Detection & Crowdsourced Gaming DNS Telemetry (20 Iranian Operators)
   if (
     method === 'GET' &&
@@ -1544,8 +1632,10 @@ export async function routeRequest(
       return errorResponse(401, 'دسترسی QualityEngine مجاز نیست.', 'UNAUTHORIZED_QUALITY_ENGINE');
     }
 
+    const caps = parseClientProtocolCapabilities(request);
+
     return await withEdgeCache({
-      cachePath: EDGE_CACHE_PATHS.NODES_ACTIVE,
+      cachePath: buildProtocolAwareCachePath(EDGE_CACHE_PATHS.NODES_ACTIVE, caps.canonicalKey),
       ttlSeconds: EDGE_TTL_NODES_SECONDS,
       origin: request,
       request,
@@ -1644,12 +1734,16 @@ export async function routeRequest(
         }
       }
 
+      const filteredNodeRows = caps.isRestricted
+        ? filterCompatibleProtocols(nodeRows, caps.allowedProtocols)
+        : nodeRows;
+
       return jsonResponse({
         ok: true,
         success: true,
         schema_fallback: schemaFallbackUsed,
-        count: nodeRows.length,
-        nodes: nodeRows.map((row) => ({
+        count: filteredNodeRows.length,
+        nodes: filteredNodeRows.map((row) => ({
           id: row.id,
           tag: row.tag,
           protocol: row.protocol,
@@ -1687,9 +1781,10 @@ export async function routeRequest(
       }, 200, {
         ETag: buildRevisionEtag([
           'nodes-active',
-          nodeRows.length,
+          filteredNodeRows.length,
           subSourceRows.length,
-          nodeRows.map((n) => `${n.id}:${n.status}:${n.fail_count ?? 0}`).join(',').slice(0, 40),
+          filteredNodeRows.map((n) => `${n.id}:${n.status}:${n.fail_count ?? 0}`).join(',').slice(0, 40),
+          ...(caps.canonicalKey ? [caps.canonicalKey] : []),
         ]),
       });
     } catch (err) {
@@ -2808,8 +2903,10 @@ export async function routeRequest(
       }
     }
 
+    const caps = parseClientProtocolCapabilities(request);
     const pool = await getCachedActiveNodesPool(env.DB, env.SENTRA_KV, undefined, env);
-    const sortedDonated = [...pool.donated].sort((a, b) => {
+    const compatibleDonated = filterCompatibleProtocols(pool.donated, caps.allowedProtocols);
+    const sortedDonated = [...compatibleDonated].sort((a, b) => {
       const scoreA = computeEffectiveNodeScore(a.health_score, a.client_fail_reports);
       const scoreB = computeEffectiveNodeScore(b.health_score, b.client_fail_reports);
       if (scoreB !== scoreA) return scoreB - scoreA;
@@ -2823,7 +2920,7 @@ export async function routeRequest(
 
     const uriNameAllocator = createUniqueTagAllocator();
     const sharedNodes = assignStandardizedNodeNames(
-      sortedDonated.slice(0, 100).map((row) => {
+      sortedDonated.slice(0, PUBLIC_NODES_MAX_CAP).map((row) => {
         const brandedDisplayName = uriNameAllocator.reserveForNode({
           displayName: row.display_name,
           countryCode: row.country_code,
@@ -3137,6 +3234,7 @@ export async function routeRequest(
       normalizedLocation === 'auto' &&
       !preferFirst;
 
+    const caps = parseClientProtocolCapabilities(request);
     const etag = computeWeakEtag([
       'cfg-v2',
       pool.version,
@@ -3150,6 +3248,7 @@ export async function routeRequest(
       found.sub.status,
       found.sub.expires_at,
       ispDetection.profile?.id || 'none',
+      ...(caps.isRestricted && caps.canonicalKey ? [caps.canonicalKey] : []),
     ]);
 
     if (matchesIfNoneMatch(request.headers.get('If-None-Match'), etag)) {
@@ -3199,12 +3298,17 @@ export async function routeRequest(
     }
 
     let finalConfigJson = precompiledConfigJson;
-    if (ispDetection.profile) {
+    if (ispDetection.profile || caps.isRestricted) {
       try {
-        const parsedConfig = JSON.parse(precompiledConfigJson) as Record<string, unknown>;
-        finalConfigJson = JSON.stringify(
-          applyIspTuningToSingboxConfig(parsedConfig, ispDetection.profile)
-        );
+        let parsedConfig = JSON.parse(precompiledConfigJson) as Record<string, unknown>;
+        if (ispDetection.profile) {
+          parsedConfig = applyIspTuningToSingboxConfig(parsedConfig, ispDetection.profile);
+        }
+        if (caps.isRestricted) {
+          parsedConfig =
+            filterSingboxConfigByProtocols(parsedConfig, caps.allowedProtocols) || parsedConfig;
+        }
+        finalConfigJson = JSON.stringify(parsedConfig);
       } catch {
         finalConfigJson = precompiledConfigJson;
       }
@@ -3626,8 +3730,9 @@ export async function routeRequest(
 
   // 9. Client Locations: GET /api/v1/client/locations (Cloudflare Edge Cache 180s -> Unified Snapshot)
   if (method === 'GET' && path === '/api/v1/client/locations') {
+    const caps = parseClientProtocolCapabilities(request);
     return await withEdgeCache({
-      cachePath: EDGE_CACHE_PATHS.CLIENT_LOCATIONS,
+      cachePath: buildProtocolAwareCachePath(EDGE_CACHE_PATHS.CLIENT_LOCATIONS, caps.canonicalKey),
       ttlSeconds: EDGE_TTL_NODES_SECONDS,
       origin: request,
       request,
@@ -4763,6 +4868,7 @@ export async function routeRequest(
       return errorResponse(revCheck.status, revCheck.error, revCheck.code);
     }
 
+    const caps = parseClientProtocolCapabilities(request);
     const { snapshot: clientSnap, source: clientSnapSource } = await getOrBuildNodesSnapshot(
       env,
       request,
@@ -4777,6 +4883,7 @@ export async function routeRequest(
       clientPlanTier,
       found.sub.status,
       found.sub.expires_at,
+      ...(caps.isRestricted && caps.canonicalKey ? [caps.canonicalKey] : []),
     ]);
     if (matchesWeakEtag(request.headers.get('If-None-Match'), clientBootstrapEtag)) {
       return buildNotModifiedResponse(clientBootstrapEtag, 'private, max-age=60, must-revalidate');
@@ -4804,7 +4911,8 @@ export async function routeRequest(
 
     // Serve active outbounds + gaming status from L1 RAM / L2 KV cache (zero extra D1 reads)
     const pool = await getCachedActiveNodesPool(env.DB, env.SENTRA_KV, undefined, env);
-    const sortedDonated = [...pool.donated].sort((a, b) => {
+    const compatibleDonated = filterCompatibleProtocols(pool.donated, caps.allowedProtocols);
+    const sortedDonated = [...compatibleDonated].sort((a, b) => {
       const scoreA = computeEffectiveNodeScore(a.health_score, a.client_fail_reports);
       const scoreB = computeEffectiveNodeScore(b.health_score, b.client_fail_reports);
       if (scoreB !== scoreA) return scoreB - scoreA;
@@ -4817,7 +4925,7 @@ export async function routeRequest(
     });
     const uriNameAllocator = createUniqueTagAllocator();
     const outbounds = assignStandardizedNodeNames(
-      sortedDonated.slice(0, 100).map((row) => {
+      sortedDonated.slice(0, PUBLIC_NODES_MAX_CAP).map((row) => {
         const brandedDisplayName = uriNameAllocator.reserveForNode({
           displayName: row.display_name,
           countryCode: row.country_code,
@@ -5757,6 +5865,7 @@ export async function routeRequest(
             },
           };
 
+    const caps = parseClientProtocolCapabilities(request);
     const isAuthenticated = Boolean(user && sub);
     const adminAccessBootstrap =
       authSource === 'telegram_miniapp' && user?.telegram_id
@@ -5770,8 +5879,14 @@ export async function routeRequest(
           snapshot.nodes_rev,
           accountRev,
           appVersion,
+          ...(caps.isRestricted && caps.canonicalKey ? [caps.canonicalKey] : []),
         ])
-      : buildRevisionEtag(['pub', snapshot.nodes_rev, appVersion]);
+      : buildRevisionEtag([
+          'pub',
+          snapshot.nodes_rev,
+          appVersion,
+          ...(caps.isRestricted && caps.canonicalKey ? [caps.canonicalKey] : []),
+        ]);
     const cacheControl = isAuthenticated
       ? 'private, max-age=60, must-revalidate'
       : 'public, max-age=60, must-revalidate';
@@ -6003,14 +6118,25 @@ export async function routeRequest(
         },
         traffic: trafficPayload,
         servers: serversPayload,
-        nodes_snapshot: {
-          nodes_rev: snapshot.nodes_rev,
-          updated_at: snapshot.updated_at,
-          tier: tierSelection.tierKey,
-          node_count: tierSelection.bundle.node_count,
-          nodes: tierSelection.bundle.nodes,
-          singbox_config: tierSelection.bundle.singbox_config,
-        },
+        nodes_snapshot: (() => {
+          const filteredSnapshotNodes = caps.isRestricted
+            ? filterCompatibleProtocols(tierSelection.bundle.nodes, caps.allowedProtocols)
+            : tierSelection.bundle.nodes;
+          const filteredSingboxConfig = caps.isRestricted
+            ? filterSingboxConfigByProtocols(
+                tierSelection.bundle.singbox_config,
+                caps.allowedProtocols
+              ) || tierSelection.bundle.singbox_config
+            : tierSelection.bundle.singbox_config;
+          return {
+            nodes_rev: snapshot.nodes_rev,
+            updated_at: snapshot.updated_at,
+            tier: tierSelection.tierKey,
+            node_count: filteredSnapshotNodes.length,
+            nodes: filteredSnapshotNodes,
+            singbox_config: filteredSingboxConfig,
+          };
+        })(),
         downloads: downloadsPayload,
         referral: {
           bot_username: botUsername,

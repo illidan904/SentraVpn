@@ -22,7 +22,8 @@ use tauri::Manager;
 #[cfg(not(target_os = "android"))]
 use tokio::process::{Child, Command};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct UnsyncedTraffic {
     pub token: String,
     pub device_id: String,
@@ -279,10 +280,7 @@ impl VpnManager {
                         "Crash-safe recovery: Syncing {} bytes up, {} bytes down to server...",
                         unsynced.delta_upload_bytes, unsynced.delta_download_bytes
                     );
-                    let client = match reqwest::Client::builder()
-                        .timeout(std::time::Duration::from_secs(3))
-                        .build()
-                    {
+                    let client = match crate::api_endpoint_resolver::ApiEndpointResolver::build_control_plane_client(3, 4) {
                         Ok(c) => c,
                         Err(_) => return,
                     };
@@ -464,10 +462,7 @@ impl VpnManager {
         selected_outbound_id: Option<&str>,
         personal_uri: Option<&str>,
     ) -> Result<Value, String> {
-        let client = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(6))
-            .timeout(std::time::Duration::from_secs(12))
-            .build()
+        let client = crate::api_endpoint_resolver::ApiEndpointResolver::build_control_plane_client(6, 12)
             .map_err(|e| format!("خطا در ساخت کلاینت HTTP: {}", e))?;
 
         let dev_id = crate::auth::AuthManager::get_or_create_device_id();
@@ -546,15 +541,13 @@ impl VpnManager {
         let initial_urls = crate::auth::get_backend_urls();
         let mut should_try_github_recovery = true;
 
-        for base_url in &initial_urls {
+        for (idx, base_url) in initial_urls.iter().enumerate() {
             let url = format!("{}/api/v1/client/config", base_url);
             let mut req_builder = client
                 .post(&url)
                 .header("X-Subscription-Token", token)
-                .header("X-Sentra-Client", format!("SentraVPN/{}", app_version))
                 .header("X-Device-Id", &dev_id)
                 .header("X-Device-Name", &dev_name)
-                .header("X-App-Version", app_version)
                 .json(&request_body);
             if let Some(ref code_8) = normalized_connect_code {
                 req_builder = req_builder.header("X-Connect-Code", code_8);
@@ -599,10 +592,20 @@ impl VpnManager {
                     config_val_opt = Some(parsed);
                     break;
                 }
-                Ok(resp) if resp.status().is_server_error() || resp.status().as_u16() == 404 => {
+                Ok(resp)
+                    if crate::api_endpoint_resolver::ApiEndpointResolver::should_failover_status(
+                        resp.status(),
+                    ) || resp.status().as_u16() == 404 =>
+                {
                     last_status = Some(resp.status());
                     last_err_body = resp.text().await.ok();
-                    warn!("Config endpoint {} returned {}; trying next fallback...", base_url, last_status.map(|s| s.as_u16()).unwrap_or(0));
+                    warn!(
+                        "Config endpoint {} returned {}; backing off before fallback...",
+                        base_url,
+                        last_status.map(|s| s.as_u16()).unwrap_or(0)
+                    );
+                    let backoff_ms = crate::api_endpoint_resolver::ApiEndpointResolver::compute_backoff_with_jitter_ms(idx);
+                    tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
                 }
                 Ok(resp) => {
                     should_try_github_recovery = false;
@@ -710,8 +713,8 @@ impl VpnManager {
                         }
                     }
 
-                    // Fall back to last_valid_config.json on transient 5xx server outage
-                    if status.is_server_error() {
+                    // Fall back to last_valid_config.json on transient 429 / 5xx server outage
+                    if crate::api_endpoint_resolver::ApiEndpointResolver::should_failover_status(status) {
                         if let Some(cached_cfg) = last_valid_fallback() {
                             warn!("Using locally cached last_valid_config.json during server outage ({}).", status);
                             cached_cfg
@@ -2074,10 +2077,7 @@ impl VpnManager {
         let hb_device_id = crate::auth::AuthManager::get_or_create_device_id();
 
         tokio::spawn(async move {
-            let client = match reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(5))
-                .build()
-            {
+            let client = match crate::api_endpoint_resolver::ApiEndpointResolver::build_control_plane_client(4, 6) {
                 Ok(c) => c,
                 Err(_) => return,
             };
@@ -2485,9 +2485,7 @@ impl VpnManager {
             if let Some(ref code_str) = connect_code_opt {
                 if is_valid_connect_code(code_str) {
                     if let (Ok(http_client), Ok(clash_client)) = (
-                        reqwest::Client::builder()
-                            .timeout(std::time::Duration::from_secs(4))
-                            .build(),
+                        crate::api_endpoint_resolver::ApiEndpointResolver::build_control_plane_client(3, 4),
                         reqwest::Client::builder()
                             .no_proxy()
                             .timeout(std::time::Duration::from_secs(2))

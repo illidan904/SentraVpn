@@ -102,19 +102,85 @@ import {
   API_BASE_URL,
   DEFAULT_API_BASE_URL,
   DEVICE_ID_KEY,
+  OFFLINE_NODES_CACHE_KEY,
   PERSONAL_CONFIGS_KEY,
   SENTRA_CLIENT_HEADER_VALUE,
   SENTRA_CLIENT_VERSION,
+  SENTRA_SUPPORTED_PROTOCOLS,
+  SENTRA_SUPPORTED_PROTOCOLS_HEADER,
   SESSION_STORAGE_KEY,
 } from '../constants';
 import {
+  buildClientCompatibilityHeaders,
+  computeExponentialBackoffWithJitterMs,
   getOrderedBackendUrls,
+  getOrderedNodeFailoverUrls,
+  getSecondaryFallbackUrls,
+  getStaticNodesSnapshotUrls,
   markBackendUrlWorking,
   refreshEndpointsFromGitHub,
   resolveActiveApiBaseUrl,
+  shouldFailoverHttpStatus,
 } from '../utils/endpointFallback';
 
 export { API_BASE_URL, DEFAULT_API_BASE_URL, SENTRA_CLIENT_HEADER_VALUE };
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)));
+}
+
+const SUPPORTED_PROTOCOL_SET = new Set<string>(SENTRA_SUPPORTED_PROTOCOLS);
+
+export interface PublicNodesPoolResponse {
+  nodes: LiveOutboundNode[];
+  source: 'worker' | 'secondary' | 'static_snapshot' | 'offline_cache';
+  updatedAt?: string;
+}
+
+export function filterNodesBySupportedProtocols<
+  T extends { protocol?: string | null; type?: string | null }
+>(nodes: readonly T[]): T[] {
+  return nodes.filter((node) => {
+    const raw = (node.protocol || node.type || '').trim().toLowerCase();
+    if (!raw) return true;
+    const normalized =
+      raw === 'shadowsocks'
+        ? 'ss'
+        : raw === 'hysteria2'
+        ? 'hy2'
+        : raw;
+    return SUPPORTED_PROTOCOL_SET.has(normalized);
+  });
+}
+
+function saveOfflinePublicNodesCache(nodes: LiveOutboundNode[]): void {
+  try {
+    if (typeof localStorage === 'undefined' || nodes.length === 0) return;
+    localStorage.setItem(
+      OFFLINE_NODES_CACHE_KEY,
+      JSON.stringify({
+        updatedAt: new Date().toISOString(),
+        nodes: nodes.slice(0, 50),
+      })
+    );
+  } catch {
+    // ignore quota errors
+  }
+}
+
+function loadOfflinePublicNodesCache(): { nodes: LiveOutboundNode[]; updatedAt?: string } | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(OFFLINE_NODES_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { nodes?: LiveOutboundNode[]; updatedAt?: string };
+    if (!Array.isArray(parsed.nodes) || parsed.nodes.length === 0) return null;
+    const filtered = filterNodesBySupportedProtocols(parsed.nodes);
+    return filtered.length > 0 ? { nodes: filtered, updatedAt: parsed.updatedAt } : null;
+  } catch {
+    return null;
+  }
+}
 
 export function getActiveBackendUrls(): string[] {
   const remoteUrls = getOrderedBackendUrls();
@@ -336,6 +402,8 @@ function buildDeviceHeaders(meta: ClientDeviceMetadata): Record<string, string> 
   const headers: Record<string, string> = {
     'X-Device-Id': meta.device_id,
     'X-App-Version': meta.app_version,
+    'X-Client-Version': meta.app_version || SENTRA_CLIENT_VERSION,
+    'X-Supported-Protocols': SENTRA_SUPPORTED_PROTOCOLS_HEADER,
   };
   const safeName = sanitizeHeaderValue(meta.device_name, 64);
   if (safeName) {
@@ -453,7 +521,8 @@ async function fetchBackendJson<T>(
     urls: string[]
   ): Promise<{ ok: true; value: T } | { ok: false; shouldRecover: boolean }> => {
     let networkFailure = false;
-    for (const baseUrl of urls) {
+    for (let idx = 0; idx < urls.length; idx += 1) {
+      const baseUrl = urls[idx]!;
       const url = baseUrl ? `${baseUrl.replace(/\/$/, '')}${path}` : path;
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -463,7 +532,7 @@ async function fetchBackendJson<T>(
           signal: controller.signal,
           headers: {
             'Content-Type': 'application/json',
-            'X-Sentra-Client': SENTRA_CLIENT_HEADER_VALUE,
+            ...buildClientCompatibilityHeaders(SENTRA_CLIENT_VERSION),
             ...(options?.headers || {}),
           },
         });
@@ -514,7 +583,7 @@ async function fetchBackendJson<T>(
             (typeof parsed.message === 'string' && parsed.message) ||
             translateNetworkErrorToPersian(null, response.status);
           const errCode = typeof parsed.code === 'string' ? parsed.code : undefined;
-          if (response.status >= 500) {
+          if (shouldFailoverHttpStatus(response.status)) {
             networkFailure = true;
             lastError = msg;
             void reportClientError({
@@ -523,6 +592,9 @@ async function fetchBackendJson<T>(
               error: new Error(msg),
               context: { http_status: response.status },
             });
+            if (idx + 1 < urls.length) {
+              await sleepMs(computeExponentialBackoffWithJitterMs(idx));
+            }
             continue;
           }
           throw new ApiRequestError(msg, { status: response.status, code: errCode });
@@ -552,6 +624,9 @@ async function fetchBackendJson<T>(
         }
         networkFailure = true;
         lastError = translateNetworkErrorToPersian(err);
+        if (idx + 1 < urls.length) {
+          await sleepMs(computeExponentialBackoffWithJitterMs(idx));
+        }
       }
     }
     return { ok: false, shouldRecover: networkFailure };
@@ -561,11 +636,14 @@ async function fetchBackendJson<T>(
   const firstAttempt = await tryUrls(initialUrls);
   if (firstAttempt.ok) return firstAttempt.value;
 
-  // Anti-censorship recovery: if all known endpoints are blocked/unreachable,
-  // refresh endpoints.json from GitHub Raw and retry any newly discovered fallback domains.
+  // Anti-censorship recovery: if all known endpoints are blocked/unreachable or rate-limited,
+  // refresh endpoints.json from GitHub Raw, then also try secondary Worker domains.
   if (firstAttempt.shouldRecover) {
     const refreshed = await refreshDynamicEndpoints(true);
-    const newlyDiscovered = refreshed.filter((u) => !initialUrls.includes(u));
+    const secondary = getSecondaryFallbackUrls();
+    const newlyDiscovered = [...refreshed, ...secondary].filter(
+      (u, pos, arr) => !initialUrls.includes(u) && arr.indexOf(u) === pos
+    );
     if (newlyDiscovered.length > 0) {
       const retryAttempt = await tryUrls(newlyDiscovered);
       if (retryAttempt.ok) return retryAttempt.value;
@@ -590,14 +668,15 @@ async function fetchBackendConfigWithEtag(
     | { ok: false; shouldRecover: boolean }
   > => {
     let networkFailure = false;
-    for (const baseUrl of urls) {
+    for (let idx = 0; idx < urls.length; idx += 1) {
+      const baseUrl = urls[idx]!;
       const url = baseUrl ? `${baseUrl.replace(/\/$/, '')}${path}` : path;
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
         const headers: Record<string, string> = {
           'Content-Type': 'application/json',
-          'X-Sentra-Client': SENTRA_CLIENT_HEADER_VALUE,
+          ...buildClientCompatibilityHeaders(SENTRA_CLIENT_VERSION),
           ...((options.headers as Record<string, string>) || {}),
         };
         if (cachedEtag) {
@@ -648,7 +727,7 @@ async function fetchBackendConfigWithEtag(
             (typeof parsed.error === 'string' && parsed.error) ||
             (typeof parsed.message === 'string' && parsed.message) ||
             translateNetworkErrorToPersian(null, response.status);
-          if (response.status >= 500) {
+          if (shouldFailoverHttpStatus(response.status)) {
             networkFailure = true;
             lastError = msg;
             void reportClientError({
@@ -657,6 +736,9 @@ async function fetchBackendConfigWithEtag(
               error: new Error(msg),
               context: { http_status: response.status },
             });
+            if (idx + 1 < urls.length) {
+              await sleepMs(computeExponentialBackoffWithJitterMs(idx));
+            }
             continue;
           }
           throw new Error(msg);
@@ -689,6 +771,9 @@ async function fetchBackendConfigWithEtag(
         }
         networkFailure = true;
         lastError = translateNetworkErrorToPersian(err);
+        if (idx + 1 < urls.length) {
+          await sleepMs(computeExponentialBackoffWithJitterMs(idx));
+        }
       }
     }
     return { ok: false, shouldRecover: networkFailure };
@@ -700,7 +785,10 @@ async function fetchBackendConfigWithEtag(
 
   if (firstAttempt.shouldRecover) {
     const refreshed = await refreshDynamicEndpoints(true);
-    const newlyDiscovered = refreshed.filter((u) => !initialUrls.includes(u));
+    const secondary = getSecondaryFallbackUrls();
+    const newlyDiscovered = [...refreshed, ...secondary].filter(
+      (u, pos, arr) => !initialUrls.includes(u) && arr.indexOf(u) === pos
+    );
     if (newlyDiscovered.length > 0) {
       const retryAttempt = await tryConfigUrls(newlyDiscovered);
       if (retryAttempt.ok) return retryAttempt.result;
@@ -708,6 +796,108 @@ async function fetchBackendConfigWithEtag(
   }
 
   throw new Error(lastError);
+}
+
+/**
+ * Fetches the public active nodes pool with multi-tier resilience:
+ * 1. Ordered primary/manifest Worker endpoints (`/nodes`)
+ * 2. Secondary Worker origin (`sentra-core.kziepr.workers.dev`)
+ * 3. Static CDN/GitHub `nodes-snapshot.json`
+ * 4. Offline `localStorage` fallback
+ */
+export async function fetchPublicNodesSnapshotWithFailover(): Promise<PublicNodesPoolResponse> {
+  const compatHeaders = buildClientCompatibilityHeaders(SENTRA_CLIENT_VERSION);
+  const workerUrls = getOrderedNodeFailoverUrls();
+  const secondarySet = new Set(getSecondaryFallbackUrls());
+
+  for (let idx = 0; idx < workerUrls.length; idx += 1) {
+    const baseUrl = workerUrls[idx]!;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 7000);
+    try {
+      const resp = await fetch(`${baseUrl}/nodes`, {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          ...compatHeaders,
+        },
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      if (resp.ok) {
+        const data = (await resp.json()) as {
+          nodes?: LiveOutboundNode[];
+          outbounds?: LiveOutboundNode[];
+          updated_at?: string;
+        };
+        const rawList = Array.isArray(data.nodes)
+          ? data.nodes
+          : Array.isArray(data.outbounds)
+          ? data.outbounds
+          : [];
+        const nodes = filterNodesBySupportedProtocols(rawList);
+        if (nodes.length > 0) {
+          markBackendUrlWorking(baseUrl);
+          saveOfflinePublicNodesCache(nodes);
+          return {
+            nodes,
+            source: secondarySet.has(baseUrl) ? 'secondary' : 'worker',
+            updatedAt: data.updated_at,
+          };
+        }
+      } else if (shouldFailoverHttpStatus(resp.status) && idx + 1 < workerUrls.length) {
+        await sleepMs(computeExponentialBackoffWithJitterMs(idx));
+      }
+    } catch {
+      clearTimeout(timer);
+      if (idx + 1 < workerUrls.length) {
+        await sleepMs(computeExponentialBackoffWithJitterMs(idx));
+      }
+    }
+  }
+
+  for (const snapshotUrl of getStaticNodesSnapshotUrls()) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 7000);
+    try {
+      const resp = await fetch(snapshotUrl, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      if (resp.ok) {
+        const data = (await resp.json()) as {
+          nodes?: LiveOutboundNode[];
+          updated_at?: string;
+        };
+        const nodes = filterNodesBySupportedProtocols(
+          Array.isArray(data.nodes) ? data.nodes : []
+        );
+        if (nodes.length > 0) {
+          saveOfflinePublicNodesCache(nodes);
+          return {
+            nodes,
+            source: 'static_snapshot',
+            updatedAt: data.updated_at,
+          };
+        }
+      }
+    } catch {
+      clearTimeout(timer);
+    }
+  }
+
+  const offline = loadOfflinePublicNodesCache();
+  if (offline) {
+    return {
+      nodes: offline.nodes,
+      source: 'offline_cache',
+      updatedAt: offline.updatedAt,
+    };
+  }
+
+  return { nodes: [], source: 'offline_cache' };
 }
 
 /**
@@ -1729,7 +1919,7 @@ export async function fetchBootstrap(
   const normalizedBootstrap: BootstrapResponse = {
     ...raw,
     modes: raw.modes || [],
-    outbounds: raw.outbounds || [],
+    outbounds: filterNodesBySupportedProtocols(raw.outbounds || []),
     devices: raw.devices || [],
   };
 
@@ -2132,7 +2322,7 @@ export function reportNodeFailure(
     signal: controller.signal,
     headers: {
       'Content-Type': 'application/json',
-      'X-Sentra-Client': SENTRA_CLIENT_HEADER_VALUE,
+      ...buildClientCompatibilityHeaders(SENTRA_CLIENT_VERSION),
       ...(effectiveConnectCode ? { 'X-Connect-Code': effectiveConnectCode } : {}),
       ...(persisted?.subscription_token
         ? { 'X-Subscription-Token': persisted.subscription_token }
@@ -2424,7 +2614,7 @@ export async function checkGithubLatestRelease(
         const resp = await fetch(`${baseUrl}/api/v1/app/version`, {
           headers: {
             Accept: 'application/json',
-            'X-Sentra-Client': `SentraVPN/${currentVersion}`,
+            ...buildClientCompatibilityHeaders(currentVersion),
           },
           cache: 'no-store',
           signal: controller.signal,
@@ -2464,7 +2654,7 @@ export async function checkGithubLatestRelease(
                 name: `SentraVPN v${latestVer}`,
                 changelogFa: data.changelog_fa?.trim() || undefined,
                 minRequiredVersion: minReq || undefined,
-                forceUpdate: Boolean(minReq && isNewerVersion(currentVersion, minReq)),
+                forceUpdate: false,
                 androidUrl,
                 windowsUrl,
               },
@@ -2481,7 +2671,7 @@ export async function checkGithubLatestRelease(
     return { reached: false };
   };
 
-  const initialUrls = getOrderedBackendUrls();
+  const initialUrls = getOrderedNodeFailoverUrls();
   const firstCheck = await tryVersionUrls(initialUrls);
   if (firstCheck.reached) return firstCheck.update;
 
@@ -3061,10 +3251,10 @@ export async function activateGamingSession(
     return { ok: true, priceToman: 80000, gamingAccess: null };
   }
 
-  const urls = getActiveBackendUrls();
+  const urls = getOrderedNodeFailoverUrls();
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
-    'X-Sentra-Client': SENTRA_CLIENT_HEADER_VALUE,
+    ...buildClientCompatibilityHeaders(SENTRA_CLIENT_VERSION),
   };
   if (token) {
     headers['Authorization'] = `Bearer ${token}`;
@@ -3149,7 +3339,7 @@ export async function fetchWireguardGamingNodes(
   if (options.ispId && options.ispId !== 'auto') params.set('isp_id', options.ispId);
 
   const headers: Record<string, string> = {
-    'X-Sentra-Client': SENTRA_CLIENT_HEADER_VALUE,
+    ...buildClientCompatibilityHeaders(SENTRA_CLIENT_VERSION),
   };
   if (token) {
     headers['Authorization'] = `Bearer ${token}`;
@@ -3159,7 +3349,7 @@ export async function fetchWireguardGamingNodes(
     headers['X-Connect-Code'] = connectCode;
   }
 
-  const urls = getActiveBackendUrls();
+  const urls = getOrderedNodeFailoverUrls();
   for (const base of urls) {
     const queryStr = params.toString();
     const endpoint = `${base.replace(/\/+$/, '')}/api/gaming/wg-nodes${queryStr ? `?${queryStr}` : ''}`;

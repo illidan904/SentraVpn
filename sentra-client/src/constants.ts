@@ -6,12 +6,27 @@ export const DEFAULT_TELEGRAM_BOT_USERNAME = '@sentraconnect_bot';
 
 export const SENTRA_CLIENT_VERSION = '1.0.15';
 export const SENTRA_CLIENT_HEADER_VALUE = `SentraVPN/${SENTRA_CLIENT_VERSION}`;
+export const SENTRA_SUPPORTED_PROTOCOLS = [
+  'vless',
+  'vmess',
+  'trojan',
+  'ss',
+  'hy2',
+  'tuic',
+] as const;
+export const SENTRA_SUPPORTED_PROTOCOLS_HEADER = SENTRA_SUPPORTED_PROTOCOLS.join(',');
 
 export const DEFAULT_API_BASE_URL = 'https://pol.cyberservice.sbs';
+export const SENTRA_SECONDARY_FALLBACK_URL = 'https://sentra-core.kziepr.workers.dev';
 
 export const ENDPOINTS_MANIFEST_URLS: readonly string[] = [
   'https://raw.githubusercontent.com/illidan904/SentraVpn/main/endpoints.json',
   'https://cdn.jsdelivr.net/gh/illidan904/SentraVpn@main/endpoints.json',
+];
+
+export const STATIC_NODES_SNAPSHOT_URLS: readonly string[] = [
+  'https://raw.githubusercontent.com/illidan904/SentraVpn/main/nodes-snapshot.json',
+  'https://cdn.jsdelivr.net/gh/illidan904/SentraVpn@main/nodes-snapshot.json',
 ];
 
 export const DEFAULT_CUSTOM_DNS = '1.1.1.1';
@@ -21,6 +36,7 @@ export const SESSION_STORAGE_KEY = 'sentra_session_v2';
 export const PERSONAL_CONFIGS_KEY = 'sentra_personal_configs_v2';
 export const DEVICE_ID_KEY = 'sentra_device_id';
 export const ENDPOINTS_CACHE_STORAGE_KEY = 'sentra_endpoints_cache_v1';
+export const OFFLINE_NODES_CACHE_KEY = 'sentra_offline_public_nodes_v1';
 
 export function normalizeBaseUrl(url: string | undefined): string {
   return (url || '').trim().replace(/\/+$/, '');

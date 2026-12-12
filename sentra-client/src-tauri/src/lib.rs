@@ -21,7 +21,7 @@ use auth::AuthManager;
 use gaming_dns::GamingDnsManager;
 use state::{AppState, ClientState};
 use std::sync::Arc;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 use tokio::sync::Mutex;
 use tracing::info;
 use vpn_manager::VpnManager;
@@ -179,9 +179,31 @@ pub fn run() {
             // Startup check: immediately clear any leftover 127.0.0.1:2080 / 10809 proxy from a prior crash
             sysproxy::cleanup_stale_sentra_proxy_on_startup();
 
-            // Non-blocking anti-censorship endpoints.json refresh from GitHub Raw on startup
-            tauri::async_runtime::spawn(async {
+            // Non-blocking anti-censorship endpoints.json refresh + cached_nodes preload + +/-20% jittered background node sync
+            let nodes_poll_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
                 let _ = api_endpoint_resolver::ApiEndpointResolver::refresh_from_github(false).await;
+                let app_dir = AuthManager::app_data_dir();
+                if let Some(cached) = config_manager::ConfigManager::load_cached_nodes(&app_dir) {
+                    if !cached.nodes.is_empty() {
+                        let _ = nodes_poll_handle.emit("nodes-pool-refreshed", &cached.nodes);
+                    }
+                }
+                loop {
+                    if let Ok(nodes) =
+                        api_endpoint_resolver::ApiEndpointResolver::fetch_public_nodes_with_failover(
+                            &app_dir,
+                        )
+                        .await
+                    {
+                        if !nodes.is_empty() {
+                            let _ = nodes_poll_handle.emit("nodes-pool-refreshed", &nodes);
+                        }
+                    }
+                    let wait_secs =
+                        api_endpoint_resolver::ApiEndpointResolver::compute_jittered_interval_secs(300);
+                    tokio::time::sleep(std::time::Duration::from_secs(wait_secs)).await;
+                }
             });
 
             #[cfg(desktop)]
@@ -306,7 +328,9 @@ pub fn run() {
             commands::detect_iran_isp,
             commands::build_singbox_profile_native,
             commands::race_server_latencies_native,
-            commands::fastpath_self_test
+            commands::fastpath_self_test,
+            commands::get_cached_nodes,
+            commands::refresh_nodes_pool
         ])
         .on_window_event(move |window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {

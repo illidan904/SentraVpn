@@ -11,11 +11,44 @@ pub const LAST_KNOWN_GOOD_CONFIG_FILE: &str = "last_known_good_config.json";
 pub const LAST_VALID_CONFIG_FILE: &str = "last_valid_config.json";
 pub const CANDIDATE_CONFIG_FILE: &str = "candidate_config.json";
 pub const FALLBACK_SYSPROXY_CONFIG_FILE: &str = "fallback_sysproxy_config.json";
+pub const CACHED_NODES_FILE: &str = "cached_nodes.json";
 pub const FALLBACK_SYSTEM_PROXY_PORT: u16 = 2080;
 pub const FALLBACK_SYSTEM_PROXY_ADDR: &str = "127.0.0.1:2080";
 pub const STABILITY_WINDOW_SECS: u64 = 5;
 
+pub const LOCAL_SUPPORTED_PROTOCOLS: &[&str] = &[
+    "vless",
+    "vmess",
+    "trojan",
+    "shadowsocks",
+    "ss",
+    "hysteria2",
+    "hy2",
+    "tuic",
+];
+
+pub const LOCAL_SUPPORTED_TRANSPORTS: &[&str] = &[
+    "",
+    "tcp",
+    "ws",
+    "grpc",
+    "http",
+    "httpupgrade",
+    "quic",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CachedNodesEnvelope {
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub nodes: Vec<Value>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RuntimeParams {
     pub mixed_port: u16,
     pub mtu: u16,
@@ -66,50 +99,81 @@ impl ConfigManager {
         backend_url: &str,
         split_tunneling: bool,
     ) -> anyhow::Result<Value> {
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(8))
-            .build()?;
+        let client = crate::api_endpoint_resolver::ApiEndpointResolver::build_control_plane_client(
+            5, 10,
+        )?;
 
-        let base = backend_url.trim().trim_end_matches('/');
-        let config_url = format!("{}/api/v1/client/config", base);
-        info!("Requesting dynamic sing-box 1.14+ configuration from {}...", config_url);
+        let mut candidate_urls: Vec<String> = Vec::new();
+        let primary_trimmed = backend_url.trim().trim_end_matches('/');
+        if !primary_trimmed.is_empty() {
+            candidate_urls.push(primary_trimmed.to_string());
+        }
+        for u in crate::api_endpoint_resolver::ApiEndpointResolver::ordered_base_urls() {
+            if !candidate_urls.iter().any(|existing| existing == &u) {
+                candidate_urls.push(u);
+            }
+        }
 
-        let response = client
-            .post(&config_url)
-            .header("X-Subscription-Token", token)
-            .header("X-Sentra-Client", format!("SentraVPN/{}", env!("CARGO_PKG_VERSION")))
-            .json(&json!({
-                "token": token,
-                "device_id": "sentra-desktop-local",
-                "os": if cfg!(target_os = "android") { "android" } else { "windows" }
-            }))
-            .send()
-            .await;
+        let mut fetched_config: Option<Value> = None;
+        for (idx, base) in candidate_urls.iter().enumerate() {
+            let config_url = format!("{}/api/v1/client/config", base.trim_end_matches('/'));
+            info!(
+                "Requesting dynamic sing-box 1.14+ configuration from {}...",
+                config_url
+            );
 
-        let mut config_json: Value = match response {
-            Ok(resp) if resp.status().is_success() => {
-                info!("Successfully fetched dynamic configuration from backend.");
-                let raw: Value = resp.json().await?;
-                raw.get("singbox_config")
-                    .or_else(|| raw.get("config"))
-                    .cloned()
-                    .unwrap_or(raw)
+            let response = client
+                .post(&config_url)
+                .header("X-Subscription-Token", token)
+                .json(&json!({
+                    "token": token,
+                    "device_id": "sentra-desktop-local",
+                    "os": if cfg!(target_os = "android") { "android" } else { "windows" }
+                }))
+                .send()
+                .await;
+
+            match response {
+                Ok(resp) if resp.status().is_success() => {
+                    info!("Successfully fetched dynamic configuration from {}.", base);
+                    crate::api_endpoint_resolver::ApiEndpointResolver::mark_working(base);
+                    let raw: Value = resp.json().await?;
+                    fetched_config = Some(
+                        raw.get("singbox_config")
+                            .or_else(|| raw.get("config"))
+                            .cloned()
+                            .unwrap_or(raw),
+                    );
+                    break;
+                }
+                Ok(resp)
+                    if crate::api_endpoint_resolver::ApiEndpointResolver::should_failover_status(
+                        resp.status(),
+                    ) =>
+                {
+                    warn!(
+                        "Backend {} returned status {}; failing over with backoff.",
+                        base,
+                        resp.status()
+                    );
+                    let wait_ms =
+                        crate::api_endpoint_resolver::ApiEndpointResolver::compute_backoff_with_jitter_ms(idx);
+                    tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+                }
+                Ok(resp) => {
+                    warn!(
+                        "Backend returned status {}. Falling back to local sing-box 1.14+ template.",
+                        resp.status()
+                    );
+                    break;
+                }
+                Err(e) => {
+                    warn!("Failed to reach backend {} ({}); trying fallback.", base, e);
+                }
             }
-            Ok(resp) => {
-                warn!(
-                    "Backend returned status {}. Falling back to local sing-box 1.14+ template.",
-                    resp.status()
-                );
-                Self::get_local_fallback_template()
-            }
-            Err(e) => {
-                warn!(
-                    "Failed to reach backend ({}). Utilizing local sing-box 1.14+ template.",
-                    e
-                );
-                Self::get_local_fallback_template()
-            }
-        };
+        }
+
+        let mut config_json: Value = fetched_config.unwrap_or_else(Self::get_local_fallback_template);
 
         Self::apply_iran_split_tunneling(&mut config_json, split_tunneling);
         Self::ensure_top5_urltest_failover(&mut config_json, "web_browsing", None);
@@ -949,6 +1013,175 @@ impl ConfigManager {
         }
     }
 
+    /// Checks whether a single sing-box outbound object is supported by this local client core.
+    /// Prevents crashes from unknown future protocols (e.g. `anytls`, `wireguard`, custom transports)
+    /// or incomplete credentials before handing the config to `sing-box`.
+    pub fn is_outbound_compatible(outbound: &Value) -> bool {
+        let Some(obj) = outbound.as_object() else {
+            return false;
+        };
+        let ob_type = obj
+            .get("type")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+
+        if matches!(ob_type.as_str(), "selector" | "urltest" | "direct" | "block" | "dns") {
+            return true;
+        }
+
+        if !LOCAL_SUPPORTED_PROTOCOLS.contains(&ob_type.as_str()) {
+            return false;
+        }
+
+        let server_ok = obj
+            .get("server")
+            .and_then(|v| v.as_str())
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        let port_ok = obj
+            .get("server_port")
+            .and_then(|v| v.as_u64())
+            .map(|p| (1..=65535).contains(&p))
+            .unwrap_or(false);
+        if !server_ok || !port_ok {
+            return false;
+        }
+
+        let cred_ok = match ob_type.as_str() {
+            "vless" | "vmess" | "tuic" => obj
+                .get("uuid")
+                .and_then(|v| v.as_str())
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false),
+            "trojan" | "hysteria2" | "hy2" | "shadowsocks" | "ss" => obj
+                .get("password")
+                .and_then(|v| v.as_str())
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false),
+            _ => false,
+        };
+        if !cred_ok {
+            return false;
+        }
+
+        if let Some(transport) = obj.get("transport").and_then(|v| v.as_object()) {
+            let t_type = transport
+                .get("type")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            if !LOCAL_SUPPORTED_TRANSPORTS.contains(&t_type.as_str()) {
+                return false;
+            }
+        }
+
+        true
+    }
+
+    /// Silently removes incompatible proxy outbounds from a sing-box configuration before writing
+    /// it to disk or launching the core, pruning dangling references from `selector`/`urltest`
+    /// groups and falling back `default`/`route.final` to the next healthy compatible node.
+    /// Returns the number of removed outbounds.
+    pub fn filter_compatible_singbox_outbounds(config: &mut Value) -> usize {
+        let Some(raw_outbounds) = config
+            .get("outbounds")
+            .and_then(|o| o.as_array())
+            .cloned()
+        else {
+            return 0;
+        };
+
+        let mut removed_tags: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut kept: Vec<Value> = Vec::with_capacity(raw_outbounds.len());
+
+        for ob in raw_outbounds {
+            if Self::is_outbound_compatible(&ob) {
+                kept.push(ob);
+            } else {
+                let tag = ob
+                    .get("tag")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unnamed")
+                    .to_string();
+                let ty = ob
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown");
+                warn!(
+                    "CoreGuard: skipping incompatible outbound [{}] (type={})",
+                    tag, ty
+                );
+                if !tag.is_empty() {
+                    removed_tags.insert(tag);
+                }
+            }
+        }
+
+        let removed_count = removed_tags.len();
+        if removed_count == 0 {
+            return 0;
+        }
+
+        let valid_tags: std::collections::HashSet<String> = kept
+            .iter()
+            .filter_map(|ob| {
+                ob.get("tag")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+            })
+            .collect();
+
+        for ob in kept.iter_mut() {
+            let ob_type = ob
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if ob_type == "selector" || ob_type == "urltest" {
+                let mut filtered_list: Vec<String> = ob
+                    .get("outbounds")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|item| item.as_str())
+                            .filter(|tag| !removed_tags.contains(*tag) && valid_tags.contains(*tag))
+                            .map(|s| s.to_string())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if filtered_list.is_empty() && valid_tags.contains("direct") {
+                    filtered_list.push("direct".to_string());
+                }
+                ob["outbounds"] = json!(filtered_list);
+
+                if ob_type == "selector" {
+                    let cur_default = ob.get("default").and_then(|v| v.as_str()).unwrap_or("");
+                    if !cur_default.is_empty() && !filtered_list.iter().any(|t| t == cur_default) {
+                        if let Some(next_tag) = filtered_list.first().cloned() {
+                            ob["default"] = json!(next_tag);
+                        } else if let Some(obj) = ob.as_object_mut() {
+                            obj.remove("default");
+                        }
+                    }
+                }
+            }
+        }
+
+        config["outbounds"] = Value::Array(kept);
+
+        let next_active = Self::resolve_active_proxy_tag(config);
+        if let Some(route) = config.get_mut("route").and_then(|r| r.as_object_mut()) {
+            let cur_final = route.get("final").and_then(|v| v.as_str()).unwrap_or("");
+            if !cur_final.is_empty() && !valid_tags.contains(cur_final) {
+                route.insert("final".to_string(), json!(next_active));
+            }
+        }
+
+        removed_count
+    }
+
     /// Normalizes outbound TLS fields to strictly match sing-box 1.12+ / 1.14+ Go structs.
     /// Specifically converts any legacy Xray-style `tls.fragment` object (`{ "enabled": true, ... }`)
     /// into a boolean (`true`/`false`) so `sing-box check` never fails with:
@@ -956,6 +1189,8 @@ impl ConfigManager {
     pub fn sanitize_singbox_config(config: &mut Value) {
         #[cfg(target_os = "android")]
         Self::strip_android_netlink_fields(config);
+
+        Self::filter_compatible_singbox_outbounds(config);
 
         let Some(outbounds) = config.get_mut("outbounds").and_then(|o| o.as_array_mut()) else {
             return;
@@ -1105,6 +1340,37 @@ impl ConfigManager {
 
     pub fn fallback_sysproxy_path(dir: &Path) -> PathBuf {
         dir.join(FALLBACK_SYSPROXY_CONFIG_FILE)
+    }
+
+    pub fn cached_nodes_path(dir: &Path) -> PathBuf {
+        dir.join(CACHED_NODES_FILE)
+    }
+
+    /// Persists the most recently fetched healthy node pool to `cached_nodes.json` in `app_data_dir()`
+    /// so startup and control-plane outages seamlessly serve known-good servers.
+    pub fn save_cached_nodes(
+        dir: &Path,
+        nodes: &[Value],
+        source: &str,
+    ) -> anyhow::Result<PathBuf> {
+        let _ = fs::create_dir_all(dir);
+        let path = Self::cached_nodes_path(dir);
+        let envelope = CachedNodesEnvelope {
+            updated_at: chrono::Utc::now().to_rfc3339(),
+            source: source.to_string(),
+            nodes: nodes.to_vec(),
+        };
+        let serialized = serde_json::to_string_pretty(&envelope)?;
+        fs::write(&path, serialized)?;
+        info!("Persisted {} healthy nodes to {:?}", nodes.len(), path);
+        Ok(path)
+    }
+
+    /// Loads previously persisted `cached_nodes.json` (returns `None` if absent or malformed).
+    pub fn load_cached_nodes(dir: &Path) -> Option<CachedNodesEnvelope> {
+        let path = Self::cached_nodes_path(dir);
+        let raw = fs::read_to_string(path).ok()?;
+        serde_json::from_str::<CachedNodesEnvelope>(&raw).ok()
     }
 
     /// Parses server-driven `runtime_params` from `/api/v1/client/config` with safe clamping.
@@ -1545,5 +1811,86 @@ mod tests {
         assert_eq!(windows_cfg["inbounds"][0]["strict_route"], json!(true));
         assert_eq!(windows_cfg["inbounds"][0]["interface_name"], json!("sentra-tun"));
         assert_eq!(windows_cfg["inbounds"][0]["stack"], json!("gvisor"));
+    }
+
+    #[test]
+    fn core_guard_skips_incompatible_outbounds_and_updates_selector_and_route_final() {
+        let mut cfg = json!({
+            "inbounds": [{ "type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 2080 }],
+            "outbounds": [
+                {
+                    "type": "selector",
+                    "tag": "Sentra Select",
+                    "outbounds": ["future-anytls", "bad-transport", "good-vless", "direct"],
+                    "default": "future-anytls"
+                },
+                {
+                    "type": "urltest",
+                    "tag": "Sentra Auto",
+                    "outbounds": ["future-anytls", "bad-transport", "good-vless"]
+                },
+                {
+                    "type": "anytls",
+                    "tag": "future-anytls",
+                    "server": "1.2.3.4",
+                    "server_port": 443,
+                    "password": "secret"
+                },
+                {
+                    "type": "vless",
+                    "tag": "bad-transport",
+                    "server": "1.2.3.5",
+                    "server_port": 443,
+                    "uuid": "11111111-1111-1111-1111-111111111111",
+                    "transport": { "type": "xhttp" }
+                },
+                {
+                    "type": "vless",
+                    "tag": "good-vless",
+                    "server": "1.2.3.6",
+                    "server_port": 443,
+                    "uuid": "11111111-1111-1111-1111-111111111111",
+                    "transport": { "type": "ws" }
+                },
+                { "type": "direct", "tag": "direct" }
+            ],
+            "route": { "final": "future-anytls" }
+        });
+
+        let removed = ConfigManager::filter_compatible_singbox_outbounds(&mut cfg);
+        assert_eq!(removed, 2);
+
+        let outbounds = cfg["outbounds"].as_array().unwrap();
+        assert!(!outbounds.iter().any(|o| o["tag"] == json!("future-anytls")));
+        assert!(!outbounds.iter().any(|o| o["tag"] == json!("bad-transport")));
+        assert!(outbounds.iter().any(|o| o["tag"] == json!("good-vless")));
+
+        let selector = outbounds.iter().find(|o| o["tag"] == json!("Sentra Select")).unwrap();
+        assert_eq!(selector["outbounds"], json!(["good-vless", "direct"]));
+        assert_eq!(selector["default"], json!("good-vless"));
+
+        let urltest = outbounds.iter().find(|o| o["tag"] == json!("Sentra Auto")).unwrap();
+        assert_eq!(urltest["outbounds"], json!(["good-vless"]));
+
+        assert_eq!(cfg["route"]["final"], json!("Sentra Select"));
+    }
+
+    #[test]
+    fn cached_nodes_roundtrip_and_unknown_field_tolerance() {
+        let tmp_dir = std::env::temp_dir().join(format!("sentra_cached_nodes_test_{}", std::process::id()));
+        let nodes = vec![
+            json!({ "id": "donated_1", "protocol": "vless", "server_address": "1.2.3.4", "server_port": 443 }),
+            json!({ "id": "donated_2", "protocol": "trojan", "server_address": "1.2.3.5", "server_port": 443 }),
+        ];
+        ConfigManager::save_cached_nodes(&tmp_dir, &nodes, "https://pol.cyberservice.sbs")
+            .expect("save cached_nodes.json");
+        let loaded = ConfigManager::load_cached_nodes(&tmp_dir).expect("load cached_nodes.json");
+        assert_eq!(loaded.nodes.len(), 2);
+        assert_eq!(loaded.source, "https://pol.cyberservice.sbs");
+
+        let future_json = r#"{"nodes": [], "new_api_field": 42}"#;
+        let parsed: CachedNodesEnvelope = serde_json::from_str(future_json).expect("schema tolerant");
+        assert!(parsed.nodes.is_empty());
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

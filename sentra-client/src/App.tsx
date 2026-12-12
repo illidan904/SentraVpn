@@ -83,6 +83,7 @@ import {
   formatStandardizedServerName,
   normalizeOutboundsDisplayNames,
 } from './utils/serverGrouping';
+import { computeJitteredIntervalMs } from './utils/endpointFallback';
 import {
   type AppUpdateProgress,
   type GithubReleaseUpdate,
@@ -1100,7 +1101,7 @@ export const App: React.FC = () => {
     const triggerSilentSync = (force = false) => {
       const current = sessionRef.current;
       if (!current || !navigator.onLine) return;
-      if (!force && Date.now() - lastSyncCompletedAtRef.current < BOOTSTRAP_POLL_INTERVAL_MS) {
+      if (!force && Date.now() - lastSyncCompletedAtRef.current < BOOTSTRAP_POLL_INTERVAL_MS * 0.78) {
         return;
       }
       void syncWithServer(current, { silent: true });
@@ -1109,11 +1110,21 @@ export const App: React.FC = () => {
       }
     };
 
-    const pollTimer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') {
-        triggerSilentSync(false);
-      }
-    }, BOOTSTRAP_POLL_INTERVAL_MS);
+    let pollTimerId: number | null = null;
+    let disposed = false;
+
+    const scheduleNextPoll = () => {
+      if (disposed) return;
+      const nextDelayMs = computeJitteredIntervalMs(BOOTSTRAP_POLL_INTERVAL_MS, 0.2);
+      pollTimerId = window.setTimeout(() => {
+        if (disposed) return;
+        if (document.visibilityState === 'visible') {
+          triggerSilentSync(false);
+        }
+        scheduleNextPoll();
+      }, nextDelayMs);
+    };
+    scheduleNextPoll();
 
     const onVisibility = () => {
       if (document.visibilityState === 'visible') {
@@ -1128,7 +1139,10 @@ export const App: React.FC = () => {
     window.addEventListener('online', onOnline);
 
     return () => {
-      window.clearInterval(pollTimer);
+      disposed = true;
+      if (pollTimerId !== null) {
+        window.clearTimeout(pollTimerId);
+      }
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('focus', onFocus);
       window.removeEventListener('online', onOnline);

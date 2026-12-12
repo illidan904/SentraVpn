@@ -106,5 +106,36 @@ jobs:
             --probe-timeout-ms 5000 \
             --max-latency-ms 800 \
             --telegram-delay-ms 1200 \
+            --snapshot-out nodes-snapshot.json \
             --report-json /tmp/harvester-report.json \
             --report-md /tmp/harvester-report.md
+
+      - name: Upload static fallback snapshot artifact
+        if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && hashFiles('nodes-snapshot.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: nodes-snapshot
+          path: nodes-snapshot.json
+          retention-days: 7
+          if-no-files-found: warn
+
+      - name: Upload nodes-snapshot.json to Cloudflare R2 (when configured)
+        if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && hashFiles('nodes-snapshot.json') != ''
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${R2_ENDPOINT:-}" ] || [ -z "${R2_BUCKET:-}" ] || [ -z "${R2_ACCESS_KEY_ID:-}" ] || [ -z "${R2_SECRET_ACCESS_KEY:-}" ]; then
+            echo "R2 secrets not configured; skipping optional R2 upload of nodes-snapshot.json."
+            exit 0
+          fi
+          AWS_ACCESS_KEY_ID="${R2_ACCESS_KEY_ID}" \
+          AWS_SECRET_ACCESS_KEY="${R2_SECRET_ACCESS_KEY}" \
+          AWS_DEFAULT_REGION="auto" \
+          aws s3 cp nodes-snapshot.json "s3://${R2_BUCKET}/nodes-snapshot.json" \
+            --endpoint-url "${R2_ENDPOINT}" \
+            --content-type "application/json" \
+            --cache-control "public, max-age=60, stale-while-revalidate=300"

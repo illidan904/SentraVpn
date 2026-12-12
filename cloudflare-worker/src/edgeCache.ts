@@ -10,6 +10,8 @@
  */
 
 export const EDGE_TTL_NODES_SECONDS = 180; // 3 minutes for active nodes & locations
+export const EDGE_TTL_PUBLIC_NODES_SECONDS = 60; // 60s fresh edge TTL for public /nodes
+export const EDGE_SWR_PUBLIC_NODES_SECONDS = 300; // 5m stale-while-revalidate for public /nodes
 export const EDGE_TTL_METADATA_SECONDS = 600; // 10 minutes for app version & sing-box rule-sets
 
 export const DEFAULT_EDGE_ORIGIN = 'https://pol.cyberservice.sbs';
@@ -17,11 +19,30 @@ export const DEFAULT_EDGE_ORIGIN = 'https://pol.cyberservice.sbs';
 export const EDGE_CACHE_PATHS = {
   NODES_ACTIVE: '/__edge_cache/v1/nodes/active',
   NODES_SNAPSHOT: '/__edge_cache/v1/nodes/snapshot',
+  PUBLIC_NODES: '/__edge_cache/v1/public/nodes',
   CLIENT_LOCATIONS: '/__edge_cache/v1/client/locations',
   CLIENT_VERSION: '/__edge_cache/v1/client/version',
   RULE_SETS_INDEX: '/__edge_cache/v1/client/rule-sets',
   BOOTSTRAP: '/__edge_cache/v1/bootstrap',
 } as const;
+
+/**
+ * Computes a deterministic 64-bit FNV-1a ETag (`"<16-hex>"`) over serialized payload bytes
+ * so identical node lists across isolates yield identical ETags and `304 Not Modified` hits.
+ */
+export function computeDeterministicPayloadEtag(payload: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b1;
+  for (let i = 0; i < payload.length; i += 1) {
+    const ch = payload.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= ch + (i & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  const hex = `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
+  return `"sn-${hex}"`;
+}
 
 /**
  * Builds a lightweight revision-based weak ETag (`W/"<part1>-<part2>..."`)
@@ -128,6 +149,21 @@ export function buildEdgeCacheKeyRequest(path: string, origin?: string | Request
 }
 
 /**
+ * Appends a canonical protocol filter query segment (`?proto=...`) to an Edge Cache path
+ * only when a client sends a restrictive `X-Supported-Protocols` header. Default clients
+ * continue using the exact base path so invalidation and cache hit ratios remain maximal.
+ */
+export function buildProtocolAwareCachePath(
+  basePath: string,
+  canonicalProtocolKey: string | null | undefined
+): string {
+  const cleanKey = (canonicalProtocolKey || '').trim().toLowerCase();
+  if (!cleanKey) return basePath;
+  const sep = basePath.includes('?') ? '&' : '?';
+  return `${basePath}${sep}proto=${encodeURIComponent(cleanKey)}`;
+}
+
+/**
  * Wraps a GET response producer with Cloudflare Edge Cache (`caches.default`)
  * and optional revision-based `ETag` / `If-None-Match` (`304 Not Modified`).
  * - On `If-None-Match` match: returns `304 Not Modified` with `X-Sentra-Cache: HIT-304`.
@@ -138,6 +174,7 @@ export function buildEdgeCacheKeyRequest(path: string, origin?: string | Request
 export async function withEdgeCache(params: {
   cachePath: string;
   ttlSeconds: number;
+  staleWhileRevalidateSeconds?: number;
   origin?: string | Request | null;
   request?: Request;
   etag?: string;
@@ -147,7 +184,15 @@ export async function withEdgeCache(params: {
   const cache = getDefaultEdgeCache();
   const originSource = params.origin ?? params.request ?? null;
   const cacheKey = buildEdgeCacheKeyRequest(params.cachePath, originSource);
-  const cacheControl = `public, max-age=${params.ttlSeconds}`;
+  const swrSec =
+    typeof params.staleWhileRevalidateSeconds === 'number' &&
+    params.staleWhileRevalidateSeconds > 0
+      ? Math.floor(params.staleWhileRevalidateSeconds)
+      : 0;
+  const cacheControl =
+    swrSec > 0
+      ? `public, max-age=${params.ttlSeconds}, stale-while-revalidate=${swrSec}`
+      : `public, max-age=${params.ttlSeconds}`;
   const incomingIfNoneMatch =
     params.request?.headers.get('If-None-Match') ??
     (params.origin instanceof Request ? params.origin.headers.get('If-None-Match') : null);
@@ -258,6 +303,7 @@ export async function invalidateEdgeNodesCache(
     [
       EDGE_CACHE_PATHS.NODES_ACTIVE,
       EDGE_CACHE_PATHS.NODES_SNAPSHOT,
+      EDGE_CACHE_PATHS.PUBLIC_NODES,
       EDGE_CACHE_PATHS.CLIENT_LOCATIONS,
     ],
     origin

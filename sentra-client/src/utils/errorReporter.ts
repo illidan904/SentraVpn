@@ -1,4 +1,7 @@
-import { SESSION_STORAGE_KEY } from '../constants';
+import {
+  SENTRA_SUPPORTED_PROTOCOLS_HEADER,
+  SESSION_STORAGE_KEY,
+} from '../constants';
 import { resolveActiveApiBaseUrl } from './endpointFallback';
 import { APP_VERSION } from './proxyParser';
 import { captureClientSentryException, isClientSentryEnabled } from './sentry';
@@ -246,6 +249,8 @@ export async function reportClientError(
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       'X-App-Version': APP_VERSION,
+      'X-Client-Version': APP_VERSION,
+      'X-Supported-Protocols': SENTRA_SUPPORTED_PROTOCOLS_HEADER,
     };
     if (subToken) {
       headers['X-Subscription-Token'] = subToken;
@@ -393,6 +398,8 @@ export async function reportClientRollbackError(
         headers: {
           'Content-Type': 'application/json',
           'X-App-Version': APP_VERSION,
+          'X-Client-Version': APP_VERSION,
+          'X-Supported-Protocols': SENTRA_SUPPORTED_PROTOCOLS_HEADER,
         },
         body: JSON.stringify(payload),
         signal: controller.signal,

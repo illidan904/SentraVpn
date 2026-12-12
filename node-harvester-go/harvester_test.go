@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -358,5 +359,148 @@ func TestHostAndIPValidationAcrossProtocols(t *testing.T) {
 		if _, ok := ParseProxyURI(uri, "test", 1); ok {
 			t.Fatalf("expected malformed host URI to be rejected: %s", uri)
 		}
+	}
+}
+
+func TestTursoBatchedPipelineAnd48hStalePruning(t *testing.T) {
+	nodes := make([]TestedNode, 0, 25)
+	for i := 0; i < 25; i++ {
+		nodes = append(nodes, TestedNode{
+			Candidate: Candidate{
+				Fingerprint: fmt.Sprintf("fp_%02d_abcdef", i),
+				SourceID:    "tg:meliproxyy",
+				SourceType:  "telegram",
+				Protocol:    "vless",
+				Server:      fmt.Sprintf("198.51.100.%d", i+1),
+				Port:        443,
+				Outbound: map[string]any{
+					"type":   "vless",
+					"server": fmt.Sprintf("198.51.100.%d", i+1),
+					"dns":    map[string]any{"servers": []string{"1.1.1.1"}},
+				},
+			},
+			AvgLatencyMs: 60 + i,
+			QualityScore: 95,
+			QualityTier:  "singbox_verified",
+			CountryCode:  "DE",
+			VerifiedAt:   "2026-12-12T04:00:00Z",
+			Passed:       true,
+		})
+	}
+
+	var receivedAuth string
+	var reqCount int
+	var capturedSQL []string
+	var capturedDeleteArg string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqCount++
+		receivedAuth = r.Header.Get("Authorization")
+		if r.URL.Path != "/v2/pipeline" {
+			t.Errorf("expected /v2/pipeline, got %s", r.URL.Path)
+		}
+		var payload struct {
+			Requests []struct {
+				Type string `json:"type"`
+				Stmt struct {
+					SQL  string `json:"sql"`
+					Args []struct {
+						Type  string `json:"type"`
+						Value string `json:"value"`
+					} `json:"args"`
+				} `json:"stmt"`
+			} `json:"requests"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("decode hrana payload: %v", err)
+		}
+		for _, item := range payload.Requests {
+			if item.Type == "execute" {
+				capturedSQL = append(capturedSQL, item.Stmt.SQL)
+				if strings.HasPrefix(item.Stmt.SQL, "DELETE FROM harvested_nodes") && len(item.Stmt.Args) == 1 {
+					capturedDeleteArg = item.Stmt.Args[0].Value
+				}
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		// BEGIN + 2 INSERT chunks + DELETE (3 affected rows) + COMMIT + close
+		_, _ = w.Write([]byte(`{"results":[
+			{"type":"ok","response":{"result":{"affected_row_count":0}}},
+			{"type":"ok","response":{"result":{"affected_row_count":20}}},
+			{"type":"ok","response":{"result":{"affected_row_count":5}}},
+			{"type":"ok","response":{"result":{"affected_row_count":3}}},
+			{"type":"ok","response":{"result":{"affected_row_count":0}}},
+			{"type":"ok","response":{"result":{"affected_row_count":0}}}
+		]}`))
+	}))
+	defer srv.Close()
+
+	res := SyncNodesToTursoBatched(context.Background(), srv.URL, "turso-secret", nodes, "2026-12-12T04:00:00Z")
+	if !res.OK {
+		t.Fatalf("expected Turso batch sync OK, got %+v", res)
+	}
+	if reqCount != 1 {
+		t.Fatalf("expected single HTTP /v2/pipeline request, got %d", reqCount)
+	}
+	if receivedAuth != "Bearer turso-secret" {
+		t.Fatalf("unexpected auth header: %q", receivedAuth)
+	}
+	if res.BatchedChunks != 2 || res.UpsertedCount != 25 || res.StaleDeleted != 3 {
+		t.Fatalf("unexpected Turso sync counts: %+v", res)
+	}
+	if len(capturedSQL) != 5 || capturedSQL[0] != "BEGIN" || capturedSQL[len(capturedSQL)-1] != "COMMIT" {
+		t.Fatalf("expected BEGIN, 2x INSERT, DELETE, COMMIT; got %d stmts", len(capturedSQL))
+	}
+	if capturedDeleteArg != "2026-12-10T04:00:00Z" {
+		t.Fatalf("expected exact 48h stale cutoff 2026-12-10T04:00:00Z, got %q", capturedDeleteArg)
+	}
+}
+
+func TestBuildStaticNodesSnapshotCapAndDiversity(t *testing.T) {
+	countries := []string{"DE", "NL", "FI", "US", "JP"}
+	nodes := make([]TestedNode, 0, 70)
+	for i := 0; i < 70; i++ {
+		cc := countries[i%len(countries)]
+		if i < 40 {
+			cc = "DE"
+		}
+		nodes = append(nodes, TestedNode{
+			Candidate: Candidate{
+				Fingerprint: fmt.Sprintf("snapfp_%03d_xyz", i),
+				Protocol:    "vless",
+				Server:      fmt.Sprintf("203.0.113.%d", (i%250)+1),
+				Port:        443,
+				Outbound: map[string]any{
+					"type":   "vless",
+					"server": fmt.Sprintf("203.0.113.%d", (i%250)+1),
+					"dns":    map[string]any{"servers": []string{"8.8.8.8"}},
+					"route":  map[string]any{"final": "direct"},
+				},
+			},
+			AvgLatencyMs: 30 + i,
+			QualityScore: 98,
+			QualityTier:  "singbox_verified",
+			CountryCode:  cc,
+			VerifiedAt:   "2026-12-12T04:00:00Z",
+			Passed:       true,
+		})
+	}
+
+	snap := BuildStaticNodesSnapshot(nodes, "2026-12-12T04:00:00Z", MaxStaticSnapshotNodes)
+	if snap.SchemaVersion != 1 || snap.TotalNodes != 50 || len(snap.Nodes) != 50 {
+		t.Fatalf("expected capped 50-node snapshot, got schema=%d total=%d len=%d", snap.SchemaVersion, snap.TotalNodes, len(snap.Nodes))
+	}
+	seenCountries := make(map[string]bool)
+	for _, n := range snap.Nodes {
+		seenCountries[n.CountryCode] = true
+		if _, hasDNS := n.OutboundJSON["dns"]; hasDNS {
+			t.Fatalf("expected dns to be stripped from snapshot outbound: %+v", n.OutboundJSON)
+		}
+		if _, hasRoute := n.OutboundJSON["route"]; hasRoute {
+			t.Fatalf("expected route to be stripped from snapshot outbound: %+v", n.OutboundJSON)
+		}
+	}
+	if len(seenCountries) < 4 {
+		t.Fatalf("expected diverse country selection in snapshot, got %+v", seenCountries)
 	}
 }

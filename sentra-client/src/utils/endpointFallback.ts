@@ -3,6 +3,10 @@ import {
   DEFAULT_API_BASE_URL,
   ENDPOINTS_CACHE_STORAGE_KEY,
   ENDPOINTS_MANIFEST_URLS,
+  SENTRA_CLIENT_VERSION,
+  SENTRA_SECONDARY_FALLBACK_URL,
+  SENTRA_SUPPORTED_PROTOCOLS_HEADER,
+  STATIC_NODES_SNAPSHOT_URLS,
 } from '../constants';
 
 export interface EndpointsManifest {
@@ -207,6 +211,88 @@ export function getOrderedBackendUrls(): string[] {
   pushUnique(DEFAULT_API_BASE_URL);
 
   return ordered.length > 0 ? ordered : [DEFAULT_API_BASE_URL];
+}
+
+/**
+ * Returns validated secondary Worker origins used when primary / manifest domains return
+ * network failures, HTTP 429, or HTTP 5xx.
+ */
+export function getSecondaryFallbackUrls(): string[] {
+  const safe = validateSafeApiOrigin(SENTRA_SECONDARY_FALLBACK_URL);
+  return safe ? [safe] : [];
+}
+
+/**
+ * Returns static snapshot fallback URLs hosted on GitHub Raw / jsDelivr.
+ */
+export function getStaticNodesSnapshotUrls(): string[] {
+  return [...STATIC_NODES_SNAPSHOT_URLS];
+}
+
+/**
+ * Returns deduplicated ordered backend URLs followed by secondary Worker origins.
+ */
+export function getOrderedNodeFailoverUrls(): string[] {
+  const ordered = [...getOrderedBackendUrls()];
+  for (const secondary of getSecondaryFallbackUrls()) {
+    if (!ordered.includes(secondary)) {
+      ordered.push(secondary);
+    }
+  }
+  return ordered;
+}
+
+/**
+ * HTTP status codes that trigger automatic endpoint failover (rate limit / edge saturation / 5xx).
+ */
+export function shouldFailoverHttpStatus(status: number): boolean {
+  return status === 429 || (status >= 500 && status <= 599);
+}
+
+/**
+ * Computes exponential backoff with random jitter (in ms) before switching to a backup origin.
+ */
+export function computeExponentialBackoffWithJitterMs(
+  attempt: number,
+  baseMs = 250,
+  maxMs = 4000,
+  randomValue = Math.random()
+): number {
+  const safeAttempt = Math.max(0, Math.floor(attempt));
+  const safeRandom = Math.min(1, Math.max(0, Number.isFinite(randomValue) ? randomValue : 0.5));
+  const exp = Math.min(maxMs, baseMs * Math.pow(2, safeAttempt));
+  const jitterWindow = Math.max(50, Math.round(exp * 0.35));
+  const jitter = Math.floor(safeRandom * jitterWindow);
+  return Math.min(maxMs, exp + jitter);
+}
+
+/**
+ * Applies ±ratio (default ±20%) uniform jitter to polling intervals to prevent thundering herds.
+ */
+export function computeJitteredIntervalMs(
+  baseMs: number,
+  ratio = 0.2,
+  randomValue = Math.random()
+): number {
+  const clampedRatio = Math.min(0.5, Math.max(0, ratio));
+  const safeRandom = Math.min(1, Math.max(0, Number.isFinite(randomValue) ? randomValue : 0.5));
+  const factor = 1 + (safeRandom * 2 - 1) * clampedRatio;
+  return Math.max(1000, Math.round(baseMs * factor));
+}
+
+/**
+ * Returns standard client version & supported protocol headers sent on all control-plane requests.
+ */
+export function buildClientCompatibilityHeaders(
+  version = SENTRA_CLIENT_VERSION
+): Record<string, string> {
+  const cleanVer = (version || SENTRA_CLIENT_VERSION).trim() || SENTRA_CLIENT_VERSION;
+  return {
+    'X-Sentra-Client': `SentraVPN/${cleanVer}`,
+    'X-Client-Version': cleanVer,
+    'X-App-Version': cleanVer,
+    'X-Supported-Protocols': SENTRA_SUPPORTED_PROTOCOLS_HEADER,
+  };
 }
 
 /**
