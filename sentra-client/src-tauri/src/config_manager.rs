@@ -1558,6 +1558,7 @@ mod tests {
                     "tag": "node-1",
                     "server": "1.2.3.4",
                     "server_port": 443,
+                    "uuid": "11111111-1111-1111-1111-111111111111",
                     "tls": {
                         "enabled": true,
                         "server_name": "example.com",
@@ -1573,6 +1574,7 @@ mod tests {
                     "tag": "node-2",
                     "server": "1.2.3.5",
                     "server_port": 443,
+                    "password": "test-password",
                     "tls": {
                         "enabled": true,
                         "fragment": { "enabled": false }
@@ -1636,12 +1638,12 @@ mod tests {
             "inbounds": [{ "type": "tun", "tag": "tun-in" }],
             "outbounds": [
                 { "type": "selector", "tag": "Sentra Select", "outbounds": ["DE-1"] },
-                { "type": "vless", "tag": "DE-1", "server": "1.1.1.1", "server_port": 443 },
-                { "type": "vless", "tag": "DE-2", "server": "1.1.1.2", "server_port": 443 },
-                { "type": "vless", "tag": "DE-3", "server": "1.1.1.3", "server_port": 443 },
-                { "type": "vless", "tag": "DE-4", "server": "1.1.1.4", "server_port": 443 },
-                { "type": "vless", "tag": "DE-5", "server": "1.1.1.5", "server_port": 443 },
-                { "type": "vless", "tag": "DE-6", "server": "1.1.1.6", "server_port": 443 },
+                { "type": "vless", "tag": "DE-1", "server": "1.1.1.1", "server_port": 443, "uuid": "11111111-1111-1111-1111-111111111111" },
+                { "type": "vless", "tag": "DE-2", "server": "1.1.1.2", "server_port": 443, "uuid": "11111111-1111-1111-1111-111111111112" },
+                { "type": "vless", "tag": "DE-3", "server": "1.1.1.3", "server_port": 443, "uuid": "11111111-1111-1111-1111-111111111113" },
+                { "type": "vless", "tag": "DE-4", "server": "1.1.1.4", "server_port": 443, "uuid": "11111111-1111-1111-1111-111111111114" },
+                { "type": "vless", "tag": "DE-5", "server": "1.1.1.5", "server_port": 443, "uuid": "11111111-1111-1111-1111-111111111115" },
+                { "type": "vless", "tag": "DE-6", "server": "1.1.1.6", "server_port": 443, "uuid": "11111111-1111-1111-1111-111111111116" },
                 { "type": "direct", "tag": "direct" }
             ],
             "route": { "final": "Sentra Select" }
@@ -1700,7 +1702,7 @@ mod tests {
             ],
             "outbounds": [
                 { "type": "urltest", "tag": "proxy-auto", "outbounds": ["node-1"] },
-                { "type": "vless", "tag": "node-1", "server": "1.2.3.4", "server_port": 443 },
+                { "type": "vless", "tag": "node-1", "server": "1.2.3.4", "server_port": 443, "uuid": "11111111-1111-1111-1111-111111111111" },
                 { "type": "direct", "tag": "direct" }
             ],
             "dns": {
@@ -1755,7 +1757,7 @@ mod tests {
             ],
             "outbounds": [
                 { "type": "urltest", "tag": "proxy-auto", "outbounds": ["node-1"] },
-                { "type": "vless", "tag": "node-1", "server": "1.2.3.4", "server_port": 443 },
+                { "type": "vless", "tag": "node-1", "server": "1.2.3.4", "server_port": 443, "uuid": "11111111-1111-1111-1111-111111111111" },
                 { "type": "direct", "tag": "direct" }
             ],
             "dns": {
@@ -1892,5 +1894,72 @@ mod tests {
         let parsed: CachedNodesEnvelope = serde_json::from_str(future_json).expect("schema tolerant");
         assert!(parsed.nodes.is_empty());
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn core_guard_strips_outbounds_missing_credentials_without_panicking() {
+        let mut cfg = json!({
+            "inbounds": [{ "type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 2080 }],
+            "outbounds": [
+                {
+                    "type": "selector",
+                    "tag": "Sentra Select",
+                    "outbounds": [
+                        "missing-vless-uuid",
+                        "empty-vmess-uuid",
+                        "missing-tuic-uuid",
+                        "missing-trojan-pass",
+                        "blank-hy2-pass",
+                        "missing-ss-pass",
+                        "valid-ss",
+                        "direct"
+                    ],
+                    "default": "missing-vless-uuid"
+                },
+                {
+                    "type": "urltest",
+                    "tag": "Sentra Auto",
+                    "outbounds": ["missing-vless-uuid", "valid-ss"]
+                },
+                { "type": "vless", "tag": "missing-vless-uuid", "server": "1.2.3.4", "server_port": 443 },
+                { "type": "vmess", "tag": "empty-vmess-uuid", "server": "1.2.3.5", "server_port": 443, "uuid": "" },
+                { "type": "tuic", "tag": "missing-tuic-uuid", "server": "1.2.3.6", "server_port": 443 },
+                { "type": "trojan", "tag": "missing-trojan-pass", "server": "1.2.3.7", "server_port": 443 },
+                { "type": "hysteria2", "tag": "blank-hy2-pass", "server": "1.2.3.8", "server_port": 443, "password": "   " },
+                { "type": "shadowsocks", "tag": "missing-ss-pass", "server": "1.2.3.9", "server_port": 8388, "method": "aes-256-gcm" },
+                { "type": "shadowsocks", "tag": "valid-ss", "server": "1.2.3.10", "server_port": 8388, "method": "aes-256-gcm", "password": "ss-secret" },
+                { "type": "direct", "tag": "direct" }
+            ],
+            "route": { "final": "missing-vless-uuid" }
+        });
+
+        let removed = ConfigManager::filter_compatible_singbox_outbounds(&mut cfg);
+        assert_eq!(removed, 6);
+
+        let outbounds = cfg["outbounds"].as_array().unwrap();
+        assert_eq!(outbounds.len(), 4);
+        assert!(outbounds.iter().any(|o| o["tag"] == json!("valid-ss")));
+        assert!(outbounds.iter().any(|o| o["tag"] == json!("direct")));
+
+        let selector = outbounds.iter().find(|o| o["tag"] == json!("Sentra Select")).unwrap();
+        assert_eq!(selector["outbounds"], json!(["valid-ss", "direct"]));
+        assert_eq!(selector["default"], json!("valid-ss"));
+        assert_eq!(cfg["route"]["final"], json!("Sentra Select"));
+
+        // Verify empty proxy set after stripping does not panic in sanitize_singbox_config
+        let mut all_malformed = json!({
+            "inbounds": [{ "type": "mixed", "tag": "mixed-in" }],
+            "outbounds": [
+                { "type": "selector", "tag": "Sentra Select", "outbounds": ["bad-vless", "direct"], "default": "bad-vless" },
+                { "type": "vless", "tag": "bad-vless", "server": "1.2.3.4", "server_port": 443 },
+                { "type": "direct", "tag": "direct" }
+            ],
+            "route": { "final": "bad-vless" }
+        });
+        ConfigManager::sanitize_singbox_config(&mut all_malformed);
+        let remaining = all_malformed["outbounds"].as_array().unwrap();
+        assert_eq!(remaining.len(), 2);
+        assert_eq!(remaining[0]["outbounds"], json!(["direct"]));
+        assert_eq!(remaining[0]["default"], json!("direct"));
     }
 }
