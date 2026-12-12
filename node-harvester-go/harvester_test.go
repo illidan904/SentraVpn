@@ -301,3 +301,62 @@ func TestStrictDedupSanitizationAnd800MsThreshold(t *testing.T) {
 		t.Fatalf("unexpected merged telegram channels: %+v", merged)
 	}
 }
+
+func TestHostAndIPValidationAcrossProtocols(t *testing.T) {
+	validHosts := []string{
+		"198.51.100.77",
+		"[2001:db8::1]",
+		"2001:db8::1",
+		"edge.example.com",
+		"sub-1.vpn-node.org",
+	}
+	for _, h := range validHosts {
+		if !isValidNodeHost(h) {
+			t.Fatalf("expected valid host %q to be accepted", h)
+		}
+	}
+
+	invalidHosts := []string{
+		"",
+		"   ",
+		"198.51.500.50",
+		"999.999.999.999",
+		"1.2.3",
+		"1.2.3.4.5",
+		"0.0.0.0",
+		"127.0.0.1",
+		"[::1]",
+		"[::]",
+		"224.0.0.1",
+		"[ff02::1]",
+		"not-a-domain",
+		"example.123",
+		"-bad.example.com",
+		"bad..example.com",
+		"[2001:db8::1",
+		"bad host.com",
+		"bad\nhost.com",
+		"router.local",
+	}
+	for _, h := range invalidHosts {
+		if isValidNodeHost(h) {
+			t.Fatalf("expected invalid host %q to be rejected", h)
+		}
+	}
+
+	// Ensure malformed dotted-quad IP is rejected across all 6 proxy URI schemes
+	badSSLegacy := base64.StdEncoding.EncodeToString([]byte("aes-128-gcm:secret@198.51.500.50:8388"))
+	badVMessJSON := base64.StdEncoding.EncodeToString([]byte(`{"v":"2","ps":"DE","add":"198.51.500.50","port":"443","id":"11111111-1111-1111-1111-111111111111","net":"tcp","tls":"tls","sni":"example.com"}`))
+	for _, uri := range []string{
+		"ss://" + badSSLegacy + "#BadSS",
+		"vless://11111111-1111-1111-1111-111111111111@198.51.500.50:443?security=tls&sni=example.com#BadVLESS",
+		"vmess://" + badVMessJSON,
+		"trojan://secret@198.51.500.50:443?sni=example.com#BadTrojan",
+		"hy2://secret@198.51.500.50:443?sni=example.com#BadHy2",
+		"tuic://11111111-1111-1111-1111-111111111111:secret@198.51.500.50:443?sni=example.com#BadTUIC",
+	} {
+		if _, ok := ParseProxyURI(uri, "test", 1); ok {
+			t.Fatalf("expected malformed host URI to be rejected: %s", uri)
+		}
+	}
+}

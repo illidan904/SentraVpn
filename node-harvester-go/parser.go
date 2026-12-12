@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 const browserUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -26,7 +27,9 @@ const browserUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/
 var (
 	uriExtractRE     = regexp.MustCompile(`(?i)(?:vless|vmess|trojan|ss|hy2|hysteria2|tuic)://[^\s"'<>]+`)
 	countryTagRE     = regexp.MustCompile(`\b(DE|NL|FI|US|GB|FR|TR|SG|AE|SE|CH|CA|JP|PL|AT|BE|ES|IT|RO|HK|KR|NO|DK|IE|AU)\b`)
-	validHostChars   = regexp.MustCompile(`^[a-zA-Z0-9.-]+$`)
+	digitsAndDotsRE  = regexp.MustCompile(`^[0-9.]+$`)
+	validDNSLabelRE  = regexp.MustCompile(`^[a-z0-9-]+$`)
+	allDigitsRE      = regexp.MustCompile(`^[0-9]+$`)
 	tgUsernameRE     = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_]{3,31}$`)
 	tgMessageBlockRE = regexp.MustCompile(`(?is)<div[^>]*class="[^"]*tgme_widget_message_text[^"]*"[^>]*>(.*?)</div>`)
 	htmlBreakRE      = regexp.MustCompile(`(?i)<(?:br\s*/?|/p|/div|/li|/pre|/code|/tr)\b[^>]*>`)
@@ -473,35 +476,61 @@ func tryDecodeBase64MinLen(input string, minLen int) (string, bool) {
 	return "", false
 }
 
-// IsDisallowedHost rejects loopback, private RFC1918, CGNAT, link-local, multicast, and internal hostnames.
-func IsDisallowedHost(host string) bool {
-	h := strings.TrimSpace(strings.Trim(host, "[]"))
-	if h == "" || len(h) > 253 {
-		return true
+// isValidNodeHost strictly validates public IPv4/IPv6 addresses and DNS domain names,
+// rejecting malformed dotted-quad strings (e.g., 198.51.500.50), control/whitespace characters,
+// all-numeric TLDs, loopback/private/link-local/multicast/unspecified IPs, and internal hostnames.
+func isValidNodeHost(host string) bool {
+	trimmed := strings.TrimSpace(host)
+	if trimmed == "" {
+		return false
 	}
-	if ip := net.ParseIP(h); ip != nil {
-		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
-			ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
-			return true
+	for _, r := range trimmed {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
 		}
-		if v4 := ip.To4(); v4 != nil {
-			// Reject 0.0.0.0/8, 100.64.0.0/10 (CGNAT), 192.0.2.0/24, 198.18.0.0/15, 240.0.0.0/4
-			if v4[0] == 0 || v4[0] >= 224 {
-				return true
-			}
-			if v4[0] == 100 && (v4[1]&0xc0) == 64 {
-				return true
-			}
-			if v4[0] == 198 && (v4[1] == 18 || v4[1] == 19) {
-				return true
-			}
+	}
+
+	cleanHost := trimmed
+	if strings.HasPrefix(cleanHost, "[") || strings.HasSuffix(cleanHost, "]") {
+		if !strings.HasPrefix(cleanHost, "[") || !strings.HasSuffix(cleanHost, "]") {
+			return false
 		}
+		cleanHost = cleanHost[1 : len(cleanHost)-1]
+		if cleanHost == "" || strings.ContainsAny(cleanHost, "[]") {
+			return false
+		}
+	}
+	if len(cleanHost) == 0 || len(cleanHost) > 253 {
 		return false
 	}
 
-	lower := strings.ToLower(strings.TrimSuffix(h, "."))
-	if !strings.Contains(lower, ".") || !validHostChars.MatchString(lower) {
+	if strings.Contains(cleanHost, ":") || digitsAndDotsRE.MatchString(cleanHost) {
+		ip := net.ParseIP(cleanHost)
+		if ip == nil {
+			return false
+		}
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
+			ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+			return false
+		}
+		if v4 := ip.To4(); v4 != nil {
+			// Reject 0.0.0.0/8, 100.64.0.0/10 (CGNAT), 192.0.2.0/24, 198.18.0.0/15, 224.0.0.0/4+
+			if v4[0] == 0 || v4[0] >= 224 {
+				return false
+			}
+			if v4[0] == 100 && (v4[1]&0xc0) == 64 {
+				return false
+			}
+			if v4[0] == 198 && (v4[1] == 18 || v4[1] == 19) {
+				return false
+			}
+		}
 		return true
+	}
+
+	lower := strings.ToLower(strings.TrimSuffix(cleanHost, "."))
+	if lower == "" || len(lower) > 253 || !strings.Contains(lower, ".") {
+		return false
 	}
 	if lower == "localhost" ||
 		strings.HasSuffix(lower, ".localhost") ||
@@ -509,9 +538,33 @@ func IsDisallowedHost(host string) bool {
 		strings.HasSuffix(lower, ".internal") ||
 		strings.HasSuffix(lower, ".lan") ||
 		strings.HasSuffix(lower, ".arpa") {
-		return true
+		return false
 	}
-	return false
+
+	labels := strings.Split(lower, ".")
+	if len(labels) < 2 {
+		return false
+	}
+	for _, label := range labels {
+		if len(label) < 1 || len(label) > 63 {
+			return false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		if !validDNSLabelRE.MatchString(label) {
+			return false
+		}
+	}
+	if allDigitsRE.MatchString(labels[len(labels)-1]) {
+		return false
+	}
+	return true
+}
+
+// IsDisallowedHost rejects invalid hosts, loopback, private RFC1918, CGNAT, link-local, multicast, and internal hostnames.
+func IsDisallowedHost(host string) bool {
+	return !isValidNodeHost(host)
 }
 
 func extractCountryHint(fragment string) string {
