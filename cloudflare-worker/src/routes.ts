@@ -84,7 +84,11 @@ import {
   getActiveFirefoxEdgeOutbounds,
   injectFirefoxOutboundsIntoSingboxConfig,
 } from './firefoxRelay.ts';
-import { handleSyncHarvestedNodes } from './harvestedNodesSync.ts';
+import {
+  handleListTelegramSources,
+  handleSyncHarvestedNodes,
+  handleUpsertTelegramSources,
+} from './harvestedNodesSync.ts';
 import { invalidateActiveNodesKvCache } from './kvCache.ts';
 import { handleTelegramWebhook } from './telegramWebhook.ts';
 import {
@@ -1497,6 +1501,12 @@ export async function routeRequest(
   }
   if (method === 'POST' && path === '/api/admin/sync-harvested-nodes') {
     return await handleSyncHarvestedNodes(request, env, ctx);
+  }
+  if (method === 'GET' && path === '/api/admin/telegram-sources') {
+    return await handleListTelegramSources(request, env);
+  }
+  if (method === 'POST' && path === '/api/admin/telegram-sources') {
+    return await handleUpsertTelegramSources(request, env);
   }
   if (method === 'POST' && path === '/api/v1/internal/devices/cleanup-legacy') {
     const secret = env.QUALITY_SECRET || env.QUALITY_ENGINE_SECRET || '';

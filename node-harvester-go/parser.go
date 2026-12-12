@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
 	"net"
 	"net/http"
@@ -20,10 +21,16 @@ import (
 	"time"
 )
 
+const browserUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
 var (
-	uriExtractRE   = regexp.MustCompile(`(?i)(?:vless|vmess|trojan|hy2|hysteria2|tuic)://[^\s"'<>]+`)
-	countryTagRE   = regexp.MustCompile(`\b(DE|NL|FI|US|GB|FR|TR|SG|AE|SE|CH|CA|JP|PL|AT|BE|ES|IT|RO|HK|KR|NO|DK|IE|AU)\b`)
-	validHostChars = regexp.MustCompile(`^[a-zA-Z0-9.-]+$`)
+	uriExtractRE     = regexp.MustCompile(`(?i)(?:vless|vmess|trojan|ss|hy2|hysteria2|tuic)://[^\s"'<>]+`)
+	countryTagRE     = regexp.MustCompile(`\b(DE|NL|FI|US|GB|FR|TR|SG|AE|SE|CH|CA|JP|PL|AT|BE|ES|IT|RO|HK|KR|NO|DK|IE|AU)\b`)
+	validHostChars   = regexp.MustCompile(`^[a-zA-Z0-9.-]+$`)
+	tgUsernameRE     = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_]{3,31}$`)
+	tgMessageBlockRE = regexp.MustCompile(`(?is)<div[^>]*class="[^"]*tgme_widget_message_text[^"]*"[^>]*>(.*?)</div>`)
+	htmlBreakRE      = regexp.MustCompile(`(?i)<(?:br\s*/?|/p|/div|/li|/pre|/code|/tr)\b[^>]*>`)
+	htmlTagRE        = regexp.MustCompile(`<[^>]+>`)
 )
 
 func LoadSourcesManifest(path string) (*SourcesManifest, error) {
@@ -47,10 +54,71 @@ func LoadSourcesManifest(path string) (*SourcesManifest, error) {
 	if manifest.Defaults.MaxCandidates <= 0 {
 		manifest.Defaults.MaxCandidates = 300
 	}
+	if manifest.TelegramDefaults.DelayMs <= 0 {
+		manifest.TelegramDefaults.DelayMs = 1200
+	}
+	if manifest.TelegramDefaults.MaxMessages <= 0 {
+		manifest.TelegramDefaults.MaxMessages = 50
+	}
 	return &manifest, nil
 }
 
-// FetchAllSources fetches all enabled proxy feeds concurrently using a goroutine pool.
+// NormalizeTelegramUsername extracts and validates a public Telegram channel username.
+func NormalizeTelegramUsername(raw string) (string, bool) {
+	cleaned := strings.TrimSpace(raw)
+	lower := strings.ToLower(cleaned)
+	for _, prefix := range []string{"https://t.me/s/", "http://t.me/s/", "https://t.me/", "http://t.me/", "t.me/s/", "t.me/"} {
+		if strings.HasPrefix(lower, prefix) {
+			cleaned = cleaned[len(prefix):]
+			break
+		}
+	}
+	cleaned = strings.TrimLeft(cleaned, "@")
+	if idx := strings.IndexAny(cleaned, "/?#"); idx >= 0 {
+		cleaned = cleaned[:idx]
+	}
+	cleaned = strings.ToLower(strings.TrimSpace(cleaned))
+	if !tgUsernameRE.MatchString(cleaned) {
+		return "", false
+	}
+	return cleaned, true
+}
+
+// NormalizeTelegramPreviewURL builds the canonical public Telegram web preview URL (`https://t.me/s/<username>`).
+func NormalizeTelegramPreviewURL(raw string) (string, string, bool) {
+	username, ok := NormalizeTelegramUsername(raw)
+	if !ok {
+		return "", "", false
+	}
+	return "https://t.me/s/" + username, username, true
+}
+
+// ExtractTelegramPreviewText parses `tgme_widget_message_text` message blocks from Telegram web preview HTML,
+// converts breaks to newlines, strips HTML tags, and unescapes HTML entities (`&amp;`, etc.).
+func ExtractTelegramPreviewText(rawHTML string, maxMessages int) string {
+	matches := tgMessageBlockRE.FindAllStringSubmatch(rawHTML, -1)
+	if len(matches) == 0 {
+		return ""
+	}
+	start := 0
+	if maxMessages > 0 && len(matches) > maxMessages {
+		start = len(matches) - maxMessages
+	}
+	var b strings.Builder
+	for _, m := range matches[start:] {
+		if len(m) < 2 {
+			continue
+		}
+		block := htmlBreakRE.ReplaceAllString(m[1], "\n")
+		block = htmlTagRE.ReplaceAllString(block, "")
+		block = html.UnescapeString(block)
+		b.WriteString(block)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+// FetchAllSources fetches all enabled proxy feeds concurrently and public Telegram channels politely.
 func FetchAllSources(ctx context.Context, manifest *SourcesManifest, workers int) ([]Candidate, []SourceStat) {
 	if workers < 4 {
 		workers = 8
@@ -58,18 +126,15 @@ func FetchAllSources(ctx context.Context, manifest *SourcesManifest, workers int
 	var enabled []SourceConfig
 	for _, s := range manifest.Sources {
 		if s.Enabled && strings.HasPrefix(strings.ToLower(strings.TrimSpace(s.URL)), "https://") {
+			if s.SourceType == "" {
+				s.SourceType = "feed"
+			}
 			enabled = append(enabled, s)
 		}
 	}
 
 	timeout := time.Duration(manifest.Defaults.TimeoutMs) * time.Millisecond
 	client := &http.Client{Timeout: timeout}
-
-	jobs := make(chan SourceConfig, len(enabled))
-	for _, s := range enabled {
-		jobs <- s
-	}
-	close(jobs)
 
 	var (
 		mu         sync.Mutex
@@ -78,12 +143,27 @@ func FetchAllSources(ctx context.Context, manifest *SourcesManifest, workers int
 		stats      []SourceStat
 	)
 
+	if len(manifest.TelegramChannels) > 0 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			tgCandidates, tgStats := FetchTelegramChannels(ctx, manifest, client)
+			mu.Lock()
+			candidates = append(candidates, tgCandidates...)
+			stats = append(stats, tgStats...)
+			mu.Unlock()
+		}()
+	}
+
+	jobs := make(chan SourceConfig, len(enabled))
+	for _, s := range enabled {
+		jobs <- s
+	}
+	close(jobs)
+
 	poolSize := workers
 	if poolSize > len(enabled) {
 		poolSize = len(enabled)
-	}
-	if poolSize < 1 {
-		return nil, nil
 	}
 
 	for i := 0; i < poolSize; i++ {
@@ -94,7 +174,7 @@ func FetchAllSources(ctx context.Context, manifest *SourcesManifest, workers int
 				req, err := http.NewRequestWithContext(ctx, http.MethodGet, src.URL, nil)
 				if err != nil {
 					mu.Lock()
-					stats = append(stats, SourceStat{SourceID: src.ID, Status: "error", Error: err.Error()})
+					stats = append(stats, SourceStat{SourceID: src.ID, SourceType: src.SourceType, Status: "error", Error: err.Error()})
 					mu.Unlock()
 					continue
 				}
@@ -103,7 +183,7 @@ func FetchAllSources(ctx context.Context, manifest *SourcesManifest, workers int
 				resp, err := client.Do(req)
 				if err != nil {
 					mu.Lock()
-					stats = append(stats, SourceStat{SourceID: src.ID, Status: "error", Error: err.Error()})
+					stats = append(stats, SourceStat{SourceID: src.ID, SourceType: src.SourceType, Status: "error", Error: err.Error()})
 					mu.Unlock()
 					continue
 				}
@@ -116,7 +196,7 @@ func FetchAllSources(ctx context.Context, manifest *SourcesManifest, workers int
 						errText = readErr.Error()
 					}
 					mu.Lock()
-					stats = append(stats, SourceStat{SourceID: src.ID, Status: "error", Error: errText})
+					stats = append(stats, SourceStat{SourceID: src.ID, SourceType: src.SourceType, Status: "error", Error: errText})
 					mu.Unlock()
 					continue
 				}
@@ -132,7 +212,7 @@ func FetchAllSources(ctx context.Context, manifest *SourcesManifest, workers int
 
 				mu.Lock()
 				candidates = append(candidates, extracted...)
-				stats = append(stats, SourceStat{SourceID: src.ID, Status: "ok", Fetched: len(extracted)})
+				stats = append(stats, SourceStat{SourceID: src.ID, SourceType: src.SourceType, Status: "ok", Fetched: len(extracted)})
 				mu.Unlock()
 			}
 		}()
@@ -142,11 +222,189 @@ func FetchAllSources(ctx context.Context, manifest *SourcesManifest, workers int
 	return candidates, stats
 }
 
-// ExtractCandidatesFromPayload parses sing-box JSON, Base64 blobs, Clash YAML proxies, and proxy URIs.
+// FetchTelegramChannels scrapes enabled `https://t.me/s/<channel>` web previews sequentially
+// with a realistic browser User-Agent and polite intervals between requests.
+func FetchTelegramChannels(ctx context.Context, manifest *SourcesManifest, client *http.Client) ([]Candidate, []SourceStat) {
+	if manifest == nil || len(manifest.TelegramChannels) == 0 {
+		return nil, nil
+	}
+	if client == nil {
+		timeout := time.Duration(manifest.Defaults.TimeoutMs) * time.Millisecond
+		if timeout <= 0 {
+			timeout = 10 * time.Second
+		}
+		client = &http.Client{Timeout: timeout}
+	}
+
+	channels := make([]TelegramChannelConfig, 0, len(manifest.TelegramChannels))
+	for _, ch := range manifest.TelegramChannels {
+		if ch.Enabled {
+			channels = append(channels, ch)
+		}
+	}
+	sort.Slice(channels, func(i, j int) bool {
+		if channels[i].Priority != channels[j].Priority {
+			return channels[i].Priority < channels[j].Priority
+		}
+		return channels[i].Username < channels[j].Username
+	})
+
+	delay := time.Duration(manifest.TelegramDefaults.DelayMs) * time.Millisecond
+	if delay <= 0 {
+		delay = 1200 * time.Millisecond
+	}
+	maxBody := manifest.Defaults.MaxBodyBytes
+	if maxBody <= 0 {
+		maxBody = 2 * 1024 * 1024
+	}
+
+	var (
+		candidates []Candidate
+		stats      []SourceStat
+	)
+
+	for idx, ch := range channels {
+		if ctx.Err() != nil {
+			break
+		}
+		if idx > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return candidates, stats
+			case <-timer.C:
+			}
+		}
+
+		previewURL, username, ok := NormalizeTelegramPreviewURL(ch.Username)
+		if !ok {
+			stats = append(stats, SourceStat{
+				SourceID:      "tg:" + ch.Username,
+				SourceType:    "telegram",
+				SourceChannel: ch.Username,
+				Status:        "error",
+				Error:         "invalid telegram channel username",
+			})
+			continue
+		}
+
+		src := SourceConfig{
+			ID:            "tg:" + username,
+			Name:          ch.Name,
+			URL:           previewURL,
+			Format:        "telegram-html",
+			SourceType:    "telegram",
+			SourceChannel: username,
+			Priority:      ch.Priority,
+			Enabled:       true,
+			MaxNodes:      ch.MaxNodes,
+		}
+		if src.Priority <= 0 {
+			src.Priority = 1
+		}
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, previewURL, nil)
+		if err != nil {
+			stats = append(stats, SourceStat{
+				SourceID:      src.ID,
+				SourceType:    "telegram",
+				SourceChannel: username,
+				Status:        "error",
+				Error:         err.Error(),
+			})
+			continue
+		}
+		req.Header.Set("User-Agent", browserUserAgent)
+		req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+		req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+
+		resp, err := client.Do(req)
+		if err != nil {
+			stats = append(stats, SourceStat{
+				SourceID:      src.ID,
+				SourceType:    "telegram",
+				SourceChannel: username,
+				Status:        "error",
+				Error:         err.Error(),
+			})
+			continue
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, int64(maxBody)))
+		_ = resp.Body.Close()
+
+		if readErr != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			errText := fmt.Sprintf("HTTP %d", resp.StatusCode)
+			if readErr != nil {
+				errText = readErr.Error()
+			}
+			stats = append(stats, SourceStat{
+				SourceID:      src.ID,
+				SourceType:    "telegram",
+				SourceChannel: username,
+				Status:        "error",
+				Error:         errText,
+			})
+			continue
+		}
+
+		extracted := ExtractCandidatesFromTelegramHTML(src, string(body), manifest.TelegramDefaults.MaxMessages)
+		limit := src.MaxNodes
+		if limit <= 0 {
+			limit = manifest.Defaults.MaxNodesPerSource
+		}
+		if limit > 0 && len(extracted) > limit {
+			extracted = extracted[:limit]
+		}
+		candidates = append(candidates, extracted...)
+		stats = append(stats, SourceStat{
+			SourceID:      src.ID,
+			SourceType:    "telegram",
+			SourceChannel: username,
+			Status:        "ok",
+			Fetched:       len(extracted),
+		})
+	}
+
+	return candidates, stats
+}
+
+// ExtractCandidatesFromTelegramHTML parses Telegram public web preview HTML, strips tags,
+// unescapes HTML entities, and extracts unique supported proxy URIs tagged with channel metadata.
+func ExtractCandidatesFromTelegramHTML(src SourceConfig, rawHTML string, maxMessages int) []Candidate {
+	text := ExtractTelegramPreviewText(rawHTML, maxMessages)
+	if strings.TrimSpace(text) == "" {
+		return nil
+	}
+	if src.SourceType == "" {
+		src.SourceType = "telegram"
+	}
+	if src.SourceChannel == "" {
+		if _, ch, ok := NormalizeTelegramPreviewURL(src.URL); ok {
+			src.SourceChannel = ch
+		}
+	}
+	return ExtractCandidatesFromPayload(src, text)
+}
+
+// ExtractCandidatesFromPayload parses sing-box JSON, Base64 blobs, Clash YAML proxies, Telegram HTML, and proxy URIs.
 func ExtractCandidatesFromPayload(src SourceConfig, raw string) []Candidate {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return nil
+	}
+	if src.SourceType == "" {
+		src.SourceType = "feed"
+	}
+
+	// If HTML from Telegram web preview was passed directly, extract message text first
+	if strings.Contains(trimmed, "tgme_widget_message_text") {
+		if tgText := ExtractTelegramPreviewText(trimmed, 0); strings.TrimSpace(tgText) != "" {
+			trimmed = tgText
+			if src.SourceType == "feed" {
+				src.SourceType = "telegram"
+			}
+		}
 	}
 
 	var out []Candidate
@@ -171,11 +429,15 @@ func ExtractCandidatesFromPayload(src SourceConfig, raw string) []Candidate {
 		out = append(out, parseClashYAMLProxies(decoded, src)...)
 	}
 
-	// 4. Extract all proxy URIs (vless, vmess, trojan, hy2, hysteria2, tuic)
+	// 4. Extract all proxy URIs (vless, vmess, trojan, ss, hy2, hysteria2, tuic)
 	matches := uriExtractRE.FindAllString(decoded, -1)
 	for _, match := range matches {
-		cleaned := strings.TrimRight(match, ".,;)")
+		cleaned := strings.TrimRight(match, ".,;)\u200b\u200c\u200d\ufeff")
 		if c, ok := ParseProxyURI(cleaned, src.ID, src.Priority); ok {
+			c.SourceType = src.SourceType
+			if src.SourceChannel != "" {
+				c.SourceChannel = src.SourceChannel
+			}
 			out = append(out, *c)
 		}
 	}
@@ -184,13 +446,17 @@ func ExtractCandidatesFromPayload(src SourceConfig, raw string) []Candidate {
 }
 
 func tryDecodeBase64(input string) (string, bool) {
+	return tryDecodeBase64MinLen(input, 16)
+}
+
+func tryDecodeBase64MinLen(input string, minLen int) (string, bool) {
 	compact := strings.Map(func(r rune) rune {
 		if r == '\n' || r == '\r' || r == ' ' || r == '\t' {
 			return -1
 		}
 		return r
 	}, input)
-	if len(compact) < 16 {
+	if len(compact) < minLen {
 		return "", false
 	}
 	encodings := []*base64.Encoding{
@@ -260,14 +526,80 @@ func extractCountryHint(fragment string) string {
 	return "XX"
 }
 
-func computeDedupFingerprint(protocol, server string, port int, secret, sni, path string) (string, string) {
-	dedupKey := fmt.Sprintf("%s|%s|%d|%s|%s|%s",
+var unsafeOutboundFields = []string{
+	"dns",
+	"dns_server",
+	"dns_servers",
+	"domain_resolver",
+	"domain_strategy",
+	"resolver",
+	"route",
+	"routing",
+	"inbounds",
+	"outbounds",
+	"experimental",
+	"detour",
+}
+
+var unsafeQueryParams = []string{
+	"dns",
+	"dns_server",
+	"dns_servers",
+	"domain_resolver",
+	"resolver",
+	"route",
+	"routing",
+	"detour",
+	"outbound",
+}
+
+// SanitizeOutbound strips any custom DNS, resolver, routing, or experimental overrides
+// injected by untrusted public proxy configs.
+func SanitizeOutbound(outbound map[string]any) map[string]any {
+	if outbound == nil {
+		return nil
+	}
+	cleaned := make(map[string]any, len(outbound))
+	for k, v := range outbound {
+		cleaned[k] = v
+	}
+	for _, key := range unsafeOutboundFields {
+		delete(cleaned, key)
+	}
+	return cleaned
+}
+
+// SanitizeProxyURI strips unsafe query parameters (such as dns=, resolver=, route=, detour=) from raw proxy URIs.
+func SanitizeProxyURI(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	if u.RawQuery == "" {
+		return raw
+	}
+	q := u.Query()
+	changed := false
+	for _, key := range unsafeQueryParams {
+		if q.Has(key) {
+			q.Del(key)
+			changed = true
+		}
+	}
+	if !changed {
+		return raw
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+// computeDedupFingerprint computes the canonical endpoint key (`protocol|host|port|credential`) and SHA-256 hash.
+func computeDedupFingerprint(protocol, server string, port int, credential string) (string, string) {
+	dedupKey := fmt.Sprintf("%s|%s|%d|%s",
 		strings.ToLower(strings.TrimSpace(protocol)),
 		strings.ToLower(strings.TrimSpace(server)),
 		port,
-		strings.TrimSpace(secret),
-		strings.ToLower(strings.TrimSpace(sni)),
-		strings.TrimSpace(path),
+		strings.TrimSpace(credential),
 	)
 	sum := sha256.Sum256([]byte(dedupKey))
 	return dedupKey, hex.EncodeToString(sum[:])
@@ -288,6 +620,8 @@ func scoreProtocolPriority(protocol string, hasReality bool, sourcePriority int)
 		base = 40
 	case "trojan":
 		base = 30
+	case "shadowsocks":
+		base = 24
 	case "vmess":
 		base = 18
 	}
@@ -314,6 +648,8 @@ func ParseProxyURI(raw string, sourceID string, sourcePriority int) (*Candidate,
 		return parseVMessURI(trimmed, sourceID, sourcePriority)
 	case strings.HasPrefix(lower, "trojan://"):
 		return parseTrojanURI(trimmed, sourceID, sourcePriority)
+	case strings.HasPrefix(lower, "ss://"):
+		return parseShadowsocksURI(trimmed, sourceID, sourcePriority)
 	case strings.HasPrefix(lower, "hy2://") || strings.HasPrefix(lower, "hysteria2://"):
 		return parseHysteria2URI(trimmed, sourceID, sourcePriority)
 	case strings.HasPrefix(lower, "tuic://"):
@@ -417,11 +753,12 @@ func parseVLESSURI(raw, sourceID string, sourcePriority int) (*Candidate, bool) 
 		path = serviceName
 	}
 
-	dedupKey, fpHash := computeDedupFingerprint("vless", host, port, uuid, sni, path)
+	dedupKey, fpHash := computeDedupFingerprint("vless", host, port, uuid)
 	return &Candidate{
 		Fingerprint:   fpHash,
 		DedupKey:      dedupKey,
 		SourceID:      sourceID,
+		SourceType:    "feed",
 		Protocol:      "vless",
 		Server:        host,
 		Port:          port,
@@ -429,8 +766,8 @@ func parseVLESSURI(raw, sourceID string, sourcePriority int) (*Candidate, bool) 
 		Path:          path,
 		PriorityScore: scoreProtocolPriority("vless", isReality, sourcePriority),
 		CountryHint:   extractCountryHint(u.Fragment),
-		Outbound:      outbound,
-		RawLink:       raw,
+		Outbound:      SanitizeOutbound(outbound),
+		RawLink:       SanitizeProxyURI(raw),
 	}, true
 }
 
@@ -495,11 +832,12 @@ func parseVMessURI(raw, sourceID string, sourcePriority int) (*Candidate, bool) 
 		outbound["transport"] = map[string]any{"type": "grpc", "service_name": path}
 	}
 
-	dedupKey, fpHash := computeDedupFingerprint("vmess", host, port, uuid, sni, path)
+	dedupKey, fpHash := computeDedupFingerprint("vmess", host, port, uuid)
 	return &Candidate{
 		Fingerprint:   fpHash,
 		DedupKey:      dedupKey,
 		SourceID:      sourceID,
+		SourceType:    "feed",
 		Protocol:      "vmess",
 		Server:        host,
 		Port:          port,
@@ -507,7 +845,7 @@ func parseVMessURI(raw, sourceID string, sourcePriority int) (*Candidate, bool) 
 		Path:          path,
 		PriorityScore: scoreProtocolPriority("vmess", false, sourcePriority),
 		CountryHint:   extractCountryHint(asString(payload["ps"])),
-		Outbound:      outbound,
+		Outbound:      SanitizeOutbound(outbound),
 		RawLink:       raw,
 	}, true
 }
@@ -559,11 +897,12 @@ func parseTrojanURI(raw, sourceID string, sourcePriority int) (*Candidate, bool)
 		path = svc
 	}
 
-	dedupKey, fpHash := computeDedupFingerprint("trojan", host, port, password, sni, path)
+	dedupKey, fpHash := computeDedupFingerprint("trojan", host, port, password)
 	return &Candidate{
 		Fingerprint:   fpHash,
 		DedupKey:      dedupKey,
 		SourceID:      sourceID,
+		SourceType:    "feed",
 		Protocol:      "trojan",
 		Server:        host,
 		Port:          port,
@@ -571,8 +910,112 @@ func parseTrojanURI(raw, sourceID string, sourcePriority int) (*Candidate, bool)
 		Path:          path,
 		PriorityScore: scoreProtocolPriority("trojan", false, sourcePriority),
 		CountryHint:   extractCountryHint(u.Fragment),
-		Outbound:      outbound,
-		RawLink:       raw,
+		Outbound:      SanitizeOutbound(outbound),
+		RawLink:       SanitizeProxyURI(raw),
+	}, true
+}
+
+func parseShadowsocksURI(raw, sourceID string, sourcePriority int) (*Candidate, bool) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, false
+	}
+
+	var method, password, host string
+	var port int
+	var pluginRaw string
+
+	// Check SIP002 format: ss://userinfo@host:port/?plugin=...#tag
+	if u.Host != "" && u.User != nil && u.User.Username() != "" {
+		host = strings.TrimSpace(u.Hostname())
+		p, pErr := strconv.Atoi(u.Port())
+		if pErr != nil {
+			return nil, false
+		}
+		port = p
+
+		if pw, hasPw := u.User.Password(); hasPw {
+			method = strings.ToLower(strings.TrimSpace(u.User.Username()))
+			password = pw
+		} else if decodedUserInfo, ok := tryDecodeBase64MinLen(u.User.Username(), 4); ok {
+			parts := strings.SplitN(decodedUserInfo, ":", 2)
+			if len(parts) == 2 {
+				method = strings.ToLower(strings.TrimSpace(parts[0]))
+				password = parts[1]
+			}
+		}
+		pluginRaw = strings.TrimSpace(u.Query().Get("plugin"))
+	} else {
+		// Legacy ss://BASE64(method:password@host:port)#tag
+		body := strings.TrimSpace(raw[len("ss://"):])
+		if idx := strings.IndexByte(body, '#'); idx >= 0 {
+			body = body[:idx]
+		}
+		decoded, ok := tryDecodeBase64MinLen(body, 8)
+		if !ok {
+			return nil, false
+		}
+		atIdx := strings.LastIndexByte(decoded, '@')
+		if atIdx <= 0 {
+			return nil, false
+		}
+		userInfo := decoded[:atIdx]
+		hostPort := decoded[atIdx+1:]
+		credParts := strings.SplitN(userInfo, ":", 2)
+		if len(credParts) != 2 {
+			return nil, false
+		}
+		method = strings.ToLower(strings.TrimSpace(credParts[0]))
+		password = credParts[1]
+		h, portStr, splitErr := net.SplitHostPort(hostPort)
+		if splitErr != nil {
+			return nil, false
+		}
+		host = strings.TrimSpace(h)
+		p, pErr := strconv.Atoi(portStr)
+		if pErr != nil {
+			return nil, false
+		}
+		port = p
+	}
+
+	if method == "" || method == "none" || method == "plain" || password == "" ||
+		IsDisallowedHost(host) || port < 1 || port > 65535 {
+		return nil, false
+	}
+
+	outbound := map[string]any{
+		"type":        "shadowsocks",
+		"server":      host,
+		"server_port": port,
+		"method":      method,
+		"password":    password,
+	}
+	if pluginRaw != "" {
+		pluginParts := strings.SplitN(pluginRaw, ";", 2)
+		if pName := strings.TrimSpace(pluginParts[0]); pName != "" {
+			outbound["plugin"] = pName
+			if len(pluginParts) == 2 && strings.TrimSpace(pluginParts[1]) != "" {
+				outbound["plugin_opts"] = strings.TrimSpace(pluginParts[1])
+			}
+		}
+	}
+
+	dedupKey, fpHash := computeDedupFingerprint("shadowsocks", host, port, method+":"+password)
+	return &Candidate{
+		Fingerprint:   fpHash,
+		DedupKey:      dedupKey,
+		SourceID:      sourceID,
+		SourceType:    "feed",
+		Protocol:      "shadowsocks",
+		Server:        host,
+		Port:          port,
+		SNI:           "",
+		Path:          "",
+		PriorityScore: scoreProtocolPriority("shadowsocks", false, sourcePriority),
+		CountryHint:   extractCountryHint(u.Fragment),
+		Outbound:      SanitizeOutbound(outbound),
+		RawLink:       SanitizeProxyURI(raw),
 	}, true
 }
 
@@ -620,11 +1063,12 @@ func parseHysteria2URI(raw, sourceID string, sourcePriority int) (*Candidate, bo
 		}
 	}
 
-	dedupKey, fpHash := computeDedupFingerprint("hysteria2", host, port, password, sni, "")
+	dedupKey, fpHash := computeDedupFingerprint("hysteria2", host, port, password)
 	return &Candidate{
 		Fingerprint:   fpHash,
 		DedupKey:      dedupKey,
 		SourceID:      sourceID,
+		SourceType:    "feed",
 		Protocol:      "hysteria2",
 		Server:        host,
 		Port:          port,
@@ -632,8 +1076,8 @@ func parseHysteria2URI(raw, sourceID string, sourcePriority int) (*Candidate, bo
 		Path:          "",
 		PriorityScore: scoreProtocolPriority("hysteria2", false, sourcePriority),
 		CountryHint:   extractCountryHint(u.Fragment),
-		Outbound:      outbound,
-		RawLink:       raw,
+		Outbound:      SanitizeOutbound(outbound),
+		RawLink:       SanitizeProxyURI(raw),
 	}, true
 }
 
@@ -674,11 +1118,12 @@ func parseTUICURI(raw, sourceID string, sourcePriority int) (*Candidate, bool) {
 		},
 	}
 
-	dedupKey, fpHash := computeDedupFingerprint("tuic", host, port, uuid+":"+password, sni, "")
+	dedupKey, fpHash := computeDedupFingerprint("tuic", host, port, uuid+":"+password)
 	return &Candidate{
 		Fingerprint:   fpHash,
 		DedupKey:      dedupKey,
 		SourceID:      sourceID,
+		SourceType:    "feed",
 		Protocol:      "tuic",
 		Server:        host,
 		Port:          port,
@@ -686,8 +1131,8 @@ func parseTUICURI(raw, sourceID string, sourcePriority int) (*Candidate, bool) {
 		Path:          "",
 		PriorityScore: scoreProtocolPriority("tuic", false, sourcePriority),
 		CountryHint:   extractCountryHint(u.Fragment),
-		Outbound:      outbound,
-		RawLink:       raw,
+		Outbound:      SanitizeOutbound(outbound),
+		RawLink:       SanitizeProxyURI(raw),
 	}, true
 }
 
@@ -716,9 +1161,13 @@ func parseSingboxJSONPayload(trimmed string, src SourceConfig) []Candidate {
 	}
 
 	var out []Candidate
+	srcType := src.SourceType
+	if srcType == "" {
+		srcType = "feed"
+	}
 	for _, ob := range rawOutbounds {
 		proto := strings.ToLower(strings.TrimSpace(asString(ob["type"])))
-		if proto != "vless" && proto != "vmess" && proto != "trojan" && proto != "hysteria2" && proto != "tuic" {
+		if proto != "vless" && proto != "vmess" && proto != "trojan" && proto != "shadowsocks" && proto != "hysteria2" && proto != "tuic" {
 			continue
 		}
 		host := strings.TrimSpace(asString(ob["server"]))
@@ -727,10 +1176,15 @@ func parseSingboxJSONPayload(trimmed string, src SourceConfig) []Candidate {
 			continue
 		}
 		tlsMap, _ := ob["tls"].(map[string]any)
-		if tlsMap == nil || tlsMap["enabled"] != true {
-			continue
+		if proto != "shadowsocks" {
+			if tlsMap == nil || tlsMap["enabled"] != true {
+				continue
+			}
 		}
-		sni := strings.TrimSpace(asString(tlsMap["server_name"]))
+		sni := ""
+		if tlsMap != nil {
+			sni = strings.TrimSpace(asString(tlsMap["server_name"]))
+		}
 		secret := asString(ob["uuid"])
 		if secret == "" {
 			secret = asString(ob["password"])
@@ -738,9 +1192,19 @@ func parseSingboxJSONPayload(trimmed string, src SourceConfig) []Candidate {
 		if secret == "" {
 			continue
 		}
+		cred := secret
+		if proto == "shadowsocks" {
+			method := strings.ToLower(strings.TrimSpace(asString(ob["method"])))
+			if method == "" || method == "none" || method == "plain" {
+				continue
+			}
+			cred = method + ":" + secret
+		}
 		hasReality := false
-		if r, ok := tlsMap["reality"].(map[string]any); ok && r["enabled"] == true {
-			hasReality = true
+		if tlsMap != nil {
+			if r, ok := tlsMap["reality"].(map[string]any); ok && r["enabled"] == true {
+				hasReality = true
+			}
 		}
 		path := ""
 		if tr, ok := ob["transport"].(map[string]any); ok {
@@ -750,12 +1214,14 @@ func parseSingboxJSONPayload(trimmed string, src SourceConfig) []Candidate {
 			}
 		}
 
-		dedupKey, fpHash := computeDedupFingerprint(proto, host, port, secret, sni, path)
+		dedupKey, fpHash := computeDedupFingerprint(proto, host, port, cred)
 		rawLink := buildCanonicalRawLink(proto, host, port, secret, sni, path, asString(ob["tag"]))
 		out = append(out, Candidate{
 			Fingerprint:   fpHash,
 			DedupKey:      dedupKey,
 			SourceID:      src.ID,
+			SourceType:    srcType,
+			SourceChannel: src.SourceChannel,
 			Protocol:      proto,
 			Server:        host,
 			Port:          port,
@@ -763,7 +1229,7 @@ func parseSingboxJSONPayload(trimmed string, src SourceConfig) []Candidate {
 			Path:          path,
 			PriorityScore: scoreProtocolPriority(proto, hasReality, src.Priority),
 			CountryHint:   extractCountryHint(asString(ob["tag"])),
-			Outbound:      ob,
+			Outbound:      SanitizeOutbound(ob),
 			RawLink:       rawLink,
 		})
 	}
@@ -804,12 +1270,36 @@ func parseClashYAMLProxies(raw string, src SourceConfig) []Candidate {
 			uri := fmt.Sprintf("hysteria2://%s@%s:%d?sni=%s#%s",
 				url.QueryEscape(fields["password"]), host, port, url.QueryEscape(sni), url.QueryEscape(fields["name"]))
 			if c, ok := parseHysteria2URI(uri, src.ID, src.Priority); ok {
+				if src.SourceType != "" {
+					c.SourceType = src.SourceType
+				}
+				if src.SourceChannel != "" {
+					c.SourceChannel = src.SourceChannel
+				}
 				out = append(out, *c)
 			}
 		} else if proto == "trojan" && fields["password"] != "" {
 			uri := fmt.Sprintf("trojan://%s@%s:%d?sni=%s#%s",
 				url.QueryEscape(fields["password"]), host, port, url.QueryEscape(sni), url.QueryEscape(fields["name"]))
 			if c, ok := parseTrojanURI(uri, src.ID, src.Priority); ok {
+				if src.SourceType != "" {
+					c.SourceType = src.SourceType
+				}
+				if src.SourceChannel != "" {
+					c.SourceChannel = src.SourceChannel
+				}
+				out = append(out, *c)
+			}
+		} else if proto == "ss" && fields["cipher"] != "" && fields["password"] != "" {
+			userInfo := base64.RawURLEncoding.EncodeToString([]byte(fields["cipher"] + ":" + fields["password"]))
+			uri := fmt.Sprintf("ss://%s@%s:%d#%s", userInfo, host, port, url.QueryEscape(fields["name"]))
+			if c, ok := parseShadowsocksURI(uri, src.ID, src.Priority); ok {
+				if src.SourceType != "" {
+					c.SourceType = src.SourceType
+				}
+				if src.SourceChannel != "" {
+					c.SourceChannel = src.SourceChannel
+				}
 				out = append(out, *c)
 			}
 		} else if proto == "vless" && fields["uuid"] != "" && (fields["tls"] == "true" || fields["public-key"] != "") {
@@ -822,10 +1312,80 @@ func parseClashYAMLProxies(raw string, src SourceConfig) []Candidate {
 			uri := fmt.Sprintf("vless://%s@%s:%d?security=%s&sni=%s%s#%s",
 				url.QueryEscape(fields["uuid"]), host, port, sec, url.QueryEscape(sni), extra, url.QueryEscape(fields["name"]))
 			if c, ok := parseVLESSURI(uri, src.ID, src.Priority); ok {
+				if src.SourceType != "" {
+					c.SourceType = src.SourceType
+				}
+				if src.SourceChannel != "" {
+					c.SourceChannel = src.SourceChannel
+				}
 				out = append(out, *c)
 			}
 		}
 	}
+	return out
+}
+
+// MergeTelegramChannels combines channels from sources.json, dynamic Turso/Worker sources, and optional CSV overrides.
+func MergeTelegramChannels(base []TelegramChannelConfig, dynamic []TelegramChannelConfig, overrideCSV string) []TelegramChannelConfig {
+	byUser := make(map[string]TelegramChannelConfig)
+	for _, ch := range base {
+		if u, ok := NormalizeTelegramUsername(ch.Username); ok {
+			ch.Username = u
+			if ch.Priority <= 0 {
+				ch.Priority = 1
+			}
+			if ch.MaxNodes <= 0 {
+				ch.MaxNodes = 150
+			}
+			byUser[u] = ch
+		}
+	}
+	for _, ch := range dynamic {
+		if u, ok := NormalizeTelegramUsername(ch.Username); ok {
+			ch.Username = u
+			if ch.Name == "" && ch.DisplayName != "" {
+				ch.Name = ch.DisplayName
+			}
+			if ch.Priority <= 0 {
+				ch.Priority = 1
+			}
+			if ch.MaxNodes <= 0 {
+				ch.MaxNodes = 150
+			}
+			byUser[u] = ch
+		}
+	}
+	if strings.TrimSpace(overrideCSV) != "" {
+		merged := make([]TelegramChannelConfig, 0)
+		seen := make(map[string]bool)
+		for _, part := range strings.Split(overrideCSV, ",") {
+			if u, ok := NormalizeTelegramUsername(part); ok && !seen[u] {
+				seen[u] = true
+				if existing, exists := byUser[u]; exists {
+					existing.Enabled = true
+					merged = append(merged, existing)
+				} else {
+					merged = append(merged, TelegramChannelConfig{
+						Username: u,
+						Enabled:  true,
+						Priority: 1,
+						MaxNodes: 150,
+					})
+				}
+			}
+		}
+		return merged
+	}
+	out := make([]TelegramChannelConfig, 0, len(byUser))
+	for _, ch := range byUser {
+		out = append(out, ch)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Priority != out[j].Priority {
+			return out[i].Priority < out[j].Priority
+		}
+		return out[i].Username < out[j].Username
+	})
 	return out
 }
 
@@ -841,6 +1401,8 @@ func buildCanonicalRawLink(proto, host string, port int, secret, sni, path, tag 
 		return fmt.Sprintf("trojan://%s@%s:%d?sni=%s#%s", url.QueryEscape(secret), host, port, url.QueryEscape(sni), frag)
 	case "tuic":
 		return fmt.Sprintf("tuic://%s@%s:%d?sni=%s#%s", url.QueryEscape(secret), host, port, url.QueryEscape(sni), frag)
+	case "shadowsocks":
+		return fmt.Sprintf("ss://%s@%s:%d#%s", base64.RawURLEncoding.EncodeToString([]byte(secret)), host, port, frag)
 	default:
 		return fmt.Sprintf("%s://%s@%s:%d?security=tls&sni=%s&path=%s#%s",
 			proto, url.QueryEscape(secret), host, port, url.QueryEscape(sni), url.QueryEscape(path), frag)

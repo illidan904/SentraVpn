@@ -22,8 +22,7 @@ import (
 
 var (
 	probeTargets = []string{
-		"https://cp.cloudflare.com/generate_204",
-		"https://www.gstatic.com/generate_204",
+		"http://cp.cloudflare.com/generate_204",
 	}
 	sanctionedCountries = map[string]bool{
 		"IR": true,
@@ -38,17 +37,18 @@ func DefaultProbeOptions() ProbeOptions {
 	return ProbeOptions{
 		Workers:           64,
 		BatchSize:         60,
-		ProbeTimeoutMs:    4500,
-		MaxLatencyMs:      1800,
+		ProbeTimeoutMs:    5000,
+		MaxLatencyMs:      800,
 		FallbackThreshold: 10,
 		FallbackMaxNodes:  20,
-		FallbackTimeoutMs: 1200,
+		FallbackTimeoutMs: 800,
 		TopN:              40,
+		AllowFallback:     false,
 	}
 }
 
 // EvaluateProbeQuality enforces the SentraVPN harvester quality gate:
-// >= 1/2 probes pass, average latency <= MaxLatencyMs (1800ms), and non-sanctioned country.
+// probe passes, average latency <= MaxLatencyMs (default 800ms), and non-sanctioned country.
 func EvaluateProbeQuality(latenciesMs []int, totalRounds int, countryCode string, maxLatencyMs int, proto string, tier string) (TestedNode, bool) {
 	code := strings.ToUpper(strings.TrimSpace(countryCode))
 	if len(code) != 2 {
@@ -78,7 +78,7 @@ func EvaluateProbeQuality(latenciesMs []int, totalRounds int, countryCode string
 	}
 	avg := int(math.Round(float64(sum) / float64(len(latenciesMs))))
 	if maxLatencyMs <= 0 {
-		maxLatencyMs = 1800
+		maxLatencyMs = 800
 	}
 	if avg > maxLatencyMs {
 		return TestedNode{AvgLatencyMs: avg, CountryCode: code, Passed: false}, false
@@ -97,6 +97,8 @@ func EvaluateProbeQuality(latenciesMs []int, totalRounds int, countryCode string
 	case "tuic":
 		protoBonus = 4.0
 	case "trojan":
+		protoBonus = 2.0
+	case "shadowsocks":
 		protoBonus = 2.0
 	}
 
@@ -195,10 +197,10 @@ func ProbeCandidates(ctx context.Context, singboxBin string, candidates []Candid
 		opts.BatchSize = 60
 	}
 	if opts.ProbeTimeoutMs <= 0 {
-		opts.ProbeTimeoutMs = 4500
+		opts.ProbeTimeoutMs = 5000
 	}
 	if opts.MaxLatencyMs <= 0 {
-		opts.MaxLatencyMs = 1800
+		opts.MaxLatencyMs = 800
 	}
 	if opts.FallbackThreshold <= 0 {
 		opts.FallbackThreshold = 10
@@ -207,7 +209,7 @@ func ProbeCandidates(ctx context.Context, singboxBin string, candidates []Candid
 		opts.FallbackMaxNodes = 20
 	}
 	if opts.FallbackTimeoutMs <= 0 {
-		opts.FallbackTimeoutMs = 1200
+		opts.FallbackTimeoutMs = opts.MaxLatencyMs
 	}
 	if opts.TopN <= 0 {
 		opts.TopN = 40
@@ -240,8 +242,8 @@ func ProbeCandidates(ctx context.Context, singboxBin string, candidates []Candid
 	metrics.SingboxPassed = len(passed)
 	metrics.SanctionedBlocked = int(sanctionedCount.Load())
 
-	// Trigger fast TCP/TLS fallback if real sing-box passes < FallbackThreshold (10)
-	if len(passed) < opts.FallbackThreshold {
+	// Only run TCP/TLS fallback when explicitly enabled or when no sing-box binary is configured (e.g., unit tests).
+	if (singboxBin == "" || opts.AllowFallback) && len(passed) < opts.FallbackThreshold {
 		metrics.FallbackTriggered = true
 		var remaining []Candidate
 		for _, c := range candidates {
@@ -436,6 +438,10 @@ func probeBatchWithSingbox(ctx context.Context, singboxBin string, batch []Candi
 					continue
 				}
 				evaluated.Candidate = j.cand
+				evaluated.Outbound = SanitizeOutbound(j.cand.Outbound)
+				if evaluated.Outbound != nil {
+					evaluated.Outbound["tag"] = formatTestedOutboundTag(country, j.cand, evaluated.AvgLatencyMs)
+				}
 				mu.Lock()
 				results = append(results, evaluated)
 				mu.Unlock()
@@ -564,6 +570,10 @@ func probeTCPTLSFallback(ctx context.Context, candidates []Candidate, opts Probe
 					continue
 				}
 				evaluated.Candidate = c
+				evaluated.Outbound = SanitizeOutbound(c.Outbound)
+				if evaluated.Outbound != nil {
+					evaluated.Outbound["tag"] = formatTestedOutboundTag(evaluated.CountryCode, c, evaluated.AvgLatencyMs)
+				}
 
 				mu.Lock()
 				if len(results) < opts.FallbackMaxNodes {
@@ -611,4 +621,22 @@ func cloneMap(src map[string]any) map[string]any {
 		dst[k] = v
 	}
 	return dst
+}
+
+func formatTestedOutboundTag(countryCode string, cand Candidate, avgLatencyMs int) string {
+	code := strings.ToUpper(strings.TrimSpace(countryCode))
+	if len(code) != 2 {
+		code = "XX"
+	}
+	latency := avgLatencyMs
+	if latency < 1 {
+		latency = 1
+	}
+	if cand.SourceChannel != "" {
+		return fmt.Sprintf("%s-%s-%dms-@%s", code, cand.Protocol, latency, cand.SourceChannel)
+	}
+	if cand.SourceID != "" {
+		return fmt.Sprintf("%s-%s-%dms-%s", code, cand.Protocol, latency, cand.SourceID)
+	}
+	return fmt.Sprintf("%s-%s-%dms", code, cand.Protocol, latency)
 }

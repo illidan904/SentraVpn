@@ -2,10 +2,12 @@ package main
 
 // SourcesManifest mirrors node-harvester/sources.json.
 type SourcesManifest struct {
-	Version     int            `json:"version"`
-	Description string         `json:"description"`
-	Defaults    SourceDefaults `json:"defaults"`
-	Sources     []SourceConfig `json:"sources"`
+	Version          int                     `json:"version"`
+	Description      string                  `json:"description"`
+	Defaults         SourceDefaults          `json:"defaults"`
+	TelegramDefaults TelegramDefaults        `json:"telegram_defaults"`
+	TelegramChannels []TelegramChannelConfig `json:"telegram_channels"`
+	Sources          []SourceConfig          `json:"sources"`
 }
 
 type SourceDefaults struct {
@@ -15,21 +17,39 @@ type SourceDefaults struct {
 	MaxCandidates     int `json:"maxCandidates"`
 }
 
+type TelegramDefaults struct {
+	DelayMs     int `json:"delayMs"`
+	MaxMessages int `json:"maxMessages"`
+}
+
+type TelegramChannelConfig struct {
+	Username    string `json:"username"`
+	Name        string `json:"name,omitempty"`
+	DisplayName string `json:"display_name,omitempty"`
+	Enabled     bool   `json:"enabled"`
+	Priority    int    `json:"priority"`
+	MaxNodes    int    `json:"max_nodes"`
+}
+
 type SourceConfig struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	URL      string `json:"url"`
-	Format   string `json:"format"`
-	Priority int    `json:"priority"`
-	Enabled  bool   `json:"enabled"`
-	MaxNodes int    `json:"max_nodes"`
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	URL           string `json:"url"`
+	Format        string `json:"format"`
+	SourceType    string `json:"source_type,omitempty"`
+	SourceChannel string `json:"source_channel,omitempty"`
+	Priority      int    `json:"priority"`
+	Enabled       bool   `json:"enabled"`
+	MaxNodes      int    `json:"max_nodes"`
 }
 
 type SourceStat struct {
-	SourceID string `json:"source_id"`
-	Status   string `json:"status"`
-	Fetched  int    `json:"fetched"`
-	Error    string `json:"error,omitempty"`
+	SourceID      string `json:"source_id"`
+	SourceType    string `json:"source_type,omitempty"`
+	SourceChannel string `json:"source_channel,omitempty"`
+	Status        string `json:"status"`
+	Fetched       int    `json:"fetched"`
+	Error         string `json:"error,omitempty"`
 }
 
 // Candidate represents a validated, deduplicated proxy node ready for probing.
@@ -37,6 +57,8 @@ type Candidate struct {
 	Fingerprint   string         `json:"fingerprint_sha256"`
 	DedupKey      string         `json:"dedup_key"`
 	SourceID      string         `json:"source_id"`
+	SourceType    string         `json:"source_type"`
+	SourceChannel string         `json:"source_channel,omitempty"`
 	Protocol      string         `json:"protocol"`
 	Server        string         `json:"server_address"`
 	Port          int            `json:"server_port"`
@@ -67,6 +89,8 @@ type TestedNode struct {
 type SyncNodePayload struct {
 	FingerprintSHA256 string         `json:"fingerprint_sha256"`
 	SourceID          string         `json:"source_id"`
+	SourceType        string         `json:"source_type,omitempty"`
+	SourceChannel     string         `json:"source_channel,omitempty"`
 	CountryCode       string         `json:"country_code"`
 	Protocol          string         `json:"protocol"`
 	ServerAddress     string         `json:"server_address"`
@@ -90,23 +114,24 @@ type SyncPayload struct {
 }
 
 type SyncResponse struct {
-	OK           bool   `json:"ok"`
-	StatusCode   int    `json:"status_code"`
-	SyncedCount  int    `json:"synced_count,omitempty"`
-	ActiveCount  int    `json:"active_count,omitempty"`
-	RawBody      string `json:"raw_body,omitempty"`
+	OK          bool   `json:"ok"`
+	StatusCode  int    `json:"status_code"`
+	SyncedCount int    `json:"synced_count,omitempty"`
+	ActiveCount int    `json:"active_count,omitempty"`
+	RawBody     string `json:"raw_body,omitempty"`
 }
 
 type ProbeOptions struct {
-	Workers            int
-	BatchSize          int
-	ProbeTimeoutMs     int
-	MaxLatencyMs       int
-	FallbackThreshold  int
-	FallbackMaxNodes   int
-	FallbackTimeoutMs  int
-	TopN               int
-	SkipGeoTrace       bool
+	Workers           int
+	BatchSize         int
+	ProbeTimeoutMs    int
+	MaxLatencyMs      int
+	FallbackThreshold int
+	FallbackMaxNodes  int
+	FallbackTimeoutMs int
+	TopN              int
+	SkipGeoTrace      bool
+	AllowFallback     bool
 }
 
 type ProbeMetrics struct {

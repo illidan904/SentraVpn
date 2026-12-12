@@ -19,6 +19,9 @@ CREATE TABLE IF NOT EXISTS harvested_nodes (
   raw_link TEXT,
   country_code TEXT NOT NULL DEFAULT 'XX',
   country_name TEXT NOT NULL DEFAULT 'Global 🌐',
+  source_id TEXT,
+  source_type TEXT NOT NULL DEFAULT 'feed',
+  source_channel TEXT,
   latency_ms INTEGER NOT NULL DEFAULT 0,
   avg_latency_ms INTEGER NOT NULL DEFAULT 0,
   jitter_ms INTEGER NOT NULL DEFAULT 0,
@@ -99,3 +102,25 @@ CREATE TABLE IF NOT EXISTS security_audit_logs (
 
 CREATE INDEX IF NOT EXISTS idx_security_audit_type_time
   ON security_audit_logs(event_type, created_at DESC);
+
+-- 5. Configurable Public Telegram Channel Sources for Node Harvester
+CREATE TABLE IF NOT EXISTS telegram_sources (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  username TEXT NOT NULL UNIQUE,
+  display_name TEXT,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  priority INTEGER NOT NULL DEFAULT 1,
+  max_nodes INTEGER NOT NULL DEFAULT 150,
+  last_scraped_at TEXT,
+  last_status TEXT,
+  last_fetched_count INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_telegram_sources_enabled_priority
+  ON telegram_sources(enabled, priority ASC, username ASC);
+
+INSERT OR IGNORE INTO telegram_sources (username, display_name, enabled, priority, max_nodes)
+VALUES ('meliproxyy', 'MeliProxyy Public Channel', 1, 1, 150);
+

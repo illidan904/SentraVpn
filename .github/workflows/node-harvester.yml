@@ -84,6 +84,8 @@ jobs:
         env:
           WORKER_URL: ${{ secrets.WORKER_URL || secrets.WORKER_BASE_URL || secrets.SENTRA_WORKER_URL }}
           HARVESTER_SECRET: ${{ secrets.HARVESTER_SECRET || secrets.QUALITY_SECRET || secrets.QUALITY_ENGINE_SECRET }}
+          TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
+          TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
           SINGBOX_BIN: /usr/local/bin/sing-box
         run: |
           set -euo pipefail
@@ -101,7 +103,8 @@ jobs:
             --top 40 \
             --workers 64 \
             --batch-size 60 \
-            --probe-timeout-ms 4500 \
-            --max-latency-ms 1800 \
+            --probe-timeout-ms 5000 \
+            --max-latency-ms 800 \
+            --telegram-delay-ms 1200 \
             --report-json /tmp/harvester-report.json \
             --report-md /tmp/harvester-report.md

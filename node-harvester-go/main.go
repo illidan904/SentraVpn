@@ -20,22 +20,27 @@ func firstNonEmptyEnv(keys ...string) string {
 
 func main() {
 	var (
-		sourcesPath    = flag.String("sources", "../node-harvester/sources.json", "Path to sources.json manifest")
-		maxCandidates  = flag.Int("max-candidates", 300, "Maximum deduplicated candidates to probe")
-		topN           = flag.Int("top", 40, "Maximum top-ranked nodes to sync to Worker")
-		workers        = flag.Int("workers", 64, "Concurrent goroutine workers for probing")
-		batchSize      = flag.Int("batch-size", 60, "Candidates per sing-box verification batch")
-		probeTimeoutMs = flag.Int("probe-timeout-ms", 4500, "Per-probe HTTP timeout in milliseconds")
-		maxLatencyMs   = flag.Int("max-latency-ms", 1800, "Maximum acceptable average latency in milliseconds")
-		singboxBin     = flag.String("singbox-bin", "", "Path to sing-box binary (defaults to SINGBOX_BIN or sing-box in PATH)")
-		reportJSON     = flag.String("report-json", "", "Optional output path for JSON summary report")
-		reportMD       = flag.String("report-md", "", "Optional output path for Markdown summary report")
-		dryRun         = flag.Bool("dry-run", false, "Harvest and probe without POSTing to Worker")
+		sourcesPath     = flag.String("sources", "../node-harvester/sources.json", "Path to sources.json manifest")
+		maxCandidates   = flag.Int("max-candidates", 300, "Maximum deduplicated candidates to probe")
+		topN            = flag.Int("top", 40, "Maximum top-ranked nodes to sync to Worker")
+		workers         = flag.Int("workers", 64, "Concurrent goroutine workers for probing")
+		batchSize       = flag.Int("batch-size", 60, "Candidates per sing-box verification batch")
+		probeTimeoutMs  = flag.Int("probe-timeout-ms", 5000, "Per-probe HTTP timeout in milliseconds")
+		maxLatencyMs    = flag.Int("max-latency-ms", 800, "Maximum acceptable average latency in milliseconds")
+		telegramDelayMs = flag.Int("telegram-delay-ms", 1200, "Polite delay in milliseconds between Telegram channel preview fetches")
+		channelsCSV     = flag.String("channels", "", "Optional comma-separated Telegram channel usernames override")
+		allowFallback   = flag.Bool("allow-fallback", false, "Allow TCP/TLS fallback when sing-box passes < 10 nodes")
+		singboxBin      = flag.String("singbox-bin", "", "Path to sing-box binary (defaults to SINGBOX_BIN or sing-box in PATH)")
+		reportJSON      = flag.String("report-json", "", "Optional output path for JSON summary report")
+		reportMD        = flag.String("report-md", "", "Optional output path for Markdown summary report")
+		dryRun          = flag.Bool("dry-run", false, "Harvest and probe without POSTing to Worker")
 	)
 	flag.Parse()
 
 	workerURL := firstNonEmptyEnv("WORKER_URL", "WORKER_BASE_URL", "SENTRA_WORKER_URL")
 	harvesterSecret := firstNonEmptyEnv("HARVESTER_SECRET", "QUALITY_SECRET", "QUALITY_ENGINE_SECRET")
+	tursoURL := firstNonEmptyEnv("TURSO_DATABASE_URL")
+	tursoToken := firstNonEmptyEnv("TURSO_AUTH_TOKEN")
 
 	if !*dryRun {
 		if workerURL == "" {
@@ -66,7 +71,19 @@ func main() {
 		os.Exit(1)
 	}
 
-	fmt.Printf("[sentra-harvester-go] Fetching %d sources with concurrent goroutines...\n", len(manifest.Sources))
+	if *telegramDelayMs > 0 {
+		manifest.TelegramDefaults.DelayMs = *telegramDelayMs
+	}
+
+	resolvedChannelsCSV := strings.TrimSpace(*channelsCSV)
+	if resolvedChannelsCSV == "" {
+		resolvedChannelsCSV = firstNonEmptyEnv("TELEGRAM_CHANNELS")
+	}
+	remoteChannels := FetchRemoteTelegramChannels(ctx, workerURL, harvesterSecret, tursoURL, tursoToken)
+	manifest.TelegramChannels = MergeTelegramChannels(manifest.TelegramChannels, remoteChannels, resolvedChannelsCSV)
+
+	fmt.Printf("[sentra-harvester-go] Fetching %d feeds + %d Telegram channels...\n",
+		len(manifest.Sources), len(manifest.TelegramChannels))
 	rawCandidates, sourceStats := FetchAllSources(ctx, manifest, *workers)
 	capLimit := *maxCandidates
 	if capLimit <= 0 {
@@ -82,19 +99,25 @@ func main() {
 	probeOpts.ProbeTimeoutMs = *probeTimeoutMs
 	probeOpts.MaxLatencyMs = *maxLatencyMs
 	probeOpts.TopN = *topN
+	probeOpts.AllowFallback = *allowFallback
 
 	topNodes, metrics := ProbeCandidates(ctx, resolvedSingbox, candidates, probeOpts)
 	fmt.Printf("[sentra-harvester-go] Probe complete: sing-box=%d, fallback=%d (triggered=%v), sanctioned=%d, ranked=%d.\n",
 		metrics.SingboxPassed, metrics.FallbackPassed, metrics.FallbackTriggered, metrics.SanctionedBlocked, len(topNodes))
 
+	checkedAt := time.Now().UTC().Format(time.RFC3339)
 	summary := PipelineSummary{
 		Runner:        HarvesterRunnerID,
-		CheckedAt:     time.Now().UTC().Format(time.RFC3339),
+		CheckedAt:     checkedAt,
 		DurationMs:    time.Since(started).Milliseconds(),
-		SourcesTotal:  len(manifest.Sources),
+		SourcesTotal:  len(manifest.Sources) + len(manifest.TelegramChannels),
 		SourceStats:   sourceStats,
 		Metrics:       metrics,
 		TopNodesCount: len(topNodes),
+	}
+
+	if !*dryRun {
+		ReportTelegramSourceStats(ctx, workerURL, harvesterSecret, sourceStats, checkedAt)
 	}
 
 	if !*dryRun && len(topNodes) > 0 {

@@ -7,6 +7,19 @@
     "maxNodesPerSource": 150,
     "maxCandidates": 350
   },
+  "telegram_defaults": {
+    "delayMs": 1200,
+    "maxMessages": 50
+  },
+  "telegram_channels": [
+    {
+      "username": "meliproxyy",
+      "name": "MeliProxyy Public Channel",
+      "enabled": true,
+      "priority": 1,
+      "max_nodes": 150
+    }
+  ],
   "sources": [
     {
       "id": "soroush-reality",

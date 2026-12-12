@@ -11,8 +11,12 @@ import { ensureSchemaColumns } from './supportSessions.ts';
 import { filterEligibleActiveDonatedNodes } from './nodeFilters.ts';
 import {
   isTursoConfigured,
+  listTelegramSourcesFromTurso,
+  normalizeTelegramUsername,
   syncHarvestedNodesToTurso,
+  upsertTelegramSourcesInTurso,
   type TursoHarvestedNodeUpsert,
+  type TursoTelegramSourceInput,
 } from './turso.ts';
 import type { Env } from './types.ts';
 import { invalidateNodesCache } from './workerCache.ts';
@@ -88,18 +92,24 @@ export function formatHarvestedProtocolLabel(outbound: Record<string, unknown>):
   if (proto === 'tuic') return 'TUIC';
   if (proto === 'trojan') return 'Trojan';
   if (proto === 'vmess') return 'VMess';
+  if (proto === 'shadowsocks') return 'Shadowsocks';
   return proto.toUpperCase() || 'PROXY';
 }
 
 export function formatHarvestedDisplayTag(
   countryCode: string,
   outbound: Record<string, unknown>,
-  avgLatencyMs: number
+  avgLatencyMs: number,
+  sourceLabel?: string | null
 ): string {
   const code = /^[A-Z]{2}$/.test(countryCode) ? countryCode : 'XX';
   const flag = countryCodeToFlagEmoji(code);
   const protoLabel = formatHarvestedProtocolLabel(outbound);
   const latency = Math.max(1, Math.round(Number(avgLatencyMs) || 1));
+  const cleanSource = String(sourceLabel || '').trim();
+  if (cleanSource) {
+    return `${flag} ${code} · ${protoLabel} · ${latency}ms · ${cleanSource}`;
+  }
   return `${flag} ${code} · ${protoLabel} · ${latency}ms`;
 }
 
@@ -168,6 +178,9 @@ export async function verifyHarvesterAdminAuth(
 
 interface IncomingHarvestedNode {
   fingerprint_sha256?: string | null;
+  source_id?: string | null;
+  source_type?: string | null;
+  source_channel?: string | null;
   country_code?: string | null;
   protocol?: string | null;
   avg_latency_ms?: number;
@@ -179,6 +192,29 @@ interface IncomingHarvestedNode {
   outbound_json?: Record<string, unknown> | string;
   raw_link?: string | null;
   verified_at?: string | null;
+}
+
+const UNSAFE_OUTBOUND_KEYS = [
+  'dns',
+  'dns_server',
+  'dns_servers',
+  'domain_resolver',
+  'domain_strategy',
+  'resolver',
+  'route',
+  'routing',
+  'inbounds',
+  'outbounds',
+  'experimental',
+  'detour',
+];
+
+function stripUnsafeOutboundOverrides(outbound: Record<string, unknown>): Record<string, unknown> {
+  const cleaned: Record<string, unknown> = { ...outbound };
+  for (const key of UNSAFE_OUTBOUND_KEYS) {
+    delete cleaned[key];
+  }
+  return cleaned;
 }
 
 /**
@@ -269,6 +305,8 @@ export async function handleSyncHarvestedNodes(
       continue;
     }
 
+    outboundRaw = stripUnsafeOutboundOverrides(outboundRaw);
+
     const validated = validateSingboxOutbound(outboundRaw);
     if (!validated.ok) {
       rejectedCount += 1;
@@ -294,7 +332,24 @@ export async function handleSyncHarvestedNodes(
     const rawCc = String(rawNode.country_code || 'XX').trim().toUpperCase();
     const countryCode = /^[A-Z]{2}$/.test(rawCc) ? rawCc : 'XX';
     const countryName = `${COUNTRY_ENGLISH_NAMES[countryCode] || countryCode} ${countryCodeToFlagEmoji(countryCode)}`;
-    const displayTag = formatHarvestedDisplayTag(countryCode, outboundRaw, avgLatencyMs);
+    const sourceChannel =
+      typeof rawNode.source_channel === 'string' && rawNode.source_channel.trim()
+        ? normalizeTelegramUsername(rawNode.source_channel) || rawNode.source_channel.trim().slice(0, 64)
+        : null;
+    const sourceId =
+      typeof rawNode.source_id === 'string' && rawNode.source_id.trim()
+        ? rawNode.source_id.trim().slice(0, 64)
+        : sourceChannel
+        ? `tg:${sourceChannel}`
+        : null;
+    const sourceType =
+      typeof rawNode.source_type === 'string' && rawNode.source_type.trim()
+        ? rawNode.source_type.trim().slice(0, 32)
+        : sourceChannel
+        ? 'telegram'
+        : 'feed';
+    const sourceLabel = sourceChannel ? `@${sourceChannel}` : sourceId;
+    const displayTag = formatHarvestedDisplayTag(countryCode, outboundRaw, avgLatencyMs, sourceLabel);
 
     const computedFp = await computeOutboundFingerprint(
       canonical.server,
@@ -336,6 +391,9 @@ export async function handleSyncHarvestedNodes(
       raw_link: rawLink,
       country_code: countryCode,
       country_name: countryName,
+      source_id: sourceId,
+      source_type: sourceType,
+      source_channel: sourceChannel,
       latency_ms: avgLatencyMs,
       avg_latency_ms: avgLatencyMs,
       jitter_ms: jitterMs,
@@ -620,5 +678,99 @@ export async function handleSyncHarvestedNodes(
     missed_marked: missedMarked,
     rejected_count: rejectedCount,
     sample_tags: syncedTags.slice(0, 10),
+  });
+}
+
+/**
+ * GET /api/admin/telegram-sources
+ * Returns active (or all with ?all=1) configurable public Telegram channel sources from Turso.
+ */
+export async function handleListTelegramSources(
+  request: Request,
+  env: Env
+): Promise<Response> {
+  const auth = await verifyHarvesterAdminAuth(request, env);
+  if (!auth.ok) return auth.response;
+
+  const url = new URL(request.url);
+  const includeDisabled = url.searchParams.get('all') === '1';
+
+  const rows = await listTelegramSourcesFromTurso(env, includeDisabled);
+  if (!rows) {
+    return adminJsonResponse({
+      ok: true,
+      storage: 'default-fallback',
+      channels: [
+        {
+          username: 'meliproxyy',
+          display_name: 'MeliProxyy Public Channel',
+          enabled: true,
+          priority: 1,
+          max_nodes: 150,
+        },
+      ],
+    });
+  }
+
+  return adminJsonResponse({
+    ok: true,
+    storage: 'turso',
+    channels: rows,
+  });
+}
+
+/**
+ * POST /api/admin/telegram-sources
+ * Adds, toggles, or updates scrape telemetry for public Telegram channels in Turso.
+ */
+export async function handleUpsertTelegramSources(
+  request: Request,
+  env: Env
+): Promise<Response> {
+  const auth = await verifyHarvesterAdminAuth(request, env);
+  if (!auth.ok) return auth.response;
+
+  if (!isTursoConfigured(env)) {
+    return adminJsonResponse(
+      { ok: false, code: 'TURSO_UNCONFIGURED', error: 'Turso is not configured on Worker.' },
+      503
+    );
+  }
+
+  let body: { channels?: TursoTelegramSourceInput[] } | TursoTelegramSourceInput;
+  try {
+    body = (await request.json()) as typeof body;
+  } catch {
+    return adminJsonResponse(
+      { ok: false, code: 'INVALID_JSON', error: 'Invalid JSON request body.' },
+      400
+    );
+  }
+
+  const rawList: TursoTelegramSourceInput[] = Array.isArray((body as { channels?: unknown })?.channels)
+    ? ((body as { channels: TursoTelegramSourceInput[] }).channels)
+    : (body as TursoTelegramSourceInput)?.username
+    ? [body as TursoTelegramSourceInput]
+    : [];
+
+  if (rawList.length === 0) {
+    return adminJsonResponse(
+      { ok: false, code: 'INVALID_PAYLOAD', error: 'Expected "channels" array or single "username" entry.' },
+      400
+    );
+  }
+
+  const outcome = await upsertTelegramSourcesInTurso(env, rawList.slice(0, 100));
+  if (!outcome.ok) {
+    return adminJsonResponse(
+      { ok: false, code: 'TURSO_WRITE_FAILED', error: 'Failed to update telegram_sources in Turso.' },
+      502
+    );
+  }
+
+  return adminJsonResponse({
+    ok: true,
+    storage: 'turso',
+    upserted: outcome.upserted,
   });
 }

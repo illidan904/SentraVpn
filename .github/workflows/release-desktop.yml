@@ -283,38 +283,37 @@ jobs:
 
           RAW_KEY="${TAURI_SIGNING_PRIVATE_KEY:-}"
           if [ -z "$(printf '%s' "$RAW_KEY" | tr -d '[:space:]')" ]; then
-            echo "::error::TAURI_SIGNING_PRIVATE_KEY secret is empty. Run .github/workflows/generate-signing-key.yml and paste its PRIVATE_KEY_BASE64 output into GitHub Secrets."
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY secret is empty."
             exit 1
           fi
 
-          RAW_KEY="$(printf '%s' "$RAW_KEY" | sed 's/^[[:space:]]*//')"
+          DECODED="$(printf '%s' "$RAW_KEY" | sed 's/^[[:space:]]*//')"
           for _ in 1 2; do
-            if [[ "$RAW_KEY" == "untrusted comment:"* ]]; then
+            if [[ "$DECODED" == "untrusted comment:"* ]]; then
               break
             fi
-            COMPACT_KEY="$(printf '%s' "$RAW_KEY" | tr -d '[:space:]')"
-            DECODED_KEY="$(printf '%s' "$COMPACT_KEY" | base64 -d 2>/dev/null || printf '%s' "$COMPACT_KEY" | base64 -D 2>/dev/null || true)"
-            if [ -n "$DECODED_KEY" ]; then
-              RAW_KEY="$(printf '%s' "$DECODED_KEY" | sed 's/^[[:space:]]*//')"
+            COMPACT_KEY="$(printf '%s' "$DECODED" | tr -d '[:space:]')"
+            NEXT_KEY="$(printf '%s' "$COMPACT_KEY" | base64 -d 2>/dev/null || printf '%s' "$COMPACT_KEY" | base64 -D 2>/dev/null || true)"
+            if [ -n "$NEXT_KEY" ]; then
+              DECODED="$(printf '%s' "$NEXT_KEY" | sed 's/^[[:space:]]*//')"
             else
               break
             fi
           done
 
-          NORMALIZED_KEY="$(printf '%s\n' "$RAW_KEY" | awk '{ gsub(/\\n/, "\n"); gsub(/\r/, ""); print }')"
-          if [[ "$NORMALIZED_KEY" != "untrusted comment:"* ]]; then
-            echo "::error::TAURI_SIGNING_PRIVATE_KEY is invalid: missing leading 'untrusted comment:' header even after base64 decoding. Re-generate via .github/workflows/generate-signing-key.yml."
+          DECODED="$(printf '%s\n' "$DECODED" | awk '{ gsub(/\\n/, "\n"); gsub(/\r/, ""); print }')"
+          if [[ "$DECODED" != "untrusted comment:"* ]]; then
+            echo "::error::Decoded TAURI_SIGNING_PRIVATE_KEY does not start with 'untrusted comment:'."
             exit 1
           fi
 
           while IFS= read -r line; do
             [ -n "$line" ] && echo "::add-mask::$line"
-          done <<< "$NORMALIZED_KEY"
+          done <<< "$DECODED"
 
-          KEY_PATH="${RUNNER_TEMP}/tauri-updater.key"
-          printf '%s\n' "$NORMALIZED_KEY" > "$KEY_PATH"
-          chmod 600 "$KEY_PATH"
-          echo "TAURI_SIGNING_PRIVATE_KEY=${KEY_PATH}" >> "$GITHUB_ENV"
+          SINGLE_LINE_B64="$(printf '%s\n' "$DECODED" | base64 | tr -d '\r\n')"
+          echo "::add-mask::$SINGLE_LINE_B64"
+          echo "TAURI_SIGNING_PRIVATE_KEY=$SINGLE_LINE_B64" >> "$GITHUB_ENV"
 
           if [ -n "${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" ]; then
             {
@@ -335,7 +334,7 @@ jobs:
 
           $raw = $env:TAURI_SIGNING_PRIVATE_KEY
           if ([string]::IsNullOrWhiteSpace($raw)) {
-            Write-Output "::error::TAURI_SIGNING_PRIVATE_KEY secret is empty."
+            Write-Error "TAURI_SIGNING_PRIVATE_KEY secret is empty."
             exit 1
           }
 
@@ -343,26 +342,27 @@ jobs:
           $decoded = $trimmed
           for ($i = 0; $i -lt 2; $i++) {
             if ($decoded.StartsWith("untrusted comment:")) { break }
-            $decoded = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String(($decoded -replace '\s+', ''))).Trim()
+            $compact = ($decoded -replace "\s+", "")
+            $decoded = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($compact)).Trim()
           }
 
-          $normalized = ($decoded -replace '\\n', "`n" -replace "`r`n", "`n" -replace "`r", "`n").Trim() + "`n"
-          if (-not $normalized.StartsWith("untrusted comment:")) {
-            Write-Output "::error::TAURI_SIGNING_PRIVATE_KEY is invalid: missing leading 'untrusted comment:' header."
+          if (-not $decoded.StartsWith("untrusted comment:")) {
+            Write-Error "Decoded TAURI_SIGNING_PRIVATE_KEY does not start with 'untrusted comment:'."
             exit 1
           }
 
-          foreach ($line in ($normalized -split "`n")) {
+          $lfKey = ($decoded -replace '\\n', "`n" -replace "`r`n", "`n" -replace "`r", "`n").Trim() + "`n"
+          foreach ($line in ($lfKey -split "`n")) {
             if (-not [string]::IsNullOrWhiteSpace($line)) {
               Write-Output "::add-mask::$line"
             }
           }
 
-          $keyPath = Join-Path $env:RUNNER_TEMP "tauri-updater.key"
-          [System.IO.File]::WriteAllText($keyPath, $normalized, (New-Object System.Text.UTF8Encoding($false)))
-          "TAURI_SIGNING_PRIVATE_KEY=$keyPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $singleLineBase64 = [System.Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($lfKey))
+          Write-Output "::add-mask::$singleLineBase64"
+          "TAURI_SIGNING_PRIVATE_KEY=$singleLineBase64" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-          if (-not [string]::IsNullOrEmpty($env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD)) {
+          if (-not [string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD)) {
             $passDelimiter = "TAURI_PASS_EOF_$([guid]::NewGuid().ToString('N'))"
             Add-Content -Path $env:GITHUB_ENV -Value "TAURI_SIGNING_PRIVATE_KEY_PASSWORD<<$passDelimiter"
             Add-Content -Path $env:GITHUB_ENV -Value $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD

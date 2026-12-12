@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -191,5 +192,112 @@ func TestFallbackTriggeredAndWorkerSyncContract(t *testing.T) {
 	}
 	if receivedBody.Runner != HarvesterRunnerID || len(receivedBody.Nodes) != 1 || receivedBody.Nodes[0].FingerprintSHA256 != "abc123fingerprint" {
 		t.Fatalf("sync body mismatch: %+v", receivedBody)
+	}
+}
+
+func TestTelegramWebPreviewScrapingAndSanitization(t *testing.T) {
+	previewURL, username, ok := NormalizeTelegramPreviewURL("@MeliProxyy")
+	if !ok || username != "meliproxyy" || previewURL != "https://t.me/s/meliproxyy" {
+		t.Fatalf("unexpected telegram URL normalization: ok=%v user=%q url=%q", ok, username, previewURL)
+	}
+
+	rawHTML := `
+	<html><body>
+	<div class="tgme_widget_message_text js-message_text" dir="auto">
+		Fresh nodes:<br/>
+		<code>vless://11111111-1111-1111-1111-111111111111@198.51.100.77:443?security=reality&amp;sni=www.microsoft.com&amp;pbk=PUBKEY123&amp;sid=aa&amp;dns=8.8.8.8#DE-Node</code><br/>
+		ss://YWVzLTEyOC1nY206c2VjcmV0QDE5OC41MS41MDAuNTA6ODM4OA==#NL-SS<br/>
+		ss://YWVzLTEyOC1nY206c2VjcmV0@198.51.100.88:8388/?plugin=v2ray-plugin%3Bmode%3Dwebsocket#DE-SS
+	</div>
+	</body></html>`
+
+	src := SourceConfig{
+		ID:            "tg:meliproxyy",
+		URL:           "https://t.me/s/meliproxyy",
+		SourceType:    "telegram",
+		SourceChannel: "meliproxyy",
+		Priority:      1,
+		Enabled:       true,
+	}
+	extracted := ExtractCandidatesFromTelegramHTML(src, rawHTML, 50)
+	if len(extracted) != 2 {
+		t.Fatalf("expected 2 valid nodes (vless + valid ss, skipping invalid IP 500), got %d: %+v", len(extracted), extracted)
+	}
+
+	vlessCand := extracted[0]
+	if vlessCand.Protocol != "vless" || vlessCand.SourceType != "telegram" || vlessCand.SourceChannel != "meliproxyy" {
+		t.Fatalf("unexpected vless telegram metadata: %+v", vlessCand)
+	}
+	if strings.Contains(vlessCand.RawLink, "dns=") {
+		t.Fatalf("expected unsafe dns= query parameter to be stripped from raw link: %s", vlessCand.RawLink)
+	}
+
+	ssCand := extracted[1]
+	if ssCand.Protocol != "shadowsocks" || ssCand.Server != "198.51.100.88" || ssCand.Port != 8388 {
+		t.Fatalf("unexpected SIP002 shadowsocks candidate: %+v", ssCand)
+	}
+	if ssCand.Outbound["plugin"] != "v2ray-plugin" {
+		t.Fatalf("expected parsed shadowsocks plugin, got %+v", ssCand.Outbound)
+	}
+}
+
+func TestStrictDedupSanitizationAnd800MsThreshold(t *testing.T) {
+	// Strict dedup by protocol + host + port + credential even if SNI/fragment differ
+	c1, ok1 := ParseProxyURI("vless://11111111-1111-1111-1111-111111111111@198.51.100.90:443?security=tls&sni=a.example.com#TagA", "tg:meliproxyy", 1)
+	c2, ok2 := ParseProxyURI("vless://11111111-1111-1111-1111-111111111111@198.51.100.90:443?security=tls&sni=b.example.com#TagB", "other", 2)
+	if !ok1 || !ok2 {
+		t.Fatalf("expected both VLESS URIs to parse")
+	}
+	if c1.Fingerprint != c2.Fingerprint {
+		t.Fatalf("expected identical fingerprint for same protocol+host+port+credential: %s vs %s", c1.Fingerprint, c2.Fingerprint)
+	}
+	deduped := DeduplicateAndCap([]Candidate{*c2, *c1}, 10)
+	if len(deduped) != 1 || deduped[0].SourceID != "tg:meliproxyy" {
+		t.Fatalf("expected strict deduplication keeping higher-priority candidate, got %+v", deduped)
+	}
+
+	// SanitizeOutbound strips unsafe DNS/routing overrides from sing-box JSON
+	sbJSON := `{"outbounds":[{"type":"shadowsocks","tag":"DE-SS","server":"198.51.100.91","server_port":8388,"method":"aes-256-gcm","password":"pw","dns":{"servers":["1.1.1.1"]},"domain_resolver":"custom-dns","route":{"final":"block"}}]}`
+	parsedJSON := ExtractCandidatesFromPayload(SourceConfig{ID: "tg:meliproxyy", SourceType: "telegram", SourceChannel: "meliproxyy", Priority: 1}, sbJSON)
+	if len(parsedJSON) != 1 {
+		t.Fatalf("expected 1 sanitized shadowsocks candidate, got %d", len(parsedJSON))
+	}
+	for _, forbidden := range []string{"dns", "domain_resolver", "route"} {
+		if _, exists := parsedJSON[0].Outbound[forbidden]; exists {
+			t.Fatalf("expected forbidden field %q to be stripped from outbound", forbidden)
+		}
+	}
+
+	// Legacy ss:// parsing & weak cipher rejection
+	legacyB64 := base64.StdEncoding.EncodeToString([]byte("chacha20-ietf-poly1305:mysecret@203.0.113.99:9000"))
+	ssLegacy, ok := ParseProxyURI("ss://"+legacyB64+"#FI-Legacy", "tg:meliproxyy", 1)
+	if !ok || ssLegacy.Protocol != "shadowsocks" || ssLegacy.CountryHint != "FI" {
+		t.Fatalf("expected legacy ss:// to parse, got ok=%v cand=%+v", ok, ssLegacy)
+	}
+	weakB64 := base64.StdEncoding.EncodeToString([]byte("none:pw@203.0.113.99:9000"))
+	if _, ok := ParseProxyURI("ss://"+weakB64+"#Weak", "test", 1); ok {
+		t.Fatalf("expected cipher 'none' ss:// URI to be rejected")
+	}
+
+	// Strict 800ms latency gate & 5s default timeout
+	defOpts := DefaultProbeOptions()
+	if defOpts.ProbeTimeoutMs != 5000 || defOpts.MaxLatencyMs != 800 {
+		t.Fatalf("unexpected default probe options: %+v", defOpts)
+	}
+	if _, ok := EvaluateProbeQuality([]int{850}, 1, "DE", 800, "vless", "singbox_verified"); ok {
+		t.Fatalf("expected >800ms node to be rejected")
+	}
+	if n, ok := EvaluateProbeQuality([]int{320}, 1, "DE", 800, "shadowsocks", "singbox_verified"); !ok || n.AvgLatencyMs != 320 {
+		t.Fatalf("expected 320ms shadowsocks node to pass, got ok=%v node=%+v", ok, n)
+	}
+
+	// MergeTelegramChannels allows Turso dynamic toggle to disable a channel from sources.json
+	merged := MergeTelegramChannels(
+		[]TelegramChannelConfig{{Username: "meliproxyy", Enabled: true, Priority: 1}},
+		[]TelegramChannelConfig{{Username: "meliproxyy", Enabled: false, Priority: 1}, {Username: "channel_b", Enabled: true, Priority: 2}},
+		"",
+	)
+	if len(merged) != 2 || merged[0].Username != "meliproxyy" || merged[0].Enabled || !merged[1].Enabled {
+		t.Fatalf("unexpected merged telegram channels: %+v", merged)
 	}
 }

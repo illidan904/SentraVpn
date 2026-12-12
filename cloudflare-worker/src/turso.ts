@@ -25,6 +25,9 @@ export interface TursoHarvestedNodeUpsert {
   raw_link: string | null;
   country_code: string;
   country_name: string;
+  source_id?: string | null;
+  source_type?: string | null;
+  source_channel?: string | null;
   latency_ms: number;
   avg_latency_ms: number;
   jitter_ms: number;
@@ -33,6 +36,29 @@ export interface TursoHarvestedNodeUpsert {
   quality_score: number;
   health_score: number;
   verified_at: string;
+}
+
+export interface TursoTelegramSourceRow {
+  id: number;
+  username: string;
+  display_name: string | null;
+  enabled: boolean;
+  priority: number;
+  max_nodes: number;
+  last_scraped_at: string | null;
+  last_status: string | null;
+  last_fetched_count: number;
+}
+
+export interface TursoTelegramSourceInput {
+  username: string;
+  display_name?: string | null;
+  enabled?: boolean;
+  priority?: number;
+  max_nodes?: number;
+  last_scraped_at?: string | null;
+  last_status?: string | null;
+  last_fetched_count?: number;
 }
 
 export interface TursoHarvesterSyncSummary {
@@ -84,6 +110,9 @@ const TURSO_DDL_STATEMENTS: readonly string[] = [
     raw_link TEXT,
     country_code TEXT NOT NULL DEFAULT 'XX',
     country_name TEXT NOT NULL DEFAULT 'Global 🌐',
+    source_id TEXT,
+    source_type TEXT NOT NULL DEFAULT 'feed',
+    source_channel TEXT,
     latency_ms INTEGER NOT NULL DEFAULT 0,
     avg_latency_ms INTEGER NOT NULL DEFAULT 0,
     jitter_ms INTEGER NOT NULL DEFAULT 0,
@@ -144,6 +173,21 @@ const TURSO_DDL_STATEMENTS: readonly string[] = [
     details_json TEXT,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
   )`,
+  `CREATE TABLE IF NOT EXISTS telegram_sources (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT NOT NULL UNIQUE,
+    display_name TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    priority INTEGER NOT NULL DEFAULT 1,
+    max_nodes INTEGER NOT NULL DEFAULT 150,
+    last_scraped_at TEXT,
+    last_status TEXT,
+    last_fetched_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_telegram_sources_enabled_priority ON telegram_sources(enabled, priority ASC, username ASC)`,
+  `INSERT OR IGNORE INTO telegram_sources (username, display_name, enabled, priority, max_nodes) VALUES ('meliproxyy', 'MeliProxyy Public Channel', 1, 1, 150)`,
 ];
 
 type TursoClientFactory = (config: { url: string; authToken: string }) => TursoClientLike;
@@ -219,6 +263,12 @@ export function getTursoClient(env?: TursoEnvLike | null): TursoClientLike | nul
   }
 }
 
+const TURSO_MIGRATION_ALTERS: readonly string[] = [
+  `ALTER TABLE harvested_nodes ADD COLUMN source_id TEXT`,
+  `ALTER TABLE harvested_nodes ADD COLUMN source_type TEXT NOT NULL DEFAULT 'feed'`,
+  `ALTER TABLE harvested_nodes ADD COLUMN source_channel TEXT`,
+];
+
 async function ensureTursoSchema(client: TursoClientLike, cacheKey: string): Promise<void> {
   if (schemaInitializedKey === cacheKey) return;
   if (typeof client.batch === 'function') {
@@ -226,6 +276,16 @@ async function ensureTursoSchema(client: TursoClientLike, cacheKey: string): Pro
   } else {
     for (const sql of TURSO_DDL_STATEMENTS) {
       await client.execute(sql);
+    }
+  }
+  for (const alterSql of TURSO_MIGRATION_ALTERS) {
+    try {
+      await client.execute(alterSql);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err || '');
+      if (!/duplicate column|already exists/i.test(msg)) {
+        console.warn('[Sentra Turso Column Migration Warning]', msg);
+      }
     }
   }
   schemaInitializedKey = cacheKey;
@@ -437,7 +497,11 @@ export async function syncHarvestedNodesToTurso(
                 SET tag = ?, label = ?, display_name = ?, protocol = ?,
                     server_address = ?, server_port = ?, config_json = ?,
                     compiled_outbound_json = ?, raw_link = COALESCE(?, raw_link),
-                    country_code = ?, country_name = ?, latency_ms = ?, avg_latency_ms = ?,
+                    country_code = ?, country_name = ?,
+                    source_id = COALESCE(?, source_id),
+                    source_type = COALESCE(?, source_type),
+                    source_channel = COALESCE(?, source_channel),
+                    latency_ms = ?, avg_latency_ms = ?,
                     jitter_ms = ?, speed_mbps = ?, speed_score = ?, quality_score = ?,
                     health_score = ?, status = 'active', consecutive_passes = ?,
                     consecutive_failures = 0, last_verified_at = ?, last_online_at = ?,
@@ -455,6 +519,9 @@ export async function syncHarvestedNodesToTurso(
             node.raw_link,
             node.country_code,
             node.country_name,
+            node.source_id ?? null,
+            node.source_type ?? null,
+            node.source_channel ?? null,
             node.latency_ms,
             node.avg_latency_ms,
             node.jitter_ms,
@@ -475,16 +542,18 @@ export async function syncHarvestedNodesToTurso(
           sql: `INSERT INTO harvested_nodes (
                   fingerprint_sha256, tag, label, display_name, protocol,
                   server_address, server_port, config_json, compiled_outbound_json,
-                  raw_link, country_code, country_name, latency_ms, avg_latency_ms,
-                  jitter_ms, speed_mbps, speed_score, quality_score, health_score,
+                  raw_link, country_code, country_name, source_id, source_type, source_channel,
+                  latency_ms, avg_latency_ms, jitter_ms, speed_mbps, speed_score,
+                  quality_score, health_score,
                   status, consecutive_passes, consecutive_failures,
                   allow_web, allow_download, allow_gaming, allow_static_ip,
                   last_verified_at, last_online_at, last_checked_at
                 ) VALUES (
                   ?, ?, ?, ?, ?,
                   ?, ?, ?, ?,
+                  ?, ?, ?, ?, ?, ?,
                   ?, ?, ?, ?, ?,
-                  ?, ?, ?, ?, ?,
+                  ?, ?,
                   'active', 1, 0,
                   1, 1, 0, 0,
                   ?, ?, ?
@@ -496,6 +565,9 @@ export async function syncHarvestedNodesToTurso(
                   config_json = excluded.config_json,
                   compiled_outbound_json = excluded.compiled_outbound_json,
                   raw_link = COALESCE(excluded.raw_link, harvested_nodes.raw_link),
+                  source_id = COALESCE(excluded.source_id, harvested_nodes.source_id),
+                  source_type = COALESCE(excluded.source_type, harvested_nodes.source_type),
+                  source_channel = COALESCE(excluded.source_channel, harvested_nodes.source_channel),
                   latency_ms = excluded.latency_ms,
                   avg_latency_ms = excluded.avg_latency_ms,
                   jitter_ms = excluded.jitter_ms,
@@ -524,6 +596,9 @@ export async function syncHarvestedNodesToTurso(
             node.raw_link,
             node.country_code,
             node.country_name,
+            node.source_id ?? null,
+            node.source_type ?? 'feed',
+            node.source_channel ?? null,
             node.latency_ms,
             node.avg_latency_ms,
             node.jitter_ms,
@@ -707,3 +782,121 @@ export function dispatchTursoBackgroundWrite(
     ctx.waitUntil(safePromise);
   }
 }
+
+export function normalizeTelegramUsername(raw: string): string | null {
+  const cleaned = String(raw || '')
+    .trim()
+    .replace(/^https?:\/\/t\.me\/(?:s\/)?/i, '')
+    .replace(/^@+/, '')
+    .split(/[/?#]/)[0]
+    .trim()
+    .toLowerCase();
+  if (!/^[a-z][a-z0-9_]{3,31}$/.test(cleaned)) {
+    return null;
+  }
+  return cleaned;
+}
+
+export async function listTelegramSourcesFromTurso(
+  env: TursoEnvLike | undefined | null,
+  includeDisabled = false
+): Promise<TursoTelegramSourceRow[] | null> {
+  const client = getTursoClient(env);
+  if (!client) return null;
+
+  try {
+    await ensureTursoSchema(client, cachedSingletonKey);
+    const whereClause = includeDisabled ? '' : 'WHERE enabled = 1';
+    const res = await client.execute({
+      sql: `SELECT id, username, display_name, enabled, priority, max_nodes,
+                   last_scraped_at, last_status, last_fetched_count
+            FROM telegram_sources
+            ${whereClause}
+            ORDER BY priority ASC, username ASC`,
+    });
+    return (res?.rows || []).map((raw: Row) => {
+      const r = raw as unknown as Record<string, unknown>;
+      return {
+        id: Number(r.id || 0),
+        username: String(r.username || ''),
+        display_name: typeof r.display_name === 'string' ? r.display_name : null,
+        enabled: Number(r.enabled ?? 1) === 1,
+        priority: Number(r.priority || 1),
+        max_nodes: Number(r.max_nodes || 150),
+        last_scraped_at: typeof r.last_scraped_at === 'string' ? r.last_scraped_at : null,
+        last_status: typeof r.last_status === 'string' ? r.last_status : null,
+        last_fetched_count: Number(r.last_fetched_count || 0),
+      };
+    });
+  } catch (err) {
+    console.warn('[Sentra Turso Telegram Sources Read Warning]', err instanceof Error ? err.message : err);
+    return null;
+  }
+}
+
+export async function upsertTelegramSourcesInTurso(
+  env: TursoEnvLike | undefined | null,
+  entries: TursoTelegramSourceInput[]
+): Promise<{ ok: true; upserted: number } | { ok: false }> {
+  const client = getTursoClient(env);
+  if (!client) return { ok: false };
+
+  try {
+    await ensureTursoSchema(client, cachedSingletonKey);
+    const stmts: Array<{ sql: string; args: InArgs }> = [];
+    let upserted = 0;
+
+    for (const entry of entries) {
+      const username = normalizeTelegramUsername(entry.username);
+      if (!username) continue;
+      upserted += 1;
+      const enabledInt = entry.enabled === false ? 0 : 1;
+      const priority = Math.max(1, Math.min(100, Math.round(Number(entry.priority ?? 1))));
+      const maxNodes = Math.max(10, Math.min(500, Math.round(Number(entry.max_nodes ?? 150))));
+      const displayName = entry.display_name ? String(entry.display_name).trim().slice(0, 80) : null;
+
+      stmts.push({
+        sql: `INSERT INTO telegram_sources (
+                username, display_name, enabled, priority, max_nodes,
+                last_scraped_at, last_status, last_fetched_count
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+              ON CONFLICT(username) DO UPDATE SET
+                display_name = COALESCE(excluded.display_name, telegram_sources.display_name),
+                enabled = excluded.enabled,
+                priority = excluded.priority,
+                max_nodes = excluded.max_nodes,
+                last_scraped_at = COALESCE(excluded.last_scraped_at, telegram_sources.last_scraped_at),
+                last_status = COALESCE(excluded.last_status, telegram_sources.last_status),
+                last_fetched_count = COALESCE(excluded.last_fetched_count, telegram_sources.last_fetched_count),
+                updated_at = CURRENT_TIMESTAMP`,
+        args: [
+          username,
+          displayName,
+          enabledInt,
+          priority,
+          maxNodes,
+          entry.last_scraped_at ?? null,
+          entry.last_status ?? null,
+          typeof entry.last_fetched_count === 'number'
+            ? Math.max(0, Math.round(entry.last_fetched_count))
+            : 0,
+        ],
+      });
+    }
+
+    if (stmts.length > 0) {
+      if (typeof client.batch === 'function') {
+        await client.batch(stmts, 'write');
+      } else {
+        for (const stmt of stmts) {
+          await client.execute(stmt);
+        }
+      }
+    }
+    return { ok: true, upserted };
+  } catch (err) {
+    console.warn('[Sentra Turso Telegram Sources Upsert Warning]', err instanceof Error ? err.message : err);
+    return { ok: false };
+  }
+}
+
