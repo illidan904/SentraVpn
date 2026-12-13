@@ -29,6 +29,7 @@ env:
 jobs:
   health-checks:
     name: Version Detection, Code Health & Unit Tests
+    if: github.event_name != 'push' || github.ref_type == 'tag' || !contains(github.event.head_commit.message, '[skip ci]')
     runs-on: ubuntu-latest
     timeout-minutes: 12
     outputs:
@@ -61,6 +62,7 @@ jobs:
           echo "Resolve release trigger & version metadata" > "$STEP_FILE"
 
           SHOULD_RELEASE="false"
+          AUTO_TAG_MAIN="false"
           RAW_VER=""
 
           read_pkg_version() {
@@ -68,14 +70,6 @@ jobs:
               const fs = require("fs");
               const pkg = JSON.parse(fs.readFileSync("sentra-client/package.json", "utf8"));
               process.stdout.write(String(pkg.version || "").trim());
-            '
-          }
-
-          read_tauri_version() {
-            node -e '
-              const fs = require("fs");
-              const conf = JSON.parse(fs.readFileSync("sentra-client/src-tauri/tauri.conf.json", "utf8"));
-              process.stdout.write(String(conf.version || "").trim());
             '
           }
 
@@ -90,50 +84,45 @@ jobs:
             SHOULD_RELEASE="true"
             RAW_VER="${REF_NAME}"
           elif [[ "${FULL_REF}" == refs/heads/main ]]; then
-            CHANGED_FILES=""
-            if [ -n "${BEFORE_SHA}" ] && [ "${BEFORE_SHA}" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
-              CHANGED_FILES="$(git diff --name-only "${BEFORE_SHA}" "${CURRENT_SHA}" || true)"
-            else
-              CHANGED_FILES="$(git diff-tree --no-commit-id --name-only -r "${CURRENT_SHA}" || true)"
-            fi
+            git fetch --tags --force origin
+            LATEST_TAG="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1 || true)"
+            PKG_VER="$(read_pkg_version)"
+            NEXT_VER="$(node -e '
+              const latest = (process.argv[1] || "").replace(/^v/, "").trim();
+              const pkg = (process.argv[2] || "").replace(/^v/, "").trim();
+              const parse = (s) => {
+                const m = s.match(/^(\d+)\.(\d+)\.(\d+)/);
+                return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+              };
+              const cmp = (a, b) => {
+                for (let i = 0; i < 3; i += 1) {
+                  if (a[i] !== b[i]) return a[i] - b[i];
+                }
+                return 0;
+              };
+              const l = parse(latest) || [1, 0, 0];
+              const p = parse(pkg);
+              const bumpedLatest = [l[0], l[1], l[2] + 1];
+              const chosen = p && cmp(p, bumpedLatest) >= 0 ? p : bumpedLatest;
+              process.stdout.write(chosen.join("."));
+            ' "$LATEST_TAG" "$PKG_VER")"
 
-            PKG_CHANGED="false"
-            TAURI_CHANGED="false"
-            if echo "${CHANGED_FILES}" | grep -qx "sentra-client/package.json"; then
-              PKG_CHANGED="true"
-            fi
-            if echo "${CHANGED_FILES}" | grep -qx "sentra-client/src-tauri/tauri.conf.json"; then
-              TAURI_CHANGED="true"
-            fi
+            IFS='.' read -r MAJOR MINOR PATCH <<< "$NEXT_VER"
+            CANDIDATE_TAG="v${MAJOR}.${MINOR}.${PATCH}"
+            while git ls-remote --tags origin "refs/tags/${CANDIDATE_TAG}" | grep -q . || git rev-parse -q --verify "refs/tags/${CANDIDATE_TAG}" >/dev/null 2>&1; do
+              PATCH=$((PATCH + 1))
+              CANDIDATE_TAG="v${MAJOR}.${MINOR}.${PATCH}"
+            done
 
-            if [ "${PKG_CHANGED}" = "true" ] || [ "${TAURI_CHANGED}" = "true" ]; then
-              PKG_VER="$(read_pkg_version)"
-              TAURI_VER="$(read_tauri_version)"
-              if [ "${PKG_CHANGED}" = "true" ] && [ -n "${PKG_VER}" ]; then
-                RAW_VER="${PKG_VER}"
-                OLD_VER="$(git show "${BEFORE_SHA}:sentra-client/package.json" 2>/dev/null | node -e 'try { const j = JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(String(j.version || "").trim()); } catch {}' || true)"
-              else
-                RAW_VER="${TAURI_VER}"
-                OLD_VER="$(git show "${BEFORE_SHA}:sentra-client/src-tauri/tauri.conf.json" 2>/dev/null | node -e 'try { const j = JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(String(j.version || "").trim()); } catch {}' || true)"
-              fi
-
-              CANDIDATE_TAG="v${RAW_VER#v}"
-              if [ -n "${RAW_VER}" ] && [ "${RAW_VER}" != "${OLD_VER}" ]; then
-                SHOULD_RELEASE="true"
-                echo "Version bumped on main (${OLD_VER:-none} -> ${RAW_VER}); triggering automatic release ${CANDIDATE_TAG}."
-              elif [ -n "${RAW_VER}" ] && ! git ls-remote --tags origin "refs/tags/${CANDIDATE_TAG}" | grep -q .; then
-                SHOULD_RELEASE="true"
-                echo "Version file modified on main and tag ${CANDIDATE_TAG} does not exist yet; triggering automatic release."
-              else
-                echo "Version file touched on main but version (${RAW_VER}) already released as ${CANDIDATE_TAG}; skipping release."
-              fi
-            else
-              echo "Push to main did not modify sentra-client/package.json or tauri.conf.json; skipping client release."
-            fi
+            SHOULD_RELEASE="true"
+            AUTO_TAG_MAIN="true"
+            RAW_VER="${CANDIDATE_TAG}"
+            echo "Auto-release on push to main (latest tag: ${LATEST_TAG:-none}, pkg: ${PKG_VER:-none}) -> ${CANDIDATE_TAG}."
           fi
 
           if [ "${SHOULD_RELEASE}" != "true" ]; then
             echo "should_release=false" >> "$GITHUB_OUTPUT"
+            echo "auto_tag_main=false" >> "$GITHUB_OUTPUT"
             echo "release_tag=" >> "$GITHUB_OUTPUT"
             echo "app_version=" >> "$GITHUB_OUTPUT"
             echo "version_code=0" >> "$GITHUB_OUTPUT"
@@ -158,10 +147,11 @@ jobs:
           VERSION_CODE=$(( 10#$MAJOR * 10000 + 10#$MINOR * 100 + 10#$PATCH ))
 
           echo "should_release=true" >> "$GITHUB_OUTPUT"
+          echo "auto_tag_main=${AUTO_TAG_MAIN}" >> "$GITHUB_OUTPUT"
           echo "release_tag=${RAW_TAG}" >> "$GITHUB_OUTPUT"
           echo "app_version=${APP_VER}" >> "$GITHUB_OUTPUT"
           echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
-          echo "Resolved release: tag=${RAW_TAG}, app_version=${APP_VER}, version_code=${VERSION_CODE}"
+          echo "Resolved release: tag=${RAW_TAG}, app_version=${APP_VER}, version_code=${VERSION_CODE}, auto_tag_main=${AUTO_TAG_MAIN}"
 
       - name: Setup Node.js 22
         if: steps.resolve-version.outputs.should_release == 'true'
@@ -207,6 +197,50 @@ jobs:
           set -euo pipefail
           echo "Verify Production Web Bundle Build" > "$STEP_TRACKER_FILE"
           npm run build --workspace=sentra-connect 2>&1 | tee -a "$BUILD_LOG_FILE"
+
+      - name: Auto-bump version & push release tag (main)
+        if: steps.resolve-version.outputs.should_release == 'true' && steps.resolve-version.outputs.auto_tag_main == 'true'
+        shell: bash
+        env:
+          APP_VER: ${{ steps.resolve-version.outputs.app_version }}
+          RELEASE_TAG: ${{ steps.resolve-version.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          echo "Auto-bump version & push release tag" > "$STEP_TRACKER_FILE"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git fetch origin main --tags --force
+          if [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]; then
+            echo "::warning::origin/main advanced during checks; basing release bump on origin/main."
+            git checkout -B auto-release-bump origin/main
+          fi
+
+          node -e '
+            const fs = require("fs");
+            const ver = process.env.APP_VER;
+            for (const p of ["sentra-client/package.json", "sentra-client/src-tauri/tauri.conf.json"]) {
+              const data = JSON.parse(fs.readFileSync(p, "utf8"));
+              data.version = ver;
+              fs.writeFileSync(p, JSON.stringify(data, null, 2) + "\n");
+            }
+            const cargoPath = "sentra-client/src-tauri/Cargo.toml";
+            const cargo = fs.readFileSync(cargoPath, "utf8").replace(/^version = ".*"$/m, `version = "${ver}"`);
+            fs.writeFileSync(cargoPath, cargo);
+          '
+
+          git add sentra-client/package.json sentra-client/src-tauri/tauri.conf.json sentra-client/src-tauri/Cargo.toml
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(release): bump version to ${RELEASE_TAG} [skip ci]"
+            git push origin HEAD:main
+          fi
+
+          if ! git ls-remote --tags origin "refs/tags/${RELEASE_TAG}" | grep -q .; then
+            git tag -a "${RELEASE_TAG}" -m "Release ${RELEASE_TAG}"
+            git push origin "refs/tags/${RELEASE_TAG}"
+            echo "Created and pushed git tag ${RELEASE_TAG}" | tee -a "$BUILD_LOG_FILE"
+          fi
 
       - name: Report health-checks failure to Telegram (AI-Ready)
         if: failure()
@@ -828,6 +862,193 @@ jobs:
             sentra-client/package.json
             **/package-lock.json
 
+      - name: Install @tauri-apps/cli v2 for 2s pre-flight signer check
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Install @tauri-apps/cli v2 for pre-flight signer check" > "$STEP_TRACKER_FILE"
+          SIGNER_DIR="${RUNNER_TEMP}/tauri-signer"
+          mkdir -p "$SIGNER_DIR"
+          npm --prefix "$SIGNER_DIR" install --prefer-offline --no-save --no-audit --no-fund @tauri-apps/cli@2 2>&1 | tee -a "$BUILD_LOG_FILE"
+          TAURI_CLI_ENTRY="$(SIGNER_DIR="$SIGNER_DIR" node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const dir = process.env.SIGNER_DIR;
+            const pkgPath = path.join(dir, "node_modules", "@tauri-apps", "cli", "package.json");
+            const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+            const bin = typeof pkg.bin === "string" ? pkg.bin : pkg.bin.tauri;
+            process.stdout.write(path.resolve(dir, "node_modules", "@tauri-apps", "cli", bin));
+          ' | tr -d '\r')"
+          if [ -z "$TAURI_CLI_ENTRY" ] || [ ! -f "$TAURI_CLI_ENTRY" ]; then
+            echo "::error::Failed to locate @tauri-apps/cli entrypoint under ${SIGNER_DIR}" | tee -a "$BUILD_LOG_FILE"
+            exit 1
+          fi
+          echo "TAURI_PREFLIGHT_JS=${TAURI_CLI_ENTRY}" >> "$GITHUB_ENV"
+
+      - name: Normalize & Pre-Flight Verify Tauri Updater Signing Key (2s Dry-Run)
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          echo "Normalize & Pre-Flight Verify Tauri Updater Signing Key" > "$STEP_TRACKER_FILE"
+
+          log_diag() {
+            echo "$1" | tee -a "$BUILD_LOG_FILE"
+          }
+
+          self_heal_and_fail() {
+            local reason="$1"
+            log_diag "FATAL: ${reason}"
+            echo "::error::${reason}"
+
+            local heal_dir
+            heal_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/sentra-heal-XXXXXX")"
+            (
+              cd "$heal_dir"
+              node "$TAURI_PREFLIGHT_JS" signer generate --ci -w new_sentra.key < /dev/null
+            )
+            local new_pubkey
+            local new_privkey_b64
+            new_pubkey="$(tr -d '\r\n' < "${heal_dir}/new_sentra.key.pub")"
+            new_privkey_b64="$(base64 < "${heal_dir}/new_sentra.key" | tr -d '\r\n')"
+            rm -rf "$heal_dir"
+
+            if [ -n "$new_pubkey" ]; then
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              if git fetch origin main >/dev/null 2>&1; then
+                git checkout -B auto-sync-pubkey origin/main >/dev/null 2>&1 || true
+                NEW_PUBKEY="$new_pubkey" node -e '
+                  const fs = require("fs");
+                  const confPath = "sentra-client/src-tauri/tauri.conf.json";
+                  const conf = JSON.parse(fs.readFileSync(confPath, "utf8"));
+                  conf.bundle = conf.bundle || {};
+                  conf.bundle.createUpdaterArtifacts = true;
+                  conf.plugins = conf.plugins || {};
+                  conf.plugins.updater = conf.plugins.updater || {};
+                  conf.plugins.updater.pubkey = process.env.NEW_PUBKEY;
+                  fs.writeFileSync(confPath, JSON.stringify(conf, null, 2) + "\n");
+                '
+                git add sentra-client/src-tauri/tauri.conf.json
+                if ! git diff --cached --quiet; then
+                  git commit -m "chore(updater): sync fresh passwordless updater pubkey to main [skip ci]"
+                  if ! git push origin HEAD:main; then
+                    git pull --rebase origin main || true
+                    git push origin HEAD:main || true
+                  fi
+                  log_diag "Auto-updated sentra-client/src-tauri/tauri.conf.json plugins.updater.pubkey on main."
+                fi
+              fi
+            fi
+
+            echo "================================================================================"
+            echo "ACTION REQUIRED ONCE: Paste this single line into GitHub Secret TAURI_SIGNING_PRIVATE_KEY"
+            echo "(and ensure TAURI_SIGNING_PRIVATE_KEY_PASSWORD secret is empty / deleted):"
+            echo "$new_privkey_b64"
+            echo "================================================================================"
+            exit 1
+          }
+
+          RAW="${TAURI_SIGNING_PRIVATE_KEY:-}"
+          log_diag "TAURI_SIGNING_PRIVATE_KEY input length: ${#RAW}"
+          if [ -z "$(printf '%s' "$RAW" | tr -d '[:space:]')" ]; then
+            self_heal_and_fail "TAURI_SIGNING_PRIVATE_KEY secret is empty or not configured."
+          fi
+
+          CANDIDATE="$(printf '%s' "$RAW" | tr -d '\r' | sed 's/^[[:space:]]*//')"
+          for i in 1 2; do
+            case "$CANDIDATE" in
+              "untrusted comment:"*) break ;;
+            esac
+            COMPACT="$(printf '%s' "$CANDIDATE" | tr -d '[:space:]')"
+            NEXT_CANDIDATE="$(printf '%s' "$COMPACT" | base64 -d 2>/dev/null || printf '%s' "$COMPACT" | base64 -D 2>/dev/null || true)"
+            if [ -n "$NEXT_CANDIDATE" ]; then
+              CANDIDATE="$(printf '%s' "$NEXT_CANDIDATE" | tr -d '\r' | sed 's/^[[:space:]]*//')"
+            else
+              log_diag "Base64 decode pass ${i} produced empty output; keeping current candidate."
+              break
+            fi
+          done
+
+          CANDIDATE="$(printf '%s\n' "$CANDIDATE" | awk '{ gsub(/\\r\\n/, "\n"); gsub(/\\n/, "\n"); gsub(/\r/, ""); print }')"
+          case "$CANDIDATE" in
+            "untrusted comment:"*) ;;
+            *)
+              self_heal_and_fail "Decoded TAURI_SIGNING_PRIVATE_KEY does not start with 'untrusted comment:'."
+              ;;
+          esac
+
+          while IFS= read -r line; do
+            [ -n "$line" ] && echo "::add-mask::$line"
+          done <<< "$CANDIDATE"
+
+          SINGLE_LINE_B64="$(printf '%s\n' "$CANDIDATE" | base64 | tr -d '\r\n')"
+          echo "::add-mask::$SINGLE_LINE_B64"
+
+          IS_UNENCRYPTED_KEY=0
+          KEY_LINE2="$(printf '%s\n' "$CANDIDATE" | sed -n '2p' | tr -d '[:space:]')"
+          if [ -n "$KEY_LINE2" ]; then
+            IS_UNENCRYPTED_KEY="$(node -e '
+              const b64 = process.argv[1] || "";
+              try {
+                const buf = Buffer.from(b64, "base64");
+                process.stdout.write(buf.length >= 4 && buf[2] === 0 && buf[3] === 0 ? "1" : "0");
+              } catch {
+                process.stdout.write("0");
+              }
+            ' "$KEY_LINE2" || echo "0")"
+          fi
+
+          export TAURI_SIGNING_PRIVATE_KEY="$SINGLE_LINE_B64"
+          if [ "$IS_UNENCRYPTED_KEY" -eq 0 ] && [ -n "$(printf '%s' "${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" | tr -d '[:space:]')" ]; then
+            export TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+          else
+            unset TAURI_SIGNING_PRIVATE_KEY_PASSWORD || true
+          fi
+
+          DRY_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/sentra-dry-XXXXXX")"
+          DRY_RC=0
+          printf 'test\n' > "${DRY_DIR}/ping.txt"
+          DRY_DIR="$DRY_DIR" node -e '
+            const { spawnSync } = require("child_process");
+            const res = spawnSync(
+              process.execPath,
+              [process.env.TAURI_PREFLIGHT_JS, "signer", "sign", "ping.txt"],
+              {
+                cwd: process.env.DRY_DIR,
+                stdio: ["ignore", "inherit", "inherit"],
+                timeout: 20000,
+                windowsHide: true,
+              }
+            );
+            if (res.error) {
+              console.error(res.error.message || res.error);
+              process.exit(1);
+            }
+            process.exit(res.status ?? 1);
+          ' || DRY_RC=$?
+
+          if [ "$DRY_RC" -ne 0 ] || [ ! -s "${DRY_DIR}/ping.txt.sig" ]; then
+            rm -rf "$DRY_DIR"
+            self_heal_and_fail "Pre-flight dry-run signature test failed (exit=${DRY_RC}); secret key may be encrypted or invalid."
+          fi
+          rm -rf "$DRY_DIR"
+
+          echo "TAURI_SIGNING_PRIVATE_KEY=$SINGLE_LINE_B64" >> "$GITHUB_ENV"
+          if [ "$IS_UNENCRYPTED_KEY" -eq 0 ] && [ -n "$(printf '%s' "${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" | tr -d '[:space:]')" ]; then
+            {
+              echo "TAURI_SIGNING_PRIVATE_KEY_PASSWORD<<TAURI_PASS_EOF"
+              printf '%s\n' "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD"
+              echo "TAURI_PASS_EOF"
+            } >> "$GITHUB_ENV"
+            log_diag "Pre-flight 2s dry-run signature test passed (output length: ${#SINGLE_LINE_B64}, password: set)."
+          else
+            unset TAURI_SIGNING_PRIVATE_KEY_PASSWORD || true
+            log_diag "Pre-flight 2s dry-run signature test passed (output length: ${#SINGLE_LINE_B64}, password: unset/passwordless)."
+          fi
+
       - name: Setup Rust (x86_64-pc-windows-msvc)
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -936,86 +1157,6 @@ jobs:
           }
           Write-Host "Bundled Windows sidecar: $targetSidecar ($sidecarLen bytes)"
 
-      - name: Normalize Tauri updater signing key (Windows)
-        shell: bash
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: |
-          set -euo pipefail
-          echo "Normalize Tauri updater signing key (Windows)" > "$STEP_TRACKER_FILE"
-
-          log_diag() {
-            echo "$1" | tee -a "$BUILD_LOG_FILE"
-          }
-
-          RAW="${TAURI_SIGNING_PRIVATE_KEY:-}"
-          log_diag "TAURI_SIGNING_PRIVATE_KEY input length: ${#RAW}"
-          if [ -z "$(printf '%s' "$RAW" | tr -d '[:space:]')" ]; then
-            log_diag "FATAL: TAURI_SIGNING_PRIVATE_KEY secret is empty or not configured in repository Secrets."
-            echo "::error::TAURI_SIGNING_PRIVATE_KEY secret is empty or not configured in repository Secrets."
-            exit 1
-          fi
-
-          CANDIDATE="$(printf '%s' "$RAW" | tr -d '\r' | sed 's/^[[:space:]]*//')"
-          for i in 1 2; do
-            case "$CANDIDATE" in
-              "untrusted comment:"*) break ;;
-            esac
-            COMPACT="$(printf '%s' "$CANDIDATE" | tr -d '[:space:]')"
-            NEXT_CANDIDATE="$(printf '%s' "$COMPACT" | base64 -d 2>/dev/null || printf '%s' "$COMPACT" | base64 -D 2>/dev/null || true)"
-            if [ -n "$NEXT_CANDIDATE" ]; then
-              CANDIDATE="$(printf '%s' "$NEXT_CANDIDATE" | tr -d '\r' | sed 's/^[[:space:]]*//')"
-            else
-              log_diag "Base64 decode pass ${i} produced empty output; keeping current candidate."
-              break
-            fi
-          done
-
-          CANDIDATE="$(printf '%s\n' "$CANDIDATE" | awk '{ gsub(/\\r\\n/, "\n"); gsub(/\\n/, "\n"); gsub(/\r/, ""); print }')"
-          case "$CANDIDATE" in
-            "untrusted comment:"*) ;;
-            *)
-              log_diag "FATAL: Decoded key does not start with 'untrusted comment:' (first 18 chars: '${CANDIDATE:0:18}')."
-              echo "::error::Decoded TAURI_SIGNING_PRIVATE_KEY does not start with 'untrusted comment:'."
-              exit 1
-              ;;
-          esac
-
-          while IFS= read -r line; do
-            [ -n "$line" ] && echo "::add-mask::$line"
-          done <<< "$CANDIDATE"
-
-          SINGLE_LINE_B64="$(printf '%s\n' "$CANDIDATE" | base64 | tr -d '\r\n')"
-          echo "::add-mask::$SINGLE_LINE_B64"
-          echo "TAURI_SIGNING_PRIVATE_KEY=$SINGLE_LINE_B64" >> "$GITHUB_ENV"
-
-          IS_UNENCRYPTED_KEY=0
-          KEY_LINE2="$(printf '%s\n' "$CANDIDATE" | sed -n '2p' | tr -d '[:space:]')"
-          if [ -n "$KEY_LINE2" ]; then
-            IS_UNENCRYPTED_KEY="$(node -e '
-              const b64 = process.argv[1] || "";
-              try {
-                const buf = Buffer.from(b64, "base64");
-                process.stdout.write(buf.length >= 4 && buf[2] === 0 && buf[3] === 0 ? "1" : "0");
-              } catch {
-                process.stdout.write("0");
-              }
-            ' "$KEY_LINE2" || echo "0")"
-          fi
-
-          if [ "$IS_UNENCRYPTED_KEY" -eq 0 ] && [ -n "$(printf '%s' "${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" | tr -d '[:space:]')" ]; then
-            {
-              echo "TAURI_SIGNING_PRIVATE_KEY_PASSWORD<<TAURI_PASS_EOF"
-              printf '%s\n' "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD"
-              echo "TAURI_PASS_EOF"
-            } >> "$GITHUB_ENV"
-            log_diag "Successfully normalized Tauri updater signing key (output length: ${#SINGLE_LINE_B64}, password: set)."
-          else
-            unset TAURI_SIGNING_PRIVATE_KEY_PASSWORD || true
-            log_diag "Successfully normalized Tauri updater signing key (output length: ${#SINGLE_LINE_B64}, password: omitted/unencrypted)."
-          fi
-
       - name: Build Windows Setup x64 (NSIS) via Tauri v2
         working-directory: sentra-client
         shell: pwsh
@@ -1030,7 +1171,6 @@ jobs:
           }
 
           if (-not [string]::IsNullOrWhiteSpace($env:TAURI_UPDATER_PUBKEY)) {
-            Write-Host "Applying TAURI_UPDATER_PUBKEY to src-tauri/tauri.conf.json."
             node -e '
               const fs = require("fs");
               const confPath = "src-tauri/tauri.conf.json";
@@ -1039,7 +1179,10 @@ jobs:
               conf.bundle.createUpdaterArtifacts = true;
               conf.plugins = conf.plugins || {};
               conf.plugins.updater = conf.plugins.updater || {};
-              conf.plugins.updater.pubkey = process.env.TAURI_UPDATER_PUBKEY.trim();
+              if (!String(conf.plugins.updater.pubkey || "").trim()) {
+                conf.plugins.updater.pubkey = process.env.TAURI_UPDATER_PUBKEY.trim();
+                console.log("Applied fallback TAURI_UPDATER_PUBKEY to src-tauri/tauri.conf.json.");
+              }
               fs.writeFileSync(confPath, JSON.stringify(conf, null, 2) + "\n");
             '
           }
