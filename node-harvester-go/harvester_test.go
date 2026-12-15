@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseAndFilterProxyURIs(t *testing.T) {
@@ -508,3 +509,190 @@ func TestBuildStaticNodesSnapshotCapAndDiversity(t *testing.T) {
 		t.Fatalf("expected diverse country selection in snapshot, got %+v", seenCountries)
 	}
 }
+
+func TestBuildCanonicalRawLinkPreservesRealityTransportAndShadowsocks(t *testing.T) {
+	realityOB := map[string]any{
+		"type":        "vless",
+		"tag":         "DE Frankfurt #1",
+		"server":      "198.51.100.77",
+		"server_port": 443,
+		"uuid":        "11111111-1111-1111-1111-111111111111",
+		"flow":        "xtls-rprx-vision",
+		"tls": map[string]any{
+			"enabled":     true,
+			"server_name": "www.microsoft.com",
+			"utls":        map[string]any{"enabled": true, "fingerprint": "chrome"},
+			"reality":     map[string]any{"enabled": true, "public_key": "MyPubKeyABC123", "short_id": "deadbeef"},
+		},
+		"transport": map[string]any{
+			"type":    "ws",
+			"path":    "/sentra-ws",
+			"headers": map[string]any{"Host": "cdn.example.net"},
+		},
+	}
+	vlessURI := BuildCanonicalRawLinkFromOutbound(realityOB, "fallback")
+	for _, want := range []string{
+		"vless://11111111-1111-1111-1111-111111111111@198.51.100.77:443?",
+		"security=reality",
+		"pbk=MyPubKeyABC123",
+		"sid=deadbeef",
+		"fp=chrome",
+		"sni=www.microsoft.com",
+		"flow=xtls-rprx-vision",
+		"type=ws",
+		"path=%2Fsentra-ws",
+		"host=cdn.example.net",
+		"#DE+Frankfurt+%231",
+	} {
+		if !strings.Contains(vlessURI, want) {
+			t.Fatalf("expected VLESS URI to contain %q, got %q", want, vlessURI)
+		}
+	}
+
+	// Malformed Reality missing public_key must be rejected
+	brokenReality := map[string]any{
+		"type":        "vless",
+		"server":      "198.51.100.78",
+		"server_port": 443,
+		"uuid":        "11111111-1111-1111-1111-111111111111",
+		"tls": map[string]any{
+			"enabled":     true,
+			"server_name": "www.microsoft.com",
+			"reality":     map[string]any{"enabled": true, "public_key": ""},
+		},
+	}
+	if got := BuildCanonicalRawLinkFromOutbound(brokenReality, "bad"); got != "" {
+		t.Fatalf("expected malformed Reality outbound to return empty URI, got %q", got)
+	}
+
+	// Shadowsocks must encode method:password
+	ssOB := map[string]any{
+		"type":        "shadowsocks",
+		"tag":         "NL-SS",
+		"server":      "198.51.100.79",
+		"server_port": 8388,
+		"method":      "chacha20-ietf-poly1305",
+		"password":    "hunter2",
+	}
+	ssURI := BuildCanonicalRawLinkFromOutbound(ssOB, "fallback")
+	wantCred := base64.StdEncoding.EncodeToString([]byte("chacha20-ietf-poly1305:hunter2"))
+	if !strings.HasPrefix(ssURI, "ss://"+wantCred+"@198.51.100.79:8388#") {
+		t.Fatalf("expected Shadowsocks URI with base64(method:password), got %q", ssURI)
+	}
+}
+
+func TestPurgeAllDeletesTursoUpstashAndWorker(t *testing.T) {
+	var tursoSQLs []string
+	tursoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Requests []struct {
+				Stmt struct {
+					SQL string `json:"sql"`
+				} `json:"stmt"`
+			} `json:"requests"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		for _, req := range body.Requests {
+			if req.Stmt.SQL != "" {
+				tursoSQLs = append(tursoSQLs, req.Stmt.SQL)
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"results":[{"type":"ok","response":{"result":{}}},{"type":"ok","response":{"result":{"rows":[[{"type":"integer","value":"12"}]]}}},{"type":"ok","response":{"result":{"affected_row_count":12}}},{"type":"ok","response":{"result":{"affected_row_count":4}}},{"type":"ok","response":{"result":{}}}]}`))
+	}))
+	defer tursoSrv.Close()
+
+	upstashCalls := 0
+	upstashSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstashCalls++
+		var cmd []any
+		_ = json.NewDecoder(r.Body).Decode(&cmd)
+		w.Header().Set("Content-Type", "application/json")
+		if len(cmd) > 0 && cmd[0] == "SCAN" {
+			_, _ = w.Write([]byte(`{"result":["0",["cache:nodes:v1","cache:sub:all"]]}`))
+			return
+		}
+		if len(cmd) > 0 && cmd[0] == "DEL" {
+			_, _ = w.Write([]byte(`{"result":2}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"result":1}`))
+	}))
+	defer upstashSrv.Close()
+
+	workerCalled := false
+	workerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/admin/nodes/purge" || r.Header.Get("Authorization") != "Bearer test-admin-secret" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		workerCalled = true
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"purged":true,"deleted_rows":12}`))
+	}))
+	defer workerSrv.Close()
+
+	res, err := PurgeAll(context.Background(), PurgeConfig{
+		TursoURL:     tursoSrv.URL,
+		TursoToken:   "turso-tok",
+		UpstashURL:   upstashSrv.URL,
+		UpstashToken: "upstash-tok",
+		WorkerURL:    workerSrv.URL,
+		WorkerSecret: "test-admin-secret",
+	})
+	if err != nil {
+		t.Fatalf("PurgeAll returned unexpected error: %v", err)
+	}
+	if !res.Purged || res.TursoDeletedNodes != 12 || res.TursoDeletedHistory != 4 || !workerCalled || upstashCalls == 0 {
+		t.Fatalf("unexpected PurgeAll result: %+v (workerCalled=%v, upstashCalls=%d)", res, workerCalled, upstashCalls)
+	}
+	if len(tursoSQLs) < 4 {
+		t.Fatalf("expected transactional Turso DELETE statements, got %+v", tursoSQLs)
+	}
+}
+
+func TestBuildAndSyncIntelligenceSnapshot(t *testing.T) {
+	snap := BuildIntelligenceSnapshot(context.Background(), nil, true, time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC))
+	if snap.SchemaVersion != 1 || snap.Version == "" {
+		t.Fatalf("unexpected snapshot metadata: %+v", snap)
+	}
+	if len(snap.IranISPs) != 20 {
+		t.Fatalf("expected 20 Iranian ISPs, got %d", len(snap.IranISPs))
+	}
+	if len(snap.SmartDNS.Domestic) != 6 || len(snap.SmartDNS.GlobalEncrypted) != 4 {
+		t.Fatalf("expected 6 domestic and 4 global Smart DNS entries, got %d / %d", len(snap.SmartDNS.Domestic), len(snap.SmartDNS.GlobalEncrypted))
+	}
+	if len(snap.IranCIDRs) < 40 {
+		t.Fatalf("expected >= 40 validated Iranian CIDRs, got %d", len(snap.IranCIDRs))
+	}
+	for _, cidr := range snap.IranCIDRs {
+		if _, _, err := net.ParseCIDR(cidr); err != nil {
+			t.Fatalf("invalid CIDR in snapshot: %q (%v)", cidr, err)
+		}
+	}
+	foundGames := map[string]bool{}
+	for _, g := range snap.GameProfiles {
+		foundGames[g.ID] = true
+	}
+	for _, reqID := range []string{"robrun", "poe1", "poe2"} {
+		if !foundGames[reqID] {
+			t.Fatalf("missing dedicated game routing profile %q", reqID)
+		}
+	}
+
+	tursoHit := false
+	tursoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tursoHit = true
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"results":[{"type":"ok"},{"type":"ok"}]}`))
+	}))
+	defer tursoSrv.Close()
+
+	if err := SyncIntelligenceToTurso(context.Background(), tursoSrv.Client(), tursoSrv.URL, "tok", snap); err != nil {
+		t.Fatalf("SyncIntelligenceToTurso failed: %v", err)
+	}
+	if !tursoHit {
+		t.Fatalf("expected Turso Hrana endpoint to be called")
+	}
+}
+

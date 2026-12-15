@@ -159,6 +159,10 @@ import {
   setFirefoxEdgeSubEnabled,
 } from './firefoxRelay.ts';
 import {
+  tryHandleTelegramPanelCallback,
+  tryHandleTelegramPanelCommandOrState,
+} from './telegramPanelFlows.ts';
+import {
   clearTelegramWizardStateRedis,
   getTelegramWizardStateRedis,
    getUpstashCredentials,
@@ -1846,6 +1850,11 @@ function buildAdminPanelHomeView(
 
   if (access.isSuperAdmin) {
     rows.push([{ text: '🖥 مدیریت پنل‌های هسته', callback_data: 'admin_panels_menu' }]);
+    rows.push([
+      { text: '➕ اهدای پنل VPN', callback_data: 'panel_mgr:donate' },
+      { text: '📋 پنل‌های اهدایی', callback_data: 'panel_mgr:list' },
+    ]);
+    rows.push([{ text: '📊 آمار مصرف پنل‌ها', callback_data: 'panel_mgr:usage' }]);
     rows.push([
       {
         text: wgGamingEnabled
@@ -4152,6 +4161,22 @@ async function handleCallbackQuery(
   try {
     const adminAccess = await resolveAdminAccess(env, telegramId);
     const isAdmin = adminAccess.isAdmin;
+
+    // --- Multi-Panel Tier Subscription Callback (`get_sub_tier:<slug>`) ---
+    const panelCallbackHandled = await tryHandleTelegramPanelCallback({
+      env,
+      chatId,
+      telegramId,
+      data,
+      deps: {
+        sendMessage: async (targetChatId, body, markup) => {
+          await tgSendMessage(env, targetChatId, body, markup);
+        },
+        deleteMessage: async (targetChatId, targetMessageId) =>
+          await tgDeleteMessage(env, targetChatId, targetMessageId),
+      },
+    });
+    if (panelCallbackHandled) return;
 
     // --- Group Donated Outbound Tier Management (`outbound_tier:<id>:<action>`) ---
     if (data.startsWith('outbound_tier:')) {
@@ -7367,6 +7392,24 @@ async function handleTextMessage(
       }
       return;
     }
+
+    // --- Multi-Panel Donation & Smart Subscription Commands (`/donate_panel`, `/get_sub`, `/my_panels`, `/usage_stats`) ---
+    const panelFlowHandled = await tryHandleTelegramPanelCommandOrState({
+      env,
+      chatId,
+      telegramId,
+      messageId: msg.message_id,
+      text,
+      isAdmin: envAdmin,
+      deps: {
+        sendMessage: async (targetChatId, body, markup) => {
+          await tgSendMessage(env, targetChatId, body, markup);
+        },
+        deleteMessage: async (targetChatId, targetMessageId) =>
+          await tgDeleteMessage(env, targetChatId, targetMessageId),
+      },
+    });
+    if (panelFlowHandled) return;
 
     let existing: { user: UserRow; sub: SubscriptionRow | null } | null = null;
     try {

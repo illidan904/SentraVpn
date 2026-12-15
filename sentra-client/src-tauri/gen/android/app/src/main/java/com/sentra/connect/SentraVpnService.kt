@@ -230,7 +230,8 @@ class SentraVpnService : VpnService() {
                 .setSession("Sentra Connect")
                 .setMtu(safeMtu)
                 .addAddress("172.19.0.1", 30)
-                .addDnsServer("198.18.0.1")
+                .addDnsServer("1.1.1.1")
+                .addDnsServer("8.8.8.8")
                 .addRoute("0.0.0.0", 0)
                 .setBlocking(false)
 
@@ -779,7 +780,57 @@ class SentraVpnService : VpnService() {
                     cacheFile.put("path", targetDbPath)
                     modified = true
                 }
+                if (cacheFile.optBoolean("store_fakeip", false)) {
+                    cacheFile.put("store_fakeip", false)
+                    modified = true
+                }
             }
+
+            // 3b. Strip fakeip DNS servers & rules on Android (tun2socks -> mixed-in cannot resolve FakeIP)
+            root.optJSONObject("dns")?.let { dns ->
+                val rawServers = dns.optJSONArray("servers")
+                if (rawServers != null) {
+                    val cleanedServers = org.json.JSONArray()
+                    val removedFakeIpTags = mutableSetOf<String>()
+                    var firstRealTag: String? = null
+                    for (i in 0 until rawServers.length()) {
+                        val srv = rawServers.optJSONObject(i) ?: continue
+                        val srvType = srv.optString("type", "").lowercase()
+                        val srvTag = srv.optString("tag", "")
+                        if (srvType == "fakeip" || srvTag == "dns-fakeip") {
+                            if (srvTag.isNotBlank()) removedFakeIpTags.add(srvTag)
+                            modified = true
+                            continue
+                        }
+                        if (firstRealTag == null && srvTag.isNotBlank() && srvTag != "dns-direct" && srvTag != "dns-local") {
+                            firstRealTag = srvTag
+                        }
+                        cleanedServers.put(srv)
+                    }
+                    if (removedFakeIpTags.isNotEmpty()) {
+                        dns.put("servers", cleanedServers)
+                        val rawDnsRules = dns.optJSONArray("rules")
+                        if (rawDnsRules != null) {
+                            val cleanedRules = org.json.JSONArray()
+                            for (i in 0 until rawDnsRules.length()) {
+                                val rule = rawDnsRules.optJSONObject(i) ?: continue
+                                val targetServer = rule.optString("server", "")
+                                if (targetServer in removedFakeIpTags || targetServer == "dns-fakeip") {
+                                    modified = true
+                                    continue
+                                }
+                                cleanedRules.put(rule)
+                            }
+                            dns.put("rules", cleanedRules)
+                        }
+                        val currentFinal = dns.optString("final", "")
+                        if (currentFinal in removedFakeIpTags || currentFinal == "dns-fakeip" || currentFinal.isBlank()) {
+                            dns.put("final", firstRealTag ?: "dns-direct")
+                        }
+                    }
+                }
+            }
+
             val clashApi = experimental.optJSONObject("clash_api") ?: org.json.JSONObject().also {
                 experimental.put("clash_api", it)
                 modified = true

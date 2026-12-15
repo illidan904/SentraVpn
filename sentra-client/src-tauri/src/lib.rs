@@ -206,6 +206,26 @@ pub fn run() {
                 }
             });
 
+            // Non-blocking startup Smart DNS RTT race + periodic /v1/intelligence ETag pull
+            let intel_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let dns_report = gaming_dns::race_smart_dns_resolvers(None, 1500).await;
+                let _ = intel_handle.emit("smart-dns-raced", &dns_report);
+
+                let app_dir = AuthManager::app_data_dir();
+                loop {
+                    let urls = api_endpoint_resolver::ApiEndpointResolver::ordered_base_urls();
+                    if let Ok(intel) = gaming_dns::sync_routing_intelligence(&app_dir, &urls).await {
+                        let _ = intel_handle.emit("routing-intelligence-updated", &intel);
+                    }
+                    let wait_secs =
+                        api_endpoint_resolver::ApiEndpointResolver::compute_jittered_interval_secs(
+                            3600,
+                        );
+                    tokio::time::sleep(std::time::Duration::from_secs(wait_secs)).await;
+                }
+            });
+
             #[cfg(desktop)]
             {
                 if let Err(err) = app.handle().plugin(tauri_plugin_updater::Builder::new().build()) {
@@ -330,7 +350,9 @@ pub fn run() {
             commands::race_server_latencies_native,
             commands::fastpath_self_test,
             commands::get_cached_nodes,
-            commands::refresh_nodes_pool
+            commands::refresh_nodes_pool,
+            commands::race_smart_dns,
+            commands::get_routing_intelligence
         ])
         .on_window_event(move |window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {

@@ -17,6 +17,14 @@ import {
   applyIspTuningToSingboxConfig,
   type IranIspProfile,
 } from '../../shared/iranIsps.js';
+import {
+  buildSingboxGameRoutingRules,
+  resolvePreferredDomesticDnsForIsp,
+} from '../../shared/intelligenceCatalog.js';
+import {
+  buildValidatedCoreNode,
+  buildValidatedSubscriptionNode,
+} from './subscriptionFormatter.ts';
 import type {
   ClientPlatform,
   ClientRuntimeParams,
@@ -478,8 +486,36 @@ export function compileClientSingboxConfig(
     });
   }
 
-  const selectorOutbounds = ['Sentra Auto', ...outboundTags, 'direct'];
-  const defaultTarget = preferFirstAsDefault ? outboundTags[0] || 'Sentra Auto' : 'Sentra Auto';
+  // Sort concrete tags by lowest jitter + latency for dedicated Low-Jitter Game Mode (`Sentra Game`)
+  const nodeMetricsByTag = new Map<string, { jitter: number; latency: number }>();
+  for (let i = 0; i < outboundTags.length; i += 1) {
+    const tag = outboundTags[i];
+    const matched = donatedOutbounds.find(
+      (d) =>
+        (d.display_name && tag.includes(d.display_name)) ||
+        (d.tag && tag.includes(d.tag))
+    );
+    nodeMetricsByTag.set(tag, {
+      jitter: Number(matched?.jitter_ms) > 0 ? Number(matched?.jitter_ms) : 25,
+      latency: Number(matched?.latency_ms) > 0 ? Number(matched?.latency_ms) : 250,
+    });
+  }
+  const gameOutboundTags = [...outboundTags].sort((a, b) => {
+    const ma = nodeMetricsByTag.get(a) || { jitter: 50, latency: 300 };
+    const mb = nodeMetricsByTag.get(b) || { jitter: 50, latency: 300 };
+    const scoreA = ma.jitter * 3 + ma.latency;
+    const scoreB = mb.jitter * 3 + mb.latency;
+    return scoreA - scoreB;
+  });
+
+  const selectorOutbounds = isGaming
+    ? ['Sentra Game', 'Sentra Auto', ...outboundTags, 'direct']
+    : ['Sentra Auto', ...outboundTags, 'direct'];
+  const defaultTarget = preferFirstAsDefault
+    ? outboundTags[0] || 'Sentra Auto'
+    : isGaming
+    ? 'Sentra Game'
+    : 'Sentra Auto';
 
   const allOutbounds: Record<string, unknown>[] = [
     {
@@ -497,6 +533,15 @@ export function compileClientSingboxConfig(
       tolerance: isGaming ? 15 : 80,
       interrupt_exist_connections: false,
     },
+    {
+      type: 'urltest',
+      tag: 'Sentra Game',
+      outbounds: gameOutboundTags,
+      url: 'https://www.gstatic.com/generate_204',
+      interval: isAndroid ? '2m' : '1m',
+      tolerance: 15,
+      interrupt_exist_connections: false,
+    },
     ...concreteOutbounds,
     {
       type: 'direct',
@@ -504,27 +549,49 @@ export function compileClientSingboxConfig(
     },
   ];
 
-  // sing-box 1.12+ / 1.14+ typed DNS configuration (NO `independent_cache`, NO legacy `address: "fakeip"`)
+  // Low-Ping Smart DNS Engine (sing-box 1.12+ / 1.14+ typed schema):
+  // - `dns-direct`: low-ping Iranian domestic/anti-sanction UDP resolver (avoids poisoned ISP DNS)
+  // - `dns-local`: OS fallback
+  // - Global Encrypted (DoH/UDP via `Sentra Select`): 1.1.1.1, 9.9.9.9, 8.8.8.8, 94.140.14.14
+  // - `dns-fakeip` is emitted ONLY on TUN-backed non-gaming Desktop/iOS builds, NEVER on Android `mixed-in`
+  const preferredDomesticDns = resolvePreferredDomesticDnsForIsp(options.ispProfile?.id);
+  const useFakeIp = !isGaming && !isAndroid;
+
   const dnsConfig: Record<string, unknown> = isGaming
     ? {
         servers: [
           {
-            type: 'udp',
+            type: 'https',
             tag: 'dns-remote',
             server: '1.1.1.1',
+            server_port: 443,
+            path: '/dns-query',
+            detour: 'Sentra Select',
+          },
+          {
+            type: 'https',
+            tag: 'dns-remote-quad9',
+            server: '9.9.9.9',
+            server_port: 443,
+            path: '/dns-query',
+            detour: 'Sentra Select',
+          },
+          {
+            type: 'udp',
+            tag: 'dns-remote-adguard',
+            server: '94.140.14.14',
             server_port: 53,
             detour: 'Sentra Select',
           },
           {
             type: 'udp',
-            tag: 'dns-remote-backup',
-            server: '8.8.8.8',
+            tag: 'dns-direct',
+            server: preferredDomesticDns,
             server_port: 53,
-            detour: 'Sentra Select',
           },
           {
             type: 'local',
-            tag: 'dns-direct',
+            tag: 'dns-local',
           },
         ],
         rules: [
@@ -546,16 +613,28 @@ export function compileClientSingboxConfig(
       }
     : {
         servers: [
-          {
-            type: 'fakeip',
-            tag: 'dns-fakeip',
-            inet4_range: '198.18.0.0/15',
-            inet6_range: 'fc00::/18',
-          },
+          ...(useFakeIp
+            ? [
+                {
+                  type: 'fakeip',
+                  tag: 'dns-fakeip',
+                  inet4_range: '198.18.0.0/15',
+                  inet6_range: 'fc00::/18',
+                },
+              ]
+            : []),
           {
             type: 'https',
             tag: 'dns-doh',
             server: '1.1.1.1',
+            server_port: 443,
+            path: '/dns-query',
+            detour: 'Sentra Select',
+          },
+          {
+            type: 'https',
+            tag: 'dns-doh-quad9',
+            server: '9.9.9.9',
             server_port: 443,
             path: '/dns-query',
             detour: 'Sentra Select',
@@ -569,8 +648,21 @@ export function compileClientSingboxConfig(
             detour: 'Sentra Select',
           },
           {
-            type: 'local',
+            type: 'udp',
+            tag: 'dns-adguard',
+            server: '94.140.14.14',
+            server_port: 53,
+            detour: 'Sentra Select',
+          },
+          {
+            type: 'udp',
             tag: 'dns-direct',
+            server: preferredDomesticDns,
+            server_port: 53,
+          },
+          {
+            type: 'local',
+            tag: 'dns-local',
           },
         ],
         rules: [
@@ -586,14 +678,23 @@ export function compileClientSingboxConfig(
             clash_mode: 'Direct',
             server: 'dns-direct',
           },
-          {
-            clash_mode: 'Global',
-            server: 'dns-fakeip',
-          },
-          {
-            query_type: ['A', 'AAAA'],
-            server: 'dns-fakeip',
-          },
+          ...(useFakeIp
+            ? [
+                {
+                  clash_mode: 'Global',
+                  server: 'dns-fakeip',
+                },
+                {
+                  query_type: ['A', 'AAAA'],
+                  server: 'dns-fakeip',
+                },
+              ]
+            : [
+                {
+                  clash_mode: 'Global',
+                  server: 'dns-doh',
+                },
+              ]),
         ],
         final: 'dns-doh',
         strategy: 'prefer_ipv4',
@@ -651,7 +752,7 @@ export function compileClientSingboxConfig(
             },
       ];
 
-  // Modern sing-box 1.11+/1.14+ rule_actions: sniff + hijack-dns (replaces deprecated dns-out)
+  // Modern sing-box 1.11+/1.14+ rule_actions: sniff + hijack-dns + Iran Direct + Dedicated Robrun & PoE 1/2 Game Routing
   const routeRules: Record<string, unknown>[] = [];
   if (!isGaming) {
     routeRules.push({
@@ -676,6 +777,7 @@ export function compileClientSingboxConfig(
       domain_keyword: [...IR_SPLIT_TUNNEL_KEYWORDS],
       outbound: 'direct',
     },
+    ...buildSingboxGameRoutingRules('Sentra Game'),
     {
       clash_mode: 'Direct',
       outbound: 'direct',
@@ -713,7 +815,7 @@ export function compileClientSingboxConfig(
       },
       cache_file: {
         enabled: true,
-        store_fakeip: !isGaming && !isAndroid,
+        store_fakeip: useFakeIp,
       },
     };
   }
@@ -734,13 +836,14 @@ export function compileV2RaySubscriptionBase64(
   const nameAllocator = createUniqueTagAllocator();
 
   for (const dob of donatedOutbounds) {
-    if (dob.raw_link && /^(vless|vmess|trojan|hy2|hysteria2|tuic|ss|wireguard|wg):\/\//i.test(dob.raw_link.trim())) {
-      const displayName = nameAllocator.reserveForNode({
-        displayName: dob.display_name,
-        countryCode: dob.country_code,
-        countryName: dob.country_name,
-      })!;
-      lines.push(renameUriNonDestructively(dob.raw_link, displayName));
+    const displayName = nameAllocator.reserveForNode({
+      displayName: dob.display_name,
+      countryCode: dob.country_code,
+      countryName: dob.country_name,
+    })!;
+    const validated = buildValidatedSubscriptionNode(dob, displayName);
+    if (validated) {
+      lines.push(validated.uri);
     }
   }
   for (const ob of coreOutbounds) {
@@ -749,15 +852,9 @@ export function compileV2RaySubscriptionBase64(
       countryCode: ob.country_code,
       countryName: null,
     })!;
-    const encodedTag = encodeURIComponent(displayName);
-    if (ob.protocol === 'vless') {
-      const sni = ob.tls_sni || 'learn.microsoft.com';
-      const pbk = ob.reality_public_key ? `&security=reality&pbk=${encodeURIComponent(ob.reality_public_key)}&sid=${encodeURIComponent(ob.reality_short_id || '')}&fp=chrome` : '&security=tls&fp=chrome';
-      lines.push(`vless://${ob.uuid || '00000000-0000-0000-0000-000000000000'}@${ob.server_address}:${ob.server_port}?type=${ob.network_transport}&sni=${encodeURIComponent(sni)}${pbk}#${encodedTag}`);
-    } else if (ob.protocol === 'trojan') {
-      lines.push(`trojan://${encodeURIComponent(ob.password || 'sentra_pass')}@${ob.server_address}:${ob.server_port}?sni=${encodeURIComponent(ob.tls_sni || ob.server_address)}&fp=chrome#${encodedTag}`);
-    } else if (ob.protocol === 'hysteria2') {
-      lines.push(`hysteria2://${encodeURIComponent(ob.password || 'sentra_pass')}@${ob.server_address}:${ob.server_port}?sni=${encodeURIComponent(ob.tls_sni || ob.server_address)}#${encodedTag}`);
+    const validated = buildValidatedCoreNode(ob, displayName);
+    if (validated) {
+      lines.push(validated.uri);
     }
   }
 
@@ -1451,6 +1548,15 @@ export function compileIosTierExportConfig(
         outbounds: ['Auto-Best', ...outboundTags, 'direct'],
         default: 'Auto-Best',
       },
+      {
+        type: 'urltest',
+        tag: 'Sentra Game',
+        outbounds: outboundTags,
+        url: 'https://www.gstatic.com/generate_204',
+        interval: '2m',
+        tolerance: 15,
+        interrupt_exist_connections: false,
+      },
       ...concreteOutbounds,
       {
         type: 'direct',
@@ -1477,6 +1583,7 @@ export function compileIosTierExportConfig(
           domain_suffix: [...IOS_IR_DIRECT_DOMAINS],
           outbound: 'direct',
         },
+        ...buildSingboxGameRoutingRules('Sentra Game'),
         {
           clash_mode: 'Direct',
           outbound: 'direct',

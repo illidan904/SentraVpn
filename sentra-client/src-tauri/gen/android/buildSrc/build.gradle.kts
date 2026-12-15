@@ -12,9 +12,10 @@ gradlePlugin {
 }
 
 repositories {
-    google()
     mavenCentral()
+    google()
     gradlePluginPortal()
+    maven { url = uri("https://jitpack.io") }
 }
 
 dependencies {

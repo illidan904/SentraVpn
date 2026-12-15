@@ -1,0 +1,557 @@
+import { getSuperAdminTelegramIds } from './adminFeatures.ts';
+import {
+  computeAdminUsageSummary,
+  createDonatedPanel,
+  deleteDonatedPanel,
+  GIB_BYTES,
+  isValidUsageTierSlug,
+  listDonatedPanels,
+  listUsageTiers,
+  type UsageTierSlug,
+} from './donatedPanelStore.ts';
+import {
+  buildTierUsageSnapshot,
+  provisionUserOnBestDonatedPanel,
+} from './donatedSubService.ts';
+import {
+  detectPanelType,
+  normalizeDonatedPanelBaseUrl,
+  parseHiddifyAdminUrl,
+} from './panelAdapters.ts';
+import {
+  encryptPanelCredentials,
+  redactPanelSecrets,
+  resolvePanelVaultKey,
+  type DonatedPanelCredentials,
+} from './panelVault.ts';
+import type { Env } from './types.ts';
+import { upstashDel, upstashGetJson, upstashSetJson } from './upstash.ts';
+
+const PANEL_DONATE_TTL_SEC = 600; // 10 minutes
+export const ADMIN_ONLY_ERROR_TEXT = '⛔ دسترسی فقط برای مدیر سیستم مجاز است.';
+
+interface PanelDonateWizardState {
+  step: 'await_url' | 'await_username' | 'await_secret';
+  baseUrl?: string;
+  username?: string;
+  updatedAt: number;
+}
+
+const memoryWizardFallback = new Map<number, { state: PanelDonateWizardState; expiresAt: number }>();
+
+export function resetTelegramPanelFlowStateForTests(): void {
+  memoryWizardFallback.clear();
+}
+
+export function hasActivePanelDonateWizardInMemoryForTests(telegramId: number): boolean {
+  const mem = memoryWizardFallback.get(telegramId);
+  return Boolean(mem && mem.expiresAt > Date.now());
+}
+
+/**
+ * Parses `ADMIN_TG_IDS` (comma-separated numeric Telegram user IDs).
+ * When `ADMIN_TG_IDS` is explicitly configured on `env`, it is authoritative (fail-closed if empty).
+ * If `ADMIN_TG_IDS` is undefined, falls back to existing super-admin env secrets.
+ */
+export function parseAdminTgIds(env: Env): number[] {
+  if (typeof env.ADMIN_TG_IDS === 'string') {
+    const ids = env.ADMIN_TG_IDS.split(',')
+      .map((part) => part.trim())
+      .filter((part) => /^\d+$/.test(part))
+      .map((part) => Number(part))
+      .filter((n) => Number.isSafeInteger(n) && n > 0);
+    return Array.from(new Set(ids));
+  }
+  return getSuperAdminTelegramIds(env);
+}
+
+/**
+ * Strict fail-closed admin check against `ADMIN_TG_IDS` (or legacy super-admin env secrets).
+ */
+export function isAdmin(env: Env, userId: number): boolean {
+  if (!Number.isSafeInteger(userId) || userId <= 0) return false;
+  return parseAdminTgIds(env).includes(userId);
+}
+
+function wizardRedisKey(telegramId: number): string {
+  return `tg:panel_donate:${telegramId}`;
+}
+
+async function getWizardState(env: Env, telegramId: number): Promise<PanelDonateWizardState | null> {
+  const fromRedis = await upstashGetJson<PanelDonateWizardState>(env, wizardRedisKey(telegramId));
+  if (fromRedis) return fromRedis;
+  const mem = memoryWizardFallback.get(telegramId);
+  if (!mem) return null;
+  if (mem.expiresAt <= Date.now()) {
+    memoryWizardFallback.delete(telegramId);
+    return null;
+  }
+  return mem.state;
+}
+
+async function setWizardState(
+  env: Env,
+  telegramId: number,
+  state: PanelDonateWizardState
+): Promise<void> {
+  memoryWizardFallback.set(telegramId, {
+    state,
+    expiresAt: Date.now() + PANEL_DONATE_TTL_SEC * 1000,
+  });
+  await upstashSetJson(env, wizardRedisKey(telegramId), state, PANEL_DONATE_TTL_SEC);
+}
+
+async function clearWizardState(env: Env, telegramId: number): Promise<void> {
+  memoryWizardFallback.delete(telegramId);
+  await upstashDel(env, wizardRedisKey(telegramId));
+}
+
+function escapeTelegramHtml(input: string): string {
+  return String(input || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function formatGigabytes(bytes: number): string {
+  const gb = Math.max(0, Number(bytes) || 0) / GIB_BYTES;
+  return `${gb.toFixed(2)} GB`;
+}
+
+export interface TelegramPanelFlowDeps {
+  sendMessage: (
+    chatId: number,
+    text: string,
+    replyMarkup?: Record<string, unknown>
+  ) => Promise<void>;
+  deleteMessage: (chatId: number, messageId: number) => Promise<boolean>;
+}
+
+async function startPanelDonateWizard(
+  env: Env,
+  chatId: number,
+  telegramId: number,
+  deps: TelegramPanelFlowDeps
+): Promise<void> {
+  await setWizardState(env, telegramId, {
+    step: 'await_url',
+    updatedAt: Date.now(),
+  });
+  await deps.sendMessage(
+    chatId,
+    `🖥 <b>اهدای پنل مدیریت VPN (PasarGuard / 3x-ui / Marzban / Hiddify)</b>\n\n` +
+      `🔒 <b>تضمین عدم تغییر کانفیگ:</b> SentraVPN هرگز پروتکل‌ها، اینباندها یا تنظیمات Xray/sing-box سرور شما را تغییر، حذف یا ریستارت نمی‌کند.\n\n` +
+      `1️⃣ لطفاً <b>آدرس کامل پنل (Panel URL)</b> یا <b>لینک ادمین Hiddify</b> را ارسال کنید:\n` +
+      `مثال: <code>https://panel.example.com:2053/subpath</code>\n` +
+      `برای لغو: /cancel`
+  );
+}
+
+async function sendAdminPanelsList(
+  env: Env,
+  chatId: number,
+  deps: TelegramPanelFlowDeps
+): Promise<void> {
+  const panels = await listDonatedPanels(env);
+  if (panels.length === 0) {
+    await deps.sendMessage(
+      chatId,
+      `📭 هنوز هیچ پنل اهدایی ثبت نشده است.\nبرای اتصال پنل جدید دستور /donate_panel را ارسال کنید.`,
+      {
+        inline_keyboard: [[{ text: '➕ اهدای پنل جدید', callback_data: 'panel_mgr:donate' }]],
+      }
+    );
+    return;
+  }
+
+  const lines = panels.map((p, idx) => {
+    let protoLabel = '—';
+    try {
+      const parsed = JSON.parse(p.detected_inbounds_json || '[]') as Array<{ protocol?: string }>;
+      const unique = Array.from(
+        new Set(parsed.map((i) => String(i.protocol || '').toUpperCase()).filter(Boolean))
+      );
+      if (unique.length > 0) protoLabel = unique.join(', ');
+    } catch {
+      // ignore
+    }
+    const badge = p.status === 'active' ? '🟢 فعال' : p.status === 'paused' ? '🟡 متوقف' : '🔴 خطا';
+    return (
+      `${idx + 1}. <b>#${p.id} ${escapeTelegramHtml(p.panel_type.toUpperCase())}</b> — ${badge}\n` +
+      `   🌐 <code>${escapeTelegramHtml(p.base_url)}</code>\n` +
+      `   🔌 پروتکل‌ها: ${escapeTelegramHtml(protoLabel)} | 👥 کاربران فعال: <b>${p.active_users_count}</b>`
+    );
+  });
+
+  const keyboard: Array<Array<{ text: string; callback_data: string }>> = panels
+    .slice(0, 10)
+    .map((p) => [
+      {
+        text: `🗑 حذف پنل #${p.id} (${p.panel_type.toUpperCase()})`,
+        callback_data: `panel_mgr:delete:${p.id}`,
+      },
+    ]);
+  keyboard.push([
+    { text: '➕ اهدای پنل جدید', callback_data: 'panel_mgr:donate' },
+    { text: '📊 آمار مصرف', callback_data: 'panel_mgr:usage' },
+  ]);
+
+  await deps.sendMessage(
+    chatId,
+    `🖥 <b>پنل‌های اهدایی (${panels.length})</b>\n\n${lines.join('\n\n')}`,
+    { inline_keyboard: keyboard }
+  );
+}
+
+async function sendAdminUsageStats(
+  env: Env,
+  chatId: number,
+  deps: TelegramPanelFlowDeps
+): Promise<void> {
+  const summary = await computeAdminUsageSummary(env);
+  const tierLines = summary.by_tier.map(
+    (t) =>
+      `• <b>${escapeTelegramHtml(t.tier_slug)}</b>: ${formatGigabytes(t.total_bytes)} / ${formatGigabytes(t.quota_bytes)} (${t.accounts_count} کاربر)`
+  );
+  const panelLines = summary.by_panel.map(
+    (p) =>
+      `• #${p.panel_id} (${escapeTelegramHtml(p.panel_type)}): ${formatGigabytes(p.total_bytes)} • ${p.accounts_count} حساب`
+  );
+
+  await deps.sendMessage(
+    chatId,
+    `📊 <b>آمار مصرف لحظه‌ای ترافیک (همه کلاینت‌ها)</b>\n\n` +
+      `📦 <b>کل مصرف:</b> ${formatGigabytes(summary.total_used_bytes)} (⬆️ ${formatGigabytes(summary.total_upload_bytes)} | ⬇️ ${formatGigabytes(summary.total_download_bytes)})\n` +
+      `🖥 <b>پنل‌های فعال:</b> ${summary.active_panels_count} | 👥 <b>حساب‌های فعال:</b> ${summary.active_accounts_count} | 🚫 <b>اتمام حجم:</b> ${summary.quota_exceeded_count}\n\n` +
+      `🏷 <b>بر اساس بخش مصرف:</b>\n${tierLines.join('\n')}\n\n` +
+      `🌐 <b>بر اساس پنل:</b>\n${panelLines.length > 0 ? panelLines.join('\n') : '• پنلی ثبت نشده است.'}`
+  );
+}
+
+/**
+ * Handles `/donate_panel`, `/my_panels`, `/get_sub`, `/usage_stats`, and active
+ * `/donate_panel` wizard steps. Returns `true` if the message was consumed.
+ */
+export async function tryHandleTelegramPanelCommandOrState(params: {
+  env: Env;
+  chatId: number;
+  telegramId: number;
+  messageId: number;
+  text: string;
+  isAdmin?: boolean;
+  deps: TelegramPanelFlowDeps;
+}): Promise<boolean> {
+  const { env, chatId, telegramId, messageId, text, deps } = params;
+  const trimmed = text.trim();
+  const cmd = trimmed.split(/\s+/)[0].replace(/@[A-Za-z0-9_]+$/, '').toLowerCase();
+  const allowedAdmin = isAdmin(env, telegramId);
+
+  // 1. /get_sub — OPEN TO ALL REGULAR USERS
+  if (cmd === '/get_sub') {
+    const tiers = await listUsageTiers(env);
+    const tierIcons: Record<UsageTierSlug, string> = {
+      browsing: '🌐',
+      gaming: '🎮',
+      download: '⚡',
+      general: '📦',
+    };
+    const inlineKeyboard = tiers.map((tier) => [
+      {
+        text: `${tierIcons[tier.slug] || '🔹'} ${tier.display_name} (${tier.quota_gb} GB • ۳ دستگاه)`,
+        callback_data: `get_sub_tier:${tier.slug}`,
+      },
+    ]);
+
+    await deps.sendMessage(
+      chatId,
+      `🎟 <b>دریافت اشتراک هوشمند SentraVPN</b>\n\n` +
+        `پروفایل مصرف خود را انتخاب کنید تا حساب اختصاصی با سقف <b>۳ دستگاه هم‌زمان</b> و لینک هوشمند <code>/sub</code> برای <b>SentraVPN</b>، <b>Hiddify</b> و <b>sing-box (iOS)</b> صادر شود:`,
+      { inline_keyboard: inlineKeyboard }
+    );
+    return true;
+  }
+
+  // 2. Admin-only panel donation & management commands
+  if (cmd === '/donate_panel' || cmd === '/my_panels' || cmd === '/usage_stats') {
+    if (!allowedAdmin) {
+      // Reject immediately without touching Redis or creating any wizard state
+      await deps.sendMessage(chatId, ADMIN_ONLY_ERROR_TEXT);
+      return true;
+    }
+
+    if (cmd === '/donate_panel') {
+      await startPanelDonateWizard(env, chatId, telegramId, deps);
+      return true;
+    }
+    if (cmd === '/my_panels') {
+      await sendAdminPanelsList(env, chatId, deps);
+      return true;
+    }
+    if (cmd === '/usage_stats') {
+      await sendAdminUsageStats(env, chatId, deps);
+      return true;
+    }
+  }
+
+  // Never read or write Redis panel donation wizard state for non-admins
+  if (!allowedAdmin) {
+    return false;
+  }
+
+  // Cancel active panel donation wizard cleanly (admins only)
+  if (cmd === '/cancel') {
+    const existing = await getWizardState(env, telegramId);
+    if (existing) {
+      await clearWizardState(env, telegramId);
+      await deps.sendMessage(chatId, '❌ فرآیند اهدای پنل لغو شد.');
+      return true;
+    }
+    return false;
+  }
+
+  // 3. Active stateful /donate_panel wizard (admins only)
+  const wizard = await getWizardState(env, telegramId);
+  if (!wizard) return false;
+
+  if (wizard.step === 'await_url') {
+    // Handle direct full Hiddify Admin URL (`https://domain/{ADMIN_PATH}/{ADMIN_UUID}/...`)
+    const parsedHiddify = parseHiddifyAdminUrl(trimmed);
+    if (parsedHiddify) {
+      // Immediately erase message containing Admin UUID secret
+      await deps.deleteMessage(chatId, messageId);
+      try {
+        const creds: DonatedPanelCredentials = {
+          api_key: parsedHiddify.adminUuid,
+          admin_path: parsedHiddify.adminPath,
+          admin_uuid: parsedHiddify.adminUuid,
+        };
+        const detected = await detectPanelType(trimmed, creds);
+        const vaultKey = resolvePanelVaultKey(env);
+        const encrypted = await encryptPanelCredentials(detected.normalizedCreds, vaultKey);
+        const saved = await createDonatedPanel(env, {
+          panel_type: detected.panelType,
+          base_url: detected.normalizedBaseUrl,
+          encrypted_credentials: encrypted,
+          donor_tg_id: telegramId,
+          detected_inbounds_json: JSON.stringify(detected.inbounds),
+        });
+        await clearWizardState(env, telegramId);
+
+        const protoList = Array.from(
+          new Set(detected.inbounds.map((i) => i.protocol.toUpperCase()))
+        ).join(', ');
+        await deps.sendMessage(
+          chatId,
+          `✅ <b>پنل Hiddify با موفقیت متصل و رمزنگاری شد!</b>\n\n` +
+            `🆔 شناسه پنل: <code>#${saved.id}</code>\n` +
+            `🔌 پروتکل‌های شناسایی‌شده (فقط خواندنی): <b>${escapeTelegramHtml(protoList || 'VLESS, TROJAN')}</b>\n` +
+            `🔐 پیام حاوی کلید ادمین شما بلافاصله حذف و با <b>AES-256-GCM</b> ذخیره شد.`
+        );
+      } catch (err) {
+        await clearWizardState(env, telegramId);
+        await deps.sendMessage(
+          chatId,
+          `❌ اتصال به پنل Hiddify ناموفق بود: ${escapeTelegramHtml(
+            redactPanelSecrets(err instanceof Error ? err.message : 'خطای ناشناخته')
+          )}`
+        );
+      }
+      return true;
+    }
+
+    try {
+      const normalized = normalizeDonatedPanelBaseUrl(trimmed);
+      await setWizardState(env, telegramId, {
+        step: 'await_username',
+        baseUrl: normalized,
+        updatedAt: Date.now(),
+      });
+      await deps.sendMessage(
+        chatId,
+        `✅ آدرس پنل ثبت شد: <code>${escapeTelegramHtml(normalized)}</code>\n\n` +
+          `2️⃣ اکنون <b>نام کاربری ادمین (Username)</b> را ارسال کنید:\n` +
+          `(اگر فقط از API Key استفاده می‌کنید، کلمه <code>apikey</code> را ارسال کنید)`
+      );
+    } catch (err) {
+      await deps.sendMessage(
+        chatId,
+        `⚠️ آدرس پنل نامعتبر است: ${escapeTelegramHtml(
+          err instanceof Error ? err.message : 'URL نامعتبر'
+        )}\nلطفاً یک آدرس معتبر HTTPS ارسال کنید یا /cancel بزنید.`
+      );
+    }
+    return true;
+  }
+
+  if (wizard.step === 'await_username') {
+    const cleanUser = trimmed.toLowerCase() === 'apikey' || trimmed === '/skip' ? '' : trimmed;
+    await setWizardState(env, telegramId, {
+      step: 'await_secret',
+      baseUrl: wizard.baseUrl,
+      username: cleanUser,
+      updatedAt: Date.now(),
+    });
+    await deps.sendMessage(
+      chatId,
+      `3️⃣ اکنون <b>رمز عبور (Password)</b> یا <b>کلید API</b> پنل را ارسال کنید:\n` +
+        `🔒 پیام شما بلافاصله پس از دریافت از تاریخچه چت حذف و با AES-256-GCM رمزنگاری می‌شود.`
+    );
+    return true;
+  }
+
+  if (wizard.step === 'await_secret') {
+    // IMMEDIATELY delete user's password/API key message before making any network calls
+    await deps.deleteMessage(chatId, messageId);
+
+    const baseUrl = wizard.baseUrl || '';
+    const creds: DonatedPanelCredentials = wizard.username
+      ? { username: wizard.username, password: trimmed }
+      : { api_key: trimmed };
+
+    try {
+      const detected = await detectPanelType(baseUrl, creds);
+      const vaultKey = resolvePanelVaultKey(env);
+      const encrypted = await encryptPanelCredentials(detected.normalizedCreds, vaultKey);
+      const saved = await createDonatedPanel(env, {
+        panel_type: detected.panelType,
+        base_url: detected.normalizedBaseUrl,
+        encrypted_credentials: encrypted,
+        donor_tg_id: telegramId,
+        detected_inbounds_json: JSON.stringify(detected.inbounds),
+      });
+      await clearWizardState(env, telegramId);
+
+      const inboundsSummary =
+        detected.inbounds
+          .slice(0, 8)
+          .map((inb) => `• <code>${escapeTelegramHtml(inb.tag)}</code> (${escapeTelegramHtml(inb.protocol.toUpperCase())})`)
+          .join('\n') || '• پروتکل‌های پیش‌فرض پنل';
+
+      await deps.sendMessage(
+        chatId,
+        `✅ <b>پنل با موفقیت تأیید و ثبت شد!</b>\n\n` +
+          `🆔 شناسه: <code>#${saved.id}</code>\n` +
+          `🧩 نوع پنل شناسایی‌شده: <b>${escapeTelegramHtml(detected.panelType.toUpperCase())}</b>\n` +
+          `🌐 آدرس: <code>${escapeTelegramHtml(detected.normalizedBaseUrl)}</code>\n` +
+          `🔌 اینباندهای موجود (بدون هیچ تغییری):\n${inboundsSummary}\n\n` +
+          `🔐 اطلاعات ورود شما از چت پاک شد و به‌صورت رمزنگاری‌شده (AES-256-GCM) در خزانه ذخیره گردید.`
+      );
+    } catch (err) {
+      await clearWizardState(env, telegramId);
+      await deps.sendMessage(
+        chatId,
+        `❌ احراز هویت یا شناسایی پنل ناموفق بود.\n` +
+          `علت: ${escapeTelegramHtml(
+            redactPanelSecrets(err instanceof Error ? err.message : 'خطای ارتباط با پنل')
+          )}\n` +
+          `لطفاً اطلاعات را بررسی کرده و دوباره /donate_panel را ارسال کنید.`
+      );
+    }
+    return true;
+  }
+
+  return false;
+}
+
+function isPanelManagementCallback(data: string): boolean {
+  return (
+    data.startsWith('panel_mgr:') ||
+    data.startsWith('panel_donate:') ||
+    data === 'donate_panel' ||
+    data === 'my_panels' ||
+    data === 'usage_stats'
+  );
+}
+
+/**
+ * Handles inline callback queries for:
+ * - `/get_sub` tier selection (`get_sub_tier:<slug>`) — open to all regular users
+ * - Admin panel management callbacks (`panel_mgr:*`, `panel_donate:*`, etc.) — strictly gated by `isAdmin`
+ * Returns `true` if handled.
+ */
+export async function tryHandleTelegramPanelCallback(params: {
+  env: Env;
+  chatId: number;
+  telegramId: number;
+  data: string;
+  deps: TelegramPanelFlowDeps;
+}): Promise<boolean> {
+  const { env, chatId, telegramId, data, deps } = params;
+
+  // 1. Admin-only panel management inline callbacks
+  if (isPanelManagementCallback(data)) {
+    if (!isAdmin(env, telegramId)) {
+      await deps.sendMessage(chatId, ADMIN_ONLY_ERROR_TEXT);
+      return true;
+    }
+
+    if (data === 'panel_mgr:donate' || data === 'donate_panel') {
+      await startPanelDonateWizard(env, chatId, telegramId, deps);
+      return true;
+    }
+    if (data === 'panel_mgr:list' || data === 'my_panels') {
+      await sendAdminPanelsList(env, chatId, deps);
+      return true;
+    }
+    if (data === 'panel_mgr:usage' || data === 'usage_stats') {
+      await sendAdminUsageStats(env, chatId, deps);
+      return true;
+    }
+    const delMatch = /^panel_mgr:delete:(\d+)$/.exec(data);
+    if (delMatch) {
+      const panelId = Number(delMatch[1]);
+      const deleted = await deleteDonatedPanel(env, panelId);
+      await deps.sendMessage(
+        chatId,
+        deleted
+          ? `✅ پنل <code>#${panelId}</code> با موفقیت حذف شد.`
+          : `⚠️ پنل <code>#${panelId}</code> یافت نشد.`
+      );
+      return true;
+    }
+    return true;
+  }
+
+  // 2. Public user subscription tier selection (`get_sub_tier:<slug>`)
+  if (!data.startsWith('get_sub_tier:')) return false;
+
+  const rawSlug = data.slice('get_sub_tier:'.length).trim().toLowerCase();
+  if (!isValidUsageTierSlug(rawSlug)) {
+    await deps.sendMessage(chatId, '⚠️ بخش مصرف انتخاب‌شده نامعتبر است.');
+    return true;
+  }
+
+  try {
+    const result = await provisionUserOnBestDonatedPanel(env, {
+      sentraUserId: `tg_${telegramId}`,
+      tierSlug: rawSlug,
+      publicBaseUrl: env.PUBLIC_BASE_URL,
+    });
+    const usage = buildTierUsageSnapshot(result.account, result.tier);
+    const subUrlEscaped = escapeTelegramHtml(result.subUrl);
+    const singboxUrlEscaped = escapeTelegramHtml(`${result.subUrl}?format=singbox`);
+
+    await deps.sendMessage(
+      chatId,
+      `✅ <b>اشتراک هوشمند شما آماده است!</b>\n\n` +
+        `🏷 <b>پروفایل:</b> ${escapeTelegramHtml(result.tier.display_name)}\n` +
+        `📊 <b>حجم کل:</b> ${formatGigabytes(usage.quota_bytes)} (مصرف‌شده: ${formatGigabytes(usage.used_bytes)})\n` +
+        `📱 <b>سقف دستگاه:</b> ${usage.active_devices_count} / ${usage.max_devices} دستگاه هم‌زمان\n` +
+        `📅 <b>اعتبار تا:</b> <code>${escapeTelegramHtml(usage.expire_at.slice(0, 10))}</code>\n\n` +
+        `🔗 <b>لینک هوشمند اشتراک (SentraVPN / Hiddify / sing-box iOS):</b>\n` +
+        `<code>${subUrlEscaped}</code>\n\n` +
+        `📘 <b>راهنمای اتصال سریع:</b>\n` +
+        `• <b>SentraVPN (ویندوز/اندروید):</b> لینک بالا را در بخش اتصال وارد کنید.\n` +
+        `• <b>Hiddify:</b> گزینه New Profile → Add from Clipboard (حجم و روتینگ خودکار اعمال می‌شود).\n` +
+        `• <b>sing-box (iOS/macOS):</b> لینک پروفایل ریموت: <code>${singboxUrlEscaped}</code>`
+    );
+  } catch (err) {
+    await deps.sendMessage(
+      chatId,
+      `⚠️ در حال حاضر امکان صدور اشتراک وجود ندارد: ${escapeTelegramHtml(
+        redactPanelSecrets(err instanceof Error ? err.message : 'هیچ پنل فعالی در دسترس نیست')
+      )}`
+    );
+  }
+  return true;
+}

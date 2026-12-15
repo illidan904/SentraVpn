@@ -1257,6 +1257,9 @@ func parseSingboxJSONPayload(trimmed string, src SourceConfig) []Candidate {
 		if tlsMap != nil {
 			if r, ok := tlsMap["reality"].(map[string]any); ok && r["enabled"] == true {
 				hasReality = true
+				if strings.TrimSpace(asString(r["public_key"])) == "" || sni == "" {
+					continue
+				}
 			}
 		}
 		path := ""
@@ -1267,8 +1270,12 @@ func parseSingboxJSONPayload(trimmed string, src SourceConfig) []Candidate {
 			}
 		}
 
+		sanitizedOutbound := SanitizeOutbound(ob)
 		dedupKey, fpHash := computeDedupFingerprint(proto, host, port, cred)
-		rawLink := buildCanonicalRawLink(proto, host, port, secret, sni, path, asString(ob["tag"]))
+		rawLink := BuildCanonicalRawLinkFromOutbound(sanitizedOutbound, asString(ob["tag"]))
+		if rawLink == "" {
+			continue
+		}
 		out = append(out, Candidate{
 			Fingerprint:   fpHash,
 			DedupKey:      dedupKey,
@@ -1282,7 +1289,7 @@ func parseSingboxJSONPayload(trimmed string, src SourceConfig) []Candidate {
 			Path:          path,
 			PriorityScore: scoreProtocolPriority(proto, hasReality, src.Priority),
 			CountryHint:   extractCountryHint(asString(ob["tag"])),
-			Outbound:      SanitizeOutbound(ob),
+			Outbound:      sanitizedOutbound,
 			RawLink:       rawLink,
 		})
 	}
@@ -1442,24 +1449,366 @@ func MergeTelegramChannels(base []TelegramChannelConfig, dynamic []TelegramChann
 	return out
 }
 
-func buildCanonicalRawLink(proto, host string, port int, secret, sni, path, tag string) string {
-	frag := url.QueryEscape(tag)
-	if frag == "" {
-		frag = "SentraVPN"
+func formatHostForURI(host string) string {
+	trimmed := strings.TrimSpace(host)
+	if strings.Contains(trimmed, ":") && !strings.HasPrefix(trimmed, "[") {
+		return "[" + trimmed + "]"
 	}
-	switch proto {
-	case "hysteria2":
-		return fmt.Sprintf("hysteria2://%s@%s:%d?sni=%s#%s", url.QueryEscape(secret), host, port, url.QueryEscape(sni), frag)
-	case "trojan":
-		return fmt.Sprintf("trojan://%s@%s:%d?sni=%s#%s", url.QueryEscape(secret), host, port, url.QueryEscape(sni), frag)
-	case "tuic":
-		return fmt.Sprintf("tuic://%s@%s:%d?sni=%s#%s", url.QueryEscape(secret), host, port, url.QueryEscape(sni), frag)
-	case "shadowsocks":
-		return fmt.Sprintf("ss://%s@%s:%d#%s", base64.RawURLEncoding.EncodeToString([]byte(secret)), host, port, frag)
+	return trimmed
+}
+
+func extractTransportHost(tr map[string]any) string {
+	if tr == nil {
+		return ""
+	}
+	if headers, ok := tr["headers"].(map[string]any); ok {
+		for _, key := range []string{"Host", "host"} {
+			if h := strings.TrimSpace(asString(headers[key])); h != "" {
+				return h
+			}
+		}
+	}
+	if h := strings.TrimSpace(asString(tr["host"])); h != "" {
+		return h
+	}
+	if arr, ok := tr["host"].([]any); ok && len(arr) > 0 {
+		if h := strings.TrimSpace(asString(arr[0])); h != "" {
+			return h
+		}
+	}
+	return ""
+}
+
+func extractALPNCSV(tlsMap map[string]any) string {
+	if tlsMap == nil {
+		return ""
+	}
+	rawALPN, ok := tlsMap["alpn"]
+	if !ok {
+		return ""
+	}
+	switch v := rawALPN.(type) {
+	case []string:
+		parts := make([]string, 0, len(v))
+		for _, s := range v {
+			if t := strings.TrimSpace(s); t != "" {
+				parts = append(parts, t)
+			}
+		}
+		return strings.Join(parts, ",")
+	case []any:
+		parts := make([]string, 0, len(v))
+		for _, item := range v {
+			if t := strings.TrimSpace(asString(item)); t != "" {
+				parts = append(parts, t)
+			}
+		}
+		return strings.Join(parts, ",")
+	case string:
+		return strings.TrimSpace(v)
 	default:
-		return fmt.Sprintf("%s://%s@%s:%d?security=tls&sni=%s&path=%s#%s",
-			proto, url.QueryEscape(secret), host, port, url.QueryEscape(sni), url.QueryEscape(path), frag)
+		return ""
 	}
+}
+
+// BuildCanonicalRawLinkFromOutbound constructs a standard-compliant proxy URI from a
+// sing-box outbound object, preserving Reality (pbk, sid, fp, sni, flow), transport
+// (ws/grpc/httpupgrade path, host, serviceName), Shadowsocks method:password, VMess JSON,
+// Hysteria2 obfs, TUIC credentials, IPv6 brackets, and URL-encoded remarks.
+// Returns "" if the outbound is missing mandatory fields or fails validation.
+func BuildCanonicalRawLinkFromOutbound(ob map[string]any, fallbackTag string) string {
+	if ob == nil {
+		return ""
+	}
+	proto := strings.ToLower(strings.TrimSpace(asString(ob["type"])))
+	host := strings.TrimSpace(asString(ob["server"]))
+	port := asInt(ob["server_port"])
+	if IsDisallowedHost(host) || port < 1 || port > 65535 {
+		return ""
+	}
+
+	tag := strings.TrimSpace(asString(ob["tag"]))
+	if tag == "" {
+		tag = strings.TrimSpace(fallbackTag)
+	}
+	if tag == "" {
+		tag = "SentraVPN"
+	}
+	frag := url.QueryEscape(tag)
+	hostURI := formatHostForURI(host)
+
+	tlsMap, _ := ob["tls"].(map[string]any)
+	tlsEnabled := tlsMap != nil && tlsMap["enabled"] == true
+	sni := ""
+	fp := ""
+	realityEnabled := false
+	pbk := ""
+	sid := ""
+	insecure := false
+	if tlsMap != nil {
+		sni = strings.TrimSpace(asString(tlsMap["server_name"]))
+		insecure = tlsMap["insecure"] == true
+		if utls, ok := tlsMap["utls"].(map[string]any); ok {
+			fp = strings.TrimSpace(asString(utls["fingerprint"]))
+		}
+		if reality, ok := tlsMap["reality"].(map[string]any); ok && reality["enabled"] == true {
+			realityEnabled = true
+			pbk = strings.TrimSpace(asString(reality["public_key"]))
+			sid = strings.TrimSpace(asString(reality["short_id"]))
+		}
+	}
+	alpn := extractALPNCSV(tlsMap)
+
+	trMap, _ := ob["transport"].(map[string]any)
+	trType := ""
+	trPath := ""
+	trHost := ""
+	trServiceName := ""
+	if trMap != nil {
+		trType = strings.ToLower(strings.TrimSpace(asString(trMap["type"])))
+		trPath = strings.TrimSpace(asString(trMap["path"]))
+		trHost = extractTransportHost(trMap)
+		trServiceName = strings.TrimSpace(asString(trMap["service_name"]))
+	}
+
+	switch proto {
+	case "vless":
+		uuid := strings.TrimSpace(asString(ob["uuid"]))
+		if uuid == "" {
+			return ""
+		}
+		if realityEnabled && (pbk == "" || sni == "") {
+			return ""
+		}
+		q := url.Values{}
+		q.Set("encryption", "none")
+		if realityEnabled {
+			q.Set("security", "reality")
+			q.Set("pbk", pbk)
+			if sid != "" {
+				q.Set("sid", sid)
+			}
+			if fp == "" {
+				fp = "chrome"
+			}
+			q.Set("fp", fp)
+		} else if tlsEnabled {
+			q.Set("security", "tls")
+			if fp != "" {
+				q.Set("fp", fp)
+			}
+			if insecure {
+				q.Set("allowInsecure", "1")
+			}
+		} else {
+			return ""
+		}
+		if sni != "" {
+			q.Set("sni", sni)
+		}
+		if flow := strings.TrimSpace(asString(ob["flow"])); flow != "" {
+			q.Set("flow", flow)
+		}
+		if alpn != "" {
+			q.Set("alpn", alpn)
+		}
+		if trType == "" {
+			q.Set("type", "tcp")
+		} else {
+			q.Set("type", trType)
+		}
+		if trPath != "" {
+			q.Set("path", trPath)
+		}
+		if trHost != "" {
+			q.Set("host", trHost)
+		}
+		if trServiceName != "" {
+			q.Set("serviceName", trServiceName)
+		}
+		return fmt.Sprintf("vless://%s@%s:%d?%s#%s", url.PathEscape(uuid), hostURI, port, q.Encode(), frag)
+
+	case "trojan":
+		password := strings.TrimSpace(asString(ob["password"]))
+		if password == "" {
+			return ""
+		}
+		q := url.Values{}
+		q.Set("security", "tls")
+		if sni != "" {
+			q.Set("sni", sni)
+		}
+		if fp != "" {
+			q.Set("fp", fp)
+		}
+		if alpn != "" {
+			q.Set("alpn", alpn)
+		}
+		if insecure {
+			q.Set("allowInsecure", "1")
+		}
+		if trType != "" {
+			q.Set("type", trType)
+		} else {
+			q.Set("type", "tcp")
+		}
+		if trPath != "" {
+			q.Set("path", trPath)
+		}
+		if trHost != "" {
+			q.Set("host", trHost)
+		}
+		if trServiceName != "" {
+			q.Set("serviceName", trServiceName)
+		}
+		return fmt.Sprintf("trojan://%s@%s:%d?%s#%s", url.PathEscape(password), hostURI, port, q.Encode(), frag)
+
+	case "hysteria2":
+		password := strings.TrimSpace(asString(ob["password"]))
+		if password == "" {
+			return ""
+		}
+		q := url.Values{}
+		if sni != "" {
+			q.Set("sni", sni)
+		}
+		if alpn != "" {
+			q.Set("alpn", alpn)
+		}
+		if insecure {
+			q.Set("insecure", "1")
+		}
+		if obfs, ok := ob["obfs"].(map[string]any); ok {
+			if obfsType := strings.TrimSpace(asString(obfs["type"])); obfsType != "" {
+				q.Set("obfs", obfsType)
+				if obfsPw := strings.TrimSpace(asString(obfs["password"])); obfsPw != "" {
+					q.Set("obfs-password", obfsPw)
+				}
+			}
+		}
+		return fmt.Sprintf("hysteria2://%s@%s:%d?%s#%s", url.PathEscape(password), hostURI, port, q.Encode(), frag)
+
+	case "tuic":
+		uuid := strings.TrimSpace(asString(ob["uuid"]))
+		password := strings.TrimSpace(asString(ob["password"]))
+		if uuid == "" || password == "" {
+			return ""
+		}
+		q := url.Values{}
+		if sni != "" {
+			q.Set("sni", sni)
+		}
+		if cc := strings.TrimSpace(asString(ob["congestion_control"])); cc != "" {
+			q.Set("congestion_control", cc)
+		}
+		if udpMode := strings.TrimSpace(asString(ob["udp_relay_mode"])); udpMode != "" {
+			q.Set("udp_relay_mode", udpMode)
+		}
+		if alpn != "" {
+			q.Set("alpn", alpn)
+		}
+		if insecure {
+			q.Set("allow_insecure", "1")
+		}
+		return fmt.Sprintf("tuic://%s:%s@%s:%d?%s#%s", url.PathEscape(uuid), url.PathEscape(password), hostURI, port, q.Encode(), frag)
+
+	case "shadowsocks":
+		method := strings.ToLower(strings.TrimSpace(asString(ob["method"])))
+		password := strings.TrimSpace(asString(ob["password"]))
+		if method == "" || method == "none" || method == "plain" || password == "" {
+			return ""
+		}
+		userInfo := base64.StdEncoding.EncodeToString([]byte(method + ":" + password))
+		return fmt.Sprintf("ss://%s@%s:%d#%s", userInfo, hostURI, port, frag)
+
+	case "vmess":
+		uuid := strings.TrimSpace(asString(ob["uuid"]))
+		if uuid == "" {
+			return ""
+		}
+		netType := trType
+		if netType == "" {
+			netType = "tcp"
+		}
+		tlsStr := ""
+		if tlsEnabled {
+			tlsStr = "tls"
+		}
+		scy := strings.TrimSpace(asString(ob["security"]))
+		if scy == "" {
+			scy = "auto"
+		}
+		vmessPayload := map[string]any{
+			"v":    "2",
+			"ps":   tag,
+			"add":  host,
+			"port": strconv.Itoa(port),
+			"id":   uuid,
+			"aid":  strconv.Itoa(asInt(ob["alter_id"])),
+			"scy":  scy,
+			"net":  netType,
+			"type": "none",
+			"host": trHost,
+			"path": trPath,
+			"tls":  tlsStr,
+			"sni":  sni,
+			"fp":   fp,
+		}
+		if trServiceName != "" && trPath == "" {
+			vmessPayload["path"] = trServiceName
+		}
+		rawJSON, err := json.Marshal(vmessPayload)
+		if err != nil {
+			return ""
+		}
+		return "vmess://" + base64.StdEncoding.EncodeToString(rawJSON)
+
+	default:
+		return ""
+	}
+}
+
+func buildCanonicalRawLink(proto, host string, port int, secret, sni, path, tag string) string {
+	ob := map[string]any{
+		"type":        strings.ToLower(strings.TrimSpace(proto)),
+		"server":      host,
+		"server_port": port,
+		"tag":         tag,
+	}
+	switch strings.ToLower(strings.TrimSpace(proto)) {
+	case "vless", "vmess":
+		ob["uuid"] = secret
+		ob["tls"] = map[string]any{"enabled": true, "server_name": sni}
+		if strings.TrimSpace(path) != "" {
+			ob["transport"] = map[string]any{"type": "ws", "path": path}
+		}
+	case "trojan", "hysteria2":
+		ob["password"] = secret
+		ob["tls"] = map[string]any{"enabled": true, "server_name": sni}
+		if strings.TrimSpace(path) != "" {
+			ob["transport"] = map[string]any{"type": "ws", "path": path}
+		}
+	case "tuic":
+		parts := strings.SplitN(secret, ":", 2)
+		if len(parts) == 2 {
+			ob["uuid"] = parts[0]
+			ob["password"] = parts[1]
+		} else {
+			ob["uuid"] = secret
+			ob["password"] = secret
+		}
+		ob["tls"] = map[string]any{"enabled": true, "server_name": sni}
+	case "shadowsocks":
+		parts := strings.SplitN(secret, ":", 2)
+		if len(parts) == 2 {
+			ob["method"] = parts[0]
+			ob["password"] = parts[1]
+		} else {
+			ob["method"] = "aes-256-gcm"
+			ob["password"] = secret
+		}
+	}
+	return BuildCanonicalRawLinkFromOutbound(ob, tag)
 }
 
 // DeduplicateAndCap strictly deduplicates candidates by SHA-256 fingerprint, keeping the highest

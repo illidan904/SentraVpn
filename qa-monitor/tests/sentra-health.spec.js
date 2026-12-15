@@ -545,5 +545,60 @@ test.describe('Sentra Web Synthetic QA Health', () => {
 
     expect(diag.pageErrors).toEqual([]);
   });
+
+  test('7. Auto-updating /v1/intelligence (Smart DNS + Robrun/PoE 1 & 2 + ETag 304) and /sub formats stay valid', async ({
+    request,
+  }) => {
+    const intelRes = await request.get(`${WORKER_API_BASE}/v1/intelligence`);
+    expect(intelRes.ok()).toBeTruthy();
+    const etag = intelRes.headers()['etag'];
+    expect(etag).toBeTruthy();
+
+    const intelBody = await intelRes.json();
+    expect(Array.isArray(intelBody.iran_isps)).toBe(true);
+    expect(intelBody.iran_isps.length).toBeGreaterThanOrEqual(20);
+    expect(Array.isArray(intelBody.smart_dns?.domestic)).toBe(true);
+    expect(intelBody.smart_dns.domestic.length).toBeGreaterThanOrEqual(6);
+    expect(Array.isArray(intelBody.smart_dns?.global_encrypted)).toBe(true);
+    expect(intelBody.smart_dns.global_encrypted.length).toBeGreaterThanOrEqual(4);
+
+    const gameIds = (intelBody.game_profiles || []).map((g) => g.id);
+    expect(gameIds).toContain('robrun');
+    expect(gameIds).toContain('poe1');
+    expect(gameIds).toContain('poe2');
+
+    // Confirm conditional ETag caching returns 304 Not Modified
+    const cachedRes = await request.get(`${WORKER_API_BASE}/v1/intelligence`, {
+      headers: { 'If-None-Match': etag },
+    });
+    expect(cachedRes.status()).toBe(304);
+
+    // Confirm subscription output for test 8-digit connect code returns valid Base64 URIs & Clash/sing-box profiles
+    const subB64 = await request.get(`${WORKER_API_BASE}/sub/${TEST_CONNECT_CODE}`, {
+      headers: { 'User-Agent': 'V2Box/5.0' },
+    });
+    if (subB64.status() === 200) {
+      const rawText = (await subB64.text()).trim();
+      const decoded = Buffer.from(rawText, 'base64').toString('utf8');
+      const lines = decoded.split(/\r?\n/).filter(Boolean);
+      expect(lines.length).toBeGreaterThan(0);
+      for (const line of lines.slice(0, 5)) {
+        expect(line).toMatch(/^(vless|vmess|trojan|ss|hy2|hysteria2|tuic):\/\//i);
+      }
+
+      const subClash = await request.get(`${WORKER_API_BASE}/sub/${TEST_CONNECT_CODE}?format=clash`);
+      expect(subClash.status()).toBe(200);
+      const clashYaml = await subClash.text();
+      expect(clashYaml).toContain('proxies:');
+      expect(clashYaml).toContain('Sentra Game');
+
+      const subSingbox = await request.get(`${WORKER_API_BASE}/sub/${TEST_CONNECT_CODE}?format=singbox`);
+      expect(subSingbox.status()).toBe(200);
+      const sbJson = await subSingbox.json();
+      expect(Array.isArray(sbJson.outbounds)).toBe(true);
+      expect(sbJson.route).toBeTruthy();
+    }
+  });
 });
+
 

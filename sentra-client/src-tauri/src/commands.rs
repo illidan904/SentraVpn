@@ -2020,6 +2020,32 @@ pub async fn refresh_nodes_pool() -> Result<Vec<serde_json::Value>, String> {
         .await
 }
 
+#[tauri::command]
+pub async fn race_smart_dns(
+    isp_hint: Option<String>,
+    timeout_ms: Option<u64>,
+) -> Result<crate::gaming_dns::SmartDnsRaceReport, String> {
+    Ok(crate::gaming_dns::race_smart_dns_resolvers(
+        isp_hint.as_deref(),
+        timeout_ms.unwrap_or(1500),
+    )
+    .await)
+}
+
+#[tauri::command]
+pub async fn get_routing_intelligence(
+    force_refresh: Option<bool>,
+) -> Result<crate::gaming_dns::CachedIntelligenceEnvelope, String> {
+    let app_dir = AuthManager::app_data_dir();
+    if !force_refresh.unwrap_or(false) {
+        if let Some(cached) = crate::gaming_dns::load_cached_intelligence(&app_dir) {
+            return Ok(cached);
+        }
+    }
+    let urls = crate::api_endpoint_resolver::ApiEndpointResolver::ordered_base_urls();
+    crate::gaming_dns::sync_routing_intelligence(&app_dir, &urls).await
+}
+
 #[cfg(test)]
 mod site_ping_tests {
     use super::*;

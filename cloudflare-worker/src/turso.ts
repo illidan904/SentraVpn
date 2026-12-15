@@ -191,6 +191,67 @@ const TURSO_DDL_STATEMENTS: readonly string[] = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_telegram_sources_enabled_priority ON telegram_sources(enabled, priority ASC, username ASC)`,
   `INSERT OR IGNORE INTO telegram_sources (username, display_name, enabled, priority, max_nodes) VALUES ('meliproxyy', 'MeliProxyy Public Channel', 1, 1, 150)`,
+  `CREATE TABLE IF NOT EXISTS intelligence_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    version TEXT NOT NULL UNIQUE,
+    etag TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'automated-harvester',
+    iran_cidr_count INTEGER NOT NULL DEFAULT 0,
+    isp_count INTEGER NOT NULL DEFAULT 0,
+    game_count INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_intelligence_snapshots_updated ON intelligence_snapshots(updated_at DESC, id DESC)`,
+  `CREATE TABLE IF NOT EXISTS donated_panels (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    panel_type TEXT NOT NULL CHECK(panel_type IN ('pasarguard', '3x-ui', 'marzban', 'hiddify')),
+    base_url TEXT NOT NULL,
+    encrypted_credentials TEXT NOT NULL,
+    donor_tg_id INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'auth_failed', 'offline', 'paused')),
+    detected_inbounds_json TEXT NOT NULL DEFAULT '[]',
+    active_users_count INTEGER NOT NULL DEFAULT 0,
+    last_checked_at TEXT DEFAULT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_donated_panels_status ON donated_panels(status, active_users_count ASC, id ASC)`,
+  `CREATE INDEX IF NOT EXISTS idx_donated_panels_donor ON donated_panels(donor_tg_id, created_at DESC)`,
+  `CREATE TABLE IF NOT EXISTS usage_tiers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    slug TEXT NOT NULL UNIQUE CHECK(slug IN ('browsing', 'gaming', 'download', 'general')),
+    display_name TEXT NOT NULL,
+    quota_gb REAL NOT NULL CHECK(quota_gb > 0),
+    duration_days INTEGER NOT NULL DEFAULT 30 CHECK(duration_days >= 1),
+    max_devices INTEGER NOT NULL DEFAULT 3 CHECK(max_devices >= 1 AND max_devices <= 3),
+    routing_profile TEXT NOT NULL CHECK(routing_profile IN ('direct_ir', 'low_jitter_game', 'high_throughput'))
+  )`,
+  `INSERT OR IGNORE INTO usage_tiers (slug, display_name, quota_gb, duration_days, max_devices, routing_profile) VALUES ('browsing', 'وب‌گردی / Browsing', 15, 30, 3, 'direct_ir')`,
+  `INSERT OR IGNORE INTO usage_tiers (slug, display_name, quota_gb, duration_days, max_devices, routing_profile) VALUES ('gaming', 'گیمینگ / Gaming', 20, 30, 3, 'low_jitter_game')`,
+  `INSERT OR IGNORE INTO usage_tiers (slug, display_name, quota_gb, duration_days, max_devices, routing_profile) VALUES ('download', 'دانلود / Download', 60, 30, 3, 'high_throughput')`,
+  `INSERT OR IGNORE INTO usage_tiers (slug, display_name, quota_gb, duration_days, max_devices, routing_profile) VALUES ('general', 'عمومی / General', 30, 30, 3, 'direct_ir')`,
+  `CREATE TABLE IF NOT EXISTS provisioned_accounts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    panel_id INTEGER NOT NULL,
+    sentra_user_id TEXT NOT NULL,
+    tier_slug TEXT NOT NULL CHECK(tier_slug IN ('browsing', 'gaming', 'download', 'general')),
+    sub_token TEXT NOT NULL UNIQUE,
+    remote_username_or_uuid TEXT NOT NULL,
+    remote_sub_url TEXT NOT NULL DEFAULT '',
+    max_devices INTEGER NOT NULL DEFAULT 3,
+    bound_device_ids_json TEXT NOT NULL DEFAULT '[]',
+    quota_bytes INTEGER NOT NULL DEFAULT 0,
+    used_upload_bytes INTEGER NOT NULL DEFAULT 0,
+    used_download_bytes INTEGER NOT NULL DEFAULT 0,
+    expire_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'quota_exceeded', 'revoked', 'expired')),
+    last_synced_at TEXT DEFAULT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_provisioned_accounts_token ON provisioned_accounts(sub_token)`,
+  `CREATE INDEX IF NOT EXISTS idx_provisioned_accounts_user ON provisioned_accounts(sentra_user_id, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_provisioned_accounts_panel_status ON provisioned_accounts(panel_id, status)`,
 ];
 
 type TursoClientFactory = (config: { url: string; authToken: string }) => TursoClientLike;
@@ -292,6 +353,15 @@ async function ensureTursoSchema(client: TursoClientLike, cacheKey: string): Pro
     }
   }
   schemaInitializedKey = cacheKey;
+}
+
+export async function ensureTursoClientReady(
+  env?: TursoEnvLike | null
+): Promise<TursoClientLike | null> {
+  const client = getTursoClient(env);
+  if (!client) return null;
+  await ensureTursoSchema(client, cachedSingletonKey);
+  return client;
 }
 
 function rowField(row: Record<string, unknown>, key: string): unknown {
@@ -950,4 +1020,174 @@ export async function upsertTelegramSourcesInTurso(
     return { ok: false };
   }
 }
+
+export interface TursoPurgeNodesSummary {
+  ok: boolean;
+  configured: boolean;
+  deletedHarvestedNodes: number;
+  deletedRunHistory: number;
+  totalDeleted: number;
+}
+
+/**
+ * Deletes all rows from `harvested_nodes` and `harvester_run_history` in Turso.
+ * Used by authenticated `POST /admin/nodes/purge` to execute a clean full slate purge.
+ */
+export async function purgeAllNodesInTurso(
+  env: TursoEnvLike | undefined | null
+): Promise<TursoPurgeNodesSummary> {
+  const client = getTursoClient(env);
+  if (!client) {
+    return {
+      ok: false,
+      configured: false,
+      deletedHarvestedNodes: 0,
+      deletedRunHistory: 0,
+      totalDeleted: 0,
+    };
+  }
+
+  try {
+    await ensureTursoSchema(client, cachedSingletonKey);
+    const [nodesCountRes, historyCountRes] = await Promise.all([
+      client.execute({ sql: 'SELECT COUNT(*) AS cnt FROM harvested_nodes' }),
+      client.execute({ sql: 'SELECT COUNT(*) AS cnt FROM harvester_run_history' }),
+    ]);
+
+    const nodesBefore = Number(
+      ((nodesCountRes?.rows?.[0] as unknown as Record<string, unknown> | undefined)?.cnt ?? 0)
+    );
+    const historyBefore = Number(
+      ((historyCountRes?.rows?.[0] as unknown as Record<string, unknown> | undefined)?.cnt ?? 0)
+    );
+
+    const deleteStmts = [
+      { sql: 'DELETE FROM harvested_nodes' },
+      { sql: 'DELETE FROM harvester_run_history' },
+    ];
+    if (typeof client.batch === 'function') {
+      await client.batch(deleteStmts, 'write');
+    } else {
+      for (const stmt of deleteStmts) {
+        await client.execute(stmt);
+      }
+    }
+
+    const deletedHarvestedNodes = Number.isFinite(nodesBefore) ? Math.max(0, nodesBefore) : 0;
+    const deletedRunHistory = Number.isFinite(historyBefore) ? Math.max(0, historyBefore) : 0;
+    return {
+      ok: true,
+      configured: true,
+      deletedHarvestedNodes,
+      deletedRunHistory,
+      totalDeleted: deletedHarvestedNodes + deletedRunHistory,
+    };
+  } catch (err) {
+    console.warn('[Sentra Turso Full Purge Warning]', err instanceof Error ? err.message : err);
+    return {
+      ok: false,
+      configured: true,
+      deletedHarvestedNodes: 0,
+      deletedRunHistory: 0,
+      totalDeleted: 0,
+    };
+  }
+}
+
+export interface TursoIntelligenceSnapshotRow {
+  id: number;
+  version: string;
+  etag: string;
+  payload_json: string;
+  source: string;
+  iran_cidr_count: number;
+  isp_count: number;
+  game_count: number;
+  updated_at: string;
+}
+
+export async function getLatestIntelligenceSnapshotFromTurso(
+  env: TursoEnvLike | undefined | null
+): Promise<TursoIntelligenceSnapshotRow | null> {
+  const client = getTursoClient(env);
+  if (!client) return null;
+
+  try {
+    await ensureTursoSchema(client, cachedSingletonKey);
+    const res = await client.execute({
+      sql: `SELECT id, version, etag, payload_json, source, iran_cidr_count, isp_count, game_count, updated_at
+            FROM intelligence_snapshots
+            ORDER BY updated_at DESC, id DESC
+            LIMIT 1`,
+    });
+    const raw = res?.rows?.[0] as unknown as Record<string, unknown> | undefined;
+    if (!raw || typeof raw.payload_json !== 'string' || !raw.payload_json.trim()) {
+      return null;
+    }
+    return {
+      id: Number(raw.id || 0),
+      version: String(raw.version || ''),
+      etag: String(raw.etag || ''),
+      payload_json: String(raw.payload_json),
+      source: String(raw.source || 'turso'),
+      iran_cidr_count: Number(raw.iran_cidr_count || 0),
+      isp_count: Number(raw.isp_count || 0),
+      game_count: Number(raw.game_count || 0),
+      updated_at: String(raw.updated_at || new Date().toISOString()),
+    };
+  } catch (err) {
+    console.warn('[Sentra Turso Intelligence Read Fallback]', err instanceof Error ? err.message : err);
+    return null;
+  }
+}
+
+export async function upsertIntelligenceSnapshotInTurso(
+  env: TursoEnvLike | undefined | null,
+  input: {
+    version: string;
+    etag: string;
+    payloadJson: string;
+    source: string;
+    iranCidrCount: number;
+    ispCount: number;
+    gameCount: number;
+    updatedAt?: string;
+  }
+): Promise<boolean> {
+  const client = getTursoClient(env);
+  if (!client) return false;
+
+  try {
+    await ensureTursoSchema(client, cachedSingletonKey);
+    const updatedAt = input.updatedAt || new Date().toISOString();
+    await client.execute({
+      sql: `INSERT INTO intelligence_snapshots (
+              version, etag, payload_json, source, iran_cidr_count, isp_count, game_count, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(version) DO UPDATE SET
+              etag = excluded.etag,
+              payload_json = excluded.payload_json,
+              source = excluded.source,
+              iran_cidr_count = excluded.iran_cidr_count,
+              isp_count = excluded.isp_count,
+              game_count = excluded.game_count,
+              updated_at = excluded.updated_at`,
+      args: [
+        input.version.slice(0, 64),
+        input.etag.slice(0, 96),
+        input.payloadJson,
+        input.source.slice(0, 64),
+        Math.max(0, Math.round(input.iranCidrCount)),
+        Math.max(0, Math.round(input.ispCount)),
+        Math.max(0, Math.round(input.gameCount)),
+        updatedAt,
+      ],
+    });
+    return true;
+  } catch (err) {
+    console.warn('[Sentra Turso Intelligence Write Warning]', err instanceof Error ? err.message : err);
+    return false;
+  }
+}
+
 

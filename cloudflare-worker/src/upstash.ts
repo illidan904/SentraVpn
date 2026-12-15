@@ -418,3 +418,66 @@ export async function setCachedSubPayloadRedis(
   );
 }
 
+/**
+ * Flushes all node, subscription, compiled config, ISP, and intelligence cache keys
+ * from Upstash Redis via bounded SCAN + DEL and bumps `cache:sub:version`.
+ */
+export async function flushNodeAndSubCachesUpstash(
+  env: UpstashEnv,
+  explicitKeys: string[] = []
+): Promise<{ ok: boolean; deletedKeys: number; epochBumped: boolean }> {
+  const creds = getUpstashCredentials(env);
+  if (!creds) {
+    return { ok: false, deletedKeys: 0, epochBumped: false };
+  }
+
+  const patterns = ['cache:nodes:*', 'cache:sub:*', 'cache:compiled:*', 'cache:isp:*', 'cache:intel:*'];
+  const keysToDelete = new Set<string>(
+    [
+      'cache:nodes:active',
+      'cache:nodes:snapshot',
+      'cache:wg_nodes',
+      'cache:sub:nodes',
+      'cache:compiled:free',
+      'cache:compiled:pro',
+      'cache:compiled:flow_plus',
+      ...explicitKeys,
+    ]
+      .map((k) => String(k || '').trim())
+      .filter(Boolean)
+  );
+
+  for (const pattern of patterns) {
+    let cursor = '0';
+    for (let iter = 0; iter < 10; iter += 1) {
+      const scanRes = await executeUpstashPipeline(creds, [['SCAN', cursor, 'MATCH', pattern, 'COUNT', 100]]);
+      const item = scanRes?.[0]?.result;
+      if (!Array.isArray(item) || item.length < 2) break;
+      cursor = String(item[0] ?? '0');
+      const batchKeys = Array.isArray(item[1]) ? item[1] : [];
+      for (const rawKey of batchKeys) {
+        const keyStr = String(rawKey || '').trim();
+        if (keyStr && keyStr !== UPSTASH_SUB_CACHE_VERSION_KEY) {
+          keysToDelete.add(keyStr);
+        }
+      }
+      if (cursor === '0') break;
+    }
+  }
+
+  let deletedKeys = 0;
+  const allKeys = Array.from(keysToDelete);
+  for (let i = 0; i < allKeys.length; i += 50) {
+    const chunk = allKeys.slice(i, i + 50);
+    const delRes = await executeUpstashPipeline(creds, [['DEL', ...chunk]]);
+    const count = Number(delRes?.[0]?.result ?? 0);
+    if (Number.isFinite(count) && count > 0) {
+      deletedKeys += count;
+    }
+  }
+
+  const epochBumped = await bumpSubCacheEpochRedis(env);
+  return { ok: true, deletedKeys, epochBumped };
+}
+
+

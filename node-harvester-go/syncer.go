@@ -45,6 +45,11 @@ func BuildSyncPayload(nodes []TestedNode) SyncPayload {
 				srcType = "feed"
 			}
 		}
+		sanitized := SanitizeOutbound(n.Outbound)
+		rawLink := strings.TrimSpace(n.RawLink)
+		if rawLink == "" {
+			rawLink = BuildCanonicalRawLinkFromOutbound(sanitized, fmt.Sprintf("Sentra-%s-%s", country, strings.ToUpper(n.Protocol)))
+		}
 		items = append(items, SyncNodePayload{
 			FingerprintSHA256: n.Fingerprint,
 			SourceID:          n.SourceID,
@@ -61,8 +66,8 @@ func BuildSyncPayload(nodes []TestedNode) SyncPayload {
 			SpeedBonus:        n.SpeedBonus,
 			QualityScore:      n.QualityScore,
 			QualityTier:       n.QualityTier,
-			OutboundJSON:      SanitizeOutbound(n.Outbound),
-			RawLink:           n.RawLink,
+			OutboundJSON:      sanitized,
+			RawLink:           rawLink,
 			VerifiedAt:        verifiedAt,
 		})
 	}
@@ -465,8 +470,10 @@ func BuildTursoBatchPipelineRequest(nodes []TestedNode, checkedAt, staleCutoffIS
 				verifiedAt = checkedAt
 			}
 			var rawLink any
-			if strings.TrimSpace(n.RawLink) != "" {
-				rawLink = strings.TrimSpace(n.RawLink)
+			if trimmed := strings.TrimSpace(n.RawLink); trimmed != "" {
+				rawLink = trimmed
+			} else if built := BuildCanonicalRawLinkFromOutbound(sanitized, displayName); built != "" {
+				rawLink = built
 			}
 			var srcID any
 			if strings.TrimSpace(n.SourceID) != "" {

@@ -202,6 +202,33 @@ const GAME_CATALOG: &[CatalogMatcher] = &[
         riot_keys: &[],
         bnet_hints: &[],
     },
+    CatalogMatcher {
+        id: "robrun",
+        name: "Robrun",
+        steam_app_ids: &[],
+        folder_hints: &["robrun", "robrun-game"],
+        epic_app_names: &["robrun"],
+        riot_keys: &[],
+        bnet_hints: &[],
+    },
+    CatalogMatcher {
+        id: "poe1",
+        name: "Path of Exile",
+        steam_app_ids: &["238960"],
+        folder_hints: &["path of exile", "pathofexile"],
+        epic_app_names: &["pathofexile"],
+        riot_keys: &[],
+        bnet_hints: &[],
+    },
+    CatalogMatcher {
+        id: "poe2",
+        name: "Path of Exile 2",
+        steam_app_ids: &["2694490"],
+        folder_hints: &["path of exile 2", "pathofexile2"],
+        epic_app_names: &["pathofexile2"],
+        riot_keys: &[],
+        bnet_hints: &[],
+    },
 ];
 
 fn record_game(
@@ -409,6 +436,11 @@ fn scan_common_launchers(found: &mut HashMap<String, DetectedInstalledGame>) {
             (r"C:\Battlestate Games", "BSG Launcher"),
             (r"D:\Battlestate Games", "BSG Launcher"),
             (r"C:\Program Files\Genshin Impact", "HoYoPlay"),
+            (r"C:\Program Files (x86)\Grinding Gear Games", "GGG Standalone"),
+            (r"C:\Program Files\Grinding Gear Games", "GGG Standalone"),
+            (r"D:\Grinding Gear Games", "GGG Standalone"),
+            (r"C:\Program Files\Robrun", "Robrun Launcher"),
+            (r"D:\Robrun", "Robrun Launcher"),
             (r"D:\Games", "Local Install"),
             (r"C:\Games", "Local Install"),
         ] {
@@ -492,5 +524,17 @@ mod tests {
         assert_eq!(paths.len(), 2);
         assert_eq!(paths[0].to_string_lossy(), r"C:\Program Files (x86)\Steam");
         assert_eq!(paths[1].to_string_lossy(), r"D:\SteamLibrary");
+    }
+
+    #[test]
+    fn catalog_includes_robrun_and_path_of_exile_1_and_2() {
+        let robrun = GAME_CATALOG.iter().find(|m| m.id == "robrun").expect("robrun missing");
+        assert!(robrun.folder_hints.contains(&"robrun"));
+
+        let poe1 = GAME_CATALOG.iter().find(|m| m.id == "poe1").expect("poe1 missing");
+        assert!(poe1.steam_app_ids.contains(&"238960"));
+
+        let poe2 = GAME_CATALOG.iter().find(|m| m.id == "poe2").expect("poe2 missing");
+        assert!(poe2.steam_app_ids.contains(&"2694490"));
     }
 }

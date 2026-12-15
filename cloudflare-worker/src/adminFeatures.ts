@@ -60,6 +60,7 @@ const LICENSE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
 export function getSuperAdminTelegramIds(env: Env): number[] {
   const raw = [
+    ...(env.ADMIN_TG_IDS ? env.ADMIN_TG_IDS.split(',') : []),
     ...(env.ADMIN_CHAT_IDS ? env.ADMIN_CHAT_IDS.split(',') : []),
     ...(env.ADMIN_TELEGRAM_ID ? env.ADMIN_TELEGRAM_ID.split(',') : []),
     ...(env.ADMIN_CHAT_ID ? env.ADMIN_CHAT_ID.split(',') : []),

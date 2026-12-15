@@ -7,8 +7,10 @@ export interface Env {
   ADMIN_CHAT_ID?: string;
   ADMIN_CHAT_IDS?: string;
   ADMIN_TELEGRAM_IDS?: string;
+  ADMIN_TG_IDS?: string;
   BOT_USERNAME?: string;
   PUBLIC_BASE_URL?: string;
+  ADMIN_SECRET?: string;
   QUALITY_SECRET?: string;
   QUALITY_ENGINE_SECRET?: string;
   HARVESTER_SECRET?: string;
@@ -31,6 +33,11 @@ export interface Env {
   UPSTASH_REDIS_REST_URL?: string;
   UPSTASH_REDIS_REST_TOKEN?: string;
   FIREFOX_RELAY_CREDENTIALS?: string;
+  PANEL_VAULT_KEY?: string;
+  TIER_QUOTA_BROWSING_GB?: string;
+  TIER_QUOTA_GAMING_GB?: string;
+  TIER_QUOTA_DOWNLOAD_GB?: string;
+  TIER_QUOTA_GENERAL_GB?: string;
 }
 
 export type ClientPlatform = 'windows' | 'android' | 'ios';

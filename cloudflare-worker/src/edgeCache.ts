@@ -24,6 +24,7 @@ export const EDGE_CACHE_PATHS = {
   CLIENT_VERSION: '/__edge_cache/v1/client/version',
   RULE_SETS_INDEX: '/__edge_cache/v1/client/rule-sets',
   BOOTSTRAP: '/__edge_cache/v1/bootstrap',
+  INTELLIGENCE: '/__edge_cache/v1/intelligence',
 } as const;
 
 /**
@@ -305,7 +306,22 @@ export async function invalidateEdgeNodesCache(
       EDGE_CACHE_PATHS.NODES_SNAPSHOT,
       EDGE_CACHE_PATHS.PUBLIC_NODES,
       EDGE_CACHE_PATHS.CLIENT_LOCATIONS,
+      '/nodes',
+      '/sub',
+      '/api/v1/nodes/snapshot',
     ],
+    origin
+  );
+}
+
+/**
+ * Purges Edge-cached `/v1/intelligence` snapshot entries immediately after updates.
+ */
+export async function invalidateEdgeIntelligenceCache(
+  origin?: string | Request | null
+): Promise<number> {
+  return await deleteEdgeCachePaths(
+    [EDGE_CACHE_PATHS.INTELLIGENCE, '/v1/intelligence', '/api/v1/intelligence'],
     origin
   );
 }

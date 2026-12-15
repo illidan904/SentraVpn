@@ -1332,6 +1332,10 @@ impl VpnManager {
             cfg!(target_os = "windows"),
         );
 
+        // Apply dedicated low-jitter game routing for Robrun & Path of Exile 1/2
+        // while keeping Iranian traffic on direct.
+        crate::config_manager::ConfigManager::apply_dedicated_game_routing(&mut staged_sb_cfg, true);
+
         #[cfg(target_os = "windows")]
         {
             if crate::config_manager::ConfigManager::has_tun_inbound(&staged_sb_cfg) {
@@ -1408,6 +1412,20 @@ impl VpnManager {
             // and strip Netlink-dependent route/TUN fields banned on unrooted Android.
             let mut singbox_payload = staged_sb_cfg.clone();
             crate::config_manager::ConfigManager::strip_android_netlink_fields(&mut singbox_payload);
+            if let Err(validation_errors) =
+                crate::config_manager::ConfigManager::validate_pre_connection_config(
+                    &singbox_payload,
+                    true,
+                )
+            {
+                let summary = validation_errors.join("; ");
+                warn!("[Android] Pre-connection config validation warning: {}", summary);
+                TelemetryService::emit_log(
+                    &app_handle,
+                    "WARN",
+                    &format!("[Android] Pre-connection config check reported: {}", summary),
+                );
+            }
             let active_server_label = selected_outbound_id
                 .clone()
                 .or_else(|| {
@@ -1477,11 +1495,13 @@ impl VpnManager {
                 let bin_path = singbox_bin.unwrap_or_else(|| PathBuf::from("sing-box.exe"));
                 info!("Validating candidate sing-box 1.14+ config before launch: {:?}", bin_path);
 
-                // Stage 1: Structural JSON check + `sing-box check -c candidate_config.json`
+                // Stage 1: Deep pre-connection validator + structural JSON check + `sing-box check -c candidate_config.json`
                 let precheck_err: Option<String> = if !candidate_staged {
                     Some("candidate_config.json was not staged".to_string())
                 } else if let Err(struct_err) = crate::config_manager::ConfigManager::validate_singbox_structure(sb_cfg) {
                     Some(struct_err)
+                } else if let Err(val_errs) = crate::config_manager::ConfigManager::validate_pre_connection_config(sb_cfg, false) {
+                    Some(format!("Pre-connection config validation failed: {}", val_errs.join("; ")))
                 } else if let Err(check_err) = crate::config_manager::ConfigManager::run_singbox_check(&bin_path, &candidate_singbox_path) {
                     Some(check_err)
                 } else {

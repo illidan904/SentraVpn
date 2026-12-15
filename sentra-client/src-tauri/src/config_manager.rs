@@ -89,6 +89,37 @@ pub const IR_SPLIT_DOMAIN_SUFFIXES: &[&str] = &[
 
 pub const IR_SPLIT_DOMAIN_KEYWORDS: &[&str] = &["bank", "shaparak"];
 
+pub const DEFAULT_DOMESTIC_DNS_SERVER: &str = "178.22.122.100";
+pub const GAME_ROUTING_OUTBOUND_TAG: &str = "Sentra Game";
+
+pub const DEDICATED_GAME_DOMAIN_SUFFIXES: &[&str] = &[
+    "robrun.com",
+    "robrun.gg",
+    "robrun.io",
+    "robrun-game.com",
+    "robruncdn.com",
+    "pathofexile.com",
+    "pathofexile2.com",
+    "poecdn.com",
+    "grindinggear.com",
+];
+
+pub const DEDICATED_GAME_DOMAIN_KEYWORDS: &[&str] = &[
+    "robrun",
+    "pathofexile",
+    "pathofexile2",
+    "poecdn",
+    "grindinggear",
+];
+
+pub const DEDICATED_GAME_PORTS: &[u16] = &[6112, 12995, 3724];
+pub const DEDICATED_GAME_PORT_RANGES: &[&str] = &[
+    "7777:7850",
+    "20481:20499",
+    "27000:27100",
+    "30000:30100",
+];
+
 pub struct ConfigManager;
 
 impl ConfigManager {
@@ -545,12 +576,17 @@ impl ConfigManager {
                 .cloned()
                 .unwrap_or_default();
 
-            if is_proxy_mode {
-                servers.retain(|s| s.get("type").and_then(|t| t.as_str()) != Some("fakeip"));
+            if is_proxy_mode || is_android {
+                servers.retain(|s| {
+                    s.get("type").and_then(|t| t.as_str()) != Some("fakeip")
+                        && s.get("tag").and_then(|t| t.as_str()) != Some("dns-fakeip")
+                });
             }
 
+            let domestic_dns_ip = crate::gaming_dns::get_preferred_domestic_dns_ip();
             let mut has_remote_dns = false;
             let mut has_direct_dns = false;
+            let mut has_local_fallback = false;
             let mut primary_remote_tag = String::new();
 
             for s in servers.iter_mut() {
@@ -565,8 +601,22 @@ impl ConfigManager {
                     .unwrap_or("")
                     .to_string();
 
-                if tag == "dns-direct" || ty == "local" {
+                if tag == "dns-direct" {
                     has_direct_dns = true;
+                    if let Some(obj) = s.as_object_mut() {
+                        obj.remove("detour");
+                        // Upgrade poisoned OS `local` resolver on dns-direct to low-ping Iranian UDP DNS
+                        if ty == "local" {
+                            obj.insert("type".to_string(), json!("udp"));
+                            obj.insert("server".to_string(), json!(domestic_dns_ip));
+                            obj.insert("server_port".to_string(), json!(53));
+                        }
+                    }
+                    continue;
+                }
+
+                if tag == "dns-local" || ty == "local" {
+                    has_local_fallback = true;
                     if let Some(obj) = s.as_object_mut() {
                         obj.remove("detour");
                     }
@@ -605,8 +655,17 @@ impl ConfigManager {
 
             if !has_direct_dns {
                 servers.push(json!({
+                    "type": "udp",
+                    "tag": "dns-direct",
+                    "server": domestic_dns_ip,
+                    "server_port": 53
+                }));
+            }
+
+            if !has_local_fallback {
+                servers.push(json!({
                     "type": "local",
-                    "tag": "dns-direct"
+                    "tag": "dns-local"
                 }));
             }
 
@@ -742,11 +801,124 @@ impl ConfigManager {
                     "external_controller": format!("127.0.0.1:{}", clash_port)
                 }),
             );
+            if is_proxy_mode || is_android {
+                if let Some(cache_file) = exp.get_mut("cache_file").and_then(|c| c.as_object_mut()) {
+                    cache_file.insert("store_fakeip".to_string(), json!(false));
+                }
+            }
         }
 
         Self::sanitize_singbox_config(config);
         if is_android {
             Self::strip_android_netlink_fields(config);
+        }
+    }
+
+    /// Injects dedicated low-jitter game routing for Robrun and Path of Exile 1 & 2
+    /// routed through `Sentra Game` (a fast-tolerance `urltest` outbound) while keeping
+    /// `.ir` / Iranian traffic on `direct`.
+    pub fn apply_dedicated_game_routing(config: &mut Value, enabled: bool) {
+        let concrete_tags: Vec<String> = config
+            .get("outbounds")
+            .and_then(|o| o.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter(|ob| {
+                        let ty = ob.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                        !matches!(ty, "selector" | "urltest" | "direct" | "block" | "dns" | "")
+                    })
+                    .filter_map(|ob| ob.get("tag").and_then(|v| v.as_str()).map(|s| s.to_string()))
+                    .filter(|t| !t.is_empty())
+                    .take(5)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if !enabled || concrete_tags.is_empty() {
+            if let Some(rules) = config
+                .get_mut("route")
+                .and_then(|r| r.get_mut("rules"))
+                .and_then(|r| r.as_array_mut())
+            {
+                rules.retain(|r| {
+                    r.get("outbound").and_then(|v| v.as_str()) != Some(GAME_ROUTING_OUTBOUND_TAG)
+                });
+            }
+            return;
+        }
+
+        // Ensure `Sentra Game` low-jitter urltest outbound exists
+        if let Some(outbounds) = config.get_mut("outbounds").and_then(|o| o.as_array_mut()) {
+            let mut found_game_outbound = false;
+            for ob in outbounds.iter_mut() {
+                if ob.get("tag").and_then(|v| v.as_str()) == Some(GAME_ROUTING_OUTBOUND_TAG) {
+                    ob["type"] = json!("urltest");
+                    ob["outbounds"] = json!(concrete_tags);
+                    ob["url"] = json!("https://www.gstatic.com/generate_204");
+                    ob["interval"] = json!("1m");
+                    ob["tolerance"] = json!(15);
+                    found_game_outbound = true;
+                    break;
+                }
+            }
+            if !found_game_outbound {
+                let insert_pos = outbounds
+                    .iter()
+                    .position(|ob| ob.get("type").and_then(|v| v.as_str()) == Some("urltest"))
+                    .map(|i| i + 1)
+                    .unwrap_or(0);
+                outbounds.insert(
+                    insert_pos,
+                    json!({
+                        "type": "urltest",
+                        "tag": GAME_ROUTING_OUTBOUND_TAG,
+                        "outbounds": concrete_tags,
+                        "url": "https://www.gstatic.com/generate_204",
+                        "interval": "1m",
+                        "tolerance": 15
+                    }),
+                );
+            }
+        }
+
+        // Inject Robrun & Path of Exile 1/2 domain + port rules right after IR split-tunnel rules
+        if let Some(rules) = config
+            .get_mut("route")
+            .and_then(|r| r.get_mut("rules"))
+            .and_then(|r| r.as_array_mut())
+        {
+            rules.retain(|r| {
+                r.get("outbound").and_then(|v| v.as_str()) != Some(GAME_ROUTING_OUTBOUND_TAG)
+            });
+
+            let insert_idx = rules
+                .iter()
+                .take_while(|r| {
+                    r.get("action").and_then(|a| a.as_str()) == Some("sniff")
+                        || r.get("action").and_then(|a| a.as_str()) == Some("hijack-dns")
+                        || r.get("ip_is_private").and_then(|v| v.as_bool()) == Some(true)
+                        || r.get("action").and_then(|a| a.as_str()) == Some("reject")
+                        || r.get("outbound").and_then(|o| o.as_str()) == Some("direct")
+                })
+                .count();
+
+            let game_rules = vec![
+                json!({
+                    "domain_suffix": DEDICATED_GAME_DOMAIN_SUFFIXES,
+                    "domain_keyword": DEDICATED_GAME_DOMAIN_KEYWORDS,
+                    "outbound": GAME_ROUTING_OUTBOUND_TAG
+                }),
+                json!({
+                    "network": ["tcp", "udp"],
+                    "port": DEDICATED_GAME_PORTS,
+                    "port_range": DEDICATED_GAME_PORT_RANGES,
+                    "outbound": GAME_ROUTING_OUTBOUND_TAG
+                }),
+            ];
+
+            for (offset, rule) in game_rules.into_iter().enumerate() {
+                rules.insert(insert_idx + offset, rule);
+            }
         }
     }
 
@@ -1297,6 +1469,280 @@ impl ConfigManager {
         }
 
         Ok(())
+    }
+
+    /// Deep pre-connection validator for sing-box 1.12+/1.14+ configs on both Desktop and Android.
+    /// Catches broken outbounds, invalid ports/credentials, missing Reality keys, object tls.fragment,
+    /// multiplex+flow conflicts, dangling DNS/route tags, deprecated geosite/geoip/dns-out, and
+    /// Android Netlink/FakeIP incompatibilities BEFORE invoking `sing-box` or Android VpnService.
+    pub fn validate_pre_connection_config(
+        config: &Value,
+        is_android: bool,
+    ) -> Result<(), Vec<String>> {
+        let mut errors: Vec<String> = Vec::new();
+        let Some(root) = config.as_object() else {
+            return Err(vec!["config root must be a JSON object".to_string()]);
+        };
+
+        // 1. Validate inbounds
+        let mut has_tun = false;
+        let Some(inbounds) = root.get("inbounds").and_then(|v| v.as_array()) else {
+            errors.push("missing required `inbounds` array".to_string());
+            return Err(errors);
+        };
+        if inbounds.is_empty() {
+            errors.push("`inbounds` array is empty".to_string());
+        }
+        for (idx, ib) in inbounds.iter().enumerate() {
+            let ib_type = ib.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if ib_type == "tun" {
+                has_tun = true;
+                if is_android {
+                    errors.push(format!(
+                        "inbounds[{}]: `tun` inbound is banned on unrooted Android (must use `mixed` + tun2socks)",
+                        idx
+                    ));
+                }
+            }
+            if is_android {
+                for banned in ["auto_route", "strict_route", "interface_name"] {
+                    if ib.get(banned).is_some() {
+                        errors.push(format!(
+                            "inbounds[{}]: Netlink field `{}` is forbidden on Android",
+                            idx, banned
+                        ));
+                    }
+                }
+            }
+        }
+
+        // 2. Validate outbounds
+        let mut outbound_tags: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut concrete_proxy_count = 0usize;
+        if let Some(outbounds) = root.get("outbounds").and_then(|v| v.as_array()) {
+            if outbounds.is_empty() {
+                errors.push("`outbounds` array is empty".to_string());
+            }
+            for (idx, ob) in outbounds.iter().enumerate() {
+                let Some(obj) = ob.as_object() else {
+                    errors.push(format!("outbounds[{}] must be an object", idx));
+                    continue;
+                };
+                let tag = obj.get("tag").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let ty = obj
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if !tag.is_empty() {
+                    outbound_tags.insert(tag.to_string());
+                } else {
+                    errors.push(format!("outbounds[{}] (type={}) is missing `tag`", idx, ty));
+                }
+                if ty == "dns" {
+                    errors.push(format!(
+                        "outbounds[{}] ({}): legacy `type: dns` outbound is removed in sing-box 1.12+",
+                        idx, tag
+                    ));
+                    continue;
+                }
+                if matches!(ty.as_str(), "selector" | "urltest" | "direct" | "block" | "") {
+                    continue;
+                }
+                concrete_proxy_count += 1;
+
+                let server = obj.get("server").and_then(|v| v.as_str()).unwrap_or("").trim();
+                if server.is_empty()
+                    || server == "127.0.0.1"
+                    || server == "0.0.0.0"
+                    || server.eq_ignore_ascii_case("localhost")
+                {
+                    errors.push(format!(
+                        "outbounds[{}] ({}): invalid or loopback server `{}`",
+                        idx, tag, server
+                    ));
+                }
+                let port = obj.get("server_port").and_then(|v| v.as_u64()).unwrap_or(0);
+                if !(1..=65535).contains(&port) {
+                    errors.push(format!(
+                        "outbounds[{}] ({}): invalid server_port {}",
+                        idx, tag, port
+                    ));
+                }
+
+                // Credentials check
+                match ty.as_str() {
+                    "vless" | "vmess" | "tuic" => {
+                        if obj.get("uuid").and_then(|v| v.as_str()).unwrap_or("").trim().is_empty() {
+                            errors.push(format!("outbounds[{}] ({}): missing `uuid`", idx, tag));
+                        }
+                    }
+                    "trojan" | "hysteria2" | "hy2" | "shadowsocks" | "ss" => {
+                        if obj.get("password").and_then(|v| v.as_str()).unwrap_or("").trim().is_empty() {
+                            errors.push(format!("outbounds[{}] ({}): missing `password`", idx, tag));
+                        }
+                    }
+                    _ => {}
+                }
+
+                // TLS / Reality / fragment / multiplex+flow checks
+                if let Some(tls) = obj.get("tls").and_then(|v| v.as_object()) {
+                    if let Some(frag) = tls.get("fragment") {
+                        if !frag.is_boolean() {
+                            errors.push(format!(
+                                "outbounds[{}] ({}): `tls.fragment` must be a boolean in sing-box 1.12+",
+                                idx, tag
+                            ));
+                        }
+                    }
+                    if let Some(reality) = tls.get("reality").and_then(|v| v.as_object()) {
+                        if reality.get("enabled").and_then(|v| v.as_bool()) == Some(true) {
+                            let pbk = reality
+                                .get("public_key")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .trim();
+                            if pbk.is_empty() {
+                                errors.push(format!(
+                                    "outbounds[{}] ({}): Reality enabled without `public_key`",
+                                    idx, tag
+                                ));
+                            }
+                            let utls_enabled = tls
+                                .get("utls")
+                                .and_then(|v| v.get("enabled"))
+                                .and_then(|v| v.as_bool())
+                                == Some(true);
+                            if !utls_enabled {
+                                errors.push(format!(
+                                    "outbounds[{}] ({}): Reality requires `tls.utls.enabled = true`",
+                                    idx, tag
+                                ));
+                            }
+                        }
+                    }
+                }
+                let has_flow = !obj.get("flow").and_then(|v| v.as_str()).unwrap_or("").trim().is_empty();
+                let has_mux = obj
+                    .get("multiplex")
+                    .and_then(|v| v.get("enabled"))
+                    .and_then(|v| v.as_bool())
+                    == Some(true);
+                if has_flow && has_mux {
+                    errors.push(format!(
+                        "outbounds[{}] ({}): XTLS `flow` cannot be combined with `multiplex.enabled`",
+                        idx, tag
+                    ));
+                }
+            }
+        } else {
+            errors.push("missing required `outbounds` array".to_string());
+        }
+
+        if concrete_proxy_count == 0 && !outbound_tags.contains("direct") {
+            errors.push("no usable concrete proxy or direct outbound found".to_string());
+        }
+
+        // 3. Validate DNS
+        let mut dns_tags: std::collections::HashSet<String> = std::collections::HashSet::new();
+        if let Some(dns) = root.get("dns").and_then(|v| v.as_object()) {
+            if let Some(servers) = dns.get("servers").and_then(|v| v.as_array()) {
+                if servers.is_empty() {
+                    errors.push("`dns.servers` array is empty".to_string());
+                }
+                for (idx, srv) in servers.iter().enumerate() {
+                    let s_tag = srv.get("tag").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let s_type = srv.get("type").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if !s_tag.is_empty() {
+                        dns_tags.insert(s_tag.to_string());
+                    }
+                    if (is_android || !has_tun) && (s_type == "fakeip" || s_tag == "dns-fakeip") {
+                        errors.push(format!(
+                            "dns.servers[{}]: `fakeip` is incompatible with Android/mixed-only inbound",
+                            idx
+                        ));
+                    }
+                    if let Some(detour) = srv.get("detour").and_then(|v| v.as_str()) {
+                        if !detour.is_empty() && !outbound_tags.contains(detour) {
+                            errors.push(format!(
+                                "dns.servers[{}] ({}): detour `{}` does not exist in outbounds",
+                                idx, s_tag, detour
+                            ));
+                        }
+                    }
+                }
+            }
+            if let Some(dns_final) = dns.get("final").and_then(|v| v.as_str()) {
+                if !dns_final.is_empty() && !dns_tags.is_empty() && !dns_tags.contains(dns_final) {
+                    errors.push(format!(
+                        "dns.final `{}` does not exist in dns.servers",
+                        dns_final
+                    ));
+                }
+            }
+        }
+
+        // 4. Validate route
+        if let Some(route) = root.get("route").and_then(|v| v.as_object()) {
+            if is_android {
+                if route.contains_key("auto_detect_interface") {
+                    errors.push("route.auto_detect_interface is forbidden on Android".to_string());
+                }
+                if route.contains_key("default_interface") {
+                    errors.push("route.default_interface is forbidden on Android".to_string());
+                }
+            }
+            if let Some(route_final) = route.get("final").and_then(|v| v.as_str()) {
+                if !route_final.is_empty() && !outbound_tags.contains(route_final) {
+                    errors.push(format!(
+                        "route.final `{}` does not exist in outbounds",
+                        route_final
+                    ));
+                }
+            } else {
+                errors.push("route.final is missing".to_string());
+            }
+            if let Some(resolver) = route.get("default_domain_resolver").and_then(|v| v.as_str()) {
+                if !resolver.is_empty() && !dns_tags.is_empty() && !dns_tags.contains(resolver) {
+                    errors.push(format!(
+                        "route.default_domain_resolver `{}` does not exist in dns.servers",
+                        resolver
+                    ));
+                }
+            }
+            if let Some(rules) = route.get("rules").and_then(|v| v.as_array()) {
+                for (idx, rule) in rules.iter().enumerate() {
+                    if rule.get("geosite").is_some() || rule.get("geoip").is_some() {
+                        errors.push(format!(
+                            "route.rules[{}]: deprecated geosite/geoip field found",
+                            idx
+                        ));
+                    }
+                    if let Some(ob) = rule.get("outbound").and_then(|v| v.as_str()) {
+                        if ob == "dns-out" {
+                            errors.push(format!(
+                                "route.rules[{}]: legacy `outbound: dns-out` must use `action: hijack-dns`",
+                                idx
+                            ));
+                        } else if !ob.is_empty() && !outbound_tags.contains(ob) {
+                            errors.push(format!(
+                                "route.rules[{}]: outbound `{}` does not exist in outbounds",
+                                idx, ob
+                            ));
+                        }
+                    }
+                }
+            }
+        } else {
+            errors.push("missing required `route` object".to_string());
+        }
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
     }
 
     /// Executes `sing-box check -c <config_path>` synchronously before launching the sidecar
@@ -1961,5 +2407,125 @@ mod tests {
         assert_eq!(remaining.len(), 2);
         assert_eq!(remaining[0]["outbounds"], json!(["direct"]));
         assert_eq!(remaining[0]["default"], json!("direct"));
+    }
+
+    #[test]
+    fn android_normalization_strips_fakeip_upgrades_dns_direct_and_passes_pre_connection_validator() {
+        let mut cfg = json!({
+            "inbounds": [
+                {
+                    "type": "tun",
+                    "tag": "tun-in",
+                    "interface_name": "sentra-tun",
+                    "auto_route": true,
+                    "strict_route": true
+                }
+            ],
+            "outbounds": [
+                { "type": "urltest", "tag": "Sentra Auto", "outbounds": ["node-1"] },
+                {
+                    "type": "vless",
+                    "tag": "node-1",
+                    "server": "198.51.100.42",
+                    "server_port": 443,
+                    "uuid": "11111111-1111-1111-1111-111111111111",
+                    "tls": {
+                        "enabled": true,
+                        "server_name": "www.microsoft.com",
+                        "utls": { "enabled": true, "fingerprint": "chrome" },
+                        "reality": { "enabled": true, "public_key": "valid-pbk-1234", "short_id": "12ab" }
+                    }
+                },
+                { "type": "direct", "tag": "direct" }
+            ],
+            "dns": {
+                "servers": [
+                    { "type": "fakeip", "tag": "dns-fakeip", "inet4_range": "198.18.0.0/15" },
+                    { "type": "https", "tag": "dns-doh", "server": "1.1.1.1", "server_port": 443, "path": "/dns-query" },
+                    { "type": "local", "tag": "dns-direct" }
+                ],
+                "rules": [
+                    { "query_type": ["A", "AAAA"], "server": "dns-fakeip" }
+                ],
+                "final": "dns-fakeip"
+            },
+            "route": {
+                "auto_detect_interface": true,
+                "rules": [],
+                "final": "Sentra Auto"
+            },
+            "experimental": {
+                "cache_file": { "enabled": true, "store_fakeip": true }
+            }
+        });
+
+        ConfigManager::normalize_routing_and_dns_for_target(&mut cfg, "tunnel", 20808, 9090, false, true);
+        ConfigManager::apply_dedicated_game_routing(&mut cfg, true);
+
+        // Android must NOT contain fakeip servers or rules
+        let dns_servers = cfg["dns"]["servers"].as_array().unwrap();
+        assert!(dns_servers.iter().all(|s| s["type"] != json!("fakeip") && s["tag"] != json!("dns-fakeip")));
+        assert_eq!(cfg["experimental"]["cache_file"]["store_fakeip"], json!(false));
+
+        // dns-direct must be upgraded from poisoned `local` to low-ping domestic UDP DNS
+        let dns_direct = dns_servers.iter().find(|s| s["tag"] == json!("dns-direct")).unwrap();
+        assert_eq!(dns_direct["type"], json!("udp"));
+        assert!(dns_direct["server"].as_str().unwrap_or("").contains('.'));
+
+        // Robrun & Path of Exile 1/2 rules routed via Sentra Game
+        let route_rules = cfg["route"]["rules"].as_array().unwrap();
+        let game_domain_rule = route_rules
+            .iter()
+            .find(|r| r.get("outbound") == Some(&json!(GAME_ROUTING_OUTBOUND_TAG)) && r.get("domain_suffix").is_some())
+            .expect("missing dedicated game domain routing rule");
+        let suffixes = game_domain_rule["domain_suffix"].as_array().unwrap();
+        assert!(suffixes.contains(&json!("robrun.com")));
+        assert!(suffixes.contains(&json!("pathofexile.com")));
+        assert!(suffixes.contains(&json!("pathofexile2.com")));
+
+        // Deep pre-connection validator passes cleanly for Android
+        assert!(ConfigManager::validate_pre_connection_config(&cfg, true).is_ok());
+    }
+
+    #[test]
+    fn pre_connection_validator_catches_broken_reality_multiplex_conflict_and_android_fakeip() {
+        let broken = json!({
+            "inbounds": [{ "type": "tun", "tag": "tun-in", "auto_route": true }],
+            "outbounds": [
+                {
+                    "type": "vless",
+                    "tag": "broken-reality",
+                    "server": "127.0.0.1",
+                    "server_port": 0,
+                    "uuid": "",
+                    "flow": "xtls-rprx-vision",
+                    "multiplex": { "enabled": true },
+                    "tls": {
+                        "enabled": true,
+                        "fragment": { "enabled": true },
+                        "reality": { "enabled": true, "public_key": "" }
+                    }
+                }
+            ],
+            "dns": {
+                "servers": [{ "type": "fakeip", "tag": "dns-fakeip" }],
+                "final": "missing-dns"
+            },
+            "route": {
+                "auto_detect_interface": true,
+                "rules": [{ "geosite": "ir", "outbound": "dns-out" }],
+                "final": "missing-outbound"
+            }
+        });
+
+        let errs = ConfigManager::validate_pre_connection_config(&broken, true)
+            .expect_err("broken Android config must fail pre-connection validation");
+        let joined = errs.join(" | ");
+        assert!(joined.contains("`tun` inbound is banned"));
+        assert!(joined.contains("invalid or loopback server"));
+        assert!(joined.contains("Reality enabled without `public_key`"));
+        assert!(joined.contains("cannot be combined with `multiplex.enabled`"));
+        assert!(joined.contains("`fakeip` is incompatible"));
+        assert!(joined.contains("deprecated geosite/geoip"));
     }
 }

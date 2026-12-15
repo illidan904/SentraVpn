@@ -622,48 +622,93 @@ jobs:
           gradle.startParameter.showStacktrace = org.gradle.api.logging.configuration.ShowStacktrace.ALWAYS
           EOF
 
-      - name: Ensure Android Maven repositories in settings.gradle.kts
+      - name: Ensure Android Maven repositories in settings.gradle.kts & build.gradle.kts
         working-directory: sentra-client/src-tauri/gen/android
         shell: bash
         run: |
           set -euo pipefail
-          echo "Ensure Android Maven repositories in settings.gradle.kts" > "$STEP_TRACKER_FILE"
+          echo "Ensure Android Maven repositories in settings.gradle.kts & build.gradle.kts" > "$STEP_TRACKER_FILE"
           node -e '
             const fs = require("fs");
-            const settingsPath = "settings.gradle.kts";
-            let content = fs.readFileSync(settingsPath, "utf8");
-            const hasPluginPortal = content.includes("gradlePluginPortal()");
-            const hasJitpack = content.includes("jitpack.io");
-            const hasPluginMgmt = /pluginManagement\s*\{/.test(content);
-            const hasDepRes = /dependencyResolutionManagement\s*\{/.test(content);
 
-            if (!hasPluginMgmt || !hasDepRes || !hasPluginPortal || !hasJitpack) {
-              const bodyStart = content.indexOf("rootProject.name");
-              const tail = bodyStart >= 0 ? content.slice(bodyStart) : content;
-              const header = [
+            const repoLines = [
+              "        mavenCentral()",
+              "        google()",
+              "        gradlePluginPortal()",
+              "        maven { url = uri(\"https://jitpack.io\") }",
+            ].join("\n");
+
+            const settingsPath = "settings.gradle.kts";
+            const settingsContent = fs.readFileSync(settingsPath, "utf8");
+            const bodyStart = settingsContent.indexOf("rootProject.name");
+            const settingsTail = bodyStart >= 0 ? settingsContent.slice(bodyStart) : settingsContent;
+            const settingsHeader = [
+              "pluginManagement {",
+              "    repositories {",
+              repoLines,
+              "    }",
+              "}",
+              "dependencyResolutionManagement {",
+              "    repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)",
+              "    repositories {",
+              repoLines,
+              "    }",
+              "}",
+              ""
+            ].join("\n");
+            fs.writeFileSync(settingsPath, settingsHeader + settingsTail);
+
+            const rootBuildPath = "build.gradle.kts";
+            let rootBuild = fs.readFileSync(rootBuildPath, "utf8");
+            const buildscriptBlock = [
+              "buildscript {",
+              "    repositories {",
+              repoLines,
+              "    }",
+              "}",
+              ""
+            ].join("\n");
+            const pluginsIdx = rootBuild.search(/^\s*plugins\s*\{/m);
+            if (pluginsIdx >= 0) {
+              rootBuild = buildscriptBlock + "\n" + rootBuild.slice(pluginsIdx).replace(/^\n+/, "");
+            } else if (/^\s*buildscript\s*\{[\s\S]*?\n\}/m.test(rootBuild)) {
+              rootBuild = rootBuild.replace(/^\s*buildscript\s*\{[\s\S]*?\n\}\s*/m, buildscriptBlock + "\n");
+            } else {
+              rootBuild = buildscriptBlock + "\n" + rootBuild;
+            }
+            fs.writeFileSync(rootBuildPath, rootBuild);
+
+            const buildSrcPath = "buildSrc/build.gradle.kts";
+            if (fs.existsSync(buildSrcPath)) {
+              const buildSrcSettings = [
                 "pluginManagement {",
                 "    repositories {",
-                "        google()",
-                "        mavenCentral()",
-                "        gradlePluginPortal()",
-                "        maven { url = uri(\"https://jitpack.io\") }",
-                "    }",
-                "}",
-                "dependencyResolutionManagement {",
-                "    repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)",
-                "    repositories {",
-                "        google()",
-                "        mavenCentral()",
-                "        gradlePluginPortal()",
-                "        maven { url = uri(\"https://jitpack.io\") }",
+                repoLines,
                 "    }",
                 "}",
                 ""
               ].join("\n");
-              content = header + tail;
-              fs.writeFileSync(settingsPath, content);
+              fs.writeFileSync("buildSrc/settings.gradle.kts", buildSrcSettings);
+
+              let buildSrc = fs.readFileSync(buildSrcPath, "utf8");
+              const buildSrcRepos = [
+                "repositories {",
+                "    mavenCentral()",
+                "    google()",
+                "    gradlePluginPortal()",
+                "    maven { url = uri(\"https://jitpack.io\") }",
+                "}"
+              ].join("\n");
+              if (/^\s*repositories\s*\{[\s\S]*?\n\}/m.test(buildSrc)) {
+                buildSrc = buildSrc.replace(/^\s*repositories\s*\{[\s\S]*?\n\}/m, buildSrcRepos);
+              } else {
+                buildSrc = buildSrc + "\n" + buildSrcRepos + "\n";
+              }
+              fs.writeFileSync(buildSrcPath, buildSrc);
             }
-            console.log("Verified settings.gradle.kts repositories:\n" + fs.readFileSync(settingsPath, "utf8"));
+
+            console.log("Verified settings.gradle.kts:\n" + fs.readFileSync(settingsPath, "utf8"));
+            console.log("Verified build.gradle.kts:\n" + fs.readFileSync(rootBuildPath, "utf8"));
           ' | tee -a "$BUILD_LOG_FILE"
 
       - name: Build production frontend bundle

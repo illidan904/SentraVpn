@@ -6,16 +6,116 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::net::{IpAddr, Ipv4Addr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 #[cfg(not(target_os = "android"))]
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use tauri::AppHandle;
 #[cfg(not(target_os = "android"))]
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 use tracing::{info, warn};
+
+pub const INTELLIGENCE_CACHE_FILE: &str = "intelligence_cache.json";
+
+#[derive(Debug, Clone, Copy)]
+pub struct SmartDnsEndpoint {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub address: &'static str,
+    pub protocol: &'static str, // "udp" | "https"
+    pub role: &'static str,     // "domestic" | "global"
+}
+
+pub const SMART_DNS_DOMESTIC_RESOLVERS: &[SmartDnsEndpoint] = &[
+    SmartDnsEndpoint { id: "shecan-primary", name: "Shecan Primary", address: "178.22.122.100", protocol: "udp", role: "domestic" },
+    SmartDnsEndpoint { id: "shecan-secondary", name: "Shecan Secondary", address: "185.51.200.2", protocol: "udp", role: "domestic" },
+    SmartDnsEndpoint { id: "radar-primary", name: "Radar Game Primary", address: "10.202.10.10", protocol: "udp", role: "domestic" },
+    SmartDnsEndpoint { id: "radar-secondary", name: "Radar Game Secondary", address: "10.202.10.11", protocol: "udp", role: "domestic" },
+    SmartDnsEndpoint { id: "electro-primary", name: "Electro Primary", address: "78.157.42.100", protocol: "udp", role: "domestic" },
+    SmartDnsEndpoint { id: "electro-secondary", name: "Electro Secondary", address: "78.157.42.101", protocol: "udp", role: "domestic" },
+];
+
+pub const SMART_DNS_GLOBAL_ENCRYPTED_RESOLVERS: &[SmartDnsEndpoint] = &[
+    SmartDnsEndpoint { id: "cloudflare-doh", name: "Cloudflare DoH", address: "https://1.1.1.1/dns-query", protocol: "https", role: "global" },
+    SmartDnsEndpoint { id: "quad9-doh", name: "Quad9 DoH", address: "https://9.9.9.9/dns-query", protocol: "https", role: "global" },
+    SmartDnsEndpoint { id: "google-doh", name: "Google DoH", address: "https://8.8.8.8/dns-query", protocol: "https", role: "global" },
+    SmartDnsEndpoint { id: "adguard-dns", name: "AdGuard DNS", address: "94.140.14.14", protocol: "udp", role: "global" },
+];
+
+static PREFERRED_DOMESTIC_DNS: OnceLock<RwLock<String>> = OnceLock::new();
+
+fn preferred_domestic_dns_lock() -> &'static RwLock<String> {
+    PREFERRED_DOMESTIC_DNS
+        .get_or_init(|| RwLock::new(crate::config_manager::DEFAULT_DOMESTIC_DNS_SERVER.to_string()))
+}
+
+pub fn get_preferred_domestic_dns_ip() -> String {
+    preferred_domestic_dns_lock()
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| crate::config_manager::DEFAULT_DOMESTIC_DNS_SERVER.to_string())
+}
+
+pub fn set_preferred_domestic_dns_ip(ip: &str) {
+    if validate_dns_ipv4(ip).is_ok() {
+        if let Ok(mut guard) = preferred_domestic_dns_lock().write() {
+            *guard = ip.trim().to_string();
+        }
+    }
+}
+
+pub fn preferred_domestic_dns_for_isp(isp_hint: Option<&str>) -> &'static str {
+    let norm = isp_hint
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if norm.contains("irancell") || norm.contains("mtn") || norm.contains("rightel") || norm.contains("shatel-mobile") {
+        "10.202.10.10"
+    } else if norm.contains("asiatech") || norm.contains("parsonline") || norm.contains("afranet") || norm.contains("respina") {
+        "78.157.42.100"
+    } else if norm.contains("pishgaman") || norm.contains("sabanet") {
+        "185.51.200.2"
+    } else {
+        // MCI, TCI/Mokhaberat, Shatel, MobinNet, HiWEB, Zitel, default
+        "178.22.122.100"
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SmartDnsRaceEntry {
+    pub id: String,
+    pub name: String,
+    pub address: String,
+    pub protocol: String,
+    pub role: String,
+    pub latency_ms: Option<u32>,
+    pub reachable: bool,
+    pub poisoned: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SmartDnsRaceReport {
+    pub isp_hint: Option<String>,
+    pub best_domestic: String,
+    pub best_global: String,
+    pub domestic_ranked: Vec<SmartDnsRaceEntry>,
+    pub global_ranked: Vec<SmartDnsRaceEntry>,
+    pub raced_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CachedIntelligenceEnvelope {
+    #[serde(default)]
+    pub etag: String,
+    #[serde(default)]
+    pub fetched_at: String,
+    #[serde(default)]
+    pub source_url: String,
+    #[serde(default)]
+    pub snapshot: Value,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GamingDnsProbeResult {
@@ -764,6 +864,266 @@ impl GamingDnsManager {
     }
 }
 
+/// Races all 6 Iranian domestic direct DNS resolvers and 4 global encrypted resolvers in parallel,
+/// filtering out poisoned (`10.10.34.x` / loopback) responses, updates the active low-ping domestic
+/// DNS winner used by `ConfigManager`, and returns the full ranked report.
+pub async fn race_smart_dns_resolvers(
+    isp_hint: Option<&str>,
+    timeout_ms: u64,
+) -> SmartDnsRaceReport {
+    let clamped_timeout = timeout_ms.clamp(400, 3500);
+    let isp_default = preferred_domestic_dns_for_isp(isp_hint).to_string();
+
+    let mut domestic_tasks = tokio::task::JoinSet::new();
+    for entry in SMART_DNS_DOMESTIC_RESOLVERS {
+        let ep = *entry;
+        domestic_tasks.spawn(async move {
+            let Ok(ip) = ep.address.parse::<Ipv4Addr>() else {
+                return SmartDnsRaceEntry {
+                    id: ep.id.to_string(),
+                    name: ep.name.to_string(),
+                    address: ep.address.to_string(),
+                    protocol: ep.protocol.to_string(),
+                    role: ep.role.to_string(),
+                    latency_ms: None,
+                    reachable: false,
+                    poisoned: false,
+                };
+            };
+            match query_single_domain_udp(ip, "www.google.com", clamped_timeout).await {
+                Ok((lat, rcode, ips)) => {
+                    let poisoned = rcode != 0
+                        || ips.is_empty()
+                        || ips.iter().any(|addr| classify_poisoned_answer_ipv4(*addr).is_some());
+                    SmartDnsRaceEntry {
+                        id: ep.id.to_string(),
+                        name: ep.name.to_string(),
+                        address: ep.address.to_string(),
+                        protocol: ep.protocol.to_string(),
+                        role: ep.role.to_string(),
+                        latency_ms: Some(lat),
+                        reachable: !poisoned,
+                        poisoned,
+                    }
+                }
+                Err(_) => SmartDnsRaceEntry {
+                    id: ep.id.to_string(),
+                    name: ep.name.to_string(),
+                    address: ep.address.to_string(),
+                    protocol: ep.protocol.to_string(),
+                    role: ep.role.to_string(),
+                    latency_ms: None,
+                    reachable: false,
+                    poisoned: false,
+                },
+            }
+        });
+    }
+
+    let mut global_tasks = tokio::task::JoinSet::new();
+    for entry in SMART_DNS_GLOBAL_ENCRYPTED_RESOLVERS {
+        let ep = *entry;
+        global_tasks.spawn(async move {
+            if ep.protocol == "udp" {
+                if let Ok(ip) = ep.address.parse::<Ipv4Addr>() {
+                    match query_single_domain_udp(ip, "www.google.com", clamped_timeout).await {
+                        Ok((lat, rcode, ips)) => {
+                            let poisoned = rcode != 0
+                                || ips.iter().any(|addr| classify_poisoned_answer_ipv4(*addr).is_some());
+                            return SmartDnsRaceEntry {
+                                id: ep.id.to_string(),
+                                name: ep.name.to_string(),
+                                address: ep.address.to_string(),
+                                protocol: ep.protocol.to_string(),
+                                role: ep.role.to_string(),
+                                latency_ms: Some(lat),
+                                reachable: !poisoned && !ips.is_empty(),
+                                poisoned,
+                            };
+                        }
+                        Err(_) => {}
+                    }
+                }
+            } else {
+                // HTTPS DoH TCP-443 handshake RTT probe
+                let host = ep
+                    .address
+                    .trim_start_matches("https://")
+                    .split('/')
+                    .next()
+                    .unwrap_or("1.1.1.1");
+                if let Ok(ip) = host.parse::<Ipv4Addr>() {
+                    let started = Instant::now();
+                    if let Ok(Ok(stream)) = tokio::time::timeout(
+                        Duration::from_millis(clamped_timeout),
+                        tokio::net::TcpStream::connect((ip, 443)),
+                    )
+                    .await
+                    {
+                        drop(stream);
+                        return SmartDnsRaceEntry {
+                            id: ep.id.to_string(),
+                            name: ep.name.to_string(),
+                            address: ep.address.to_string(),
+                            protocol: ep.protocol.to_string(),
+                            role: ep.role.to_string(),
+                            latency_ms: Some(started.elapsed().as_millis().max(1) as u32),
+                            reachable: true,
+                            poisoned: false,
+                        };
+                    }
+                }
+            }
+            SmartDnsRaceEntry {
+                id: ep.id.to_string(),
+                name: ep.name.to_string(),
+                address: ep.address.to_string(),
+                protocol: ep.protocol.to_string(),
+                role: ep.role.to_string(),
+                latency_ms: None,
+                reachable: false,
+                poisoned: false,
+            }
+        });
+    }
+
+    let mut domestic_ranked = Vec::with_capacity(SMART_DNS_DOMESTIC_RESOLVERS.len());
+    while let Some(res) = domestic_tasks.join_next().await {
+        if let Ok(entry) = res {
+            domestic_ranked.push(entry);
+        }
+    }
+    domestic_ranked.sort_by_key(|e| {
+        if e.reachable {
+            (0u8, e.latency_ms.unwrap_or(9999))
+        } else {
+            (1u8, e.latency_ms.unwrap_or(9999))
+        }
+    });
+
+    let mut global_ranked = Vec::with_capacity(SMART_DNS_GLOBAL_ENCRYPTED_RESOLVERS.len());
+    while let Some(res) = global_tasks.join_next().await {
+        if let Ok(entry) = res {
+            global_ranked.push(entry);
+        }
+    }
+    global_ranked.sort_by_key(|e| {
+        if e.reachable {
+            (0u8, e.latency_ms.unwrap_or(9999))
+        } else {
+            (1u8, e.latency_ms.unwrap_or(9999))
+        }
+    });
+
+    let best_domestic = domestic_ranked
+        .iter()
+        .find(|e| e.reachable && !e.poisoned)
+        .map(|e| e.address.clone())
+        .unwrap_or(isp_default);
+
+    set_preferred_domestic_dns_ip(&best_domestic);
+
+    let best_global = global_ranked
+        .iter()
+        .find(|e| e.reachable && !e.poisoned)
+        .map(|e| e.address.clone())
+        .unwrap_or_else(|| "https://1.1.1.1/dns-query".to_string());
+
+    SmartDnsRaceReport {
+        isp_hint: isp_hint.map(|s| s.to_string()),
+        best_domestic,
+        best_global,
+        domestic_ranked,
+        global_ranked,
+        raced_at: Utc::now().to_rfc3339(),
+    }
+}
+
+pub fn load_cached_intelligence(app_dir: &Path) -> Option<CachedIntelligenceEnvelope> {
+    let path = app_dir.join(INTELLIGENCE_CACHE_FILE);
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str::<CachedIntelligenceEnvelope>(&raw).ok()
+}
+
+pub fn save_cached_intelligence(
+    app_dir: &Path,
+    envelope: &CachedIntelligenceEnvelope,
+) -> Result<(), String> {
+    let _ = std::fs::create_dir_all(app_dir);
+    let path = app_dir.join(INTELLIGENCE_CACHE_FILE);
+    let data = serde_json::to_string_pretty(envelope)
+        .map_err(|e| format!("serialize intelligence cache: {}", e))?;
+    std::fs::write(path, data).map_err(|e| format!("write intelligence cache: {}", e))
+}
+
+/// Pulls `GET /v1/intelligence` using conditional `If-None-Match` ETag headers so the client
+/// continuously updates Iranian ISP rules, Smart DNS pools, and Robrun/PoE routing rules
+/// without requiring an app update or redundant bandwidth.
+pub async fn sync_routing_intelligence(
+    app_dir: &Path,
+    base_urls: &[String],
+) -> Result<CachedIntelligenceEnvelope, String> {
+    let existing = load_cached_intelligence(app_dir);
+    let existing_etag = existing.as_ref().map(|c| c.etag.clone()).unwrap_or_default();
+
+    let client = crate::api_endpoint_resolver::ApiEndpointResolver::build_control_plane_client(
+        5, 10,
+    )
+    .map_err(|e| format!("build intelligence HTTP client: {}", e))?;
+
+    for base in base_urls {
+        let clean = base.trim().trim_end_matches('/');
+        if clean.is_empty() {
+            continue;
+        }
+        let url = format!("{}/v1/intelligence", clean);
+        let mut req = client.get(&url);
+        if !existing_etag.is_empty() {
+            req = req.header("If-None-Match", &existing_etag);
+        }
+
+        match req.send().await {
+            Ok(resp) if resp.status() == reqwest::StatusCode::NOT_MODIFIED => {
+                if let Some(mut cached) = existing {
+                    cached.fetched_at = Utc::now().to_rfc3339();
+                    let _ = save_cached_intelligence(app_dir, &cached);
+                    return Ok(cached);
+                }
+            }
+            Ok(resp) if resp.status().is_success() => {
+                let etag = resp
+                    .headers()
+                    .get("etag")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                if let Ok(snapshot) = resp.json::<Value>().await {
+                    let envelope = CachedIntelligenceEnvelope {
+                        etag,
+                        fetched_at: Utc::now().to_rfc3339(),
+                        source_url: url,
+                        snapshot,
+                    };
+                    let _ = save_cached_intelligence(app_dir, &envelope);
+                    return Ok(envelope);
+                }
+            }
+            Ok(resp) => {
+                warn!("Intelligence endpoint {} returned HTTP {}", url, resp.status());
+            }
+            Err(e) => {
+                warn!("Intelligence endpoint {} unreachable: {}", url, e);
+            }
+        }
+    }
+
+    if let Some(cached) = existing {
+        return Ok(cached);
+    }
+
+    Err("Unable to fetch routing intelligence from any control-plane endpoint".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -820,5 +1180,53 @@ mod tests {
         let (rcode, ips) = parse_dns_a_response(&resp, 0x1234).expect("valid response");
         assert_eq!(rcode, 0);
         assert_eq!(ips, vec![Ipv4Addr::new(104, 18, 22, 1)]);
+    }
+
+    #[test]
+    fn smart_dns_catalog_contains_all_curated_domestic_and_global_resolvers() {
+        let domestic_ips: Vec<&str> = SMART_DNS_DOMESTIC_RESOLVERS.iter().map(|r| r.address).collect();
+        for expected in [
+            "178.22.122.100",
+            "185.51.200.2",
+            "10.202.10.10",
+            "10.202.10.11",
+            "78.157.42.100",
+            "78.157.42.101",
+        ] {
+            assert!(domestic_ips.contains(&expected), "missing domestic DNS {}", expected);
+        }
+
+        let global_addrs: Vec<&str> = SMART_DNS_GLOBAL_ENCRYPTED_RESOLVERS
+            .iter()
+            .map(|r| r.address)
+            .collect();
+        for expected in [
+            "https://1.1.1.1/dns-query",
+            "https://9.9.9.9/dns-query",
+            "https://8.8.8.8/dns-query",
+            "94.140.14.14",
+        ] {
+            assert!(global_addrs.contains(&expected), "missing global DNS {}", expected);
+        }
+
+        assert_eq!(preferred_domestic_dns_for_isp(Some("MTN Irancell")), "10.202.10.10");
+        assert_eq!(preferred_domestic_dns_for_isp(Some("Asiatech")), "78.157.42.100");
+        assert_eq!(preferred_domestic_dns_for_isp(Some("MCI")), "178.22.122.100");
+    }
+
+    #[test]
+    fn intelligence_cache_roundtrip_preserves_etag_and_snapshot() {
+        let tmp_dir = std::env::temp_dir().join(format!("sentra_intel_test_{}", std::process::id()));
+        let envelope = CachedIntelligenceEnvelope {
+            etag: "\"2026.12.15-abcd1234\"".to_string(),
+            fetched_at: "2026-12-15T00:00:00Z".to_string(),
+            source_url: "https://api.sentravpn.ir/v1/intelligence".to_string(),
+            snapshot: json!({ "version": "2026.12.15-abcd1234", "game_profiles": [{ "id": "robrun" }, { "id": "poe1" }, { "id": "poe2" }] }),
+        };
+        save_cached_intelligence(&tmp_dir, &envelope).expect("save intelligence cache");
+        let loaded = load_cached_intelligence(&tmp_dir).expect("load intelligence cache");
+        assert_eq!(loaded.etag, envelope.etag);
+        assert_eq!(loaded.snapshot["version"], json!("2026.12.15-abcd1234"));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

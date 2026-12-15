@@ -1,0 +1,54 @@
+name: Update Routing & Game Intelligence
+
+on:
+  schedule:
+    - cron: '0 */12 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-routing-intelligence
+  cancel-in-progress: true
+
+jobs:
+  update-intelligence:
+    name: Refresh Iranian ISP Rules, Smart DNS & Game Profiles
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+          cache-dependency-path: node-harvester-go/go.mod
+
+      - name: Verify Go harvester & intelligence unit tests
+        working-directory: node-harvester-go
+        run: go test -race -v ./...
+
+      - name: Fetch & publish latest routing intelligence snapshot
+        working-directory: node-harvester-go
+        env:
+          TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
+          TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
+          WORKER_URL: ${{ secrets.WORKER_URL || vars.WORKER_URL || 'https://api.sentravpn.ir' }}
+          ADMIN_SECRET: ${{ secrets.ADMIN_SECRET || secrets.QUALITY_SECRET || secrets.HARVESTER_SECRET }}
+        run: |
+          go run . --update-intelligence --intelligence-out ../shared/intelligence-snapshot.json
+
+      - name: Commit updated fallback snapshot if changed
+        run: |
+          if git diff --quiet shared/intelligence-snapshot.json; then
+            echo "No changes to shared/intelligence-snapshot.json."
+            exit 0
+          fi
+          git config user.name "SentraVPN Intelligence Bot"
+          git config user.email "bot@sentravpn.ir"
+          git add shared/intelligence-snapshot.json
+          git commit -m "chore(intelligence): refresh ISP CIDRs, Smart DNS & game routing snapshot [skip ci]"
+          git push

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
@@ -20,28 +21,93 @@ func firstNonEmptyEnv(keys ...string) string {
 
 func main() {
 	var (
-		sourcesPath     = flag.String("sources", "../node-harvester/sources.json", "Path to sources.json manifest")
-		maxCandidates   = flag.Int("max-candidates", 300, "Maximum deduplicated candidates to probe")
-		topN            = flag.Int("top", 40, "Maximum top-ranked nodes to sync to Worker")
-		workers         = flag.Int("workers", 64, "Concurrent goroutine workers for probing")
-		batchSize       = flag.Int("batch-size", 60, "Candidates per sing-box verification batch")
-		probeTimeoutMs  = flag.Int("probe-timeout-ms", 5000, "Per-probe HTTP timeout in milliseconds")
-		maxLatencyMs    = flag.Int("max-latency-ms", 800, "Maximum acceptable average latency in milliseconds")
-		telegramDelayMs = flag.Int("telegram-delay-ms", 1200, "Polite delay in milliseconds between Telegram channel preview fetches")
-		channelsCSV     = flag.String("channels", "", "Optional comma-separated Telegram channel usernames override")
-		allowFallback   = flag.Bool("allow-fallback", false, "Allow TCP/TLS fallback when sing-box passes < 10 nodes")
-		singboxBin      = flag.String("singbox-bin", "", "Path to sing-box binary (defaults to SINGBOX_BIN or sing-box in PATH)")
-		reportJSON      = flag.String("report-json", "", "Optional output path for JSON summary report")
-		reportMD        = flag.String("report-md", "", "Optional output path for Markdown summary report")
-		snapshotOut     = flag.String("snapshot-out", "", "Optional output path for static fallback nodes-snapshot.json (max 50 diverse nodes)")
-		dryRun          = flag.Bool("dry-run", false, "Harvest and probe without POSTing to Worker")
+		sourcesPath        = flag.String("sources", "../node-harvester/sources.json", "Path to sources.json manifest")
+		maxCandidates      = flag.Int("max-candidates", 300, "Maximum deduplicated candidates to probe")
+		topN               = flag.Int("top", 40, "Maximum top-ranked nodes to sync to Worker")
+		workers            = flag.Int("workers", 64, "Concurrent goroutine workers for probing")
+		batchSize          = flag.Int("batch-size", 60, "Candidates per sing-box verification batch")
+		probeTimeoutMs     = flag.Int("probe-timeout-ms", 5000, "Per-probe HTTP timeout in milliseconds")
+		maxLatencyMs       = flag.Int("max-latency-ms", 800, "Maximum acceptable average latency in milliseconds")
+		telegramDelayMs    = flag.Int("telegram-delay-ms", 1200, "Polite delay in milliseconds between Telegram channel preview fetches")
+		channelsCSV        = flag.String("channels", "", "Optional comma-separated Telegram channel usernames override")
+		allowFallback      = flag.Bool("allow-fallback", false, "Allow TCP/TLS fallback when sing-box passes < 10 nodes")
+		singboxBin         = flag.String("singbox-bin", "", "Path to sing-box binary (defaults to SINGBOX_BIN or sing-box in PATH)")
+		reportJSON         = flag.String("report-json", "", "Optional output path for JSON summary report")
+		reportMD           = flag.String("report-md", "", "Optional output path for Markdown summary report")
+		snapshotOut        = flag.String("snapshot-out", "", "Optional output path for static fallback nodes-snapshot.json (max 50 diverse nodes)")
+		purgeAll           = flag.Bool("purge-all", false, "Purge all existing nodes from Turso, Upstash Redis, and Cloudflare Worker caches")
+		updateIntelligence = flag.Bool("update-intelligence", false, "Refresh ISP CIDRs, Smart DNS, and Game Server routing intelligence")
+		intelligenceOut    = flag.String("intelligence-out", "", "Optional output path for static fallback intelligence-snapshot.json")
+		syncPanelUsage     = flag.Bool("sync-panel-usage", false, "Poll real traffic counters from all active donated panels and sync to Turso/Upstash")
+		dryRun             = flag.Bool("dry-run", false, "Harvest and probe without POSTing to Worker")
 	)
 	flag.Parse()
 
 	workerURL := firstNonEmptyEnv("WORKER_URL", "WORKER_BASE_URL", "SENTRA_WORKER_URL")
-	harvesterSecret := firstNonEmptyEnv("HARVESTER_SECRET", "QUALITY_SECRET", "QUALITY_ENGINE_SECRET")
+	harvesterSecret := firstNonEmptyEnv("ADMIN_SECRET", "HARVESTER_SECRET", "QUALITY_SECRET", "QUALITY_ENGINE_SECRET")
 	tursoURL := firstNonEmptyEnv("TURSO_DATABASE_URL")
 	tursoToken := firstNonEmptyEnv("TURSO_AUTH_TOKEN")
+	upstashURL := firstNonEmptyEnv("UPSTASH_REDIS_REST_URL")
+	upstashToken := firstNonEmptyEnv("UPSTASH_REDIS_REST_TOKEN")
+	panelVaultKey := firstNonEmptyEnv("PANEL_VAULT_KEY")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+
+	if *syncPanelUsage {
+		syncRes, err := SyncProvisionedAccountsUsage(ctx, PanelUsageSyncConfig{
+			TursoURL:     tursoURL,
+			TursoToken:   tursoToken,
+			UpstashURL:   upstashURL,
+			UpstashToken: upstashToken,
+			VaultKey:     panelVaultKey,
+		})
+		outBytes, _ := json.MarshalIndent(syncRes, "", "  ")
+		fmt.Println(string(outBytes))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ERROR: sync-panel-usage failed: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	if *purgeAll {
+		purgeRes, err := PurgeAll(ctx, PurgeConfig{
+			TursoURL:     tursoURL,
+			TursoToken:   tursoToken,
+			UpstashURL:   upstashURL,
+			UpstashToken: upstashToken,
+			WorkerURL:    workerURL,
+			WorkerSecret: harvesterSecret,
+		})
+		outBytes, _ := json.MarshalIndent(purgeRes, "", "  ")
+		fmt.Println(string(outBytes))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ERROR: purge-all encountered error: %v\n", err)
+			if purgeRes == nil || !purgeRes.Purged {
+				os.Exit(1)
+			}
+		}
+		return
+	}
+
+	if *updateIntelligence {
+		intelRes, err := RunIntelligenceUpdate(ctx, IntelligenceSyncConfig{
+			TursoURL:     tursoURL,
+			TursoToken:   tursoToken,
+			WorkerURL:    workerURL,
+			WorkerSecret: harvesterSecret,
+			OutPath:      *intelligenceOut,
+			SkipFetch:    *dryRun,
+		})
+		outBytes, _ := json.MarshalIndent(intelRes, "", "  ")
+		fmt.Println(string(outBytes))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ERROR: update-intelligence failed: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	if !*dryRun {
 		if workerURL == "" {
@@ -63,8 +129,6 @@ func main() {
 	}
 
 	started := time.Now()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-	defer cancel()
 
 	manifest, err := LoadSourcesManifest(*sourcesPath)
 	if err != nil {

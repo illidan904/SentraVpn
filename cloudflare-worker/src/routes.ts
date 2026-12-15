@@ -43,7 +43,24 @@ import {
   subscriptionCanAccessSpecialMode,
   type IosExportTier,
 } from './singboxCompiler.ts';
-import { buildIosV2BoxSubscription } from './iosV2Box.ts';
+import { buildIosV2BoxSubscription, encodeBase64Utf8 } from './iosV2Box.ts';
+import { handleAdminNodesPurge } from './adminNodePurge.ts';
+import {
+  handleAdminCreatePanel,
+  handleAdminDeletePanel,
+  handleAdminListPanels,
+  handleAdminUsageSummary,
+  handleProvisionedUsageEndpoint,
+  tryHandleProvisionedSubRequest,
+} from './donatedSubService.ts';
+import { handleGetIntelligence, handlePostIntelligenceUpdate } from './intelligence.ts';
+import {
+  buildValidatedCoreNode,
+  buildValidatedSubscriptionNode,
+  compileClashYamlSubscription,
+  negotiateSubscriptionFormat,
+  type ValidatedSubscriptionNode,
+} from './subscriptionFormatter.ts';
 import {
   hasAdminPermission,
   redeemLicenseKeyAtomic,
@@ -1100,6 +1117,11 @@ export async function routeRequest(
     });
   }
 
+  // 1a-iii. Versioned Routing, Smart DNS, Iranian ISP & Game Intelligence Snapshot (`GET /v1/intelligence`)
+  if (method === 'GET' && (path === '/v1/intelligence' || path === '/api/v1/intelligence')) {
+    return await handleGetIntelligence(request, env, ctx);
+  }
+
   // 1b. Iranian ISP ASN Detection & Crowdsourced Gaming DNS Telemetry (20 Iranian Operators)
   if (
     method === 'GET' &&
@@ -1586,6 +1608,25 @@ export async function routeRequest(
   }
   if (method === 'POST' && path === '/api/v1/internal/nodes/sync') {
     return await handleInternalNodesSync(request, env, ctx);
+  }
+  if (method === 'POST' && (path === '/admin/nodes/purge' || path === '/api/admin/nodes/purge')) {
+    return await handleAdminNodesPurge(request, env, ctx);
+  }
+  if (method === 'GET' && (path === '/admin/panels' || path === '/api/admin/panels')) {
+    return await handleAdminListPanels(request, env);
+  }
+  if (method === 'POST' && (path === '/admin/panels' || path === '/api/admin/panels')) {
+    return await handleAdminCreatePanel(request, env);
+  }
+  if (method === 'DELETE' && /^\/(?:api\/)?admin\/panels\/([^/]+)$/.test(path)) {
+    const panelIdRaw = /^\/(?:api\/)?admin\/panels\/([^/]+)$/.exec(path)![1];
+    return await handleAdminDeletePanel(request, env, panelIdRaw);
+  }
+  if (method === 'GET' && (path === '/admin/usage/summary' || path === '/api/admin/usage/summary')) {
+    return await handleAdminUsageSummary(request, env);
+  }
+  if (method === 'POST' && (path === '/admin/intelligence' || path === '/api/admin/intelligence')) {
+    return await handlePostIntelligenceUpdate(request, env);
   }
   if (method === 'POST' && path === '/api/admin/sync-harvested-nodes') {
     return await handleSyncHarvestedNodes(request, env, ctx);
@@ -2620,18 +2661,31 @@ export async function routeRequest(
     });
   }
 
-  // 6. V2Box-Compatible iOS Subscription (`/sub/:code?platform=ios` or `?client=v2box`)
-  //    AND Dynamic Hiddify / sing-box JSON Subscription (`/sub/:code?client=hiddify`, `?format=singbox`).
-  //    Generic unauthenticated browser/V2Ray subscription requests remain disabled (403 PUBLIC_SUB_DISABLED).
+  // 6. Standard-Compliant Multi-Format Subscription Endpoint (`/sub/:code`)
+  //    Supports valid 8-digit connect codes across Base64 URIs (V2Box/V2Ray/v2rayN),
+  //    raw URIs (`?format=raw`), Clash/Mihomo YAML (`?format=clash` or Clash UA),
+  //    and Hiddify / sing-box JSON (`?format=singbox` or Hiddify/sing-box UA).
+  //    Legacy non-8-digit public token routes remain disabled (403 PUBLIC_SUB_DISABLED).
   const subMatch = /^\/(?:api\/v1\/)?sub(?:\/([^/?#]+))?\/?$/.exec(path);
   if (subMatch) {
+    const rawPathCode = subMatch[1] ? decodeURIComponent(subMatch[1]) : '';
+    if (rawPathCode) {
+      const provisionedResponse = await tryHandleProvisionedSubRequest(
+        request,
+        url,
+        env,
+        rawPathCode
+      );
+      if (provisionedResponse) {
+        return provisionedResponse;
+      }
+    }
+
     const subClient = (url.searchParams.get('client') || '').trim().toLowerCase();
     const subPlatform = (url.searchParams.get('platform') || '').trim().toLowerCase();
     const subFormat = (url.searchParams.get('format') || '').trim().toLowerCase();
     const subMode = (url.searchParams.get('mode') || '').trim().toLowerCase();
     const userAgent = request.headers.get('User-Agent') || '';
-
-    const rawPathCode = subMatch[1] ? decodeURIComponent(subMatch[1]) : '';
     const rawCode = (
       rawPathCode ||
       url.searchParams.get('code') ||
@@ -2645,17 +2699,17 @@ export async function routeRequest(
 
     const isIosV2BoxRequest =
       subClient === 'v2box' || subClient === 'ios' || subPlatform === 'ios';
-    const isSingboxOrHiddifyRequest =
-      !isIosV2BoxRequest &&
-      isValidEightDigitConnectCode(rawCode) &&
-      (subFormat === 'singbox' ||
-        subFormat === 'sing-box' ||
-        subClient === 'hiddify' ||
-        subClient === 'singbox' ||
-        subClient === 'sing-box' ||
-        /Hiddify|sing-box|\bSFA\b|\bSFI\b|\bSFM\b/i.test(userAgent));
+    const hasValidEightDigitCode = isValidEightDigitConnectCode(rawCode);
+    const hasExplicitSubFormat = Boolean(
+      subFormat || subClient || subPlatform === 'ios' || url.searchParams.get('raw') === '1'
+    );
+    const hasProxyClientUserAgent =
+      /v2box|clash|mihomo|hiddify|sing-box|singbox|v2ray|shadowrocket|streisand|nekoray|nekobox|karing|loon|surge|quantumult|stash|shadowsocks|flclash|mahsa|fair|wingx/i.test(
+        userAgent
+      );
+    const isAuthorizedSubClientRequest = hasExplicitSubFormat || hasProxyClientUserAgent;
 
-    if (!isIosV2BoxRequest && !isSingboxOrHiddifyRequest) {
+    if (!isAuthorizedSubClientRequest || (!isIosV2BoxRequest && !hasValidEightDigitCode)) {
       return errorResponse(
         403,
         'دریافت لینک اشتراک عمومی (V2Ray/Subscription) غیرفعال شده است. لطفاً کد اتصال ۸ رقمی خود را از ربات تلگرام دریافت کرده و فقط در اپلیکیشن رسمی SentraVPN وارد کنید.',
@@ -2680,7 +2734,7 @@ export async function routeRequest(
       );
     }
 
-    if (!isValidEightDigitConnectCode(rawCode)) {
+    if (!hasValidEightDigitCode) {
       return errorResponse(400, 'کد اتصال باید دقیقاً ۸ رقم عددی باشد.', 'INVALID_CONNECT_CODE');
     }
 
@@ -2718,13 +2772,15 @@ export async function routeRequest(
 
     const planTier = resolvePlanTier(found.sub);
     const tierLabel = planTier === 'flow_plus' ? 'Flow+' : planTier === 'pro' ? 'Pro' : 'Lite';
-    const wantRaw =
-      subFormat === 'raw' || url.searchParams.get('raw') === '1';
-    const cacheKeySuffix = `${rawCode}:${
-      isSingboxOrHiddifyRequest
-        ? `singbox:${subMode || 'default'}`
-        : `v2box:${wantRaw ? 'raw' : 'b64'}`
-    }`;
+    const wantRaw = subFormat === 'raw' || url.searchParams.get('raw') === '1';
+    const negotiatedFormat = negotiateSubscriptionFormat({
+      format: subFormat,
+      client: subClient,
+      platform: subPlatform,
+      raw: wantRaw,
+      userAgent,
+    });
+    const cacheKeySuffix = `${rawCode}:${negotiatedFormat}:${subMode || 'default'}`;
 
     const cachedSub = await getCachedSubPayloadRedis(env, cacheKeySuffix);
     if (cachedSub) {
@@ -2750,7 +2806,7 @@ export async function routeRequest(
       return pingA - pingB;
     });
 
-    if (isSingboxOrHiddifyRequest) {
+    if (negotiatedFormat === 'singbox') {
       const exportTier: IosExportTier =
         subMode === 'gaming' || planTier === 'flow_plus'
           ? 'flow_plus'
@@ -2778,6 +2834,7 @@ export async function routeRequest(
         ...baseHeaders,
         'profile-update-interval': '2',
         'Content-Type': 'application/json; charset=utf-8',
+        'X-Sentra-Sub-Format': 'singbox',
         'X-Sentra-Nodes-Count': String(compiled.nodeCount),
         'X-Firefox-Edge-Count': String(firefoxOutbounds.length),
       };
@@ -2794,18 +2851,70 @@ export async function routeRequest(
       });
     }
 
-    // V2Box-compatible iOS subscription strictly excludes Firefox Edge HTTP ProxyPass outbounds
+    // Validate & filter out malformed/dead nodes before emitting Base64/raw URIs or Clash YAML
+    const tagAllocator = createUniqueTagAllocator();
+    const validatedNodes: ValidatedSubscriptionNode[] = [];
+    for (const row of sortedDonated.slice(0, 100)) {
+      const label = tagAllocator.reserveForNode({
+        displayName: row.display_name,
+        countryCode: row.country_code,
+        countryName: row.country_name,
+      })!;
+      const validNode = buildValidatedSubscriptionNode(row, label);
+      if (validNode) {
+        validatedNodes.push(validNode);
+      }
+    }
+    for (const ob of pool.core) {
+      if (ob.server_address === '127.0.0.1' && validatedNodes.length > 0) continue;
+      const label = tagAllocator.reserveForNode({
+        countryCode: ob.country_code,
+        countryName: null,
+      })!;
+      const validCore = buildValidatedCoreNode(ob, label);
+      if (validCore) {
+        validatedNodes.push(validCore);
+      }
+    }
+
+    if (negotiatedFormat === 'clash') {
+      const yamlBody = compileClashYamlSubscription(validatedNodes);
+      const headers: Record<string, string> = {
+        ...buildIosSubscriptionHeaders({
+          titleLabel: `SentraVPN - ${tierLabel}`,
+          usedBytes: quotaSnap.usedBytes,
+          quotaBytes: quotaSnap.quotaBytes,
+          expiresAt: found.sub.expires_at,
+        }),
+        'Content-Type': 'application/yaml; charset=utf-8',
+        'X-Sentra-Sub-Format': 'clash',
+        'X-Sentra-Nodes-Count': String(validatedNodes.length),
+      };
+
+      await setCachedSubPayloadRedis(env, cacheKeySuffix, {
+        body: yamlBody,
+        contentType: headers['Content-Type'],
+        headers,
+      });
+
+      return new Response(method === 'HEAD' ? null : yamlBody, {
+        status: 200,
+        headers,
+      });
+    }
+
+    // Standard Base64 or Raw URI subscription (V2Box iOS / V2Ray / v2rayN / Shadowrocket)
     const v2boxBundle = buildIosV2BoxSubscription(
-      sortedDonated
-        .filter((row) => Boolean(row.raw_link && row.raw_link.trim()))
-        .slice(0, 100)
-        .map((row) => ({
-          uri: row.raw_link!,
-          countryCode: row.country_code,
-          countryName: row.country_name,
-          fallbackName: row.display_name || row.label || row.tag,
-        }))
+      validatedNodes.map((n) => ({
+        uri: n.uri,
+        countryCode: n.countryCode,
+        fallbackName: n.tag,
+      }))
     );
+
+    const rawText = v2boxBundle.rawText || validatedNodes.map((n) => n.uri).join('\n');
+    const base64Text = v2boxBundle.base64Text || (rawText ? encodeBase64Utf8(rawText) : '');
+    const count = v2boxBundle.entries.length || validatedNodes.length;
 
     const headers: Record<string, string> = {
       ...buildIosSubscriptionHeaders({
@@ -2815,11 +2924,13 @@ export async function routeRequest(
         expiresAt: found.sub.expires_at,
       }),
       'Content-Type': 'text/plain; charset=utf-8',
-      'X-V2Box-Nodes-Count': String(v2boxBundle.entries.length),
+      'X-Sentra-Sub-Format': negotiatedFormat,
+      'X-Sentra-Nodes-Count': String(count),
+      'X-V2Box-Nodes-Count': String(count),
       'X-Firefox-Edge-Count': '0',
     };
 
-    const bodyText = wantRaw ? v2boxBundle.rawText : v2boxBundle.base64Text;
+    const bodyText = negotiatedFormat === 'raw' ? rawText : base64Text;
     await setCachedSubPayloadRedis(env, cacheKeySuffix, {
       body: bodyText,
       contentType: headers['Content-Type'],
@@ -2836,12 +2947,26 @@ export async function routeRequest(
   //     Serves every active subscription/trial user the complete pool of active shared donated/outbound
   //     and verified harvested nodes alongside their personal core-panel subscription (if provisioned),
   //     enforcing `max_concurrent_devices` strictly per subscription without single-user node locks.
+  if (method === 'GET' && (path === '/v1/me/usage' || path === '/api/v1/me/usage')) {
+    const usageResp = await handleProvisionedUsageEndpoint(request, url, env, 'usage');
+    if (usageResp) return usageResp;
+  }
+
+  if (
+    method === 'GET' &&
+    (path === '/v1/nodes' || path === '/api/nodes' || path === '/api/v1/nodes')
+  ) {
+    const provNodesResp = await handleProvisionedUsageEndpoint(request, url, env, 'nodes');
+    if (provNodesResp) return provNodesResp;
+  }
+
   if (
     method === 'GET' &&
     (path === '/api/profile' ||
       path === '/api/v1/profile' ||
       path === '/api/nodes' ||
-      path === '/api/v1/nodes')
+      path === '/api/v1/nodes' ||
+      path === '/v1/nodes')
   ) {
     const rawCodeParam = (
       url.searchParams.get('code') ||
