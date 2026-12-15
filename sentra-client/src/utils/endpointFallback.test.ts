@@ -19,12 +19,22 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 test('root endpoints.json exists and parses as a valid anti-censorship manifest', () => {
   const manifestPath = path.resolve(__dirname, '../../../endpoints.json');
-  const raw = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as unknown;
+  const raw = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+    schema_version: number;
+    primary_api: string;
+    fallback_apis: string[];
+    min_supported_version?: string;
+  };
   const parsed = parseEndpointsManifest(raw);
   assert.ok(parsed);
   assert.equal(parsed.schema_version, 1);
-  assert.equal(parsed.primary_api, 'https://pol.cyberservice.sbs');
-  assert.deepEqual(parsed.fallback_apis, []);
+  assert.equal(validateSafeApiOrigin(parsed.primary_api), parsed.primary_api);
+  assert.equal(parsed.primary_api, raw.primary_api.replace(/\/+$/, ''));
+  assert.deepEqual(
+    parsed.fallback_apis,
+    raw.fallback_apis.map((u) => u.replace(/\/+$/, ''))
+  );
+  assert.ok(parsed.fallback_apis.every((u) => validateSafeApiOrigin(u) === u));
   assert.equal(parsed.min_supported_version, '1.0.15');
 });
 

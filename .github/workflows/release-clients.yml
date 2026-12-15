@@ -188,7 +188,11 @@ jobs:
         run: |
           set -euo pipefail
           echo "Run Client & Cloudflare Worker Unit Tests" > "$STEP_TRACKER_FILE"
-          npm run test 2>&1 | tee -a "$BUILD_LOG_FILE"
+          if ! npm run test 2>&1 | tee test-output.log | tee -a "$BUILD_LOG_FILE"; then
+            echo "::error::Unit tests failed — failing TAP blocks:" | tee -a "$BUILD_LOG_FILE"
+            (grep -n -C 8 "not ok" test-output.log | tail -n 60 || tail -n 60 test-output.log) | tee -a "$BUILD_LOG_FILE"
+            exit 1
+          fi
 
       - name: Verify Production Web Bundle Build
         if: steps.resolve-version.outputs.should_release == 'true'
