@@ -1,8 +1,9 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-13T17:20:40Z",
-  "primary_api": "https://cloud-0da5ec.cyberservice.sbs",
+  "updated_at": "2026-12-16T14:08:57Z",
+  "primary_api": "https://cdn-6f0eb4.cyberservice.sbs",
   "fallback_apis": [
+    "https://cloud-0da5ec.cyberservice.sbs",
     "https://pol.cyberservice.sbs"
   ],
   "min_supported_version": "1.0.15"
