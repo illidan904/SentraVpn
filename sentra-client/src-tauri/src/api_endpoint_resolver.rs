@@ -25,6 +25,8 @@ pub const STATIC_NODES_SNAPSHOT_URLS: &[&str] = &[
 
 const ENDPOINTS_TTL_SECS: u64 = 15 * 60;
 const MAX_FALLBACK_APIS: usize = 8;
+pub const EMBEDDED_BRIDGE_FALLBACK_DNS_HOST: Option<&str> = option_env!("BRIDGE_FALLBACK_DNS_HOST");
+pub const DEFAULT_BRIDGE_FALLBACK_DNS_HOST: &str = "sentravpn.com";
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct EndpointsManifest {
@@ -572,6 +574,34 @@ impl ApiEndpointResolver {
             }
         }
 
+        // Emergency DNS TXT fallback (`_bridge.<domain>`) with strict Ed25519 signature check
+        if let Ok((_raw_blob, bridge_payload)) = Self::resolve_bridge_fallback_via_dns_txt(None).await {
+            let mut dns_nodes: Vec<serde_json::Value> = Vec::new();
+            for entry in &bridge_payload.nodes {
+                if let Ok(val) = serde_json::to_value(entry) {
+                    dns_nodes.push(serde_json::json!({
+                        "id": entry.tag,
+                        "tag": entry.tag,
+                        "name": entry.tag,
+                        "protocol": entry.protocol,
+                        "server_address": entry.server,
+                        "server_port": entry.port,
+                        "raw_uri": entry.uri,
+                        "outbound": val.get("outbound").cloned().unwrap_or(serde_json::Value::Null),
+                        "source": "dns_txt_bridge"
+                    }));
+                }
+            }
+            if !dns_nodes.is_empty() {
+                let _ = crate::config_manager::ConfigManager::save_cached_nodes(
+                    app_dir,
+                    &dns_nodes,
+                    "dns_txt:_bridge",
+                );
+                return Ok(dns_nodes);
+            }
+        }
+
         // Offline local cache fallback
         if let Some(cached) = crate::config_manager::ConfigManager::load_cached_nodes(app_dir) {
             if !cached.nodes.is_empty() {
@@ -585,6 +615,33 @@ impl ApiEndpointResolver {
         }
 
         Err("امکان دریافت لیست سرورها از منابع اصلی، پشتیبان و کش محلی وجود ندارد.".to_string())
+    }
+
+    pub fn resolve_bridge_dns_host(domain_override: Option<&str>) -> String {
+        if let Some(d) = domain_override.map(str::trim).filter(|s| !s.is_empty()) {
+            return d.to_string();
+        }
+        if let Ok(d) = std::env::var("BRIDGE_FALLBACK_DNS_HOST") {
+            let trimmed = d.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        if let Some(embedded) = EMBEDDED_BRIDGE_FALLBACK_DNS_HOST {
+            let trimmed = embedded.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        DEFAULT_BRIDGE_FALLBACK_DNS_HOST.to_string()
+    }
+
+    /// Performs emergency raw UDP DNS TXT bootstrap (`_bridge.<domain>`) when HTTPS endpoints are blocked.
+    pub async fn resolve_bridge_fallback_via_dns_txt(
+        pubkey_override: Option<&str>,
+    ) -> Result<(String, crate::bridge::OfflineBridgePayload), String> {
+        let host = Self::resolve_bridge_dns_host(None);
+        crate::bridge::fetch_bridge_via_dns_txt(&host, pubkey_override).await
     }
 }
 

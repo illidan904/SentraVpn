@@ -158,6 +158,9 @@ pub struct VpnManager {
     is_reconnecting: Arc<AtomicBool>,
     local_proxy: Arc<Mutex<Option<LocalProxyService>>>,
     usage_tracker: Arc<Mutex<Option<UsageSyncTracker>>>,
+    active_singbox_config: Arc<Mutex<Option<Value>>>,
+    volunteer_bridge: Arc<Mutex<Option<crate::bridge::BridgeRuntimeHandle>>>,
+    peer_bridge: Arc<Mutex<Option<crate::bridge::BridgeRuntimeHandle>>>,
 }
 
 impl Drop for VpnManager {
@@ -181,7 +184,408 @@ impl VpnManager {
             is_reconnecting: Arc::new(AtomicBool::new(false)),
             local_proxy: Arc::new(Mutex::new(None)),
             usage_tracker: Arc::new(Mutex::new(None)),
+            active_singbox_config: Arc::new(Mutex::new(None)),
+            volunteer_bridge: Arc::new(Mutex::new(None)),
+            peer_bridge: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub async fn start_volunteer_bridge(
+        &self,
+        target_host: &str,
+        target_port: u16,
+        allowlist: &[crate::bridge::AllowedRelayTarget],
+        daily_cap_gb: u8,
+        max_mbps: u8,
+    ) -> Result<crate::bridge::VolunteerBridgeStats, String> {
+        if let Some(prev) = self.volunteer_bridge.lock().await.take() {
+            prev.stop();
+        }
+        let handle = crate::bridge::start_volunteer_bridge_service(
+            target_host,
+            target_port,
+            allowlist,
+            daily_cap_gb,
+            max_mbps,
+        )
+        .await?;
+
+        let stats = crate::bridge::VolunteerBridgeStats {
+            enabled: true,
+            is_paused_quota: false,
+            active_peers: 0,
+            bytes_relayed_today: 0,
+            daily_cap_gb: handle.daily_cap_gb,
+            max_mbps: handle.max_mbps,
+            target_host: handle
+                .target
+                .as_ref()
+                .map(|t| t.host.clone())
+                .unwrap_or_default(),
+            target_port: handle.target.as_ref().map(|t| t.port).unwrap_or(0),
+            ws_port: handle.ws_port,
+            ws_token: handle.ws_token.clone(),
+        };
+        *self.volunteer_bridge.lock().await = Some(handle);
+        Ok(stats)
+    }
+
+    pub async fn stop_volunteer_bridge(&self) {
+        if let Some(prev) = self.volunteer_bridge.lock().await.take() {
+            prev.stop();
+        }
+    }
+
+    pub async fn get_volunteer_bridge_stats(&self) -> crate::bridge::VolunteerBridgeStats {
+        let guard = self.volunteer_bridge.lock().await;
+        let Some(ref handle) = *guard else {
+            return crate::bridge::VolunteerBridgeStats::default();
+        };
+        let (enabled, paused, peers, relayed) = if let Some(ref q) = handle.quota {
+            (
+                q.enabled.load(Ordering::Relaxed),
+                q.paused_quota.load(Ordering::Relaxed),
+                q.active_peers.load(Ordering::Relaxed),
+                q.bytes_relayed_today.load(Ordering::Relaxed),
+            )
+        } else {
+            (false, false, 0, 0)
+        };
+        crate::bridge::VolunteerBridgeStats {
+            enabled,
+            is_paused_quota: paused,
+            active_peers: peers,
+            bytes_relayed_today: relayed,
+            daily_cap_gb: handle.daily_cap_gb,
+            max_mbps: handle.max_mbps,
+            target_host: handle
+                .target
+                .as_ref()
+                .map(|t| t.host.clone())
+                .unwrap_or_default(),
+            target_port: handle.target.as_ref().map(|t| t.port).unwrap_or(0),
+            ws_port: handle.ws_port,
+            ws_token: handle.ws_token.clone(),
+        }
+    }
+
+    pub async fn start_peer_webrtc_forwarder(&self) -> Result<(u16, u16, String), String> {
+        if let Some(prev) = self.peer_bridge.lock().await.take() {
+            prev.stop();
+        }
+        let handle = crate::bridge::start_peer_webrtc_forwarder().await?;
+        let info = (handle.local_socks_port, handle.ws_port, handle.ws_token.clone());
+        *self.peer_bridge.lock().await = Some(handle);
+        Ok(info)
+    }
+
+    pub async fn query_lan_peers_count(&self, app_state: &AppState) -> u32 {
+        let clash_port = {
+            let s = app_state.lock().await;
+            s.active_clash_port
+        };
+        if clash_port == 0 {
+            return 0;
+        }
+        let Ok(client) = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_millis(800))
+            .build()
+        else {
+            return 0;
+        };
+        let url = format!("http://127.0.0.1:{}/connections", clash_port);
+        let Ok(resp) = client.get(&url).send().await else {
+            return 0;
+        };
+        let Ok(val) = resp.json::<Value>().await else {
+            return 0;
+        };
+        let Some(conns) = val.get("connections").and_then(|c| c.as_array()) else {
+            return 0;
+        };
+        let mut unique_ips = std::collections::HashSet::new();
+        for c in conns {
+            let meta = c.get("metadata");
+            let inbound = meta
+                .and_then(|m| m.get("inboundTag").or_else(|| m.get("inboundName")))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let src_ip = meta
+                .and_then(|m| m.get("sourceIP"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if inbound.contains("lan-share-in")
+                || (!src_ip.is_empty() && src_ip != "127.0.0.1" && src_ip != "::1")
+            {
+                let key = if src_ip.is_empty() {
+                    c.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string()
+                } else {
+                    src_ip.to_string()
+                };
+                if !key.is_empty() {
+                    unique_ips.insert(key);
+                }
+            }
+        }
+        unique_ips.len() as u32
+    }
+
+    /// Launches or reloads a custom/offline/LAN/WebRTC sing-box configuration cleanly
+    /// on Desktop or Android without requiring control-plane `/api/v1/client/config`.
+    pub async fn start_custom_singbox_config(
+        &self,
+        app_handle: AppHandle,
+        app_state: AppState,
+        mut base_cfg: Value,
+        mode_label: &str,
+        server_label: &str,
+    ) -> Result<(), String> {
+        if self.is_running.load(Ordering::SeqCst) {
+            self.is_running.store(false, Ordering::SeqCst);
+            #[cfg(target_os = "android")]
+            {
+                use tauri_plugin_sentra_vpn::SentraVpnPluginExt;
+                let _ = app_handle.sentra_vpn().disconnect();
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                self.cleanup_network_and_core().await;
+            }
+        }
+
+        self.is_running.store(true, Ordering::SeqCst);
+
+        let active_proxy_port = if cfg!(target_os = "android") {
+            20808
+        } else {
+            find_available_port(2080)
+        };
+        let active_clash_port = if cfg!(target_os = "android") {
+            9090
+        } else {
+            let cand = find_available_port(9090);
+            if cand == active_proxy_port {
+                find_available_port(0)
+            } else {
+                cand
+            }
+        };
+
+        let (routing_mode, split, auto_reconnect, relay_mode, imported_relays, lan_share_opt) = {
+            let mut s = app_state.lock().await;
+            s.user_wants_connected = true;
+            s.active_proxy_port = active_proxy_port;
+            s.active_clash_port = active_clash_port;
+            s.local_http_port = active_proxy_port;
+            s.status = ConnectionStatus::Connecting;
+            s.metrics = crate::state::TelemetryMetrics::default();
+            (
+                s.routing_mode.clone(),
+                s.split_tunneling,
+                s.auto_reconnect,
+                s.relay_mode,
+                s.imported_bridge_relays.clone(),
+                s.lan_share.clone(),
+            )
+        };
+
+        if relay_mode
+            && !imported_relays.is_empty()
+            && mode_label != "lan_bridge"
+            && mode_label != "webrtc_peer"
+        {
+            crate::config_manager::ConfigManager::apply_domestic_relay_chain(
+                &mut base_cfg,
+                &imported_relays,
+            );
+        }
+
+        crate::config_manager::ConfigManager::normalize_routing_and_dns(
+            &mut base_cfg,
+            &routing_mode,
+            active_proxy_port,
+            active_clash_port,
+            cfg!(target_os = "windows"),
+        );
+        crate::config_manager::ConfigManager::apply_dedicated_game_routing(&mut base_cfg, true);
+
+        if let Some(ref lan) = lan_share_opt {
+            if lan.enabled {
+                crate::config_manager::ConfigManager::inject_lan_share_inbound(&mut base_cfg, lan);
+            }
+        }
+
+        #[cfg(target_os = "windows")]
+        if crate::config_manager::ConfigManager::has_tun_inbound(&base_cfg) {
+            let _ = crate::config_manager::ConfigManager::apply_unique_tun_interface_name(
+                &mut base_cfg,
+            );
+        }
+
+        *self.active_singbox_config.lock().await = Some(base_cfg.clone());
+        TelemetryService::emit_status_change(&app_handle, "Connecting", mode_label, None);
+
+        #[cfg(target_os = "android")]
+        {
+            use tauri_plugin_sentra_vpn::SentraVpnPluginExt;
+            let mut android_cfg = base_cfg.clone();
+            crate::config_manager::ConfigManager::strip_android_netlink_fields(&mut android_cfg);
+            let config_str = serde_json::to_string(&android_cfg).unwrap_or_default();
+            match app_handle.sentra_vpn().connect_with_runtime_params(
+                config_str,
+                split,
+                mode_label.to_string(),
+                server_label.to_string(),
+                auto_reconnect,
+                active_proxy_port,
+                1500,
+                "warn".to_string(),
+                active_clash_port,
+            ) {
+                Ok(_) => {
+                    let mut s = app_state.lock().await;
+                    s.status = ConnectionStatus::Connected;
+                    s.connected_since = Some(Utc::now());
+                    s.logs.push(format!(
+                        "[INFO] [Bridge] Android VpnService active ({}).",
+                        server_label
+                    ));
+                    TelemetryService::emit_status_change(&app_handle, "Connected", mode_label, None);
+                    return Ok(());
+                }
+                Err(e) => {
+                    self.is_running.store(false, Ordering::SeqCst);
+                    let mut s = app_state.lock().await;
+                    s.status = ConnectionStatus::Disconnected;
+                    s.logs.push(format!("[ERROR] [Bridge] {}", e));
+                    TelemetryService::emit_status_change(&app_handle, "Disconnected", mode_label, Some(&e));
+                    return Err(e);
+                }
+            }
+        }
+
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = (split, auto_reconnect, server_label);
+            let app_dir = crate::auth::AuthManager::app_data_dir();
+            let _ = fs::create_dir_all(&app_dir);
+            let candidate_path = crate::config_manager::ConfigManager::candidate_path(&app_dir);
+            crate::config_manager::ConfigManager::stage_candidate_config(&app_dir, &base_cfg)
+                .map_err(|e| {
+                    self.is_running.store(false, Ordering::SeqCst);
+                    format!("خطا در ذخیره پیکربندی: {}", e)
+                })?;
+
+            let Some(bin_path) = Self::locate_singbox_binary(Some(&app_handle)) else {
+                self.is_running.store(false, Ordering::SeqCst);
+                let mut s = app_state.lock().await;
+                s.status = ConnectionStatus::Disconnected;
+                return Err("هسته sing-box یافت نشد.".to_string());
+            };
+
+            if let Err(errs) = crate::config_manager::ConfigManager::validate_pre_connection_config(&base_cfg, false) {
+                self.is_running.store(false, Ordering::SeqCst);
+                let mut s = app_state.lock().await;
+                s.status = ConnectionStatus::Disconnected;
+                return Err(format!("Pre-connection check failed: {}", errs.join("; ")));
+            }
+            if let Err(check_err) = crate::config_manager::ConfigManager::run_singbox_check(&bin_path, &candidate_path) {
+                self.is_running.store(false, Ordering::SeqCst);
+                let mut s = app_state.lock().await;
+                s.status = ConnectionStatus::Disconnected;
+                return Err(check_err);
+            }
+
+            let has_tun = crate::config_manager::ConfigManager::has_tun_inbound(&base_cfg);
+            let tun_error_flag = Arc::new(AtomicBool::new(false));
+            let mut switched_sysproxy = false;
+
+            let mut child = Self::spawn_singbox_process(&bin_path, &candidate_path).map_err(|e| {
+                self.is_running.store(false, Ordering::SeqCst);
+                format!("خطا در اجرای sing-box: {}", e)
+            })?;
+            TelemetryService::spawn_process_log_streamer_with_tun_watcher(
+                &mut child,
+                app_handle.clone(),
+                Arc::clone(&self.is_running),
+                Some(Arc::clone(&tun_error_flag)),
+            );
+
+            let mut early_tun_failed = false;
+            if has_tun {
+                for _ in 0..8 {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    if let Ok(Some(_)) = child.try_wait() {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        if tun_error_flag.load(Ordering::SeqCst) || cfg!(target_os = "windows") {
+                            early_tun_failed = true;
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if early_tun_failed {
+                let fb_child = Self::try_spawn_sysproxy_fallback(
+                    &bin_path,
+                    &app_dir,
+                    &base_cfg,
+                    active_proxy_port,
+                    active_clash_port,
+                    &app_handle,
+                    &self.is_running,
+                )
+                .await?;
+                switched_sysproxy = true;
+                *self.child_process.lock().await = Some(fb_child);
+                let mut s = app_state.lock().await;
+                s.routing_mode = "system_proxy".to_string();
+            } else {
+                *self.child_process.lock().await = Some(child);
+            }
+
+            let mode_norm = routing_mode.trim().to_ascii_lowercase();
+            let wants_sysproxy = switched_sysproxy || mode_norm == "system_proxy" || mode_norm == "system proxy";
+            let proxy_addr = format!("127.0.0.1:{}", active_proxy_port);
+            if wants_sysproxy {
+                let _ = wait_for_local_port_ready(active_proxy_port, 2500).await;
+                let _ = sysproxy::enable_system_proxy(&proxy_addr);
+            } else {
+                let _ = sysproxy::disable_system_proxy();
+            }
+
+            {
+                let mut s = app_state.lock().await;
+                s.status = ConnectionStatus::Connected;
+                s.connected_since = Some(Utc::now());
+                s.logs.push(format!("[INFO] [Bridge] Tunnel connected via {}.", server_label));
+            }
+            TelemetryService::emit_status_change(&app_handle, "Connected", mode_label, None);
+            Ok(())
+        }
+    }
+
+    pub async fn reload_active_tunnel_with_lan_share(
+        &self,
+        app_handle: AppHandle,
+        app_state: AppState,
+    ) -> Result<(), String> {
+        let existing_cfg = {
+            let guard = self.active_singbox_config.lock().await;
+            guard.clone()
+        }
+        .ok_or_else(|| "پیکربندی فعال برای بازنشانی اشتراک محلی در دسترس نیست.".to_string())?;
+
+        self.start_custom_singbox_config(
+            app_handle,
+            app_state,
+            existing_cfg,
+            "lan_share_reload",
+            "LAN Share Reload",
+        )
+        .await
     }
 
     #[cfg(not(target_os = "android"))]
@@ -1143,6 +1547,10 @@ impl VpnManager {
             selected_outbound_id,
             selected_personal_uri,
             auto_reconnect,
+            relay_mode,
+            imported_relays,
+            imported_nodes,
+            lan_share_opt,
         ) = {
             let s = app_state.lock().await;
             (
@@ -1159,6 +1567,10 @@ impl VpnManager {
                 s.selected_outbound_id.clone(),
                 s.selected_personal_uri.clone(),
                 s.auto_reconnect,
+                s.relay_mode,
+                s.imported_bridge_relays.clone(),
+                s.imported_bridge_nodes.clone(),
+                s.lan_share.clone(),
             )
         };
 
@@ -1166,6 +1578,28 @@ impl VpnManager {
             Some(t) if !t.trim().is_empty() => t,
             _ => {
                 self.is_running.store(false, Ordering::SeqCst);
+                if !imported_nodes.is_empty() {
+                    let proxy_port = if cfg!(target_os = "android") { 20808 } else { 2080 };
+                    let clash_port = 9090;
+                    let offline_cfg = crate::config_manager::ConfigManager::build_offline_bridge_singbox_config(
+                        &imported_relays,
+                        &imported_nodes,
+                        relay_mode,
+                        split,
+                        &routing_mode,
+                        proxy_port,
+                        clash_port,
+                    )?;
+                    return self
+                        .start_custom_singbox_config(
+                            app_handle,
+                            app_state,
+                            offline_cfg,
+                            "offline_bridge",
+                            "Offline Bridge",
+                        )
+                        .await;
+                }
                 return Err("برای برقراری اتصال VPN ابتدا وارد حساب کاربری خود شوید.".to_string());
             }
         };
@@ -1322,6 +1756,13 @@ impl VpnManager {
             .unwrap_or(&config_json)
             .clone();
 
+        if relay_mode && !imported_relays.is_empty() {
+            crate::config_manager::ConfigManager::apply_domestic_relay_chain(
+                &mut staged_sb_cfg,
+                &imported_relays,
+            );
+        }
+
         // Apply dynamic inbounds (mixed on active_proxy_port or Windows gvisor TUN),
         // route.auto_detect_interface, valid route.final, DNS detour, and Clash API port
         crate::config_manager::ConfigManager::normalize_routing_and_dns(
@@ -1335,6 +1776,15 @@ impl VpnManager {
         // Apply dedicated low-jitter game routing for Robrun & Path of Exile 1/2
         // while keeping Iranian traffic on direct.
         crate::config_manager::ConfigManager::apply_dedicated_game_routing(&mut staged_sb_cfg, true);
+
+        if let Some(ref lan) = lan_share_opt {
+            if lan.enabled {
+                crate::config_manager::ConfigManager::inject_lan_share_inbound(
+                    &mut staged_sb_cfg,
+                    lan,
+                );
+            }
+        }
 
         #[cfg(target_os = "windows")]
         {
@@ -1355,6 +1805,7 @@ impl VpnManager {
                 info!("Assigned unique Windows TUN adapter name: {}", unique_iface);
             }
         }
+        *self.active_singbox_config.lock().await = Some(staged_sb_cfg.clone());
         let sb_cfg = &staged_sb_cfg;
         let candidate_staged = if sb_cfg.get("outbounds").is_some() {
             crate::config_manager::ConfigManager::stage_candidate_config(&app_dir, sb_cfg).is_ok()
@@ -2563,6 +3014,12 @@ impl VpnManager {
             let mut tracker_guard = self.usage_tracker.lock().await;
             *tracker_guard = None;
         }
+        if !preserve_intent {
+            *self.active_singbox_config.lock().await = None;
+            if let Some(peer_handle) = self.peer_bridge.lock().await.take() {
+                peer_handle.stop();
+            }
+        }
 
         // Clean up shared state
         if preserve_intent {
@@ -2574,6 +3031,7 @@ impl VpnManager {
             {
                 let mut state = app_state.lock().await;
                 state.status = ConnectionStatus::Disconnected;
+                state.lan_share = None;
                 state.connected_since = None;
                 state.metrics = crate::state::TelemetryMetrics::default();
                 state.logs.push("[INFO] [TUN] Interface [sentra-tun] released safely. System network restored.".to_string());

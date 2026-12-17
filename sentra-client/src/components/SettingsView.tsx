@@ -35,6 +35,7 @@ import {
 import { type Language, type TranslationKey, t } from '../i18n/translations';
 import type { BatteryOptimizationStatus } from '../utils/reconnectPolicy';
 import { NetworkSpeedTestCard } from './NetworkSpeedTestCard';
+import { VolunteerBridgePanel } from './VolunteerBridgePanel';
 import { normalizeTelegramBotUsername } from '../constants';
 
 interface SettingsViewProps {
@@ -68,6 +69,11 @@ interface SettingsViewProps {
   onChangeCustomDns: (dns: string) => void;
   onRemoveDevice: (deviceId: string) => Promise<void>;
   onRequestTelegramLinkCode: () => Promise<string>;
+  relayMode?: boolean;
+  onToggleRelayMode?: (enabled: boolean) => void;
+  onOpenOfflineBridge?: (initialTab?: 'offline' | 'lan' | 'dns') => void;
+  onConnectedAsPeer?: (label: string) => void;
+  onShowToast?: (kind: 'success' | 'error' | 'info', text: string) => void;
   onLogEvent?: (message: string) => void;
 }
 
@@ -112,6 +118,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onChangeCustomDns,
   onRemoveDevice,
   onRequestTelegramLinkCode,
+  relayMode = false,
+  onToggleRelayMode,
+  onOpenOfflineBridge,
+  onConnectedAsPeer,
+  onShowToast,
   onLogEvent,
 }) => {
   const [advancedNetworkOpen, setAdvancedNetworkOpen] = useState(false);
@@ -407,6 +418,37 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 />
               </button>
             </div>
+
+            {onToggleRelayMode && (
+              <div className="flex items-center justify-between gap-4 py-3">
+                <div>
+                  <div className="text-xs font-semibold text-slate-900 dark:text-white">
+                    {t(lang, 'relayModeTitle')}
+                  </div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                    {t(lang, 'relayModeDesc')}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  dir="ltr"
+                  data-testid="settings-relay-mode-switch"
+                  aria-checked={relayMode}
+                  aria-label={t(lang, 'relayModeTitle')}
+                  onClick={() => onToggleRelayMode(!relayMode)}
+                  className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors duration-75 ${
+                    relayMode ? 'bg-emerald-600' : 'bg-slate-300 dark:bg-slate-700'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-4 w-4 rounded-full bg-white ${
+                      relayMode ? 'translate-x-6' : 'translate-x-1'
+                    }`}
+                  />
+                </button>
+              </div>
+            )}
 
             {batteryOptStatus?.isAndroid && (
               <div
@@ -862,6 +904,36 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
           )}
         </section>
+
+        {/* Volunteer Bridge ("همیار اتصال") & Offline Emergency Trigger */}
+        <VolunteerBridgePanel
+          lang={lang}
+          onConnectedAsPeer={onConnectedAsPeer}
+          onLogEvent={(_lvl, msg) => onLogEvent?.(msg)}
+          onShowToast={onShowToast}
+        />
+
+        {onOpenOfflineBridge && (
+          <section className="rounded-xl border border-slate-200/90 dark:border-[#262A34] bg-white dark:bg-[#14161B] p-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="text-xs font-bold text-slate-900 dark:text-white">
+                {t(lang, 'emergencyModalTitle')}
+              </div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                {t(lang, 'emergencyModalDesc')}
+              </div>
+            </div>
+            <button
+              type="button"
+              data-testid="settings-open-offline-bridge-btn"
+              onClick={() => onOpenOfflineBridge('offline')}
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-emerald-500/45 bg-emerald-500/10 hover:bg-emerald-500/20 px-3 py-2 text-xs font-semibold text-emerald-600 dark:text-emerald-300 transition-colors duration-75"
+            >
+              <Shield size={14} />
+              <span>{t(lang, 'emergencyBridgeBtn')}</span>
+            </button>
+          </section>
+        )}
 
         {/* Account & Session Logout */}
         <section className="rounded-2xl border border-slate-200/90 dark:border-[#262A34] bg-white dark:bg-[#14161B] p-5">

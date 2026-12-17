@@ -2046,6 +2046,351 @@ pub async fn get_routing_intelligence(
     crate::gaming_dns::sync_routing_intelligence(&app_dir, &urls).await
 }
 
+fn find_free_all_interfaces_port() -> Result<u16, String> {
+    let listener = std::net::TcpListener::bind(("0.0.0.0", 0))
+        .map_err(|e| format!("خطا در اختصاص پورت شبکه محلی: {}", e))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("خطا در خواندن پورت شبکه محلی: {}", e))?
+        .port();
+    drop(listener);
+    Ok(port)
+}
+
+#[tauri::command]
+pub async fn import_offline_bridge_blob(
+    blob: String,
+    pubkey_override: Option<String>,
+    connect_now: Option<bool>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+    vpn: State<'_, Arc<VpnManager>>,
+) -> Result<serde_json::Value, String> {
+    let payload = crate::bridge::verify_and_parse_bridge_blob(
+        &blob,
+        pubkey_override.as_deref(),
+        None,
+    )?;
+
+    let relay_vals: Vec<serde_json::Value> = payload
+        .relays
+        .iter()
+        .filter_map(|r| serde_json::to_value(r).ok())
+        .collect();
+    let node_vals: Vec<serde_json::Value> = payload
+        .nodes
+        .iter()
+        .filter_map(|n| serde_json::to_value(n).ok())
+        .collect();
+
+    let (relay_mode, split, routing_mode, proxy_port, clash_port) = {
+        let mut s = state.lock().await;
+        s.imported_bridge_relays = relay_vals.clone();
+        s.imported_bridge_nodes = node_vals.clone();
+        if !relay_vals.is_empty() {
+            s.relay_mode = true;
+        }
+        s.logs.push(format!(
+            "[INFO] [Bridge] Verified offline signed bundle (relays={}, nodes={}).",
+            relay_vals.len(),
+            node_vals.len()
+        ));
+        (
+            s.relay_mode,
+            s.split_tunneling,
+            s.routing_mode.clone(),
+            s.active_proxy_port,
+            s.active_clash_port,
+        )
+    };
+
+    if connect_now.unwrap_or(false) && !node_vals.is_empty() {
+        let cfg = crate::config_manager::ConfigManager::build_offline_bridge_singbox_config(
+            &relay_vals,
+            &node_vals,
+            relay_mode,
+            split,
+            &routing_mode,
+            proxy_port,
+            clash_port,
+        )?;
+        vpn.start_custom_singbox_config(
+            app,
+            state.inner().clone(),
+            cfg,
+            "offline_bridge",
+            "Offline Bridge",
+        )
+        .await?;
+    }
+
+    Ok(serde_json::json!({
+        "ok": true,
+        "version": payload.version,
+        "issued_at": payload.issued_at,
+        "expires_at": payload.expires_at,
+        "relays_count": relay_vals.len(),
+        "nodes_count": node_vals.len(),
+        "relay_mode": relay_mode
+    }))
+}
+
+#[tauri::command]
+pub async fn bootstrap_bridge_dns_txt(
+    domain: String,
+    pubkey_override: Option<String>,
+    connect_now: Option<bool>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+    vpn: State<'_, Arc<VpnManager>>,
+) -> Result<serde_json::Value, String> {
+    let resolved_domain =
+        crate::api_endpoint_resolver::ApiEndpointResolver::resolve_bridge_dns_host(Some(&domain));
+    let (raw_blob, _payload) =
+        crate::bridge::fetch_bridge_via_dns_txt(&resolved_domain, pubkey_override.as_deref()).await?;
+
+    let mut summary = import_offline_bridge_blob(
+        raw_blob.clone(),
+        pubkey_override,
+        connect_now,
+        app,
+        state,
+        vpn,
+    )
+    .await?;
+    if let Some(obj) = summary.as_object_mut() {
+        obj.insert("domain".to_string(), serde_json::json!(resolved_domain));
+        obj.insert("blob_preview".to_string(), serde_json::json!(raw_blob.chars().take(48).collect::<String>()));
+    }
+    Ok(summary)
+}
+
+#[tauri::command]
+pub async fn set_relay_mode(
+    enabled: bool,
+    state: State<'_, AppState>,
+) -> Result<ClientState, String> {
+    let mut s = state.lock().await;
+    s.relay_mode = enabled;
+    s.logs.push(format!(
+        "[CONFIG] Domestic relay detour chain set to: {}",
+        if enabled { "ON" } else { "OFF" }
+    ));
+    Ok(s.clone())
+}
+
+#[tauri::command]
+pub async fn toggle_lan_share(
+    enabled: bool,
+    app: AppHandle,
+    state: State<'_, AppState>,
+    vpn: State<'_, Arc<VpnManager>>,
+) -> Result<crate::bridge::LanShareInfo, String> {
+    if !enabled {
+        let was_connected = {
+            let mut s = state.lock().await;
+            s.lan_share = None;
+            s.logs.push("[INFO] [LAN] Local network proxy sharing disabled.".to_string());
+            matches!(
+                s.status,
+                crate::state::ConnectionStatus::Connected
+                    | crate::state::ConnectionStatus::Connecting
+            )
+        };
+        if was_connected {
+            let _ = vpn
+                .reload_active_tunnel_with_lan_share(app, state.inner().clone())
+                .await;
+        }
+        return Ok(crate::bridge::LanShareInfo::default());
+    }
+
+    let is_connected = {
+        let s = state.lock().await;
+        matches!(
+            s.status,
+            crate::state::ConnectionStatus::Connected
+                | crate::state::ConnectionStatus::Connecting
+        )
+    };
+    if !is_connected {
+        return Err("برای اشتراک‌گذاری اتصال در شبکه محلی ابتدا VPN را متصل کنید.".to_string());
+    }
+
+    let ip = crate::bridge::detect_active_lan_ipv4()?;
+    let port = find_free_all_interfaces_port()?;
+    let (username, password) = crate::bridge::generate_lan_credentials();
+    let qr_payload = crate::bridge::encode_lan_bridge_qr(&ip, port, &username, &password);
+
+    let info = crate::bridge::LanShareInfo {
+        enabled: true,
+        ip: ip.clone(),
+        port,
+        username,
+        password,
+        qr_payload,
+        peers_count: 0,
+    };
+
+    {
+        let mut s = state.lock().await;
+        s.lan_share = Some(info.clone());
+        s.logs.push(format!(
+            "[INFO] [LAN] Authenticated local hotspot bridge ready on {}:{}",
+            ip, port
+        ));
+    }
+
+    vpn.reload_active_tunnel_with_lan_share(app, state.inner().clone())
+        .await?;
+    Ok(info)
+}
+
+#[tauri::command]
+pub async fn get_lan_share_status(
+    state: State<'_, AppState>,
+    vpn: State<'_, Arc<VpnManager>>,
+) -> Result<Option<crate::bridge::LanShareInfo>, String> {
+    let mut current = {
+        let s = state.lock().await;
+        s.lan_share.clone()
+    };
+    if let Some(ref mut info) = current {
+        if info.enabled {
+            info.peers_count = vpn.query_lan_peers_count(state.inner()).await;
+        }
+    }
+    Ok(current)
+}
+
+#[tauri::command]
+pub fn parse_lan_bridge_qr(qr_payload: String) -> Result<crate::bridge::LanBridgeTarget, String> {
+    crate::bridge::parse_lan_bridge_qr(&qr_payload)
+}
+
+#[tauri::command]
+pub async fn connect_via_lan_bridge(
+    qr_payload: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+    vpn: State<'_, Arc<VpnManager>>,
+) -> Result<ClientState, String> {
+    let target = crate::bridge::parse_lan_bridge_qr(&qr_payload)?;
+    let (split, routing_mode, proxy_port, clash_port) = {
+        let s = state.lock().await;
+        (
+            s.split_tunneling,
+            s.routing_mode.clone(),
+            s.active_proxy_port,
+            s.active_clash_port,
+        )
+    };
+    let cfg = crate::config_manager::ConfigManager::build_lan_proxy_singbox_config(
+        &target,
+        split,
+        &routing_mode,
+        proxy_port,
+        clash_port,
+    );
+    vpn.start_custom_singbox_config(
+        app,
+        state.inner().clone(),
+        cfg,
+        "lan_bridge",
+        &format!("LAN Bridge ({}:{})", target.ip, target.port),
+    )
+    .await?;
+
+    let s = state.lock().await;
+    Ok(s.clone())
+}
+
+#[tauri::command]
+pub async fn share_installed_apk(app: AppHandle) -> Result<serde_json::Value, String> {
+    #[cfg(target_os = "android")]
+    {
+        use tauri_plugin_sentra_vpn::SentraVpnPluginExt;
+        let res = app.sentra_vpn().share_installed_apk()?;
+        Ok(serde_json::json!({
+            "success": res.success,
+            "file_name": res.file_name,
+            "size_bytes": res.size_bytes
+        }))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Err("اشتراک‌گذاری آفلاین فایل نصبی APK فقط در دستگاه اندروید پشتیبانی می‌شود.".to_string())
+    }
+}
+
+#[tauri::command]
+pub async fn start_webrtc_peer_forwarder(
+    connect_tunnel: Option<bool>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+    vpn: State<'_, Arc<VpnManager>>,
+) -> Result<serde_json::Value, String> {
+    let (socks_port, ws_port, ws_token) = vpn.start_peer_webrtc_forwarder().await?;
+    if connect_tunnel.unwrap_or(true) {
+        let (split, routing_mode, proxy_port, clash_port) = {
+            let s = state.lock().await;
+            (
+                s.split_tunneling,
+                s.routing_mode.clone(),
+                s.active_proxy_port,
+                s.active_clash_port,
+            )
+        };
+        let cfg = crate::config_manager::ConfigManager::build_webrtc_peer_singbox_config(
+            socks_port,
+            split,
+            &routing_mode,
+            proxy_port,
+            clash_port,
+        );
+        vpn.start_custom_singbox_config(
+            app,
+            state.inner().clone(),
+            cfg,
+            "webrtc_peer",
+            "WebRTC Volunteer Bridge",
+        )
+        .await?;
+    }
+    Ok(serde_json::json!({
+        "socks_port": socks_port,
+        "ws_port": ws_port,
+        "ws_token": ws_token
+    }))
+}
+
+#[tauri::command]
+pub async fn start_volunteer_relay_bridge(
+    target_host: String,
+    target_port: u16,
+    allowlist: Vec<crate::bridge::AllowedRelayTarget>,
+    daily_cap_gb: u8,
+    max_mbps: u8,
+    vpn: State<'_, Arc<VpnManager>>,
+) -> Result<crate::bridge::VolunteerBridgeStats, String> {
+    vpn.start_volunteer_bridge(&target_host, target_port, &allowlist, daily_cap_gb, max_mbps)
+        .await
+}
+
+#[tauri::command]
+pub async fn stop_volunteer_relay_bridge(vpn: State<'_, Arc<VpnManager>>) -> Result<bool, String> {
+    vpn.stop_volunteer_bridge().await;
+    Ok(true)
+}
+
+#[tauri::command]
+pub async fn get_volunteer_bridge_stats(
+    vpn: State<'_, Arc<VpnManager>>,
+) -> Result<crate::bridge::VolunteerBridgeStats, String> {
+    Ok(vpn.get_volunteer_bridge_stats().await)
+}
+
 #[cfg(test)]
 mod site_ping_tests {
     use super::*;

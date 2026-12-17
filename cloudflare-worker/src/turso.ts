@@ -1,6 +1,6 @@
 import { createClient, type Client, type InArgs, type ResultSet, type Row } from '@libsql/client/web';
 import { parseUtcTimestampMs } from './nodeFilters.ts';
-import type { DonatedOutboundRow, Env } from './types.ts';
+import type { DomesticRelayRow, DonatedOutboundRow, Env } from './types.ts';
 
 export type TursoEnvLike = Pick<Env, 'TURSO_DATABASE_URL' | 'TURSO_AUTH_TOKEN'>;
 
@@ -253,6 +253,23 @@ const TURSO_DDL_STATEMENTS: readonly string[] = [
   `CREATE INDEX IF NOT EXISTS idx_provisioned_accounts_token ON provisioned_accounts(sub_token)`,
   `CREATE INDEX IF NOT EXISTS idx_provisioned_accounts_user ON provisioned_accounts(sentra_user_id, created_at DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_provisioned_accounts_panel_status ON provisioned_accounts(panel_id, status)`,
+  `CREATE TABLE IF NOT EXISTS domestic_relays (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tag TEXT NOT NULL,
+    protocol TEXT NOT NULL,
+    server_address TEXT NOT NULL,
+    server_port INTEGER NOT NULL,
+    config_json TEXT NOT NULL,
+    compiled_outbound_json TEXT,
+    raw_link TEXT,
+    country_code TEXT NOT NULL DEFAULT 'IR',
+    is_transit_only INTEGER NOT NULL DEFAULT 1 CHECK(is_transit_only = 1),
+    is_active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(protocol, server_address, server_port)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_domestic_relays_active ON domestic_relays(is_active, is_transit_only, updated_at DESC)`,
 ];
 
 type TursoClientFactory = (config: { url: string; authToken: string }) => TursoClientLike;
@@ -1335,5 +1352,150 @@ export async function upsertIntelligenceSnapshotInTurso(
     return false;
   }
 }
+
+export interface UpsertDomesticRelayInput {
+  tag: string;
+  protocol: string;
+  server_address: string;
+  server_port: number;
+  config_json: string;
+  compiled_outbound_json?: string | null;
+  raw_link?: string | null;
+  country_code?: string;
+}
+
+export async function upsertDomesticRelayInTurso(
+  env: TursoEnvLike | undefined | null,
+  input: UpsertDomesticRelayInput
+): Promise<DomesticRelayRow | null> {
+  const client = getTursoClient(env);
+  if (!client) return null;
+
+  try {
+    await ensureTursoSchema(client, cachedSingletonKey);
+    const country = (input.country_code || 'IR').trim().toUpperCase().slice(0, 4) || 'IR';
+    const compiled = input.compiled_outbound_json ?? input.config_json;
+    await client.execute({
+      sql: `INSERT INTO domestic_relays (
+              tag, protocol, server_address, server_port, config_json,
+              compiled_outbound_json, raw_link, country_code, is_transit_only, is_active, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 1, CURRENT_TIMESTAMP)
+            ON CONFLICT(protocol, server_address, server_port) DO UPDATE SET
+              tag = excluded.tag,
+              config_json = excluded.config_json,
+              compiled_outbound_json = excluded.compiled_outbound_json,
+              raw_link = excluded.raw_link,
+              country_code = excluded.country_code,
+              is_transit_only = 1,
+              is_active = 1,
+              updated_at = CURRENT_TIMESTAMP`,
+      args: [
+        input.tag.slice(0, 80),
+        input.protocol.toLowerCase().slice(0, 24),
+        input.server_address.trim(),
+        Math.max(1, Math.min(65535, Math.floor(input.server_port))),
+        input.config_json,
+        compiled,
+        input.raw_link ?? null,
+        country,
+      ],
+    });
+
+    const rowRes = await client.execute({
+      sql: `SELECT id, tag, protocol, server_address, server_port, config_json, compiled_outbound_json,
+                   raw_link, country_code, is_transit_only, is_active, created_at, updated_at
+            FROM domestic_relays
+            WHERE protocol = ? AND server_address = ? AND server_port = ?
+            LIMIT 1`,
+      args: [
+        input.protocol.toLowerCase().slice(0, 24),
+        input.server_address.trim(),
+        Math.max(1, Math.min(65535, Math.floor(input.server_port))),
+      ],
+    });
+    const raw = rowRes?.rows?.[0] as unknown as Record<string, unknown> | undefined;
+    if (!raw) return null;
+    return {
+      id: Number(raw.id || 0),
+      tag: String(raw.tag || input.tag),
+      protocol: String(raw.protocol || input.protocol),
+      server_address: String(raw.server_address || input.server_address),
+      server_port: Number(raw.server_port || input.server_port),
+      config_json: String(raw.config_json || input.config_json),
+      compiled_outbound_json:
+        typeof raw.compiled_outbound_json === 'string' ? raw.compiled_outbound_json : compiled,
+      raw_link: typeof raw.raw_link === 'string' ? raw.raw_link : input.raw_link ?? null,
+      country_code: String(raw.country_code || country),
+      is_transit_only: 1,
+      is_active: Number(raw.is_active ?? 1),
+      created_at: typeof raw.created_at === 'string' ? raw.created_at : undefined,
+      updated_at: typeof raw.updated_at === 'string' ? raw.updated_at : undefined,
+    };
+  } catch (err) {
+    console.warn('[Sentra Turso Domestic Relay Upsert Warning]', err instanceof Error ? err.message : err);
+    return null;
+  }
+}
+
+export async function listActiveDomesticRelaysFromTurso(
+  env: TursoEnvLike | undefined | null,
+  limit = 16
+): Promise<DomesticRelayRow[]> {
+  const client = getTursoClient(env);
+  if (!client) return [];
+
+  try {
+    await ensureTursoSchema(client, cachedSingletonKey);
+    const safeLimit = Math.max(1, Math.min(50, Math.floor(limit)));
+    const res = await client.execute({
+      sql: `SELECT id, tag, protocol, server_address, server_port, config_json, compiled_outbound_json,
+                   raw_link, country_code, is_transit_only, is_active, created_at, updated_at
+            FROM domestic_relays
+            WHERE is_active = 1 AND is_transit_only = 1
+            ORDER BY updated_at DESC, id DESC
+            LIMIT ?`,
+      args: [safeLimit],
+    });
+    const rows = Array.isArray(res?.rows) ? (res.rows as unknown as Array<Record<string, unknown>>) : [];
+    return rows.map((raw) => ({
+      id: Number(raw.id || 0),
+      tag: String(raw.tag || 'Domestic Relay'),
+      protocol: String(raw.protocol || 'vless'),
+      server_address: String(raw.server_address || ''),
+      server_port: Number(raw.server_port || 443),
+      config_json: String(raw.config_json || '{}'),
+      compiled_outbound_json:
+        typeof raw.compiled_outbound_json === 'string' ? raw.compiled_outbound_json : null,
+      raw_link: typeof raw.raw_link === 'string' ? raw.raw_link : null,
+      country_code: String(raw.country_code || 'IR'),
+      is_transit_only: Number(raw.is_transit_only ?? 1),
+      is_active: Number(raw.is_active ?? 1),
+      created_at: typeof raw.created_at === 'string' ? raw.created_at : undefined,
+      updated_at: typeof raw.updated_at === 'string' ? raw.updated_at : undefined,
+    }));
+  } catch (err) {
+    console.warn('[Sentra Turso Domestic Relay List Warning]', err instanceof Error ? err.message : err);
+    return [];
+  }
+}
+
+export async function deleteDomesticRelayInTurso(
+  env: TursoEnvLike | undefined | null,
+  relayId: number
+): Promise<boolean> {
+  const client = getTursoClient(env);
+  if (!client || !Number.isSafeInteger(relayId) || relayId <= 0) return false;
+  try {
+    await ensureTursoSchema(client, cachedSingletonKey);
+    const res = await client.execute({
+      sql: 'DELETE FROM domestic_relays WHERE id = ?',
+      args: [relayId],
+    });
+    return Number(res?.rowsAffected ?? 0) > 0;
+  } catch {
+    return false;
+  }
+}
+
 
 

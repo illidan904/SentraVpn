@@ -103,6 +103,10 @@ impl<R: Runtime> SentraVpn<R> {
     pub fn get_device_identity(&self) -> Result<DeviceIdentityResponse, String> {
         Err("Desktop device identity is resolved directly in Rust".to_string())
     }
+
+    pub fn share_installed_apk(&self) -> Result<ShareApkResponse, String> {
+        Err("اشتراک‌گذاری آفلاین فایل نصبی APK فقط در دستگاه اندروید پشتیبانی می‌شود.".to_string())
+    }
 }
 
 impl<R: Runtime> Default for SentraVpn<R> {

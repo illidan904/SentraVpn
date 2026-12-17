@@ -39,6 +39,25 @@ export interface Env {
   TIER_QUOTA_GAMING_GB?: string;
   TIER_QUOTA_DOWNLOAD_GB?: string;
   TIER_QUOTA_GENERAL_GB?: string;
+  BRIDGE_SIGNING_PRIVATE_KEY?: string;
+  BRIDGE_SIGNING_PUBLIC_KEY?: string;
+  BRIDGE_FALLBACK_DNS_HOST?: string;
+}
+
+export interface DomesticRelayRow {
+  id: number;
+  tag: string;
+  protocol: string;
+  server_address: string;
+  server_port: number;
+  config_json: string;
+  compiled_outbound_json: string | null;
+  raw_link: string | null;
+  country_code: string;
+  is_transit_only: number;
+  is_active: number;
+  created_at?: string;
+  updated_at?: string;
 }
 
 export type ClientPlatform = 'windows' | 'android' | 'ios';

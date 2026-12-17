@@ -109,6 +109,7 @@ import {
   handleUpsertTelegramSources,
 } from './harvestedNodesSync.ts';
 import { invalidateActiveNodesKvCache } from './kvCache.ts';
+import { handleVolunteerBridgeRoute } from './volunteerBridge.ts';
 import { handleTelegramWebhook } from './telegramWebhook.ts';
 import {
   dispatchErrorAlert,
@@ -1100,6 +1101,12 @@ export async function routeRequest(
   // 1a-iii. Versioned Routing, Smart DNS, Iranian ISP & Game Intelligence Snapshot (`GET /v1/intelligence`)
   if (method === 'GET' && (path === '/v1/intelligence' || path === '/api/v1/intelligence')) {
     return await handleGetIntelligence(request, env, ctx);
+  }
+
+  // 1a-iv. Volunteer WebRTC Bridge Signaling (`POST /v1/bridge/volunteer/offer`, `/v1/bridge/peer/match`, `GET /v1/bridge/volunteer/poll`, `GET /v1/bridge/targets`)
+  if (path.startsWith('/v1/bridge/') || path.startsWith('/api/v1/bridge/')) {
+    const bridgeResp = await handleVolunteerBridgeRoute(request, url, env);
+    if (bridgeResp) return bridgeResp;
   }
 
   // 1b. Iranian ISP ASN Detection & Crowdsourced Gaming DNS Telemetry (20 Iranian Operators)

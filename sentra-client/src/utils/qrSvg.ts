@@ -1,10 +1,10 @@
 /**
- * Pure TypeScript ISO/IEC 18004 QR Code Generator (Byte Mode, Error Correction Level L, Versions 1-15).
+ * Pure TypeScript ISO/IEC 18004 QR Code Generator (Byte Mode, Error Correction Level L, Versions 1-25).
  * Generates scannable local SVG QR matrices with zero external network calls so sensitive
- * WireGuard `.conf` private keys never leave the client device.
+ * WireGuard `.conf` keys, offline bridge bundles, and LAN bridge payloads never leave the device.
  */
 
-// Error Correction Level L parameters for Versions 1..15:
+// Error Correction Level L parameters for Versions 1..25:
 // [totalCodewords, ecCodewordsPerBlock, group1Blocks, group1DataCw, group2Blocks, group2DataCw]
 const VERSION_L_TABLE: ReadonlyArray<[number, number, number, number, number, number]> = [
   [0, 0, 0, 0, 0, 0], // placeholder v0
@@ -23,6 +23,16 @@ const VERSION_L_TABLE: ReadonlyArray<[number, number, number, number, number, nu
   [532, 26, 4, 107, 0, 0], // v13 (69x69)
   [581, 30, 3, 115, 1, 116], // v14 (73x73)
   [655, 22, 5, 87, 1, 88], // v15 (77x77)
+  [733, 24, 5, 98, 1, 99], // v16 (81x81)
+  [815, 28, 1, 107, 5, 108], // v17 (85x85)
+  [901, 30, 5, 120, 1, 121], // v18 (89x89)
+  [991, 28, 3, 113, 4, 114], // v19 (93x93)
+  [1085, 28, 3, 107, 5, 108], // v20 (97x97)
+  [1156, 28, 4, 116, 4, 117], // v21 (101x101)
+  [1258, 28, 2, 111, 7, 112], // v22 (105x105)
+  [1364, 30, 4, 121, 5, 122], // v23 (109x109)
+  [1474, 30, 6, 117, 4, 118], // v24 (113x113)
+  [1588, 26, 8, 106, 4, 107], // v25 (117x117)
 ];
 
 const ALIGNMENT_POSITIONS: ReadonlyArray<ReadonlyArray<number>> = [
@@ -42,6 +52,16 @@ const ALIGNMENT_POSITIONS: ReadonlyArray<ReadonlyArray<number>> = [
   [6, 34, 62],
   [6, 26, 46, 66],
   [6, 26, 48, 70],
+  [6, 26, 50, 74],
+  [6, 30, 54, 78],
+  [6, 30, 56, 82],
+  [6, 30, 58, 86],
+  [6, 34, 62, 90],
+  [6, 28, 50, 72, 94],
+  [6, 26, 50, 74, 98],
+  [6, 30, 54, 78, 102],
+  [6, 28, 54, 80, 106],
+  [6, 32, 58, 84, 110],
 ];
 
 // GF(256) with primitive polynomial 0x11d

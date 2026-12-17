@@ -692,4 +692,77 @@ class SentraVpnPlugin(private val activity: Activity) : Plugin(activity) {
             activity.startService(intent)
         }
     }
+
+    /**
+     * Offline Android APK Sharing: copies the installed base APK into cache/updates/ and opens
+     * the OS share sheet (Nearby Share / Bluetooth / Zapya / Telegram) via FileProvider.
+     */
+    @Command
+    fun shareInstalledApk(invoke: Invoke) {
+        Thread {
+            try {
+                val appInfo = activity.applicationContext.applicationInfo
+                val sourceApkPath = appInfo.sourceDir
+                    ?: throw IllegalStateException("مسیر فایل نصبی فعلی یافت نشد.")
+                val sourceFile = File(sourceApkPath)
+                if (!sourceFile.exists()) {
+                    throw IllegalStateException("فایل نصبی APK در حافظه دستگاه پیدا نشد.")
+                }
+
+                val versionName = try {
+                    activity.packageManager.getPackageInfo(activity.packageName, 0).versionName ?: "latest"
+                } catch (_: Exception) {
+                    "latest"
+                }.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+
+                val updatesDir = File(activity.applicationContext.cacheDir, "updates").apply {
+                    if (!exists()) mkdirs()
+                }
+                val targetApk = File(updatesDir, "SentraVPN-v$versionName.apk")
+                sourceFile.inputStream().use { input ->
+                    FileOutputStream(targetApk).use { output ->
+                        input.copyTo(output)
+                        output.flush()
+                    }
+                }
+
+                val apkUri = FileProvider.getUriForFile(
+                    activity.applicationContext,
+                    "${activity.packageName}.fileprovider",
+                    targetApk
+                )
+
+                activity.runOnUiThread {
+                    try {
+                        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                            type = "application/vnd.android.package-archive"
+                            putExtra(Intent.EXTRA_STREAM, apkUri)
+                            putExtra(Intent.EXTRA_SUBJECT, "SentraVPN Android v$versionName")
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        val chooser = Intent.createChooser(sendIntent, "ارسال آفلاین فایل نصبی SentraVPN").apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        activity.startActivity(chooser)
+                        val res = JSObject().apply {
+                            put("success", true)
+                            put("file_name", targetApk.name)
+                            put("size_bytes", targetApk.length())
+                        }
+                        invoke.resolve(res)
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Failed to open APK share sheet: ${e.message}", e)
+                        invoke.reject("خطا در باز کردن منوی اشتراک‌گذاری اندروید: ${e.message}")
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "shareInstalledApk failed: ${e.message}", e)
+                invoke.reject(e.message ?: "خطا در آماده‌سازی فایل نصبی برای ارسال آفلاین.")
+            }
+        }.apply {
+            isDaemon = true
+            start()
+        }
+    }
 }

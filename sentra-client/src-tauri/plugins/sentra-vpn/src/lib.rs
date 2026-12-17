@@ -95,6 +95,13 @@ async fn get_device_identity<R: Runtime>(
     app.sentra_vpn().get_device_identity()
 }
 
+#[tauri::command]
+async fn share_installed_apk<R: Runtime>(
+    app: AppHandle<R>,
+) -> Result<ShareApkResponse, String> {
+    app.sentra_vpn().share_installed_apk()
+}
+
 pub trait SentraVpnPluginExt<R: Runtime> {
     fn sentra_vpn(&self) -> &SentraVpn<R>;
 }
@@ -119,7 +126,8 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             open_battery_optimization_settings,
             open_external_url,
             download_and_install_apk,
-            get_device_identity
+            get_device_identity,
+            share_installed_apk
         ])
         .setup(|app, _api| {
             #[cfg(mobile)]

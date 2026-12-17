@@ -49,6 +49,7 @@ import { WorldMapBackdrop } from './WorldMapBackdrop';
 import { TrafficHistoryChart } from './TrafficHistoryChart';
 import { QuickConnectWidget } from './QuickConnectWidget';
 import { SitePingCard } from './SitePingCard';
+import { LanShareCard } from './LanShareCard';
 import type { TrafficPoint } from '../utils/trafficHistory';
 import { isTauriRuntime } from '../services/api';
 import { stripProtocolJargon } from '../utils/smartConnect';
@@ -85,6 +86,8 @@ interface HomeViewProps {
   onChangeRoutingMode?: (mode: RoutingMode) => void;
   killSwitch?: boolean;
   onToggleKillSwitch?: (enabled: boolean) => void;
+  onOpenOfflineBridge?: (initialTab?: 'offline' | 'lan' | 'dns') => void;
+  onShowToast?: (kind: 'success' | 'error' | 'info', text: string) => void;
   onLogEvent?: (level: 'INFO' | 'WARN' | 'ERROR', message: string) => void;
 }
 
@@ -131,6 +134,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
   onChangeRoutingMode,
   killSwitch = false,
   onToggleKillSwitch,
+  onOpenOfflineBridge,
+  onShowToast,
   onLogEvent,
 }) => {
   const [copiedCode, setCopiedCode] = React.useState(false);
@@ -290,6 +295,17 @@ export const HomeView: React.FC<HomeViewProps> = ({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            {onOpenOfflineBridge && (
+              <button
+                type="button"
+                data-testid="home-open-offline-bridge-btn"
+                onClick={() => onOpenOfflineBridge('offline')}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-[#262A34] bg-slate-50 dark:bg-[#0B0C0F] px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:border-emerald-500/50 hover:text-emerald-500 transition-colors duration-75"
+              >
+                <ShieldCheck size={13} strokeWidth={1.5} />
+                <span>{lang === 'fa' ? 'پل اضطراری' : 'Bridge'}</span>
+              </button>
+            )}
             {onOpenDiagnostics && (
               <button
                 type="button"
@@ -983,6 +999,14 @@ export const HomeView: React.FC<HomeViewProps> = ({
             </div>
           </div>
         </div>
+
+        {/* Local LAN / Hotspot Proxy Bridge + Offline APK Share */}
+        <LanShareCard
+          lang={lang}
+          connectionStatus={connectionStatus}
+          onLogEvent={onLogEvent}
+          onShowToast={onShowToast}
+        />
 
         {/* Site Accessibility / Site Ping Card (Gemini, TradingView, Binance, YouTube & Custom) */}
         <SitePingCard lang={lang} onLogEvent={onLogEvent} />

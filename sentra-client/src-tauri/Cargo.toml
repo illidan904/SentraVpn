@@ -24,6 +24,9 @@ thiserror = "1.0"
 anyhow = "1.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ed25519-dalek = { version = "2.1", features = ["std"] }
+flate2 = "1.0"
+base64 = "0.22"
 tauri-plugin-sentra-vpn = { path = "plugins/sentra-vpn" }
 sentra-core = { path = "../../sentra-core" }
 

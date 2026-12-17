@@ -12,9 +12,11 @@ import {
   Mail,
   Moon,
   Send,
+  ShieldCheck,
   Sun,
   User,
   UserPlus,
+  Wifi,
 } from 'lucide-react';
 import type { PersistedSession, ThemeMode } from '../types/sentra';
 import { type Language, type TranslationKey, localizeAuthError, t } from '../i18n/translations';
@@ -37,6 +39,7 @@ interface AuthViewProps {
   onAuthenticated: (session: PersistedSession) => void;
   initialNotice?: string | null;
   botUsername?: string;
+  onOpenOfflineBridge?: (initialTab?: 'offline' | 'lan' | 'dns') => void;
 }
 
 type AuthTab = 'login' | 'register' | 'otp';
@@ -49,6 +52,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
   onAuthenticated,
   initialNotice,
   botUsername,
+  onOpenOfflineBridge,
 }) => {
   const [tab, setTab] = useState<AuthTab>('otp');
   const [username, setUsername] = useState('');
@@ -591,6 +595,29 @@ export const AuthView: React.FC<AuthViewProps> = ({
               )}
             </button>
           </form>
+
+          {onOpenOfflineBridge && (
+            <div className="mt-4 pt-3.5 border-t border-slate-200/80 dark:border-[#262A34] space-y-2">
+              <button
+                type="button"
+                data-testid="auth-open-offline-bridge-btn"
+                onClick={() => onOpenOfflineBridge('offline')}
+                className="flex w-full items-center justify-center gap-2 rounded-lg border border-slate-200 dark:border-[#262A34] bg-slate-50 dark:bg-[#0B0C0F] hover:border-emerald-500/50 px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 transition-colors duration-75"
+              >
+                <ShieldCheck size={14} className="text-emerald-500 shrink-0" />
+                <span>{t(lang, 'emergencyBridgeBtn')}</span>
+              </button>
+              <button
+                type="button"
+                data-testid="auth-open-lan-bridge-btn"
+                onClick={() => onOpenOfflineBridge('lan')}
+                className="flex w-full items-center justify-center gap-2 rounded-lg border border-slate-200 dark:border-[#262A34] bg-slate-50 dark:bg-[#0B0C0F] hover:border-emerald-500/50 px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 transition-colors duration-75"
+              >
+                <Wifi size={14} className="text-emerald-500 shrink-0" />
+                <span>{t(lang, 'lanNeighborBtn')}</span>
+              </button>
+            </div>
+          )}
         </div>
       </main>
     </div>

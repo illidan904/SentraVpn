@@ -106,3 +106,12 @@ pub struct DeviceIdentityResponse {
     pub app_version: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShareApkResponse {
+    pub success: bool,
+    #[serde(default)]
+    pub file_name: String,
+    #[serde(default)]
+    pub size_bytes: u64,
+}
+

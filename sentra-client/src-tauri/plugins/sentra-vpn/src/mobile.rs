@@ -263,4 +263,17 @@ impl<R: Runtime> SentraVpn<R> {
             Err("Native Android device identity is only available on Android".to_string())
         }
     }
+
+    pub fn share_installed_apk(&self) -> Result<ShareApkResponse, String> {
+        #[cfg(target_os = "android")]
+        {
+            self.0
+                .run_mobile_plugin("shareInstalledApk", ())
+                .map_err(|e| e.to_string())
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            Err("اشتراک‌گذاری آفلاین فایل نصبی APK فقط در نسخه اندروید پشتیبانی می‌شود.".to_string())
+        }
+    }
 }

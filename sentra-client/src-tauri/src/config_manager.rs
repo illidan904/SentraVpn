@@ -25,6 +25,8 @@ pub const LOCAL_SUPPORTED_PROTOCOLS: &[&str] = &[
     "hysteria2",
     "hy2",
     "tuic",
+    "socks",
+    "http",
 ];
 
 pub const LOCAL_SUPPORTED_TRANSPORTS: &[&str] = &[
@@ -375,6 +377,7 @@ impl ConfigManager {
         let mut has_mixed = false;
         for ib in inbounds.iter_mut() {
             let ib_type = ib.get("type").and_then(|t| t.as_str()).unwrap_or("");
+            let ib_tag = ib.get("tag").and_then(|t| t.as_str()).unwrap_or("");
             if ib_type == "tun" {
                 has_tun = true;
                 ib["auto_route"] = json!(true);
@@ -391,7 +394,7 @@ impl ConfigManager {
                     obj.remove("sniff");
                     obj.remove("sniff_override_destination");
                 }
-            } else if ib_type == "mixed" {
+            } else if ib_type == "mixed" && ib_tag != "lan-share-in" {
                 has_mixed = true;
                 ib["tag"] = json!("mixed-in");
                 ib["listen"] = json!("127.0.0.1");
@@ -825,7 +828,9 @@ impl ConfigManager {
                 arr.iter()
                     .filter(|ob| {
                         let ty = ob.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                        !matches!(ty, "selector" | "urltest" | "direct" | "block" | "dns" | "")
+                        let tag = ob.get("tag").and_then(|v| v.as_str()).unwrap_or("");
+                        !tag.starts_with("domestic-relay-")
+                            && !matches!(ty, "selector" | "urltest" | "direct" | "block" | "dns" | "")
                     })
                     .filter_map(|ob| ob.get("tag").and_then(|v| v.as_str()).map(|s| s.to_string()))
                     .filter(|t| !t.is_empty())
@@ -1054,6 +1059,7 @@ impl ConfigManager {
             let ob_type = ob.get("type").and_then(|t| t.as_str()).unwrap_or("");
             let tag = ob.get("tag").and_then(|t| t.as_str()).unwrap_or("");
             !tag.is_empty()
+                && !tag.starts_with("domestic-relay-")
                 && !matches!(
                     ob_type,
                     "selector" | "urltest" | "direct" | "block" | "dns" | ""
@@ -1231,6 +1237,10 @@ impl ConfigManager {
                 .and_then(|v| v.as_str())
                 .map(|s| !s.trim().is_empty())
                 .unwrap_or(false),
+            "socks" | "http" => {
+                let tag = obj.get("tag").and_then(|v| v.as_str()).unwrap_or("");
+                tag == "lan-bridge-proxy" || tag == "webrtc-bridge-forwarder"
+            }
             _ => false,
         };
         if !cred_ok {
@@ -1553,10 +1563,13 @@ impl ConfigManager {
                 concrete_proxy_count += 1;
 
                 let server = obj.get("server").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let is_intentional_webrtc_loopback =
+                    tag == "webrtc-bridge-forwarder" && ty == "socks" && server == "127.0.0.1";
                 if server.is_empty()
-                    || server == "127.0.0.1"
-                    || server == "0.0.0.0"
-                    || server.eq_ignore_ascii_case("localhost")
+                    || (!is_intentional_webrtc_loopback
+                        && (server == "127.0.0.1"
+                            || server == "0.0.0.0"
+                            || server.eq_ignore_ascii_case("localhost")))
                 {
                     errors.push(format!(
                         "outbounds[{}] ({}): invalid or loopback server `{}`",
@@ -1984,6 +1997,495 @@ impl ConfigManager {
         });
         #[cfg(target_os = "android")]
         Self::strip_android_netlink_fields(&mut cfg);
+        cfg
+    }
+
+    /// Converts an offline bridge entry (`BridgeOutboundEntry` JSON or raw sing-box outbound)
+    /// into a sanitized sing-box v1.14+ outbound object.
+    pub fn bridge_entry_to_singbox_outbound(entry: &Value, forced_tag: Option<&str>) -> Option<Value> {
+        let mut outbound = if let Some(inner) = entry.get("outbound").filter(|v| v.is_object()) {
+            inner.clone()
+        } else if entry.get("type").and_then(|v| v.as_str()).is_some()
+            && entry.get("server").and_then(|v| v.as_str()).is_some()
+        {
+            entry.clone()
+        } else if let Some(uri) = entry.get("uri").and_then(|v| v.as_str()) {
+            Self::parse_proxy_uri_to_outbound(uri)?
+        } else {
+            return None;
+        };
+
+        let obj = outbound.as_object_mut()?;
+        if let Some(tag) = forced_tag {
+            obj.insert("tag".to_string(), json!(tag));
+        } else if !obj.get("tag").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false) {
+            let fallback_tag = entry
+                .get("tag")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("bridge-node");
+            obj.insert("tag".to_string(), json!(fallback_tag));
+        }
+        Some(outbound)
+    }
+
+    fn parse_proxy_uri_to_outbound(raw_uri: &str) -> Option<Value> {
+        let trimmed = raw_uri.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(b64) = trimmed.strip_prefix("vmess://") {
+            use base64::Engine as _;
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(b64.trim())
+                .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(b64.trim()))
+                .ok()?;
+            let v: Value = serde_json::from_slice(&decoded).ok()?;
+            let server = v.get("add").and_then(|x| x.as_str())?;
+            let port = v
+                .get("port")
+                .and_then(|x| x.as_u64().or_else(|| x.as_str().and_then(|s| s.parse().ok())))?
+                as u16;
+            let uuid = v.get("id").and_then(|x| x.as_str())?;
+            let tag = v.get("ps").and_then(|x| x.as_str()).unwrap_or("bridge-vmess");
+            let mut ob = json!({
+                "type": "vmess",
+                "tag": tag,
+                "server": server,
+                "server_port": port,
+                "uuid": uuid,
+                "security": "auto"
+            });
+            if v.get("tls").and_then(|x| x.as_str()) == Some("tls") {
+                let sni = v.get("sni").and_then(|x| x.as_str()).unwrap_or(server);
+                ob["tls"] = json!({ "enabled": true, "server_name": sni });
+            }
+            if v.get("net").and_then(|x| x.as_str()) == Some("ws") {
+                let path = v.get("path").and_then(|x| x.as_str()).unwrap_or("/");
+                ob["transport"] = json!({ "type": "ws", "path": path });
+            }
+            return Some(ob);
+        }
+
+        let parsed = reqwest::Url::parse(trimmed).ok()?;
+        let scheme = parsed.scheme().to_ascii_lowercase();
+        let host = parsed.host_str()?.to_string();
+        let port = parsed.port().unwrap_or(443);
+        let tag = if let Some(frag) = parsed.fragment() {
+            let clean = frag.trim();
+            if clean.is_empty() {
+                format!("bridge-{}", scheme)
+            } else {
+                clean.to_string()
+            }
+        } else {
+            format!("bridge-{}", scheme)
+        };
+        let query: std::collections::HashMap<String, String> = parsed
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+
+        match scheme.as_str() {
+            "vless" => {
+                let uuid = parsed.username();
+                if uuid.is_empty() {
+                    return None;
+                }
+                let mut ob = json!({
+                    "type": "vless",
+                    "tag": tag,
+                    "server": host,
+                    "server_port": port,
+                    "uuid": uuid
+                });
+                if let Some(flow) = query.get("flow").filter(|s| !s.is_empty()) {
+                    ob["flow"] = json!(flow);
+                }
+                let sec = query.get("security").map(|s| s.as_str()).unwrap_or("");
+                if sec == "tls" || sec == "reality" {
+                    let sni = query
+                        .get("sni")
+                        .filter(|s| !s.is_empty())
+                        .cloned()
+                        .unwrap_or_else(|| host.clone());
+                    let fp = query
+                        .get("fp")
+                        .filter(|s| !s.is_empty())
+                        .cloned()
+                        .unwrap_or_else(|| "chrome".to_string());
+                    let mut tls = json!({
+                        "enabled": true,
+                        "server_name": sni,
+                        "utls": { "enabled": true, "fingerprint": fp }
+                    });
+                    if sec == "reality" {
+                        let pbk = query.get("pbk").cloned().unwrap_or_default();
+                        let sid = query.get("sid").cloned().unwrap_or_default();
+                        tls["reality"] = json!({
+                            "enabled": true,
+                            "public_key": pbk,
+                            "short_id": sid
+                        });
+                    }
+                    ob["tls"] = tls;
+                }
+                if let Some(net) = query.get("type").map(|s| s.as_str()) {
+                    if net == "ws" || net == "httpupgrade" {
+                        let path = query.get("path").map(|s| s.as_str()).unwrap_or("/");
+                        let mut tr = json!({ "type": net, "path": path });
+                        if let Some(ws_host) = query.get("host").filter(|s| !s.is_empty()) {
+                            tr["headers"] = json!({ "Host": ws_host });
+                        }
+                        ob["transport"] = tr;
+                    } else if net == "grpc" {
+                        let svc = query.get("serviceName").map(|s| s.as_str()).unwrap_or("grpc");
+                        ob["transport"] = json!({ "type": "grpc", "service_name": svc });
+                    }
+                }
+                Some(ob)
+            }
+            "trojan" => {
+                let password = parsed.username();
+                if password.is_empty() {
+                    return None;
+                }
+                let sni = query
+                    .get("sni")
+                    .filter(|s| !s.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| host.clone());
+                let mut ob = json!({
+                    "type": "trojan",
+                    "tag": tag,
+                    "server": host,
+                    "server_port": port,
+                    "password": password,
+                    "tls": { "enabled": true, "server_name": sni }
+                });
+                if query.get("type").map(|s| s.as_str()) == Some("ws") {
+                    let path = query.get("path").map(|s| s.as_str()).unwrap_or("/");
+                    ob["transport"] = json!({ "type": "ws", "path": path });
+                }
+                Some(ob)
+            }
+            "hy2" | "hysteria2" => {
+                let password = parsed.username();
+                if password.is_empty() {
+                    return None;
+                }
+                let sni = query
+                    .get("sni")
+                    .filter(|s| !s.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| host.clone());
+                Some(json!({
+                    "type": "hysteria2",
+                    "tag": tag,
+                    "server": host,
+                    "server_port": port,
+                    "password": password,
+                    "tls": { "enabled": true, "server_name": sni }
+                }))
+            }
+            "socks" | "socks5" => {
+                let mut ob = json!({
+                    "type": "socks",
+                    "tag": tag,
+                    "server": host,
+                    "server_port": port,
+                    "version": "5"
+                });
+                if !parsed.username().is_empty() {
+                    ob["username"] = json!(parsed.username());
+                }
+                if let Some(pass) = parsed.password() {
+                    ob["password"] = json!(pass);
+                }
+                Some(ob)
+            }
+            "http" | "https" => {
+                let mut ob = json!({
+                    "type": "http",
+                    "tag": tag,
+                    "server": host,
+                    "server_port": port
+                });
+                if !parsed.username().is_empty() {
+                    ob["username"] = json!(parsed.username());
+                }
+                if let Some(pass) = parsed.password() {
+                    ob["password"] = json!(pass);
+                }
+                Some(ob)
+            }
+            _ => None,
+        }
+    }
+
+    /// Injects verified domestic transit relays (`"domestic-relay-0"`, ...) and chains all
+    /// foreign exit outbounds via `"detour": "domestic-relay-0"`, while strictly keeping
+    /// `domestic-relay-*` excluded from `Sentra Select`, `Sentra Auto`, and `Sentra Game`.
+    pub fn apply_domestic_relay_chain(config: &mut Value, relays: &[Value]) {
+        if relays.is_empty() {
+            return;
+        }
+
+        let mut normalized_relays: Vec<Value> = Vec::new();
+        for (idx, item) in relays.iter().enumerate() {
+            let forced_tag = format!("domestic-relay-{}", idx);
+            if let Some(mut ob) = Self::bridge_entry_to_singbox_outbound(item, Some(&forced_tag)) {
+                if let Some(obj) = ob.as_object_mut() {
+                    obj.remove("detour");
+                }
+                normalized_relays.push(ob);
+            }
+        }
+        if normalized_relays.is_empty() {
+            return;
+        }
+
+        let primary_relay_tag = normalized_relays[0]
+            .get("tag")
+            .and_then(|v| v.as_str())
+            .unwrap_or("domestic-relay-0")
+            .to_string();
+
+        let Some(outbounds) = config.get_mut("outbounds").and_then(|v| v.as_array_mut()) else {
+            return;
+        };
+
+        outbounds.retain(|ob| {
+            !ob.get("tag")
+                .and_then(|t| t.as_str())
+                .map(|t| t.starts_with("domestic-relay-"))
+                .unwrap_or(false)
+        });
+
+        for ob in outbounds.iter_mut() {
+            let ty = ob.get("type").and_then(|t| t.as_str()).unwrap_or("");
+            let tag = ob.get("tag").and_then(|t| t.as_str()).unwrap_or("").to_string();
+            if matches!(ty, "selector" | "urltest") {
+                if let Some(arr) = ob.get_mut("outbounds").and_then(|v| v.as_array_mut()) {
+                    arr.retain(|item| {
+                        !item
+                            .as_str()
+                            .map(|s| s.starts_with("domestic-relay-"))
+                            .unwrap_or(false)
+                    });
+                }
+                if ob
+                    .get("default")
+                    .and_then(|d| d.as_str())
+                    .map(|s| s.starts_with("domestic-relay-"))
+                    .unwrap_or(false)
+                {
+                    if let Some(first_tag) = ob
+                        .get("outbounds")
+                        .and_then(|v| v.as_array())
+                        .and_then(|arr| arr.first())
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                    {
+                        ob["default"] = json!(first_tag);
+                    }
+                }
+            } else if !matches!(ty, "direct" | "block" | "dns" | "")
+                && !tag.starts_with("domestic-relay-")
+                && tag != "lan-bridge-proxy"
+                && tag != "webrtc-bridge-forwarder"
+            {
+                ob["detour"] = json!(primary_relay_tag);
+            }
+        }
+
+        let insert_idx = outbounds
+            .iter()
+            .position(|ob| ob.get("tag").and_then(|t| t.as_str()) == Some("direct"))
+            .unwrap_or(outbounds.len());
+        for (offset, relay_ob) in normalized_relays.into_iter().enumerate() {
+            outbounds.insert(insert_idx + offset, relay_ob);
+        }
+    }
+
+    /// Injects or strips the authenticated LAN/Hotspot `mixed` inbound (`"lan-share-in"`).
+    pub fn inject_lan_share_inbound(config: &mut Value, lan_info: &crate::bridge::LanShareInfo) {
+        if !config.get("inbounds").map(|v| v.is_array()).unwrap_or(false) {
+            config["inbounds"] = json!([]);
+        }
+        let Some(inbounds) = config.get_mut("inbounds").and_then(|v| v.as_array_mut()) else {
+            return;
+        };
+        inbounds.retain(|ib| ib.get("tag").and_then(|t| t.as_str()) != Some("lan-share-in"));
+        if lan_info.enabled && lan_info.port > 0 && !lan_info.username.trim().is_empty() && !lan_info.password.trim().is_empty() {
+            inbounds.push(crate::bridge::build_lan_mixed_inbound(
+                lan_info.port,
+                &lan_info.username,
+                &lan_info.password,
+            ));
+        }
+    }
+
+    /// Builds a complete sing-box config from offline signed bridge nodes and optional domestic relays.
+    pub fn build_offline_bridge_singbox_config(
+        relays: &[Value],
+        nodes: &[Value],
+        relay_mode: bool,
+        split_tunneling: bool,
+        routing_mode: &str,
+        proxy_port: u16,
+        clash_port: u16,
+    ) -> Result<Value, String> {
+        let mut exit_outbounds: Vec<Value> = Vec::new();
+        let mut seen_tags: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        for (idx, item) in nodes.iter().enumerate() {
+            let mut ob = Self::bridge_entry_to_singbox_outbound(item, None)
+                .ok_or_else(|| format!("نود آفلاین شماره {} قابل تبدیل به outbound نیست.", idx + 1))?;
+            let raw_tag = ob
+                .get("tag")
+                .and_then(|t| t.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let safe_tag = if raw_tag.is_empty()
+                || raw_tag.starts_with("domestic-relay-")
+                || seen_tags.contains(&raw_tag)
+            {
+                format!("bridge-node-{}", idx + 1)
+            } else {
+                raw_tag
+            };
+            seen_tags.insert(safe_tag.clone());
+            ob["tag"] = json!(safe_tag);
+            exit_outbounds.push(ob);
+        }
+
+        if exit_outbounds.is_empty() {
+            return Err("هیچ سرور خروجی معتبری در بسته آفلاین یافت نشد.".to_string());
+        }
+
+        let tags: Vec<String> = exit_outbounds
+            .iter()
+            .filter_map(|o| o.get("tag").and_then(|t| t.as_str()).map(|s| s.to_string()))
+            .collect();
+        let mut selector_tags = vec!["Sentra Auto".to_string()];
+        selector_tags.extend(tags.iter().cloned());
+        selector_tags.push("direct".to_string());
+
+        let mut outbounds = vec![
+            json!({
+                "type": "selector",
+                "tag": "Sentra Select",
+                "outbounds": selector_tags,
+                "default": "Sentra Auto"
+            }),
+            json!({
+                "type": "urltest",
+                "tag": "Sentra Auto",
+                "outbounds": tags,
+                "url": "https://www.gstatic.com/generate_204",
+                "interval": "2m",
+                "tolerance": 80
+            }),
+        ];
+        outbounds.extend(exit_outbounds);
+        outbounds.push(json!({ "type": "direct", "tag": "direct" }));
+
+        let mut cfg = Self::get_local_fallback_template();
+        cfg["outbounds"] = Value::Array(outbounds);
+        Self::apply_iran_split_tunneling(&mut cfg, split_tunneling);
+        Self::ensure_top5_urltest_failover(&mut cfg, "web_browsing", None);
+        if relay_mode && !relays.is_empty() {
+            Self::apply_domestic_relay_chain(&mut cfg, relays);
+        }
+        Self::normalize_routing_and_dns(
+            &mut cfg,
+            routing_mode,
+            proxy_port,
+            clash_port,
+            cfg!(target_os = "windows"),
+        );
+        Self::apply_dedicated_game_routing(&mut cfg, true);
+        Self::sanitize_singbox_config(&mut cfg);
+        Ok(cfg)
+    }
+
+    /// Builds a complete sing-box config forwarding all international traffic through a neighbor
+    /// device's authenticated LAN/Hotspot SOCKS5 proxy (`sentra-lan://v1/...`).
+    pub fn build_lan_proxy_singbox_config(
+        target: &crate::bridge::LanBridgeTarget,
+        split_tunneling: bool,
+        routing_mode: &str,
+        proxy_port: u16,
+        clash_port: u16,
+    ) -> Value {
+        let mut cfg = Self::get_local_fallback_template();
+        cfg["outbounds"] = json!([
+            {
+                "type": "selector",
+                "tag": "Sentra Select",
+                "outbounds": ["lan-bridge-proxy", "direct"],
+                "default": "lan-bridge-proxy"
+            },
+            {
+                "type": "socks",
+                "tag": "lan-bridge-proxy",
+                "server": target.ip,
+                "server_port": target.port,
+                "username": target.u,
+                "password": target.p,
+                "version": "5"
+            },
+            { "type": "direct", "tag": "direct" }
+        ]);
+        Self::apply_iran_split_tunneling(&mut cfg, split_tunneling);
+        Self::normalize_routing_and_dns(
+            &mut cfg,
+            routing_mode,
+            proxy_port,
+            clash_port,
+            cfg!(target_os = "windows"),
+        );
+        Self::sanitize_singbox_config(&mut cfg);
+        cfg
+    }
+
+    /// Builds a complete sing-box config forwarding all international traffic through the local
+    /// WebRTC Volunteer Peer SOCKS5 multiplexer (`127.0.0.1:<local_socks_port>`).
+    pub fn build_webrtc_peer_singbox_config(
+        local_socks_port: u16,
+        split_tunneling: bool,
+        routing_mode: &str,
+        proxy_port: u16,
+        clash_port: u16,
+    ) -> Value {
+        let mut cfg = Self::get_local_fallback_template();
+        cfg["outbounds"] = json!([
+            {
+                "type": "selector",
+                "tag": "Sentra Select",
+                "outbounds": ["webrtc-bridge-forwarder", "direct"],
+                "default": "webrtc-bridge-forwarder"
+            },
+            {
+                "type": "socks",
+                "tag": "webrtc-bridge-forwarder",
+                "server": "127.0.0.1",
+                "server_port": local_socks_port,
+                "version": "5"
+            },
+            { "type": "direct", "tag": "direct" }
+        ]);
+        Self::apply_iran_split_tunneling(&mut cfg, split_tunneling);
+        Self::normalize_routing_and_dns(
+            &mut cfg,
+            routing_mode,
+            proxy_port,
+            clash_port,
+            cfg!(target_os = "windows"),
+        );
+        Self::sanitize_singbox_config(&mut cfg);
         cfg
     }
 }
@@ -2528,4 +3030,65 @@ mod tests {
         assert!(joined.contains("`fakeip` is incompatible"));
         assert!(joined.contains("deprecated geosite/geoip"));
     }
+
+    #[test]
+    fn domestic_relay_chain_sets_detour_and_excludes_relay_from_exit_selectors() {
+        let mut cfg = json!({
+            "inbounds": [{ "type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 2080 }],
+            "outbounds": [
+                { "type": "selector", "tag": "Sentra Select", "outbounds": ["Sentra Auto", "DE-1", "direct"], "default": "Sentra Auto" },
+                { "type": "urltest", "tag": "Sentra Auto", "outbounds": ["DE-1"], "url": "https://www.gstatic.com/generate_204", "interval": "2m", "tolerance": 80 },
+                { "type": "vless", "tag": "DE-1", "server": "198.51.100.10", "server_port": 443, "uuid": "11111111-1111-4111-8111-111111111111" },
+                { "type": "direct", "tag": "direct" }
+            ],
+            "route": { "rules": [], "final": "Sentra Select" }
+        });
+
+        let relays = vec![json!({
+            "type": "trojan",
+            "tag": "domestic-relay-0",
+            "server": "185.10.20.30",
+            "server_port": 443,
+            "password": "relay-password"
+        })];
+
+        ConfigManager::apply_domestic_relay_chain(&mut cfg, &relays);
+        let obs = cfg["outbounds"].as_array().unwrap();
+        let exit = obs.iter().find(|o| o["tag"] == json!("DE-1")).unwrap();
+        assert_eq!(exit["detour"], json!("domestic-relay-0"));
+
+        let relay = obs.iter().find(|o| o["tag"] == json!("domestic-relay-0")).unwrap();
+        assert!(relay.get("detour").is_none());
+
+        let auto_obs = obs.iter().find(|o| o["tag"] == json!("Sentra Auto")).unwrap()["outbounds"]
+            .as_array()
+            .unwrap();
+        assert!(!auto_obs.contains(&json!("domestic-relay-0")));
+    }
+
+    #[test]
+    fn inject_lan_share_inbound_adds_authenticated_mixed_inbound() {
+        let mut cfg = json!({
+            "inbounds": [{ "type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 2080 }],
+            "outbounds": [{ "type": "direct", "tag": "direct" }],
+            "route": { "rules": [], "final": "direct" }
+        });
+        let info = crate::bridge::LanShareInfo {
+            enabled: true,
+            ip: "192.168.1.44".to_string(),
+            port: 41234,
+            username: "sentra-test".to_string(),
+            password: "PassWord123".to_string(),
+            qr_payload: "sentra-lan://v1/test".to_string(),
+            peers_count: 0,
+        };
+        ConfigManager::inject_lan_share_inbound(&mut cfg, &info);
+        let inbounds = cfg["inbounds"].as_array().unwrap();
+        let lan_ib = inbounds.iter().find(|i| i["tag"] == json!("lan-share-in")).unwrap();
+        assert_eq!(lan_ib["listen"], json!("0.0.0.0"));
+        assert_eq!(lan_ib["listen_port"], json!(41234));
+        assert_eq!(lan_ib["users"][0]["username"], json!("sentra-test"));
+        assert_eq!(lan_ib["users"][0]["password"], json!("PassWord123"));
+    }
 }
+

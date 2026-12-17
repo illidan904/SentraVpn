@@ -149,6 +149,35 @@ export async function upstashDel(
   return Boolean(res && res.length > 0 && !res[0]?.error);
 }
 
+export async function upstashRpush(
+  env: Pick<Env, 'UPSTASH_REDIS_REST_URL' | 'UPSTASH_REDIS_REST_TOKEN'> | undefined | null,
+  key: string,
+  value: string,
+  ttlSeconds?: number
+): Promise<boolean> {
+  const creds = getUpstashCredentials(env);
+  if (!creds || !key) return false;
+  const cmds: Array<Array<string | number>> = [['RPUSH', key, value]];
+  if (typeof ttlSeconds === 'number' && ttlSeconds > 0) {
+    cmds.push(['EXPIRE', key, Math.max(1, Math.floor(ttlSeconds))]);
+  }
+  const res = await executeUpstashPipeline(creds, cmds);
+  return Boolean(res && res.length > 0 && !res[0]?.error);
+}
+
+export async function upstashLpop(
+  env: Pick<Env, 'UPSTASH_REDIS_REST_URL' | 'UPSTASH_REDIS_REST_TOKEN'> | undefined | null,
+  key: string
+): Promise<string | null> {
+  const creds = getUpstashCredentials(env);
+  if (!creds || !key) return null;
+  const res = await executeUpstashPipeline(creds, [['LPOP', key]]);
+  if (!res || res.length === 0 || res[0]?.error) return null;
+  const val = res[0]?.result;
+  if (val === null || val === undefined) return null;
+  return typeof val === 'string' ? val : String(val);
+}
+
 function checkMemoryWindowLimit(
   key: string,
   maxRequests: number,

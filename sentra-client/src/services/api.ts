@@ -3484,5 +3484,369 @@ export async function checkDesktopUpdaterManifest(): Promise<{
   }
 }
 
+export async function importOfflineBridgeBlobNative(
+  blob: string,
+  options?: { pubkeyOverride?: string; connectNow?: boolean }
+): Promise<import('../types/sentra').OfflineBridgeImportResult> {
+  if (isTauriRuntime()) {
+    return invokeTauri<import('../types/sentra').OfflineBridgeImportResult>(
+      'import_offline_bridge_blob',
+      {
+        blob,
+        pubkey_override: options?.pubkeyOverride || null,
+        connect_now: options?.connectNow ?? true,
+      }
+    );
+  }
+  const { verifyAndDecodeBridgeBlob } = await import('../utils/offlineBridge');
+  const payload = await verifyAndDecodeBridgeBlob(blob, options?.pubkeyOverride);
+  return {
+    ok: true,
+    version: payload.version,
+    issued_at: payload.issued_at,
+    expires_at: payload.expires_at,
+    relays_count: payload.relays.length,
+    nodes_count: payload.nodes.length,
+    relay_mode: payload.relays.length > 0,
+  };
+}
+
+export async function bootstrapBridgeDnsTxtNative(
+  domain: string,
+  options?: { pubkeyOverride?: string; connectNow?: boolean }
+): Promise<import('../types/sentra').OfflineBridgeImportResult> {
+  if (isTauriRuntime()) {
+    return invokeTauri<import('../types/sentra').OfflineBridgeImportResult>(
+      'bootstrap_bridge_dns_txt',
+      {
+        domain,
+        pubkey_override: options?.pubkeyOverride || null,
+        connect_now: options?.connectNow ?? true,
+      }
+    );
+  }
+  throw new Error('استعلام مستقیم UDP DNS TXT فقط در نسخه نصبی دسکتاپ و اندروید در دسترس است.');
+}
+
+export async function setRelayModeNative(enabled: boolean): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invokeTauri('set_relay_mode', { enabled });
+}
+
+export async function toggleLanShareNative(
+  enabled: boolean
+): Promise<import('../types/sentra').LanShareInfo> {
+  if (!isTauriRuntime()) {
+    throw new Error('اشتراک‌گذاری شبکه محلی فقط در نسخه نصبی SentraVPN امکان‌پذیر است.');
+  }
+  return invokeTauri<import('../types/sentra').LanShareInfo>('toggle_lan_share', { enabled });
+}
+
+export async function getLanShareStatusNative(): Promise<
+  import('../types/sentra').LanShareInfo | null
+> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await invokeTauri<import('../types/sentra').LanShareInfo | null>('get_lan_share_status');
+  } catch {
+    return null;
+  }
+}
+
+export async function connectViaLanBridgeNative(qrPayload: string): Promise<void> {
+  const { parseLanBridgeQr } = await import('../utils/offlineBridge');
+  parseLanBridgeQr(qrPayload);
+  if (!isTauriRuntime()) {
+    throw new Error('اتصال تونل به دستگاه همسایه فقط در برنامه نصبی ویندوز یا اندروید انجام می‌شود.');
+  }
+  await invokeTauri('connect_via_lan_bridge', { qr_payload: qrPayload });
+}
+
+export async function shareInstalledApkNative(): Promise<{
+  success: boolean;
+  file_name: string;
+  size_bytes: number;
+}> {
+  if (!isTauriRuntime()) {
+    throw new Error('ارسال آفلاین فایل APK فقط در اپلیکیشن اندروید پشتیبانی می‌شود.');
+  }
+  return invokeTauri('share_installed_apk');
+}
+
+export async function startWebrtcPeerForwarderNative(
+  connectTunnel = true
+): Promise<{ socks_port: number; ws_port: number; ws_token: string }> {
+  if (!isTauriRuntime()) {
+    throw new Error('تونل همیار اتصال WebRTC فقط در برنامه بومی پشتیبانی می‌شود.');
+  }
+  return invokeTauri('start_webrtc_peer_forwarder', { connect_tunnel: connectTunnel });
+}
+
+export async function startVolunteerRelayBridgeNative(params: {
+  targetHost: string;
+  targetPort: number;
+  allowlist: import('../types/sentra').AllowedRelayTarget[];
+  dailyCapGb: number;
+  maxMbps: number;
+}): Promise<import('../types/sentra').VolunteerBridgeStats> {
+  if (!isTauriRuntime()) {
+    throw new Error('رله لوپ‌بک همیار اتصال نیازمند برنامه بومی SentraVPN است.');
+  }
+  return invokeTauri('start_volunteer_relay_bridge', {
+    target_host: params.targetHost,
+    target_port: params.targetPort,
+    allowlist: params.allowlist,
+    daily_cap_gb: params.dailyCapGb,
+    max_mbps: params.maxMbps,
+  });
+}
+
+export async function stopVolunteerRelayBridgeNative(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invokeTauri('stop_volunteer_relay_bridge');
+}
+
+export async function getVolunteerBridgeStatsNative(): Promise<
+  import('../types/sentra').VolunteerBridgeStats | null
+> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await invokeTauri<import('../types/sentra').VolunteerBridgeStats>(
+      'get_volunteer_bridge_stats'
+    );
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchBridgeRelayTargets(): Promise<{
+  allowed_relay_targets: import('../types/sentra').AllowedRelayTarget[];
+  stun_servers: string[];
+}> {
+  const urls = getOrderedNodeFailoverUrls();
+  for (const base of urls) {
+    const endpoint = `${base.replace(/\/+$/, '')}/v1/bridge/targets`;
+    try {
+      const resp = await fetch(endpoint, {
+        method: 'GET',
+        headers: buildClientCompatibilityHeaders(SENTRA_CLIENT_VERSION),
+        cache: 'no-store',
+      });
+      if (!resp.ok) continue;
+      const data = (await resp.json().catch(() => null)) as {
+        success?: boolean;
+        allowed_relay_targets?: import('../types/sentra').AllowedRelayTarget[];
+        stun_servers?: string[];
+      } | null;
+      if (data?.success && Array.isArray(data.allowed_relay_targets)) {
+        if (base) markBackendUrlWorking(base);
+        return {
+          allowed_relay_targets: data.allowed_relay_targets,
+          stun_servers: Array.isArray(data.stun_servers)
+            ? data.stun_servers
+            : ['stun:stun.l.google.com:19302'],
+        };
+      }
+    } catch {
+      // try next endpoint
+    }
+  }
+  throw new Error('امکان دریافت فهرست سرورهای مجاز همیار از سرور وجود ندارد.');
+}
+
+export async function submitVolunteerOffer(params: {
+  offer_sdp: string;
+  relay_target_id?: string;
+  daily_cap_gb: number;
+  max_mbps: number;
+}): Promise<{
+  session_id: string;
+  volunteer_secret: string;
+  ttl_seconds: number;
+  relay_target_id: string;
+  allowed_relay_targets: import('../types/sentra').AllowedRelayTarget[];
+  stun_servers: string[];
+}> {
+  const urls = getOrderedNodeFailoverUrls();
+  let lastError = 'ثبت پیشنهاد همیار اتصال ناموفق بود.';
+  for (const base of urls) {
+    const endpoint = `${base.replace(/\/+$/, '')}/v1/bridge/volunteer/offer`;
+    try {
+      const resp = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...buildClientCompatibilityHeaders(SENTRA_CLIENT_VERSION),
+        },
+        body: JSON.stringify(params),
+        cache: 'no-store',
+      });
+      const data = (await resp.json().catch(() => ({}))) as {
+        success?: boolean;
+        error?: string;
+        session_id?: string;
+        volunteer_secret?: string;
+        ttl_seconds?: number;
+        relay_target_id?: string;
+        allowed_relay_targets?: import('../types/sentra').AllowedRelayTarget[];
+        stun_servers?: string[];
+      };
+      if (resp.ok && data.success && data.session_id && data.volunteer_secret) {
+        if (base) markBackendUrlWorking(base);
+        return {
+          session_id: data.session_id,
+          volunteer_secret: data.volunteer_secret,
+          ttl_seconds: Number(data.ttl_seconds || 60),
+          relay_target_id: String(data.relay_target_id || ''),
+          allowed_relay_targets: Array.isArray(data.allowed_relay_targets)
+            ? data.allowed_relay_targets
+            : [],
+          stun_servers: Array.isArray(data.stun_servers)
+            ? data.stun_servers
+            : ['stun:stun.l.google.com:19302'],
+        };
+      }
+      if (data.error) lastError = data.error;
+      if (resp.status >= 400 && resp.status < 500 && resp.status !== 404) {
+        throw new Error(lastError);
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message === lastError) throw err;
+    }
+  }
+  throw new Error(lastError);
+}
+
+export async function claimPeerBridgeOffer(): Promise<{
+  matched: boolean;
+  session_id?: string;
+  claim_secret?: string;
+  offer_sdp?: string;
+  relay_target_id?: string;
+  allowed_relay_targets: import('../types/sentra').AllowedRelayTarget[];
+  stun_servers: string[];
+}> {
+  const urls = getOrderedNodeFailoverUrls();
+  for (const base of urls) {
+    const endpoint = `${base.replace(/\/+$/, '')}/v1/bridge/peer/match`;
+    try {
+      const resp = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...buildClientCompatibilityHeaders(SENTRA_CLIENT_VERSION),
+        },
+        body: JSON.stringify({}),
+        cache: 'no-store',
+      });
+      const data = (await resp.json().catch(() => ({}))) as {
+        success?: boolean;
+        matched?: boolean;
+        session_id?: string;
+        claim_secret?: string;
+        offer_sdp?: string;
+        relay_target_id?: string;
+        allowed_relay_targets?: import('../types/sentra').AllowedRelayTarget[];
+        stun_servers?: string[];
+      };
+      if (resp.ok && data.success) {
+        if (base) markBackendUrlWorking(base);
+        return {
+          matched: Boolean(data.matched),
+          session_id: data.session_id,
+          claim_secret: data.claim_secret,
+          offer_sdp: data.offer_sdp,
+          relay_target_id: data.relay_target_id,
+          allowed_relay_targets: Array.isArray(data.allowed_relay_targets)
+            ? data.allowed_relay_targets
+            : [],
+          stun_servers: Array.isArray(data.stun_servers)
+            ? data.stun_servers
+            : ['stun:stun.l.google.com:19302'],
+        };
+      }
+    } catch {
+      // try next endpoint
+    }
+  }
+  throw new Error('هیچ همیار اتصالی در دسترس نیست یا سرور پاسخ نداد.');
+}
+
+export async function submitPeerBridgeAnswer(params: {
+  session_id: string;
+  claim_secret: string;
+  answer_sdp: string;
+}): Promise<void> {
+  const urls = getOrderedNodeFailoverUrls();
+  let lastError = 'ارسال پاسخ اتصال همتا ناموفق بود.';
+  for (const base of urls) {
+    const endpoint = `${base.replace(/\/+$/, '')}/v1/bridge/peer/match`;
+    try {
+      const resp = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...buildClientCompatibilityHeaders(SENTRA_CLIENT_VERSION),
+        },
+        body: JSON.stringify(params),
+        cache: 'no-store',
+      });
+      const data = (await resp.json().catch(() => ({}))) as {
+        success?: boolean;
+        error?: string;
+      };
+      if (resp.ok && data.success) {
+        if (base) markBackendUrlWorking(base);
+        return;
+      }
+      if (data.error) lastError = data.error;
+    } catch {
+      // try next endpoint
+    }
+  }
+  throw new Error(lastError);
+}
+
+export async function pollVolunteerAnswer(
+  sessionId: string,
+  volunteerSecret: string
+): Promise<{ matched: boolean; answer_sdp: string | null }> {
+  const urls = getOrderedNodeFailoverUrls();
+  for (const base of urls) {
+    const endpoint = `${base.replace(/\/+$/, '')}/v1/bridge/volunteer/poll?session_id=${encodeURIComponent(
+      sessionId
+    )}`;
+    try {
+      const resp = await fetch(endpoint, {
+        method: 'GET',
+        headers: {
+          'X-Bridge-Secret': volunteerSecret,
+          ...buildClientCompatibilityHeaders(SENTRA_CLIENT_VERSION),
+        },
+        cache: 'no-store',
+      });
+      if (resp.status === 404) {
+        throw new Error('SIGNAL_SESSION_EXPIRED');
+      }
+      const data = (await resp.json().catch(() => ({}))) as {
+        success?: boolean;
+        matched?: boolean;
+        answer_sdp?: string | null;
+      };
+      if (resp.ok && data.success) {
+        if (base) markBackendUrlWorking(base);
+        return {
+          matched: Boolean(data.matched && data.answer_sdp),
+          answer_sdp: data.answer_sdp || null,
+        };
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message === 'SIGNAL_SESSION_EXPIRED') throw err;
+    }
+  }
+  return { matched: false, answer_sdp: null };
+}
+
+
 
 

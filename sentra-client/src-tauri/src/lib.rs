@@ -1,5 +1,6 @@
 pub mod api_endpoint_resolver;
 pub mod auth;
+pub mod bridge;
 pub mod commands;
 pub mod config_manager;
 pub mod device_id;
@@ -352,7 +353,19 @@ pub fn run() {
             commands::get_cached_nodes,
             commands::refresh_nodes_pool,
             commands::race_smart_dns,
-            commands::get_routing_intelligence
+            commands::get_routing_intelligence,
+            commands::import_offline_bridge_blob,
+            commands::bootstrap_bridge_dns_txt,
+            commands::set_relay_mode,
+            commands::toggle_lan_share,
+            commands::get_lan_share_status,
+            commands::parse_lan_bridge_qr,
+            commands::connect_via_lan_bridge,
+            commands::share_installed_apk,
+            commands::start_webrtc_peer_forwarder,
+            commands::start_volunteer_relay_bridge,
+            commands::stop_volunteer_relay_bridge,
+            commands::get_volunteer_bridge_stats
         ])
         .on_window_event(move |window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {

@@ -584,6 +584,39 @@ async function tgSendMessage(
   });
 }
 
+async function tgSendPhoto(
+  env: Env,
+  chatId: number,
+  pngBytes: Uint8Array,
+  caption?: string
+): Promise<boolean> {
+  const botToken = resolveBotToken(env);
+  if (!botToken) return false;
+
+  try {
+    const form = new FormData();
+    form.append('chat_id', String(chatId));
+    const safeCopy = new Uint8Array(pngBytes.byteLength);
+    safeCopy.set(pngBytes);
+    form.append(
+      'photo',
+      new Blob([safeCopy.buffer], { type: 'image/png' }),
+      'sentra-bridge-qr.png'
+    );
+    if (caption) {
+      form.append('caption', sanitizeTelegramText(caption));
+      form.append('parse_mode', 'HTML');
+    }
+    const resp = await fetch(`https://api.telegram.org/bot${botToken}/sendPhoto`, {
+      method: 'POST',
+      body: form,
+    });
+    return resp.ok;
+  } catch {
+    return false;
+  }
+}
+
 async function tgEditMessageText(
   env: Env,
   chatId: number,
@@ -4192,6 +4225,8 @@ async function handleCallbackQuery(
         },
         deleteMessage: async (targetChatId, targetMessageId) =>
           await tgDeleteMessage(env, targetChatId, targetMessageId),
+        sendPhoto: async (targetChatId, pngBytes, caption) =>
+          await tgSendPhoto(env, targetChatId, pngBytes, caption),
       },
     });
     if (panelCallbackHandled) return;
@@ -7435,6 +7470,8 @@ async function handleTextMessage(
         },
         deleteMessage: async (targetChatId, targetMessageId) =>
           await tgDeleteMessage(env, targetChatId, targetMessageId),
+        sendPhoto: async (targetChatId, pngBytes, caption) =>
+          await tgSendPhoto(env, targetChatId, pngBytes, caption),
       },
     });
     if (panelFlowHandled) return;

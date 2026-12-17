@@ -136,6 +136,14 @@ pub struct ClientState {
     pub dns_config: DnsConfig,
     #[serde(default)]
     pub active_gaming_dns: Option<ActiveGamingDnsState>,
+    #[serde(default)]
+    pub relay_mode: bool,
+    #[serde(default)]
+    pub imported_bridge_relays: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub imported_bridge_nodes: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub lan_share: Option<crate::bridge::LanShareInfo>,
     pub connected_since: Option<DateTime<Utc>>,
     pub metrics: TelemetryMetrics,
     pub logs: Vec<String>,
@@ -174,6 +182,10 @@ impl Default for ClientState {
             anti_dpi: AntiDpiSettings::default(),
             dns_config: DnsConfig::default(),
             active_gaming_dns: None,
+            relay_mode: false,
+            imported_bridge_relays: Vec::new(),
+            imported_bridge_nodes: Vec::new(),
+            lan_share: None,
             connected_since: None,
             metrics: TelemetryMetrics::default(),
             logs: vec![

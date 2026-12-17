@@ -293,4 +293,78 @@ export interface ActiveWgGamingState {
   conf_text: string;
 }
 
+export interface BridgeOutboundEntry {
+  tag: string;
+  protocol: string;
+  server: string;
+  port: number;
+  uri?: string | null;
+  outbound?: Record<string, unknown> | null;
+}
 
+export interface OfflineBridgePayload {
+  version: number;
+  issued_at: number;
+  expires_at: number;
+  relays: BridgeOutboundEntry[];
+  nodes: BridgeOutboundEntry[];
+}
+
+export interface OfflineBridgeImportResult {
+  ok: boolean;
+  version: number;
+  issued_at: number;
+  expires_at: number;
+  relays_count: number;
+  nodes_count: number;
+  relay_mode: boolean;
+  domain?: string;
+  blob_preview?: string;
+}
+
+export interface LanShareInfo {
+  enabled: boolean;
+  ip: string;
+  port: number;
+  username: string;
+  password: string;
+  qr_payload: string;
+  peers_count: number;
+}
+
+export interface LanBridgeTarget {
+  v: number;
+  ip: string;
+  port: number;
+  u: string;
+  p: string;
+  proto: string;
+}
+
+export interface AllowedRelayTarget {
+  id: string;
+  host: string;
+  port: number;
+  protocol: string;
+  label: string;
+}
+
+export interface VolunteerBridgeStats {
+  enabled: boolean;
+  is_paused_quota: boolean;
+  active_peers: number;
+  bytes_relayed_today: number;
+  daily_cap_gb: number;
+  max_mbps: number;
+  target_host: string;
+  target_port: number;
+  ws_port: number;
+  ws_token: string;
+}
+
+export interface SdpExchangeBundle {
+  v: number;
+  kind: 'offer' | 'answer';
+  sdp: string;
+  target_id?: string;
+}

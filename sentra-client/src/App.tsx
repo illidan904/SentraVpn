@@ -119,6 +119,7 @@ import {
   setAutoReconnectNative,
   setConnectionModeNative,
   setKillSwitchNative,
+  setRelayModeNative,
   setRoutingModeNative,
   setSplitTunnelingNative,
   setUseWarpNative,
@@ -146,6 +147,7 @@ import { DiagnosticsModal } from './components/DiagnosticsModal';
 import { DonateModal } from './components/DonateModal';
 import { UpgradeModal } from './components/UpgradeModal';
 import { WebConnectPreviewModal } from './components/WebConnectPreviewModal';
+import { OfflineBridgeModal, type OfflineBridgeTab } from './components/OfflineBridgeModal';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import {
   DEFAULT_KILL_SWITCH_ENABLED,
@@ -329,6 +331,15 @@ export const App: React.FC = () => {
   const [diagnosticsReport, setDiagnosticsReport] = useState<ConnectionDiagnosticsReport | null>(null);
   const [upgradeModalOpen, setUpgradeModalOpen] = useState(false);
   const [webConnectModalOpen, setWebConnectModalOpen] = useState(false);
+  const [offlineBridgeOpen, setOfflineBridgeOpen] = useState(false);
+  const [offlineBridgeTab, setOfflineBridgeTab] = useState<OfflineBridgeTab>('offline');
+  const [relayMode, setRelayMode] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('sentra_relay_mode_v1') === '1';
+    } catch {
+      return false;
+    }
+  });
   const [donateModalConfig, setDonateModalConfig] = useState<PersonalConfigItem | null>(null);
   const [toast, setToast] = useState<{ kind: 'success' | 'error' | 'info'; text: string } | null>(null);
   const [failoverToast, setFailoverToast] = useState<string | null>(null);
@@ -2230,6 +2241,46 @@ export const App: React.FC = () => {
     return res;
   };
 
+  const openOfflineBridgeModal = useCallback((initialTab: OfflineBridgeTab = 'offline') => {
+    setOfflineBridgeTab(initialTab);
+    setOfflineBridgeOpen(true);
+  }, []);
+
+  const handleToggleRelayMode = useCallback((enabled: boolean) => {
+    setRelayMode(enabled);
+    try {
+      localStorage.setItem('sentra_relay_mode_v1', enabled ? '1' : '0');
+    } catch {
+      // ignore storage errors
+    }
+    void setRelayModeNative(enabled).catch(() => {});
+  }, []);
+
+  const handleExternalBridgeConnected = useCallback(
+    (label: string) => {
+      const now = Date.now();
+      setConnectionError(null);
+      setConnectionStatus('connected');
+      setSessionNowMs(now);
+      setSessionTimer((prev) => startOrResumeSessionTimer(prev, now));
+      setActiveServer({
+        kind: 'server',
+        id: 'bridge',
+        name: label,
+        protocol: 'bridge',
+        country_code: 'IR',
+        country_name: label,
+        flag: '🛡️',
+        server_address: '127.0.0.1',
+        server_port: 0,
+        latency_ms: null,
+      });
+      pushLog('INFO', `Connected via resilient bridge: ${label}`);
+      showToast('success', label);
+    },
+    [pushLog, showToast]
+  );
+
   if (!splashDone) {
     return <SplashScreen statusText={t(lang, splashStatusKey)} />;
   }
@@ -2245,6 +2296,17 @@ export const App: React.FC = () => {
           onAuthenticated={handleAuthenticated}
           initialNotice={authNotice}
           botUsername={bootstrap?.bot_username || DEFAULT_TELEGRAM_BOT_USERNAME}
+          onOpenOfflineBridge={openOfflineBridgeModal}
+        />
+        <OfflineBridgeModal
+          lang={lang}
+          open={offlineBridgeOpen}
+          initialTab={offlineBridgeTab}
+          relayMode={relayMode}
+          onChangeRelayMode={handleToggleRelayMode}
+          onClose={() => setOfflineBridgeOpen(false)}
+          onConnected={handleExternalBridgeConnected}
+          onLogEvent={pushLog}
         />
         <OfflineIndicator lang={lang} />
       </>
@@ -2429,6 +2491,8 @@ export const App: React.FC = () => {
                 setKillSwitch(v);
                 void setKillSwitchNative(v);
               }}
+              onOpenOfflineBridge={openOfflineBridgeModal}
+              onShowToast={showToast}
               wgGamingEnabled={Boolean(bootstrap?.wg_gaming_enabled)}
               activeGamingDns={activeGamingDns}
               onPingActiveServer={() => {
@@ -2574,6 +2638,11 @@ export const App: React.FC = () => {
               onChangeCustomDns={setCustomDns}
               onRemoveDevice={handleRemoveDevice}
               onRequestTelegramLinkCode={handleRequestTelegramLink}
+              relayMode={relayMode}
+              onToggleRelayMode={handleToggleRelayMode}
+              onOpenOfflineBridge={openOfflineBridgeModal}
+              onConnectedAsPeer={handleExternalBridgeConnected}
+              onShowToast={showToast}
               onLogEvent={(msg) => pushLog('INFO', msg)}
             />
           )}
@@ -2625,6 +2694,17 @@ export const App: React.FC = () => {
         report={diagnosticsReport}
         onClose={() => setDiagnosticsOpen(false)}
         onRun={() => void handleRunConnectionDiagnostics()}
+      />
+
+      <OfflineBridgeModal
+        lang={lang}
+        open={offlineBridgeOpen}
+        initialTab={offlineBridgeTab}
+        relayMode={relayMode}
+        onChangeRelayMode={handleToggleRelayMode}
+        onClose={() => setOfflineBridgeOpen(false)}
+        onConnected={handleExternalBridgeConnected}
+        onLogEvent={pushLog}
       />
 
       <OfflineIndicator lang={lang} cachedAt={lastConfigCachedAt} />

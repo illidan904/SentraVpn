@@ -24,9 +24,19 @@ import {
   resolvePanelVaultKey,
   type DonatedPanelCredentials,
 } from './panelVault.ts';
+import {
+  buildAndSignBridgeBlob,
+  renderQrPngBytes,
+  type BridgeOutboundEntry,
+} from './bridgeBlob.ts';
 import { collectNodeRepositoryDiagnostics } from './edgeNodeProbe.ts';
+import { auditOutboundSecurity, parseOutboundInput } from './outboundAnalyzer.ts';
 import { compileIosTierExportConfig } from './singboxCompiler.ts';
 import { rebuildNodesSnapshot } from './snapshot.ts';
+import {
+  listActiveDomesticRelaysFromTurso,
+  upsertDomesticRelayInTurso,
+} from './turso.ts';
 import type { Env } from './types.ts';
 import { collectActivePanelExtraNodes, mergePanelOutboundsIntoSingboxConfig } from './unifiedNodes.ts';
 import {
@@ -47,7 +57,7 @@ const PANEL_DONATE_TTL_SEC = 600; // 10 minutes
 export const ADMIN_ONLY_ERROR_TEXT = '⛔ دسترسی فقط برای مدیر سیستم مجاز است.';
 
 interface PanelDonateWizardState {
-  step: 'await_url' | 'await_username' | 'await_secret';
+  step: 'await_url' | 'await_username' | 'await_secret' | 'await_relay_uri';
   baseUrl?: string;
   username?: string;
   updatedAt: number;
@@ -141,6 +151,11 @@ export interface TelegramPanelFlowDeps {
     replyMarkup?: Record<string, unknown>
   ) => Promise<void>;
   deleteMessage: (chatId: number, messageId: number) => Promise<boolean>;
+  sendPhoto?: (
+    chatId: number,
+    pngBytes: Uint8Array,
+    caption?: string
+  ) => Promise<boolean>;
 }
 
 async function startPanelDonateWizard(
@@ -326,9 +341,215 @@ async function sendAdminDebugNodes(
   );
 }
 
+function safeParseJsonObj(raw?: string | null): Record<string, unknown> | null {
+  if (!raw || typeof raw !== 'string') return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+async function processAddRelayInput(
+  env: Env,
+  chatId: number,
+  rawText: string,
+  deps: TelegramPanelFlowDeps
+): Promise<void> {
+  const cleaned = rawText.replace(/^\/add_relay(?:@[A-Za-z0-9_]+)?\s*/i, '').trim();
+  const lines = cleaned
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+  if (lines.length === 0) {
+    await deps.sendMessage(
+      chatId,
+      `🇮🇷 <b>افزودن رله داخلی (Domestic Transit Relay)</b>\n\n` +
+        `این رله‌ها <b>فقط برای عبور ترافیک زنجیره‌ای (detour)</b> استفاده می‌شوند و هرگز در استخر خروجی عادی قرار نمی‌گیرند.\n\n` +
+        `لطفاً لینک کانفیگ (<code>vless://</code>, <code>trojan://</code>, <code>vmess://</code>, <code>ss://</code>) را ارسال کنید:\n` +
+        `برای لغو: /cancel`
+    );
+    return;
+  }
+
+  let savedCount = 0;
+  const errors: string[] = [];
+  const savedTags: string[] = [];
+
+  for (const line of lines.slice(0, 10)) {
+    const firstSpace = line.search(/\s+/);
+    const uri = firstSpace > 0 ? line.slice(0, firstSpace).trim() : line;
+    const customLabel = firstSpace > 0 ? line.slice(firstSpace + 1).trim() : '';
+
+    try {
+      const parsed = await parseOutboundInput(uri, { bypassConditions: true });
+      const audit = auditOutboundSecurity(parsed.protocol, parsed.config_json, {
+        bypassConditions: true,
+      });
+      if (!audit.passed) {
+        errors.push(`• ${escapeTelegramHtml(uri.slice(0, 32))}...: ${escapeTelegramHtml(audit.reason || 'ناامن')}`);
+        continue;
+      }
+
+      const tag = customLabel || parsed.tag || `IR-Relay-${parsed.server_address}`;
+      const inserted = await upsertDomesticRelayInTurso(env, {
+        tag,
+        protocol: parsed.protocol,
+        server_address: parsed.server_address,
+        server_port: parsed.server_port,
+        config_json: JSON.stringify(parsed.config_json),
+        compiled_outbound_json: parsed.compiled_outbound_json,
+        raw_link: parsed.raw_link,
+        country_code: 'IR',
+      });
+
+      if (!inserted) {
+        errors.push('• ذخیره در Turso ناموفق بود (TURSO_DATABASE_URL / TURSO_AUTH_TOKEN بررسی شود).');
+        continue;
+      }
+      savedCount += 1;
+      savedTags.push(`${inserted.tag} (${inserted.server_address}:${inserted.server_port})`);
+    } catch (err) {
+      errors.push(
+        `• ${escapeTelegramHtml(err instanceof Error ? err.message : 'لینک رله نامعتبر است')}`
+      );
+    }
+  }
+
+  if (savedCount > 0) {
+    await deps.sendMessage(
+      chatId,
+      `✅ <b>${savedCount} رله داخلی (Transit Only) با موفقیت ثبت شد!</b>\n\n` +
+        `🔗 <b>رله‌های ثبت‌شده:</b>\n${savedTags.map((t) => `• <code>${escapeTelegramHtml(t)}</code>`).join('\n')}\n` +
+        (errors.length > 0 ? `\n⚠️ موارد رد شده:\n${errors.join('\n')}` : '') +
+        `\n\n🔒 وضعیت: <code>is_transit_only = 1</code> (جدا از نودهای خروجی عمومی)`
+    );
+  } else {
+    await deps.sendMessage(
+      chatId,
+      `❌ هیچ رله داخلی معتبری ثبت نشد.\n\n${errors.join('\n') || 'فرمت ورودی نامعتبر است.'}`
+    );
+  }
+}
+
+async function sendAdminExportBridge(
+  env: Env,
+  chatId: number,
+  deps: TelegramPanelFlowDeps
+): Promise<void> {
+  const privateKey = String(env.BRIDGE_SIGNING_PRIVATE_KEY || '').trim();
+  if (!privateKey) {
+    await deps.sendMessage(
+      chatId,
+      `⚠️ کلید امضای <code>BRIDGE_SIGNING_PRIVATE_KEY</code> در تنظیمات Cloudflare Worker تعریف نشده است.`
+    );
+    return;
+  }
+
+  const [relaysRows, pool, panelExtra] = await Promise.all([
+    listActiveDomesticRelaysFromTurso(env, 4).catch(() => []),
+    getCachedActiveNodesPool(env.DB, env.SENTRA_KV, Date.now(), env).catch(() => null),
+    collectActivePanelExtraNodes(env, 2).catch(() => ({ uris: [], outbounds: [] })),
+  ]);
+
+  const relays: BridgeOutboundEntry[] = relaysRows.slice(0, 3).map((r, idx) => ({
+    tag: `domestic-relay-${idx}`,
+    protocol: r.protocol,
+    server: r.server_address,
+    port: r.server_port,
+    uri: r.raw_link || undefined,
+    outbound: safeParseJsonObj(r.compiled_outbound_json || r.config_json) || undefined,
+  }));
+
+  const nodes: BridgeOutboundEntry[] = [];
+  if (pool) {
+    for (const row of pool.donated.slice(0, 5)) {
+      const ob = safeParseJsonObj(row.compiled_outbound_json || row.config_json);
+      if (!row.server_address || row.server_address === '127.0.0.1') continue;
+      nodes.push({
+        tag: row.tag || `node-${nodes.length + 1}`,
+        protocol: row.protocol,
+        server: row.server_address,
+        port: row.server_port,
+        uri: row.raw_link || undefined,
+        outbound: ob || undefined,
+      });
+    }
+    for (const core of pool.core.slice(0, 3)) {
+      if (!core.server_address || core.server_address === '127.0.0.1') continue;
+      nodes.push({
+        tag: core.tag || `core-${nodes.length + 1}`,
+        protocol: core.protocol,
+        server: core.server_address,
+        port: core.server_port,
+      });
+    }
+  }
+  for (let i = 0; i < panelExtra.outbounds.length && nodes.length < 6; i += 1) {
+    const ob = panelExtra.outbounds[i];
+    const server = String(ob.server || '').trim();
+    const port = Number(ob.server_port || 0);
+    const proto = String(ob.type || '').trim();
+    if (!server || server === '127.0.0.1' || !proto || port <= 0) continue;
+    nodes.push({
+      tag: String(ob.tag || `panel-${i + 1}`),
+      protocol: proto,
+      server,
+      port,
+      uri: panelExtra.uris[i] || undefined,
+      outbound: ob,
+    });
+  }
+
+  if (relays.length === 0 && nodes.length === 0) {
+    await deps.sendMessage(
+      chatId,
+      `⚠️ هیچ رله داخلی یا نود فعال خروجی برای ساخت بسته آفلاین یافت نشد.`
+    );
+    return;
+  }
+
+  const signed = await buildAndSignBridgeBlob(
+    {
+      relays,
+      nodes,
+      ttlSeconds: 7 * 24 * 60 * 60,
+    },
+    privateKey
+  );
+
+  const expiresIso = new Date(signed.payload.expires_at * 1000).toISOString().slice(0, 10);
+  await deps.sendMessage(
+    chatId,
+    `📦 <b>بسته اتصال آفلاین امضاشده (Ed25519 Bridge Blob)</b>\n\n` +
+      `🛡 <b>رله‌های داخلی:</b> ${signed.payload.relays.length} | 🌐 <b>نودهای خروجی:</b> ${signed.payload.nodes.length}\n` +
+      `📏 <b>اندازه کد:</b> ${signed.byteLength} بایت | 📅 <b>انقضا:</b> <code>${expiresIso}</code>\n\n` +
+      `کد زیر را کپی کرده یا در رکورد DNS TXT با نام <code>_bridge.&lt;domain&gt;</code> منتشر کنید:\n\n` +
+      `<code>${escapeTelegramHtml(signed.blob)}</code>`
+  );
+
+  if (deps.sendPhoto) {
+    try {
+      const pngBytes = await renderQrPngBytes(signed.blob, { scale: 5, quietZone: 4 });
+      await deps.sendPhoto(
+        chatId,
+        pngBytes,
+        `📱 QR کد اتصال آفلاین SentraVPN (${signed.payload.nodes.length} نود • اعتبار تا ${expiresIso})`
+      );
+    } catch {
+      // Non-fatal if QR payload exceeds matrix capacity or Telegram rejects image
+    }
+  }
+}
+
 /**
  * Handles `/donate_panel`, `/my_panels`, `/get_sub`, `/usage_stats`, `/debug_nodes`,
- * and active `/donate_panel` wizard steps. Returns `true` if the message was consumed.
+ * `/export_bridge`, `/add_relay`, and active wizard steps. Returns `true` if the message was consumed.
  */
 export async function tryHandleTelegramPanelCommandOrState(params: {
   env: Env;
@@ -369,12 +590,14 @@ export async function tryHandleTelegramPanelCommandOrState(params: {
     return true;
   }
 
-  // 2. Admin-only panel donation, management & node diagnostic commands
+  // 2. Admin-only panel donation, management, offline bridge & node diagnostic commands
   if (
     cmd === '/donate_panel' ||
     cmd === '/my_panels' ||
     cmd === '/usage_stats' ||
-    cmd === '/debug_nodes'
+    cmd === '/debug_nodes' ||
+    cmd === '/export_bridge' ||
+    cmd === '/add_relay'
   ) {
     if (!allowedAdmin) {
       // Reject immediately without touching Redis or creating any wizard state
@@ -398,6 +621,21 @@ export async function tryHandleTelegramPanelCommandOrState(params: {
       await sendAdminDebugNodes(env, chatId, deps);
       return true;
     }
+    if (cmd === '/export_bridge') {
+      await sendAdminExportBridge(env, chatId, deps);
+      return true;
+    }
+    if (cmd === '/add_relay') {
+      const rest = trimmed.replace(/^\/add_relay(?:@[A-Za-z0-9_]+)?\s*/i, '').trim();
+      if (!rest) {
+        await setWizardState(env, telegramId, {
+          step: 'await_relay_uri',
+          updatedAt: Date.now(),
+        });
+      }
+      await processAddRelayInput(env, chatId, trimmed, deps);
+      return true;
+    }
   }
 
   // Never read or write Redis panel donation wizard state for non-admins
@@ -410,15 +648,21 @@ export async function tryHandleTelegramPanelCommandOrState(params: {
     const existing = await getWizardState(env, telegramId);
     if (existing) {
       await clearWizardState(env, telegramId);
-      await deps.sendMessage(chatId, '❌ فرآیند اهدای پنل لغو شد.');
+      await deps.sendMessage(chatId, '❌ فرآیند لغو شد.');
       return true;
     }
     return false;
   }
 
-  // 3. Active stateful /donate_panel wizard (admins only)
+  // 3. Active stateful wizard (admins only)
   const wizard = await getWizardState(env, telegramId);
   if (!wizard) return false;
+
+  if (wizard.step === 'await_relay_uri') {
+    await clearWizardState(env, telegramId);
+    await processAddRelayInput(env, chatId, trimmed, deps);
+    return true;
+  }
 
   if (wizard.step === 'await_url') {
     // Handle direct full Hiddify Admin URL (`https://domain/{ADMIN_PATH}/{ADMIN_UUID}/...`)
