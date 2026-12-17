@@ -338,9 +338,9 @@ test('E2E Ecosystem Verification: Bootstrap Guest/Auth ETag/304, Bot account_rev
     assert.equal(createdSub.account_rev, 1);
 
     const authBoot1 = await routeRequest(
-      new Request(
-        `https://sentra-core.kziepr.workers.dev/api/v1/bootstrap?code=${createdSub.connect_code}&platform=android`
-      ),
+      new Request('https://sentra-core.kziepr.workers.dev/api/v1/bootstrap?platform=android', {
+        headers: { 'X-Connect-Code': createdSub.connect_code },
+      }),
       env
     );
     assert.equal(authBoot1.status, 200);
@@ -373,12 +373,12 @@ test('E2E Ecosystem Verification: Bootstrap Guest/Auth ETag/304, Bot account_rev
     await upgradeTracker.flush();
 
     const authBoot2 = await routeRequest(
-      new Request(
-        `https://sentra-core.kziepr.workers.dev/api/v1/bootstrap?code=${createdSub.connect_code}&platform=android`,
-        {
-          headers: { 'If-None-Match': authEtag1 },
-        }
-      ),
+      new Request('https://sentra-core.kziepr.workers.dev/api/v1/bootstrap?platform=android', {
+        headers: {
+          'X-Connect-Code': createdSub.connect_code,
+          'If-None-Match': authEtag1,
+        },
+      }),
       env
     );
     assert.equal(authBoot2.status, 200, 'Old ETag must invalidate immediately once account_rev increments');

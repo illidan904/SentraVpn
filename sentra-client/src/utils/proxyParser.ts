@@ -562,10 +562,10 @@ export function validateCredentialsForm(
   if (!password) {
     return lang === 'fa' ? 'رمز عبور را وارد کنید.' : 'Password is required.';
   }
-  if (isRegister && password.length < 6) {
+  if (isRegister && password.length < 8) {
     return lang === 'fa'
-      ? 'رمز عبور برای ثبت‌نام باید حداقل ۶ کاراکتر باشد.'
-      : 'Password must be at least 6 characters.';
+      ? 'رمز عبور برای ثبت‌نام باید حداقل ۸ کاراکتر باشد.'
+      : 'Password must be at least 8 characters.';
   }
   if (isRegister && options && options.confirmPassword !== undefined) {
     if (!options.confirmPassword) {

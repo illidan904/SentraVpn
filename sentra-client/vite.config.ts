@@ -60,8 +60,12 @@ export default defineConfig({
       workbox: {
         globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
         navigateFallback: `${pwaScope}index.html`,
-        navigateFallbackDenylist: [/^\/api\//, /^\/sub\//],
+        navigateFallbackDenylist: [/^\/api\//, /^\/v1\//, /^\/sub\//],
         runtimeCaching: [
+          {
+            urlPattern: /\/(?:api\/v1|v1|api)\/.*/i,
+            handler: 'NetworkOnly',
+          },
           {
             urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
             handler: 'CacheFirst',
@@ -84,21 +88,6 @@ export default defineConfig({
               expiration: {
                 maxEntries: 10,
                 maxAgeSeconds: 60 * 60 * 24 * 365,
-              },
-              cacheableResponse: {
-                statuses: [0, 200],
-              },
-            },
-          },
-          {
-            urlPattern: /\/api\/v1\/client\/(bootstrap|sync-state|modes|locations|outbounds\/my-donations)(\?.*)?$/i,
-            handler: 'NetworkFirst',
-            options: {
-              cacheName: 'sentra-config-cache',
-              networkTimeoutSeconds: 3,
-              expiration: {
-                maxEntries: 30,
-                maxAgeSeconds: 60 * 60 * 24 * 7,
               },
               cacheableResponse: {
                 statuses: [0, 200],

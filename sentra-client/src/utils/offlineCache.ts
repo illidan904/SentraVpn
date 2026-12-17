@@ -486,10 +486,13 @@ export async function clearOfflineConfigCache(
 
   if (typeof caches !== 'undefined') {
     try {
-      await Promise.all([
-        caches.delete(OFFLINE_CONFIG_CACHE_NAME),
-        caches.delete(SW_RUNTIME_CONFIG_CACHE_NAME),
-      ]);
+      const known = new Set<string>([OFFLINE_CONFIG_CACHE_NAME, SW_RUNTIME_CONFIG_CACHE_NAME]);
+      if (typeof caches.keys === 'function') {
+        for (const key of await caches.keys()) {
+          known.add(key);
+        }
+      }
+      await Promise.all(Array.from(known, (name) => caches.delete(name)));
     } catch {
       // ignore cache API errors
     }

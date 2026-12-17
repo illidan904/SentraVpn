@@ -171,7 +171,9 @@ test('POST /api/v1/telemetry/usage is idempotent per (session_id, seq) and updat
 
     // 4. Unified bootstrap reflects live used_bytes & remaining_bytes immediately
     const bootRes = await routeRequest(
-      new Request('https://sentra.test/api/v1/bootstrap?connect_code=12345678'),
+      new Request('https://sentra.test/api/v1/bootstrap', {
+        headers: { 'X-Connect-Code': '12345678' },
+      }),
       env
     );
     assert.equal(bootRes.status, 200);

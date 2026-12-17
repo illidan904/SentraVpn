@@ -9,51 +9,59 @@ import {
 } from './telegramTopics.ts';
 import type { Env } from './types.ts';
 
-const PAGES_DEV_ORIGIN_RE =
-  /^https:\/\/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.pages\.dev$/i;
 const LOCALHOST_DEV_ORIGIN_RE =
   /^http:\/\/(?:localhost|127\.0\.0\.1)(?::\d{1,5})?$/i;
+
+const DEFAULT_PRODUCTION_ORIGINS = [
+  'https://sentra.pages.dev',
+  'https://sentravpn.pages.dev',
+  'https://pol.cyberservice.sbs',
+  'https://illidan904.github.io',
+  'tauri://localhost',
+  'http://tauri.localhost',
+  'https://tauri.localhost',
+] as const;
+
+function parseConfiguredOrigins(raw: string | undefined): string[] {
+  if (!raw) return [];
+  const results: string[] = [];
+  for (const part of raw.split(',')) {
+    const trimmed = part.trim();
+    if (!trimmed || trimmed === '*') continue;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:' || parsed.protocol === 'tauri:') {
+        results.push(parsed.origin);
+      }
+    } catch {
+      // Ignore malformed origin entries
+    }
+  }
+  return results;
+}
 
 export function resolveAllowedOrigin(request: Request, env: Env): string | null {
   const origin = request.headers.get('Origin');
   if (!origin) return null;
-
-  // Allow any HTTPS Cloudflare Pages deployment (*.pages.dev) for the Telegram Mini App
-  if (PAGES_DEV_ORIGIN_RE.test(origin)) {
-    return origin;
-  }
 
   // Allow local development/preview origins (http://localhost:* / http://127.0.0.1:*)
   if (LOCALHOST_DEV_ORIGIN_RE.test(origin)) {
     return origin;
   }
 
-  const configured = (env.ALLOWED_ORIGINS || '')
-    .split(',')
-    .map((o) => o.trim())
-    .filter(Boolean);
+  const configured = [
+    ...parseConfiguredOrigins(env.CORS_ORIGIN),
+    ...parseConfiguredOrigins(env.ALLOWED_ORIGINS),
+    ...parseConfiguredOrigins(env.MINIAPP_URL),
+  ];
 
-  if (env.MINIAPP_URL) {
-    try {
-      const parsedMiniApp = new URL(env.MINIAPP_URL.trim());
-      if (parsedMiniApp.protocol === 'https:') {
-        configured.push(parsedMiniApp.origin);
-      }
-    } catch {
-      // Ignore malformed MINIAPP_URL
-    }
-  }
-
-  // Allow Tauri native desktop/Android WebView origins, GitHub Pages dashboard, and configured origins
-  const defaultOrigins = new Set([
-    'https://illidan904.github.io',
-    'tauri://localhost',
-    'http://tauri.localhost',
-    'https://tauri.localhost',
+  // Explicit allowlist: exact production Pages/custom domains, Tauri origins, and configured origins
+  const allowedOrigins = new Set([
+    ...DEFAULT_PRODUCTION_ORIGINS,
     ...configured,
   ]);
 
-  return defaultOrigins.has(origin) ? origin : null;
+  return allowedOrigins.has(origin) ? origin : null;
 }
 
 const ALLOWED_CORS_HEADERS = [

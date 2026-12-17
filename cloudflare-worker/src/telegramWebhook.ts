@@ -7508,7 +7508,7 @@ async function handleTextMessage(
           chatId,
           `🔐 <b>ثبت‌نام حساب جدید (مرحله ۲ از ۳ — تعیین رمز عبور)</b>\n\n` +
             `نام کاربری: <code>${escapeHtml(candidate)}</code>\n` +
-            `لطفاً <b>رمز عبور</b> دلخواه خود را وارد کنید (حداقل ۶ کاراکتر):\n\n` +
+            `لطفاً <b>رمز عبور</b> دلخواه خود را وارد کنید (حداقل ۸ کاراکتر):\n\n` +
             `<i>🛡 برای حفظ امنیت، پیام رمز عبور شما بلافاصله از چت حذف می‌شود.</i>`,
           buildCancelStateInlineMarkup()
         );
@@ -7574,7 +7574,7 @@ async function handleTextMessage(
           await tgSendMessage(
             env,
             chatId,
-            `❌ <b>تکرار رمز عبور مطابقت نداشت.</b>\n\nلطفاً رمز عبور خود را مجدداً وارد کنید (حداقل ۶ کاراکتر):`,
+            `❌ <b>تکرار رمز عبور مطابقت نداشت.</b>\n\nلطفاً رمز عبور خود را مجدداً وارد کنید (حداقل ۸ کاراکتر):`,
             buildCancelStateInlineMarkup()
           );
           return;

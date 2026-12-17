@@ -90,12 +90,7 @@ class AuthRateLimiter {
 }
 
 function getClientIp(req: Request): string {
-  const xff = req.headers['x-forwarded-for'];
-  if (typeof xff === 'string' && xff.trim()) {
-    const first = xff.split(',')[0]?.trim();
-    if (first) return first;
-  }
-  return req.socket.remoteAddress || req.ip || 'unknown';
+  return req.ip || req.socket.remoteAddress || 'unknown';
 }
 
 function extractRequestToken(req: Request): string | undefined {
@@ -176,6 +171,7 @@ export function createApiApp(store: SentraStore): express.Express {
   const app = express();
   const rateLimiter = new AuthRateLimiter();
 
+  app.set('trust proxy', 1);
   app.disable('x-powered-by');
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');

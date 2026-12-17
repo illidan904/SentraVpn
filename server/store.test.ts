@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { SentraStore, StoreError, hashPassword, verifyPassword } from './store.ts';
+import { createApiApp } from '../server.ts';
 
 function makeTempDbPath(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sentra-auth-test-'));
@@ -441,4 +442,47 @@ test('keeps Gaming as coming_soon until an active gaming outbound exists, then a
   );
 
   store.close();
+});
+
+test('createApiApp sets trust proxy = 1 and derives rate-limit IP via req.ip rather than spoofed X-Forwarded-For', async () => {
+  const dbPath = makeTempDbPath();
+  const store = new SentraStore(dbPath);
+  const app = createApiApp(store);
+  assert.equal(app.get('trust proxy'), 1);
+
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => server.once('listening', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+
+  try {
+    // 20 failed login attempts each spoofing a DIFFERENT leftmost X-Forwarded-For IP.
+    // With trust proxy = 1 (single immediate proxy hop), req.ip resolves to the rightmost proxy-appended IP,
+    // so rotating spoofed leftmost X-Forwarded-For values cannot bypass per-IP rate limiting.
+    for (let i = 0; i < 20; i += 1) {
+      const resp = await fetch(`${baseUrl}/api/v1/auth/login`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Forwarded-For': `203.0.113.${i + 1}, 198.51.100.77`,
+        },
+        body: JSON.stringify({ username: 'nobody_here', password: 'WrongPassword123' }),
+      });
+      assert.equal(resp.status, 401);
+    }
+
+    const blocked = await fetch(`${baseUrl}/api/v1/auth/login`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Forwarded-For': '203.0.113.250, 198.51.100.77',
+      },
+      body: JSON.stringify({ username: 'nobody_here', password: 'WrongPassword123' }),
+    });
+    assert.equal(blocked.status, 429);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    store.close();
+  }
 });

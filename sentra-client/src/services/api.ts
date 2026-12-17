@@ -1442,6 +1442,14 @@ export async function logoutSession(): Promise<void> {
   saveLocalSession(null);
   await saveAndroidEncryptedSession(null);
   await clearOfflineConfigCache(previous?.subscription_token ?? null);
+  if (typeof caches !== 'undefined') {
+    try {
+      const cacheKeys = typeof caches.keys === 'function' ? await caches.keys() : [];
+      await Promise.all(cacheKeys.map((cacheKey) => caches.delete(cacheKey)));
+    } catch {
+      // CacheStorage may be restricted or unavailable
+    }
+  }
   if (isTauriRuntime()) {
     try {
       await invokeTauri('logout');

@@ -16,6 +16,7 @@ export interface Env {
   HARVESTER_SECRET?: string;
   PRO_SUBSCRIPTION_PRICE?: string;
   ALLOWED_ORIGINS?: string;
+  CORS_ORIGIN?: string;
   WIREGUARD_SERVER_PUBLIC_KEY?: string;
   WIREGUARD_PORT?: string;
   WIREGUARD_KEY_SALT?: string;

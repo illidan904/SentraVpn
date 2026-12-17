@@ -52,7 +52,7 @@ function createSqliteD1Adapter(): { db: D1Database; sqlite: DatabaseSync } {
   return { db, sqlite };
 }
 
-test('auth.ts uses 15,000-iteration PBKDF2-SHA256 with random 16-byte salt and verifies securely', async () => {
+test('auth.ts uses 100,000-iteration PBKDF2-SHA256 with random 16-byte salt and verifies both 100k and legacy 15k hashes', async () => {
   const h1 = await hashPassword('SentraPass123');
   const h2 = await hashPassword('SentraPass123');
 
@@ -61,7 +61,7 @@ test('auth.ts uses 15,000-iteration PBKDF2-SHA256 with random 16-byte salt and v
   assert.equal(parts.length, 4);
   assert.equal(parts[0], 'pbkdf2_sha256');
   assert.equal(Number(parts[1]), AUTH_PBKDF2_ITERATIONS);
-  assert.equal(parts[1], '15000');
+  assert.equal(parts[1], '100000');
   assert.equal(parts[2].length, 32, 'Salt must be 16 random bytes (32 hex chars)');
   assert.equal(parts[3].length, 64, 'Derived key must be 256 bits (64 hex chars)');
 
@@ -70,6 +70,27 @@ test('auth.ts uses 15,000-iteration PBKDF2-SHA256 with random 16-byte salt and v
   assert.equal(await verifyPassword('WrongPass123', h1), false);
   assert.equal(await verifyPassword('', h1), false);
   assert.equal(await verifyPassword('SentraPass123', null), false);
+
+  // Backward compatibility: verify legacy 15,000-iteration PBKDF2 hash
+  const legacySalt = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+  const legacyKey = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode('LegacyPass99'),
+    'PBKDF2',
+    false,
+    ['deriveBits']
+  );
+  const legacyBits = new Uint8Array(
+    await crypto.subtle.deriveBits(
+      { name: 'PBKDF2', salt: legacySalt, iterations: 15_000, hash: 'SHA-256' },
+      legacyKey,
+      256
+    )
+  );
+  const toHex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+  const legacyHash = `pbkdf2_sha256$15000$${toHex(legacySalt)}$${toHex(legacyBits)}`;
+  assert.equal(await verifyPassword('LegacyPass99', legacyHash), true);
+  assert.equal(await verifyPassword('WrongLegacy99', legacyHash), false);
 });
 
 test('POST /api/v1/auth/register & /login validate confirmPassword, optional email, 8-digit connect_code, usage, and 5/min per-IP rate limit', async () => {
@@ -79,6 +100,25 @@ test('POST /api/v1/auth/register & /login validate confirmPassword, optional ema
   const ctx = {} as ExecutionContext;
 
   try {
+    // 0. Passwords shorter than 8 characters rejected with 400
+    const shortPassResp = await routeRequest(
+      new Request('https://sentra-core.kziepr.workers.dev/api/v1/auth/register', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'CF-Connecting-IP': '198.51.100.9',
+        },
+        body: JSON.stringify({
+          username: 'Ali_Short',
+          password: 'pass123',
+          confirmPassword: 'pass123',
+        }),
+      }),
+      env,
+      ctx
+    );
+    assert.equal(shortPassResp.status, 400);
+
     // 1. Mismatched confirmPassword rejected with 400
     const mismatchResp = await routeRequest(
       new Request('https://sentra-core.kziepr.workers.dev/api/v1/auth/register', {
@@ -353,7 +393,7 @@ test('Telegram Bot unified auth: 2-button unlinked Account gate, secure registra
       false,
       'Plaintext password must NEVER be stored in telegram_states'
     );
-    assert.ok(stateRow.payload_json.includes('pbkdf2_sha256$15000$'));
+    assert.ok(stateRow.payload_json.includes('pbkdf2_sha256$100000$'));
 
     // 5. Confirm password -> message deleted, user & 8-digit connect_code created, full Account panel shown
     const confirmCalls = await sendUpdate({

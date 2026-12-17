@@ -28,6 +28,7 @@ jobs:
 
       - name: Run cross-client panel usage sync
         working-directory: node-harvester-go
+        shell: bash
         env:
           TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
           TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
@@ -35,4 +36,20 @@ jobs:
           UPSTASH_REDIS_REST_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
           PANEL_VAULT_KEY: ${{ secrets.PANEL_VAULT_KEY }}
         run: |
+          set -euo pipefail
+          missing_secrets=()
+          if [ -z "${TURSO_DATABASE_URL//[[:space:]]/}" ]; then
+            missing_secrets+=("TURSO_DATABASE_URL")
+          fi
+          if [ -z "${TURSO_AUTH_TOKEN//[[:space:]]/}" ]; then
+            missing_secrets+=("TURSO_AUTH_TOKEN")
+          fi
+          if [ -z "${PANEL_VAULT_KEY//[[:space:]]/}" ]; then
+            missing_secrets+=("PANEL_VAULT_KEY")
+          fi
+          if [ "${#missing_secrets[@]}" -gt 0 ]; then
+            echo "::error::Missing required secret(s) for cross-client panel usage sync: ${missing_secrets[*]}"
+            echo "ERROR: Missing required secret(s): ${missing_secrets[*]}" >&2
+            exit 1
+          fi
           go run . --sync-panel-usage

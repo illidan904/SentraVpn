@@ -616,10 +616,19 @@ test('GET /api/v1/bootstrap guest mode (no code/token) returns 200 with account:
     assert.equal(d1.readCount, 0, `Expected 0 D1 reads on guest 304, got ${d1.readCount}`);
     assert.equal(await guestResp2.text(), '');
 
-    // 3. Authenticated request with ?code= returns usr ETag and full account object
-    const userResp = await routeRequest(
+    // 3. Query-param ?code= is rejected with 400; authenticated request with X-Connect-Code returns usr ETag
+    const rejectedQueryCodeResp = await routeRequest(
       new Request('https://sentra-core.kziepr.workers.dev/api/v1/bootstrap?code=44556677&platform=android', {
         method: 'GET',
+      }),
+      env
+    );
+    assert.equal(rejectedQueryCodeResp.status, 400);
+
+    const userResp = await routeRequest(
+      new Request('https://sentra-core.kziepr.workers.dev/api/v1/bootstrap?platform=android', {
+        method: 'GET',
+        headers: { 'X-Connect-Code': '44556677' },
       }),
       env
     );
@@ -637,9 +646,12 @@ test('GET /api/v1/bootstrap guest mode (no code/token) returns 200 with account:
 
     // 4. Repeat authenticated request with matching If-None-Match -> 304 Not Modified
     const userResp304 = await routeRequest(
-      new Request('https://sentra-core.kziepr.workers.dev/api/v1/bootstrap?code=44556677&platform=android', {
+      new Request('https://sentra-core.kziepr.workers.dev/api/v1/bootstrap?platform=android', {
         method: 'GET',
-        headers: { 'If-None-Match': userEtag! },
+        headers: {
+          'X-Connect-Code': '44556677',
+          'If-None-Match': userEtag!,
+        },
       }),
       env
     );
@@ -661,9 +673,12 @@ test('GET /api/v1/bootstrap guest mode (no code/token) returns 200 with account:
       .run();
 
     const upgradedResp = await routeRequest(
-      new Request('https://sentra-core.kziepr.workers.dev/api/v1/bootstrap?code=44556677&platform=android', {
+      new Request('https://sentra-core.kziepr.workers.dev/api/v1/bootstrap?platform=android', {
         method: 'GET',
-        headers: { 'If-None-Match': userEtag! },
+        headers: {
+          'X-Connect-Code': '44556677',
+          'If-None-Match': userEtag!,
+        },
       }),
       env
     );

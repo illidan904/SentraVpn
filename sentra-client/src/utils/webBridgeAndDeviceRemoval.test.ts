@@ -278,3 +278,35 @@ test('resolveWebSubscriptionLinks constructs live Hiddify, iOS profile, and app 
   assert.equal(links.windowsDownloadUrl, 'https://pol.cyberservice.sbs/api/v1/download/windows');
   assert.equal(links.androidDownloadUrl, 'https://pol.cyberservice.sbs/api/v1/download/android');
 });
+
+test('logoutSession clears all Service Worker CacheStorage entries via caches.keys()', async () => {
+  const { restore } = installMockLocalStorage();
+  const prevCaches = (globalThis as Record<string, unknown>).caches;
+  const cacheNames = new Set(['workbox-precache-v2', 'sentra-last-config-v1', 'sentra-config-cache', 'custom-sw-cache']);
+  const deletedNames: string[] = [];
+
+  (globalThis as unknown as { caches: unknown }).caches = {
+    async keys() {
+      return Array.from(cacheNames);
+    },
+    async delete(name: string) {
+      deletedNames.push(name);
+      return cacheNames.delete(name);
+    },
+  };
+
+  try {
+    await logoutSession();
+    assert.equal(cacheNames.size, 0);
+    assert.ok(deletedNames.includes('workbox-precache-v2'));
+    assert.ok(deletedNames.includes('custom-sw-cache'));
+    assert.ok(deletedNames.includes('sentra-last-config-v1'));
+  } finally {
+    if (prevCaches === undefined) {
+      delete (globalThis as Record<string, unknown>).caches;
+    } else {
+      (globalThis as Record<string, unknown>).caches = prevCaches;
+    }
+    restore();
+  }
+});

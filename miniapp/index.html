@@ -2215,9 +2215,9 @@
             setFeedback('نام کاربری باید حداقل ۳ کاراکتر انگلیسی باشد.', true);
             return;
           }
-          if (password.length < 6) {
+          if (password.length < 8) {
             triggerHaptic('error');
-            setFeedback('رمز عبور باید حداقل ۶ کاراکتر باشد.', true);
+            setFeedback('رمز عبور باید حداقل ۸ کاراکتر باشد.', true);
             return;
           }
           if (password !== confirmPassword) {

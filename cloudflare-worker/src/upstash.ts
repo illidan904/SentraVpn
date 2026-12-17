@@ -252,6 +252,82 @@ export async function checkUpstashRateLimit(
   };
 }
 
+/**
+ * Non-mutating rate-limit check so invalid-attempt counters can block before
+ * hitting D1 while valid requests do not increment the failure counter.
+ */
+export async function peekUpstashRateLimit(
+  env: Pick<Env, 'UPSTASH_REDIS_REST_URL' | 'UPSTASH_REDIS_REST_TOKEN'> | undefined | null,
+  params: {
+    key: string;
+    maxRequests: number;
+    windowSeconds: number;
+    nowMs?: number;
+  }
+): Promise<UpstashRateLimitResult> {
+  const safeKey = String(params.key || '').trim();
+  const limit = Math.max(1, Math.floor(params.maxRequests));
+  const windowSeconds = Math.max(1, Math.floor(params.windowSeconds));
+  const nowMs = params.nowMs ?? Date.now();
+
+  const readMemory = (): UpstashRateLimitResult => {
+    const existing = safeKey ? memoryRateCounters.get(safeKey) : undefined;
+    if (existing && nowMs - existing.windowStartMs < existing.windowMs) {
+      const allowed = existing.count < limit;
+      const remainingMs = Math.max(1000, existing.windowMs - (nowMs - existing.windowStartMs));
+      return {
+        allowed,
+        count: existing.count,
+        limit,
+        retryAfterSec: allowed ? 0 : Math.ceil(remainingMs / 1000),
+        source: 'memory',
+      };
+    }
+    return {
+      allowed: true,
+      count: 0,
+      limit,
+      retryAfterSec: 0,
+      source: 'memory',
+    };
+  };
+
+  const creds = getUpstashCredentials(env);
+  if (!creds || !safeKey) {
+    return readMemory();
+  }
+
+  const pipelineRes = await executeUpstashPipeline(creds, [
+    ['GET', safeKey],
+    ['TTL', safeKey],
+  ]);
+  if (!pipelineRes || pipelineRes.length < 2 || pipelineRes[0]?.error) {
+    return readMemory();
+  }
+
+  const rawCount = Number(pipelineRes[0]?.result ?? 0);
+  if (!Number.isFinite(rawCount) || rawCount <= 0) {
+    return {
+      allowed: true,
+      count: 0,
+      limit,
+      retryAfterSec: 0,
+      source: 'upstash',
+    };
+  }
+
+  const ttlSec = Number(pipelineRes[1]?.result);
+  const allowed = rawCount < limit;
+  const effectiveTtl = Number.isFinite(ttlSec) && ttlSec > 0 ? ttlSec : windowSeconds;
+  return {
+    allowed,
+    count: rawCount,
+    limit,
+    retryAfterSec: allowed ? 0 : Math.max(1, Math.ceil(effectiveTtl)),
+    source: 'upstash',
+  };
+}
+
 // ============================================================================
 // Ephemeral Edge State & Versioned Subscription Caching (Upstash Redis)
 // ============================================================================

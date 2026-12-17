@@ -238,9 +238,15 @@ test('validates credentials (6-char register rule, confirmPassword, optional ema
       email: 'not-an-email',
     })
   );
-  assert.equal(
+  assert.ok(
     validateCredentialsForm('valid_user', 'secret1', true, 'en', {
       confirmPassword: 'secret1',
+      email: '',
+    })
+  );
+  assert.equal(
+    validateCredentialsForm('valid_user', 'secret12', true, 'en', {
+      confirmPassword: 'secret12',
       email: '',
     }),
     null

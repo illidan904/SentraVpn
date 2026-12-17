@@ -3,13 +3,13 @@
  *
  * Designed specifically for Cloudflare Workers Free Tier (<10ms CPU budget, zero npm deps):
  * - Password hashing uses native Web Crypto API (`crypto.subtle`) with 16-byte random Salt
- *   and PBKDF2-SHA256 at 15,000 iterations (~2-4ms CPU on Workers).
+ *   and PBKDF2-SHA256 at 100,000 iterations (max supported by Cloudflare Workers Web Crypto).
  * - Verification supports stored hashes with 10,000..200,000 iterations for full backwards
- *   compatibility with previously created accounts.
+ *   compatibility with previously created accounts (including legacy 15,000-iteration hashes).
  * - Per-IP sliding-window failure limiter blocks brute-force bursts (max 5 failed attempts/min/IP).
  */
 
-export const AUTH_PBKDF2_ITERATIONS = 15_000;
+export const AUTH_PBKDF2_ITERATIONS = 100_000;
 const AUTH_MIN_ITERATIONS = 10_000;
 const AUTH_MAX_ITERATIONS = 200_000;
 const SALT_BYTES = 16;
@@ -38,7 +38,7 @@ function fromHex(hex: string): Uint8Array<ArrayBuffer> | null {
 }
 
 /**
- * Hashes a password with a fresh 16-byte cryptographic salt and PBKDF2-SHA256 (15,000 iterations).
+ * Hashes a password with a fresh 16-byte cryptographic salt and PBKDF2-SHA256 (100,000 iterations).
  */
 export async function hashPassword(password: string): Promise<string> {
   const salt = new Uint8Array(new ArrayBuffer(SALT_BYTES));
@@ -146,16 +146,16 @@ export function validateUnifiedUsername(
 }
 
 /**
- * Validates a unified password (min 6 chars, max 128 chars).
+ * Validates a unified password (min 8 chars, max 128 chars).
  */
 export function validateUnifiedPassword(
   raw: unknown
 ): { ok: true; password: string } | { ok: false; error: string } {
   const password = typeof raw === 'string' ? raw : '';
-  if (password.length < 6) {
+  if (password.length < 8) {
     return {
       ok: false,
-      error: 'رمز عبور باید حداقل ۶ کاراکتر باشد.',
+      error: 'رمز عبور باید حداقل ۸ کاراکتر باشد.',
     };
   }
   if (password.length > 128) {

@@ -1,4 +1,5 @@
 import {
+  MAX_FAILED_AUTH_ATTEMPTS_PER_MIN,
   checkAuthFailureRateLimit,
   clearAuthFailures,
   hashPassword,
@@ -82,6 +83,7 @@ import { sanitizeTelegramPayload } from './telegramUtf8.ts';
 import {
   checkUpstashRateLimit,
   getCachedSubPayloadRedis,
+  peekUpstashRateLimit,
   setCachedSubPayloadRedis,
 } from './upstash.ts';
 import { applyIspTuningToSingboxConfig } from '../../shared/iranIsps.js';
@@ -4039,9 +4041,100 @@ export async function routeRequest(
   const AUTH_LOGIN_RATE_LIMIT_MAX = 10;
   const AUTH_LOGIN_RATE_LIMIT_WINDOW_SEC = 300;
 
+  async function checkConnectCodeRateLimits(clientIp: string): Promise<Response | null> {
+    const upstashIpRate = await checkUpstashRateLimit(env, {
+      key: `rl:auth:login:${clientIp}`,
+      maxRequests: AUTH_LOGIN_RATE_LIMIT_MAX,
+      windowSeconds: AUTH_LOGIN_RATE_LIMIT_WINDOW_SEC,
+    });
+    if (!upstashIpRate.allowed) {
+      return jsonResponse(
+        {
+          success: false,
+          error: 'تعداد درخواست‌های ورود بیش از حد مجاز است. لطفاً چند دقیقه دیگر دوباره تلاش کنید.',
+          message: 'Too many login requests. Please retry later.',
+          code: 'RATE_LIMITED',
+          retry_after_seconds: upstashIpRate.retryAfterSec,
+        },
+        429,
+        { 'Retry-After': String(upstashIpRate.retryAfterSec) }
+      );
+    }
+
+    const memRate = checkAuthFailureRateLimit(clientIp);
+    if (!memRate.allowed) {
+      return jsonResponse(
+        {
+          success: false,
+          error: 'تعداد تلاش‌های ناموفق بیش از حد مجاز است. لطفاً یک دقیقه دیگر دوباره تلاش کنید.',
+          message: 'Too many invalid code attempts. Please retry later.',
+          code: 'RATE_LIMITED',
+          retry_after_seconds: memRate.retryAfterSec,
+        },
+        429,
+        { 'Retry-After': String(memRate.retryAfterSec) }
+      );
+    }
+
+    const invalidCodeRate = await peekUpstashRateLimit(env, {
+      key: `rl:auth:invalid_code:${clientIp}`,
+      maxRequests: MAX_FAILED_AUTH_ATTEMPTS_PER_MIN,
+      windowSeconds: AUTH_LOGIN_RATE_LIMIT_WINDOW_SEC,
+    });
+    if (!invalidCodeRate.allowed) {
+      return jsonResponse(
+        {
+          success: false,
+          error: 'تعداد تلاش‌های ناموفق بیش از حد مجاز است. لطفاً چند دقیقه دیگر دوباره تلاش کنید.',
+          message: 'Too many invalid code attempts. Please retry later.',
+          code: 'RATE_LIMITED',
+          retry_after_seconds: invalidCodeRate.retryAfterSec,
+        },
+        429,
+        { 'Retry-After': String(invalidCodeRate.retryAfterSec) }
+      );
+    }
+
+    return null;
+  }
+
+  async function recordInvalidConnectCodeAttempt(clientIp: string): Promise<void> {
+    recordAuthFailure(clientIp);
+    await checkUpstashRateLimit(env, {
+      key: `rl:auth:invalid_code:${clientIp}`,
+      maxRequests: MAX_FAILED_AUTH_ATTEMPTS_PER_MIN,
+      windowSeconds: AUTH_LOGIN_RATE_LIMIT_WINDOW_SEC,
+    });
+  }
+
   async function processCodeLoginBody(body: Record<string, unknown>): Promise<Response> {
+    const clientIp = extractClientIp(request);
+    const preInvalidRate = await peekUpstashRateLimit(env, {
+      key: `rl:auth:invalid_code:${clientIp}`,
+      maxRequests: AUTH_LOGIN_RATE_LIMIT_MAX,
+      windowSeconds: AUTH_LOGIN_RATE_LIMIT_WINDOW_SEC,
+    });
+    if (!preInvalidRate.allowed) {
+      return jsonResponse(
+        {
+          success: false,
+          error: 'تعداد تلاش‌های ناموفق بیش از حد مجاز است. لطفاً چند دقیقه دیگر دوباره تلاش کنید.',
+          message: 'Too many invalid code attempts. Please retry later.',
+          code: 'RATE_LIMITED',
+          retry_after_seconds: preInvalidRate.retryAfterSec,
+        },
+        429,
+        { 'Retry-After': String(preInvalidRate.retryAfterSec) }
+      );
+    }
+
     const code = String(body.connect_code || body.code || '').trim();
     if (!/^\d{6,8}$/.test(code)) {
+      await checkUpstashRateLimit(env, {
+        key: `rl:auth:invalid_code:${clientIp}`,
+        maxRequests: AUTH_LOGIN_RATE_LIMIT_MAX,
+        windowSeconds: AUTH_LOGIN_RATE_LIMIT_WINDOW_SEC,
+      });
       return errorResponse(400, 'کد اتصال ۸ رقمی معتبر نیست.', 'INVALID_CONNECT_CODE');
     }
 
@@ -4049,6 +4142,7 @@ export async function routeRequest(
     if (isValidEightDigitConnectCode(code)) {
       const byCode = await getSubscriptionWithUserByConnectCode(env.DB, code);
       if (byCode) {
+        clearAuthFailures(clientIp);
         if (byCode.user.status !== 'active' || byCode.sub.status !== 'active') {
           return errorResponse(403, 'حساب کاربری یا اشتراک شما غیرفعال است.', 'ACCOUNT_SUSPENDED');
         }
@@ -4183,8 +4277,14 @@ export async function routeRequest(
       .first<UserRow>();
 
     if (!user) {
+      await checkUpstashRateLimit(env, {
+        key: `rl:auth:invalid_code:${clientIp}`,
+        maxRequests: AUTH_LOGIN_RATE_LIMIT_MAX,
+        windowSeconds: AUTH_LOGIN_RATE_LIMIT_WINDOW_SEC,
+      });
       return errorResponse(401, 'کد اتصال ۸ رقمی نامعتبر یا منقضی شده است.', 'EXPIRED_CONNECT_CODE');
     }
+    clearAuthFailures(clientIp);
 
     const [, subBatchRes] = await executeD1Batch<Record<string, unknown>>(env.DB, [
       env.DB.prepare(
@@ -5824,21 +5924,26 @@ export async function routeRequest(
   // 20b. Unified Ecosystem Bootstrap (GET /api/v1/bootstrap)
   // Dual-mode single source of truth for Guest requests (no auth), Telegram Mini App
   // (`X-Telegram-Init-Data` / `Authorization: tma ...`), and SentraVPN Clients
-  // (`Authorization: Bearer ...` / `X-Subscription-Token` / `X-Connect-Code` / `?code=`).
+  // (`Authorization: Bearer ...` / `X-Subscription-Token` / `X-Connect-Code`).
   // Returns instant `304 Not Modified` (`X-Sentra-Cache: HIT-304`) when `If-None-Match` matches:
   //   - Guest: W/"pub-<nodes_rev>-<app_version>"
   //   - User:  W/"usr-<nodes_rev>-<account_rev>-<app_version>"
   if (method === 'GET' && path === '/api/v1/bootstrap') {
+    if (url.searchParams.has('code') || url.searchParams.has('connect_code')) {
+      return errorResponse(
+        400,
+        'ارسال کد اتصال در پارامتر URL مجاز نیست. لطفاً از هدر X-Connect-Code استفاده کنید.',
+        'QUERY_CODE_NOT_ALLOWED'
+      );
+    }
+
     const authHeader = (request.headers.get('Authorization') || '').trim();
     const tmaHeader = authHeader.toLowerCase().startsWith('tma ')
       ? authHeader.slice(4).trim()
       : '';
     const initData = (request.headers.get('X-Telegram-Init-Data') || '').trim() || tmaHeader;
     const clientToken = extractAuthToken(request);
-    const connectCode =
-      (request.headers.get('X-Connect-Code') || '').trim() ||
-      (url.searchParams.get('code') || '').trim() ||
-      (url.searchParams.get('connect_code') || '').trim();
+    const connectCode = (request.headers.get('X-Connect-Code') || '').trim();
     const platformParam = (url.searchParams.get('platform') || '').trim().toLowerCase();
     const normalizedPlatform: 'android' | 'windows' | null =
       platformParam === 'android' || platformParam === 'windows' ? platformParam : null;
@@ -5887,13 +5992,22 @@ export async function routeRequest(
       sub = found.sub;
       authSource = 'client_token';
     } else if (connectCode) {
+      const clientIp = extractClientIp(request);
+      const rateLimitResp = await checkConnectCodeRateLimits(clientIp);
+      if (rateLimitResp) {
+        return rateLimitResp;
+      }
+
       if (!isValidEightDigitConnectCode(connectCode)) {
+        await recordInvalidConnectCodeAttempt(clientIp);
         return errorResponse(400, 'کد اتصال ۸ رقمی نامعتبر است.', 'INVALID_CONNECT_CODE');
       }
       const found = await getSubscriptionWithUserByConnectCode(env.DB, connectCode);
       if (!found) {
+        await recordInvalidConnectCodeAttempt(clientIp);
         return errorResponse(401, 'کد اتصال معتبر نیست.', 'INVALID_CONNECT_CODE');
       }
+      clearAuthFailures(clientIp);
       if (found.user.status !== 'active' || found.sub.status !== 'active') {
         return errorResponse(403, 'حساب کاربری یا اشتراک شما غیرفعال شده است.', 'ACCOUNT_SUSPENDED');
       }

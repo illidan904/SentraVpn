@@ -198,12 +198,24 @@ test('POST /api/v1/miniapp/me auto-provisions new user + 8-digit connect_code, r
       )
       .run();
 
-    // 1. Strict CORS check for *.pages.dev & spoof rejection
+    // 1. Strict CORS check for explicit allowlist & rejection of arbitrary *.pages.dev origins
     const allowedReq = new Request('https://sentra-core.kziepr.workers.dev/api/v1/miniapp/me', {
+      method: 'OPTIONS',
+      headers: { Origin: 'https://sentravpn.pages.dev' },
+    });
+    assert.equal(resolveAllowedOrigin(allowedReq, env), 'https://sentravpn.pages.dev');
+
+    const arbitraryPreviewReq = new Request('https://sentra-core.kziepr.workers.dev/api/v1/miniapp/me', {
       method: 'OPTIONS',
       headers: { Origin: 'https://preview-123.sentravpn.pages.dev' },
     });
-    assert.equal(resolveAllowedOrigin(allowedReq, env), 'https://preview-123.sentravpn.pages.dev');
+    assert.equal(resolveAllowedOrigin(arbitraryPreviewReq, env), null);
+
+    const evilPagesReq = new Request('https://sentra-core.kziepr.workers.dev/api/v1/miniapp/me', {
+      method: 'OPTIONS',
+      headers: { Origin: 'https://evil.pages.dev' },
+    });
+    assert.equal(resolveAllowedOrigin(evilPagesReq, env), null);
 
     const spoofReq = new Request('https://sentra-core.kziepr.workers.dev/api/v1/miniapp/me', {
       method: 'OPTIONS',
@@ -219,7 +231,7 @@ test('POST /api/v1/miniapp/me auto-provisions new user + 8-digit connect_code, r
     assert.equal(optResp.status, 204);
     assert.equal(
       optResp.headers.get('Access-Control-Allow-Origin'),
-      'https://preview-123.sentravpn.pages.dev'
+      'https://sentravpn.pages.dev'
     );
     assert.ok(
       (optResp.headers.get('Access-Control-Allow-Headers') || '').includes('X-Telegram-Init-Data')

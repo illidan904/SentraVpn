@@ -239,8 +239,8 @@ impl AuthManager {
         if !clean_username.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
             return Err("نام کاربری فقط می‌تواند شامل حروف انگلیسی، اعداد و زیرخط (_) باشد.".to_string());
         }
-        if password.len() < 6 {
-            return Err("رمز عبور باید حداقل ۶ کاراکتر باشد.".to_string());
+        if password.len() < 8 {
+            return Err("رمز عبور باید حداقل ۸ کاراکتر باشد.".to_string());
         }
         let confirm = confirm_password.unwrap_or(password);
         if confirm != password {
