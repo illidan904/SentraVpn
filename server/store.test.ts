@@ -447,7 +447,7 @@ test('keeps Gaming as coming_soon until an active gaming outbound exists, then a
 test('createApiApp sets trust proxy = 1 and derives rate-limit IP via req.ip rather than spoofed X-Forwarded-For', async () => {
   const dbPath = makeTempDbPath();
   const store = new SentraStore(dbPath);
-  const app = createApiApp(store);
+  const app = createApiApp(store, { upstreamBaseUrl: null });
   assert.equal(app.get('trust proxy'), 1);
 
   const server = app.listen(0, '127.0.0.1');
@@ -455,6 +455,15 @@ test('createApiApp sets trust proxy = 1 and derives rate-limit IP via req.ip rat
   const address = server.address();
   assert.ok(address && typeof address === 'object');
   const baseUrl = `http://127.0.0.1:${address.port}`;
+
+  const dbPath2 = makeTempDbPath();
+  const store2 = new SentraStore(dbPath2);
+  const app2 = createApiApp(store2, { upstreamBaseUrl: null });
+  const server2 = app2.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => server2.once('listening', resolve));
+  const address2 = server2.address();
+  assert.ok(address2 && typeof address2 === 'object');
+  const baseUrl2 = `http://127.0.0.1:${address2.port}`;
 
   try {
     // 20 failed login attempts each spoofing a DIFFERENT leftmost X-Forwarded-For IP.
@@ -465,7 +474,7 @@ test('createApiApp sets trust proxy = 1 and derives rate-limit IP via req.ip rat
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'X-Forwarded-For': `203.0.113.${i + 1}, 198.51.100.77`,
+          'X-Forwarded-For': `1.1.1.${i + 1}, 203.0.113.5`,
         },
         body: JSON.stringify({ username: 'nobody_here', password: 'WrongPassword123' }),
       });
@@ -476,13 +485,26 @@ test('createApiApp sets trust proxy = 1 and derives rate-limit IP via req.ip rat
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'X-Forwarded-For': '203.0.113.250, 198.51.100.77',
+        'X-Forwarded-For': '1.1.1.250, 203.0.113.5',
       },
       body: JSON.stringify({ username: 'nobody_here', password: 'WrongPassword123' }),
     });
     assert.equal(blocked.status, 429);
+
+    // Rate-limiter state must be isolated per createApiApp() instance
+    const isolatedResp = await fetch(`${baseUrl2}/api/v1/auth/login`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Forwarded-For': '1.1.1.250, 203.0.113.5',
+      },
+      body: JSON.stringify({ username: 'nobody_here', password: 'WrongPassword123' }),
+    });
+    assert.equal(isolatedResp.status, 401);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    await new Promise<void>((resolve) => server2.close(() => resolve()));
     store.close();
+    store2.close();
   }
 });

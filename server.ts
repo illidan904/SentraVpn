@@ -105,10 +105,14 @@ function extractRequestToken(req: Request): string | undefined {
   return undefined;
 }
 
-async function tryProxyToUpstream(req: Request, res: Response): Promise<boolean> {
-  if (!UPSTREAM_BASE_URL) return false;
+async function forwardToUpstream(
+  req: Request,
+  res: Response,
+  upstreamBaseUrl: string
+): Promise<boolean> {
+  if (!upstreamBaseUrl) return false;
 
-  const targetUrl = `${UPSTREAM_BASE_URL}${req.originalUrl}`;
+  const targetUrl = `${upstreamBaseUrl}${req.originalUrl}`;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 4000);
 
@@ -167,9 +171,24 @@ function handleError(res: Response, err: unknown): void {
   });
 }
 
-export function createApiApp(store: SentraStore): express.Express {
+export interface CreateApiAppOptions {
+  upstreamBaseUrl?: string | null;
+}
+
+export function createApiApp(
+  store: SentraStore,
+  options?: CreateApiAppOptions
+): express.Express {
   const app = express();
   const rateLimiter = new AuthRateLimiter();
+  const upstreamBaseUrl =
+    options?.upstreamBaseUrl === undefined
+      ? UPSTREAM_BASE_URL
+      : options.upstreamBaseUrl
+        ? resolveSafeUpstreamBaseUrl(options.upstreamBaseUrl)
+        : '';
+  const tryProxyToUpstream = (req: Request, res: Response): Promise<boolean> =>
+    forwardToUpstream(req, res, upstreamBaseUrl);
 
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
