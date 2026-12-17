@@ -1,4 +1,5 @@
 import { createClient, type Client, type InArgs, type ResultSet, type Row } from '@libsql/client/web';
+import { parseUtcTimestampMs } from './nodeFilters.ts';
 import type { DonatedOutboundRow, Env } from './types.ts';
 
 export type TursoEnvLike = Pick<Env, 'TURSO_DATABASE_URL' | 'TURSO_AUTH_TOKEN'>;
@@ -480,6 +481,151 @@ export async function fetchActiveHarvestedNodesFromTurso(
   } catch (err) {
     console.warn('[Sentra Turso Harvested Read Fallback]', err instanceof Error ? err.message : err);
     return null;
+  }
+}
+
+export interface TursoNodesDiagnosticStats {
+  configured: boolean;
+  total: number;
+  active: number;
+  pending: number;
+  offline: number;
+}
+
+export async function getTursoNodesDiagnosticStats(
+  env?: TursoEnvLike | null
+): Promise<TursoNodesDiagnosticStats> {
+  if (!isTursoConfigured(env)) {
+    return { configured: false, total: 0, active: 0, pending: 0, offline: 0 };
+  }
+  const client = getTursoClient(env);
+  if (!client) {
+    return { configured: true, total: 0, active: 0, pending: 0, offline: 0 };
+  }
+
+  try {
+    await ensureTursoSchema(client, cachedSingletonKey);
+    const res = await client.execute({
+      sql: `SELECT status, COUNT(*) AS cnt FROM harvested_nodes GROUP BY status`,
+    });
+    let total = 0;
+    let active = 0;
+    let pending = 0;
+    let offline = 0;
+    for (const raw of res?.rows || []) {
+      const r = raw as unknown as Record<string, unknown>;
+      const status = String(r.status || '').toLowerCase();
+      const cnt = Math.max(0, Number(r.cnt || 0));
+      total += cnt;
+      if (status === 'active') active += cnt;
+      else if (status === 'pending') pending += cnt;
+      else offline += cnt;
+    }
+    return { configured: true, total, active, pending, offline };
+  } catch (err) {
+    console.warn('[Sentra Turso Diagnostics Warning]', err instanceof Error ? err.message : err);
+    return { configured: true, total: 0, active: 0, pending: 0, offline: 0 };
+  }
+}
+
+export interface TursoPendingHarvestedRow {
+  tursoId: number;
+  row: DonatedOutboundRow;
+}
+
+export async function fetchRecentPendingHarvestedNodesFromTurso(
+  env?: TursoEnvLike | null,
+  withinMinutes: number = 30,
+  limit: number = 16,
+  nowMs: number = Date.now()
+): Promise<TursoPendingHarvestedRow[]> {
+  const client = getTursoClient(env);
+  if (!client) return [];
+
+  try {
+    await ensureTursoSchema(client, cachedSingletonKey);
+    const res = await client.execute({
+      sql: `SELECT id, fingerprint_sha256, tag, label, display_name, protocol,
+                   server_address, server_port, config_json, compiled_outbound_json,
+                   raw_link, country_code, country_name, latency_ms, avg_latency_ms,
+                   jitter_ms, speed_mbps, speed_score, quality_score, health_score,
+                   status, consecutive_passes, consecutive_failures,
+                   allow_web, allow_download, allow_gaming, allow_static_ip,
+                   last_verified_at, last_online_at, last_checked_at, updated_at, created_at
+            FROM harvested_nodes
+            WHERE status = 'pending'
+            ORDER BY id DESC
+            LIMIT ?`,
+      args: [Math.max(1, Math.min(50, Math.floor(limit) * 2))],
+    });
+    const cutoffMs = nowMs - Math.max(1, withinMinutes) * 60_000;
+    const out: TursoPendingHarvestedRow[] = [];
+    for (const raw of res?.rows || []) {
+      const rec = raw as unknown as Record<string, unknown>;
+      const tsStr = String(rec.updated_at || rec.created_at || rec.last_checked_at || '');
+      const tsMs = parseUtcTimestampMs(tsStr);
+      if (Number.isFinite(tsMs) && tsMs < cutoffMs) {
+        continue;
+      }
+      const tursoId = Number(rec.id || 0);
+      if (!Number.isSafeInteger(tursoId) || tursoId <= 0) continue;
+      out.push({
+        tursoId,
+        row: mapTursoRowToDonatedOutbound(rec, out.length),
+      });
+      if (out.length >= limit) break;
+    }
+    return out;
+  } catch (err) {
+    console.warn('[Sentra Turso Pending Read Warning]', err instanceof Error ? err.message : err);
+    return [];
+  }
+}
+
+export async function promoteTursoHarvestedNodesActive(
+  env: TursoEnvLike | undefined | null,
+  updates: Array<{ tursoId: number; latencyMs: number }>,
+  nowMs: number = Date.now()
+): Promise<number> {
+  if (updates.length === 0) return 0;
+  const client = getTursoClient(env);
+  if (!client) return 0;
+
+  try {
+    await ensureTursoSchema(client, cachedSingletonKey);
+    const nowIso = new Date(nowMs).toISOString();
+    const stmts: Array<{ sql: string; args: InArgs }> = updates.map((u) => {
+      const lat = Math.max(1, Math.min(9999, Math.round(u.latencyMs || 80)));
+      return {
+        sql: `UPDATE harvested_nodes
+              SET status = 'active',
+                  latency_ms = ?,
+                  avg_latency_ms = ?,
+                  health_score = MAX(COALESCE(health_score, 80), 85),
+                  quality_score = MAX(COALESCE(quality_score, 80), 85),
+                  consecutive_passes = MAX(COALESCE(consecutive_passes, 0), 1),
+                  consecutive_failures = 0,
+                  last_verified_at = ?,
+                  last_online_at = ?,
+                  last_checked_at = ?,
+                  offline_since = NULL,
+                  updated_at = ?
+              WHERE id = ?`,
+        args: [lat, lat, nowIso, nowIso, nowIso, nowIso, u.tursoId],
+      };
+    });
+
+    if (typeof client.batch === 'function') {
+      await client.batch(stmts, 'write');
+    } else {
+      for (const s of stmts) {
+        await client.execute(s);
+      }
+    }
+    return updates.length;
+  } catch (err) {
+    console.warn('[Sentra Turso Pending Promote Warning]', err instanceof Error ? err.message : err);
+    return 0;
   }
 }
 

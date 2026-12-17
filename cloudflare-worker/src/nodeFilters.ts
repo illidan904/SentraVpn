@@ -2,6 +2,16 @@ import type { DonatedOutboundRow } from './types.ts';
 
 export const HARVESTED_FRESH_WINDOW_MS = 90 * 60 * 1000; // 90 minutes (3 missed 30-min harvester cycles)
 
+export function parseUtcTimestampMs(raw: string | null | undefined): number {
+  const str = String(raw || '').trim();
+  if (!str) return NaN;
+  // SQLite CURRENT_TIMESTAMP returns 'YYYY-MM-DD HH:MM:SS' (UTC without timezone suffix)
+  const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(str)
+    ? `${str.replace(' ', 'T')}Z`
+    : str;
+  return Date.parse(normalized);
+}
+
 /**
  * Serves all active admin/donated nodes alongside freshly verified harvested nodes:
  * - Non-harvested (`is_harvested != 1`) nodes are always kept as-is.
@@ -26,7 +36,7 @@ export function filterEligibleActiveDonatedNodes(
     }
 
     const verifiedIso = row.last_verified_at || row.last_checked_at || row.updated_at || '';
-    const verifiedMs = Date.parse(verifiedIso);
+    const verifiedMs = parseUtcTimestampMs(verifiedIso);
     if (!Number.isFinite(verifiedMs) || nowMs - verifiedMs > HARVESTED_FRESH_WINDOW_MS) {
       continue;
     }

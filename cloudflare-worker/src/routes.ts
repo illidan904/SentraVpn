@@ -203,6 +203,12 @@ import {
   handleInternalNodesCandidates,
   handleInternalNodesSync,
 } from './internalQualitySync.ts';
+import {
+  buildUnifiedClientNodesList,
+  buildValidatedPanelNodesList,
+  collectActivePanelExtraNodes,
+  mergePanelOutboundsIntoSingboxConfig,
+} from './unifiedNodes.ts';
 import type {
   ConnectionMode,
   DonatedOutboundRow,
@@ -1060,38 +1066,10 @@ export async function routeRequest(
       ctx,
       producer: async () => {
         const pool = await getCachedActiveNodesPool(env.DB, env.SENTRA_KV, undefined, env);
-        const compatible = filterCompatibleProtocols(pool.donated, caps.allowedProtocols);
-        const capped = selectDiverseLowestLatencyNodes(compatible, PUBLIC_NODES_MAX_CAP);
-        const allocator = createUniqueTagAllocator();
-
-        const publicNodes = assignStandardizedNodeNames(
-          capped.map((row) => {
-            const brandedDisplayName = allocator.reserveForNode({
-              displayName: row.display_name,
-              countryCode: row.country_code,
-              countryName: row.country_name,
-            })!;
-            return {
-              id: `donated_${row.id}`,
-              db_id: row.id,
-              name: '',
-              display_name: brandedDisplayName,
-              tag: row.tag,
-              protocol: row.protocol,
-              category: row.assigned_tier || 'web_browsing',
-              country_code: (row.country_code || 'XX').toUpperCase(),
-              country_name: row.country_name || 'Global 🌐',
-              flag: (row.country_name || '🌍').split(' ').pop() || '🌍',
-              latency_ms: row.latency_ms,
-              health_score: computeEffectiveNodeScore(row.health_score, row.client_fail_reports),
-              is_official: row.is_official === 1,
-              is_online: !row.status || row.status === 'active',
-              server_address: row.server_address,
-              server_port: row.server_port,
-              uri: row.raw_link ? renameUriNonDestructively(row.raw_link, brandedDisplayName) : null,
-            };
-          })
-        );
+        const publicNodes = await buildUnifiedClientNodesList(env, pool, caps, {
+          maxCap: PUBLIC_NODES_MAX_CAP,
+          diversePublicSelect: true,
+        });
 
         const bodyJson = JSON.stringify({
           success: true,
@@ -2704,7 +2682,7 @@ export async function routeRequest(
       subFormat || subClient || subPlatform === 'ios' || url.searchParams.get('raw') === '1'
     );
     const hasProxyClientUserAgent =
-      /v2box|clash|mihomo|hiddify|sing-box|singbox|v2ray|shadowrocket|streisand|nekoray|nekobox|karing|loon|surge|quantumult|stash|shadowsocks|flclash|mahsa|fair|wingx/i.test(
+      /v2box|clash|mihomo|hiddify|sing-box|singbox|v2ray|shadowrocket|streisand|nekoray|nekobox|karing|loon|surge|quantumult|stash|shadowsocks|flclash|mahsa|fair|wingx|(?:^|[\s(])sf[iamt]\//i.test(
         userAgent
       );
     const isAuthorizedSubClientRequest = hasExplicitSubFormat || hasProxyClientUserAgent;
@@ -2806,6 +2784,8 @@ export async function routeRequest(
       return pingA - pingB;
     });
 
+    const panelExtra = await collectActivePanelExtraNodes(env, 4);
+
     if (negotiatedFormat === 'singbox') {
       const exportTier: IosExportTier =
         subMode === 'gaming' || planTier === 'flow_plus'
@@ -2816,11 +2796,16 @@ export async function routeRequest(
       const compiled = compileIosTierExportConfig(pool.core, sortedDonated, {
         tier: exportTier,
       });
+      const withPanels = mergePanelOutboundsIntoSingboxConfig(
+        compiled.config,
+        panelExtra.outbounds,
+        compiled.nodeCount
+      );
       // Strictly exclude Firefox HTTP ProxyPass outbounds from Gaming mode
       const firefoxOutbounds =
         subMode === 'gaming' ? [] : await getActiveFirefoxEdgeOutbounds(env);
       const { config: mergedConfig } = injectFirefoxOutboundsIntoSingboxConfig(
-        compiled.config,
+        withPanels.config,
         firefoxOutbounds
       );
       const bodyJson = JSON.stringify(mergedConfig, null, 2);
@@ -2835,15 +2820,17 @@ export async function routeRequest(
         'profile-update-interval': '2',
         'Content-Type': 'application/json; charset=utf-8',
         'X-Sentra-Sub-Format': 'singbox',
-        'X-Sentra-Nodes-Count': String(compiled.nodeCount),
+        'X-Sentra-Nodes-Count': String(withPanels.totalNodeCount),
         'X-Firefox-Edge-Count': String(firefoxOutbounds.length),
       };
 
-      await setCachedSubPayloadRedis(env, cacheKeySuffix, {
-        body: bodyJson,
-        contentType: headers['Content-Type'],
-        headers,
-      });
+      if (withPanels.totalNodeCount > 0 || firefoxOutbounds.length > 0) {
+        await setCachedSubPayloadRedis(env, cacheKeySuffix, {
+          body: bodyJson,
+          contentType: headers['Content-Type'],
+          headers,
+        });
+      }
 
       return new Response(method === 'HEAD' ? null : bodyJson, {
         status: 200,
@@ -2854,6 +2841,7 @@ export async function routeRequest(
     // Validate & filter out malformed/dead nodes before emitting Base64/raw URIs or Clash YAML
     const tagAllocator = createUniqueTagAllocator();
     const validatedNodes: ValidatedSubscriptionNode[] = [];
+    const seenValidatedEndpoints = new Set<string>();
     for (const row of sortedDonated.slice(0, 100)) {
       const label = tagAllocator.reserveForNode({
         displayName: row.display_name,
@@ -2863,6 +2851,9 @@ export async function routeRequest(
       const validNode = buildValidatedSubscriptionNode(row, label);
       if (validNode) {
         validatedNodes.push(validNode);
+        seenValidatedEndpoints.add(
+          `${validNode.protocol.toLowerCase()}|${validNode.server.toLowerCase()}|${validNode.port}`
+        );
       }
     }
     for (const ob of pool.core) {
@@ -2873,7 +2864,18 @@ export async function routeRequest(
       })!;
       const validCore = buildValidatedCoreNode(ob, label);
       if (validCore) {
-        validatedNodes.push(validCore);
+        const epKey = `${validCore.protocol.toLowerCase()}|${validCore.server.toLowerCase()}|${validCore.port}`;
+        if (!seenValidatedEndpoints.has(epKey)) {
+          seenValidatedEndpoints.add(epKey);
+          validatedNodes.push(validCore);
+        }
+      }
+    }
+    for (const panelNode of buildValidatedPanelNodesList(panelExtra)) {
+      const epKey = `${panelNode.protocol.toLowerCase()}|${panelNode.server.toLowerCase()}|${panelNode.port}`;
+      if (!seenValidatedEndpoints.has(epKey)) {
+        seenValidatedEndpoints.add(epKey);
+        validatedNodes.push(panelNode);
       }
     }
 
@@ -2891,11 +2893,13 @@ export async function routeRequest(
         'X-Sentra-Nodes-Count': String(validatedNodes.length),
       };
 
-      await setCachedSubPayloadRedis(env, cacheKeySuffix, {
-        body: yamlBody,
-        contentType: headers['Content-Type'],
-        headers,
-      });
+      if (validatedNodes.length > 0) {
+        await setCachedSubPayloadRedis(env, cacheKeySuffix, {
+          body: yamlBody,
+          contentType: headers['Content-Type'],
+          headers,
+        });
+      }
 
       return new Response(method === 'HEAD' ? null : yamlBody, {
         status: 200,
@@ -2931,11 +2935,13 @@ export async function routeRequest(
     };
 
     const bodyText = negotiatedFormat === 'raw' ? rawText : base64Text;
-    await setCachedSubPayloadRedis(env, cacheKeySuffix, {
-      body: bodyText,
-      contentType: headers['Content-Type'],
-      headers,
-    });
+    if (count > 0) {
+      await setCachedSubPayloadRedis(env, cacheKeySuffix, {
+        body: bodyText,
+        contentType: headers['Content-Type'],
+        headers,
+      });
+    }
 
     return new Response(method === 'HEAD' ? null : bodyText, {
       status: 200,
@@ -2983,9 +2989,13 @@ export async function routeRequest(
     let found: { user: UserRow; sub: SubscriptionRow } | null = null;
     if (authToken) {
       found = await getSubscriptionWithUser(env.DB, authToken);
-    } else if (rawCodeParam && isValidEightDigitConnectCode(rawCodeParam)) {
+      if (!found && isValidEightDigitConnectCode(authToken)) {
+        found = await getSubscriptionWithUserByConnectCode(env.DB, authToken);
+      }
+    }
+    if (!found && rawCodeParam && isValidEightDigitConnectCode(rawCodeParam)) {
       found = await getSubscriptionWithUserByConnectCode(env.DB, rawCodeParam);
-    } else {
+    } else if (!found && !authToken) {
       return errorResponse(401, 'توکن احراز هویت یا کد اتصال ارسال نشده است.', 'MISSING_TOKEN');
     }
 
@@ -3030,54 +3040,16 @@ export async function routeRequest(
 
     const caps = parseClientProtocolCapabilities(request);
     const pool = await getCachedActiveNodesPool(env.DB, env.SENTRA_KV, undefined, env);
-    const compatibleDonated = filterCompatibleProtocols(pool.donated, caps.allowedProtocols);
-    const sortedDonated = [...compatibleDonated].sort((a, b) => {
-      const scoreA = computeEffectiveNodeScore(a.health_score, a.client_fail_reports);
-      const scoreB = computeEffectiveNodeScore(b.health_score, b.client_fail_reports);
-      if (scoreB !== scoreA) return scoreB - scoreA;
-      if ((b.is_official || 0) !== (a.is_official || 0)) {
-        return (b.is_official || 0) - (a.is_official || 0);
-      }
-      const pingA = Number(a.latency_ms) > 0 ? Number(a.latency_ms) : 9999;
-      const pingB = Number(b.latency_ms) > 0 ? Number(b.latency_ms) : 9999;
-      return pingA - pingB;
+    const sharedNodes = await buildUnifiedClientNodesList(env, pool, caps, {
+      maxCap: PUBLIC_NODES_MAX_CAP,
+      diversePublicSelect: false,
     });
-
-    const uriNameAllocator = createUniqueTagAllocator();
-    const sharedNodes = assignStandardizedNodeNames(
-      sortedDonated.slice(0, PUBLIC_NODES_MAX_CAP).map((row) => {
-        const brandedDisplayName = uriNameAllocator.reserveForNode({
-          displayName: row.display_name,
-          countryCode: row.country_code,
-          countryName: row.country_name,
-        })!;
-        return {
-          id: `donated_${row.id}`,
-          db_id: row.id,
-          name: '',
-          display_name: brandedDisplayName,
-          tag: row.tag,
-          protocol: row.protocol,
-          category: row.assigned_tier || 'web_browsing',
-          country_code: (row.country_code || 'XX').toUpperCase(),
-          country_name: row.country_name || 'Global 🌐',
-          flag: (row.country_name || '🌍').split(' ').pop() || '🌍',
-          latency_ms: row.latency_ms,
-          health_score: computeEffectiveNodeScore(row.health_score, row.client_fail_reports),
-          is_official: row.is_official === 1,
-          is_online: row.status === 'active',
-          server_address: row.server_address,
-          server_port: row.server_port,
-          uri: row.raw_link ? renameUriNonDestructively(row.raw_link, brandedDisplayName) : null,
-        };
-      })
-    );
 
     const personalCoreSubUrl = found.sub.core_sub_url || found.user.core_sub_url || null;
     const personalCoreUsername = found.sub.core_username || found.user.core_username || null;
     const personalPanelId = found.sub.panel_id ?? found.user.panel_id ?? null;
 
-    if (path === '/api/nodes' || path === '/api/v1/nodes') {
+    if (path === '/v1/nodes' || path === '/api/nodes' || path === '/api/v1/nodes') {
       return jsonResponse({
         success: true,
         nodes: sharedNodes,

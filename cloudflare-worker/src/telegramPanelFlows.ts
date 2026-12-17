@@ -24,8 +24,24 @@ import {
   resolvePanelVaultKey,
   type DonatedPanelCredentials,
 } from './panelVault.ts';
+import { collectNodeRepositoryDiagnostics } from './edgeNodeProbe.ts';
+import { compileIosTierExportConfig } from './singboxCompiler.ts';
+import { rebuildNodesSnapshot } from './snapshot.ts';
 import type { Env } from './types.ts';
-import { upstashDel, upstashGetJson, upstashSetJson } from './upstash.ts';
+import { collectActivePanelExtraNodes, mergePanelOutboundsIntoSingboxConfig } from './unifiedNodes.ts';
+import {
+  flushNodeAndSubCachesUpstash,
+  getSubCacheEpochRedis,
+  getUpstashCredentials,
+  upstashDel,
+  upstashGetJson,
+  upstashSetJson,
+} from './upstash.ts';
+import {
+  getCachedActiveNodesPool,
+  invalidateNodesCache,
+  UPSTASH_CACHE_KEY_ACTIVE_NODES,
+} from './workerCache.ts';
 
 const PANEL_DONATE_TTL_SEC = 600; // 10 minutes
 export const ADMIN_ONLY_ERROR_TEXT = '⛔ دسترسی فقط برای مدیر سیستم مجاز است.';
@@ -228,9 +244,91 @@ async function sendAdminUsageStats(
   );
 }
 
+async function sendAdminDebugNodes(
+  env: Env,
+  chatId: number,
+  deps: TelegramPanelFlowDeps
+): Promise<void> {
+  const [diag, pool, panelExtra] = await Promise.all([
+    collectNodeRepositoryDiagnostics(env),
+    getCachedActiveNodesPool(env.DB, env.SENTRA_KV, Date.now(), env).catch(() => null),
+    collectActivePanelExtraNodes(env).catch(() => ({ uris: [], outbounds: [] })),
+  ]);
+
+  let redisStatus = 'غیرفعال';
+  let redisNodesCount = 0;
+  let subEpoch = '0';
+  if (getUpstashCredentials(env)) {
+    try {
+      const [cachedPool, epoch] = await Promise.all([
+        upstashGetJson<{ donated?: unknown[]; core?: unknown[] }>(
+          env,
+          UPSTASH_CACHE_KEY_ACTIVE_NODES
+        ),
+        getSubCacheEpochRedis(env),
+      ]);
+      subEpoch = epoch || '0';
+      if (cachedPool) {
+        redisNodesCount =
+          (Array.isArray(cachedPool.donated) ? cachedPool.donated.length : 0) +
+          (Array.isArray(cachedPool.core) ? cachedPool.core.length : 0);
+        redisStatus = `متصل (${redisNodesCount} نود در کش)`;
+      } else {
+        redisStatus = 'متصل (کش خالی / تازه‌سازی خودکار)';
+      }
+    } catch {
+      redisStatus = 'خطا در اتصال Redis';
+    }
+  }
+
+  let sampleOutbounds: Array<{ tag: string; type: string }> = [];
+  if (pool) {
+    const compiled = compileIosTierExportConfig(pool.core, pool.donated, { tier: 'lite' });
+    const merged = mergePanelOutboundsIntoSingboxConfig(
+      compiled.config,
+      panelExtra.outbounds,
+      compiled.nodeCount
+    );
+    const allOutbounds = Array.isArray(merged.config.outbounds)
+      ? (merged.config.outbounds as Array<Record<string, unknown>>)
+      : [];
+    sampleOutbounds = allOutbounds
+      .filter((ob) => {
+        const t = String(ob.type || '').toLowerCase();
+        return Boolean(t) && t !== 'selector' && t !== 'urltest' && t !== 'direct' && t !== 'block' && t !== 'dns';
+      })
+      .map((ob) => ({
+        tag: String(ob.tag || 'node').slice(0, 48),
+        type: String(ob.type || 'unknown').toLowerCase(),
+      }));
+  }
+
+  const tursoSummary = diag.turso.configured
+    ? `کل: <b>${diag.turso.total}</b> | فعال: <b>${diag.turso.active}</b> | در انتظار: <b>${diag.turso.pending}</b> | آفلاین: <b>${diag.turso.offline}</b>`
+    : 'تنظیم‌نشده';
+
+  const sampleLines =
+    sampleOutbounds.length > 0
+      ? sampleOutbounds
+          .slice(0, 5)
+          .map((o, i) => `  ${i + 1}. <code>${escapeTelegramHtml(o.tag)}</code> (${escapeTelegramHtml(o.type)})`)
+          .join('\n')
+      : '  • هیچ اوتباند فعالی برای خروجی وجود ندارد.';
+
+  await deps.sendMessage(
+    chatId,
+    `🧪 <b>وضعیت تشخیصی مخزن نودها و سابسکریپشن (/debug_nodes)</b>\n\n` +
+      `🗄 <b>D1 (donated_outbounds):</b> کل: <b>${diag.d1.total}</b> | فعال: <b>${diag.d1.active}</b> | در انتظار: <b>${diag.d1.pending}</b> | آفلاین: <b>${diag.d1.offline}</b> | Core فعال: <b>${diag.d1.coreActive}</b>\n` +
+      `🛰 <b>Turso (harvested_nodes):</b> ${tursoSummary}\n` +
+      `🖥 <b>پنل‌های اهدایی (donated_panels):</b> <b>${diag.panelsActive}</b> فعال از <b>${diag.panelsTotal}</b> (نودهای پنل: <b>${panelExtra.outbounds.length}</b>)\n` +
+      `⚡ <b>Upstash Redis:</b> ${escapeTelegramHtml(redisStatus)} | <code>sub_v=${escapeTelegramHtml(subEpoch)}</code>\n` +
+      `📦 <b>نمونه خروجی Hiddify / sing-box (${sampleOutbounds.length} اوتباند):</b>\n${sampleLines}`
+  );
+}
+
 /**
- * Handles `/donate_panel`, `/my_panels`, `/get_sub`, `/usage_stats`, and active
- * `/donate_panel` wizard steps. Returns `true` if the message was consumed.
+ * Handles `/donate_panel`, `/my_panels`, `/get_sub`, `/usage_stats`, `/debug_nodes`,
+ * and active `/donate_panel` wizard steps. Returns `true` if the message was consumed.
  */
 export async function tryHandleTelegramPanelCommandOrState(params: {
   env: Env;
@@ -271,8 +369,13 @@ export async function tryHandleTelegramPanelCommandOrState(params: {
     return true;
   }
 
-  // 2. Admin-only panel donation & management commands
-  if (cmd === '/donate_panel' || cmd === '/my_panels' || cmd === '/usage_stats') {
+  // 2. Admin-only panel donation, management & node diagnostic commands
+  if (
+    cmd === '/donate_panel' ||
+    cmd === '/my_panels' ||
+    cmd === '/usage_stats' ||
+    cmd === '/debug_nodes'
+  ) {
     if (!allowedAdmin) {
       // Reject immediately without touching Redis or creating any wizard state
       await deps.sendMessage(chatId, ADMIN_ONLY_ERROR_TEXT);
@@ -289,6 +392,10 @@ export async function tryHandleTelegramPanelCommandOrState(params: {
     }
     if (cmd === '/usage_stats') {
       await sendAdminUsageStats(env, chatId, deps);
+      return true;
+    }
+    if (cmd === '/debug_nodes') {
+      await sendAdminDebugNodes(env, chatId, deps);
       return true;
     }
   }
@@ -336,6 +443,9 @@ export async function tryHandleTelegramPanelCommandOrState(params: {
           detected_inbounds_json: JSON.stringify(detected.inbounds),
         });
         await clearWizardState(env, telegramId);
+        await invalidateNodesCache(env.DB, env.SENTRA_KV, env.PUBLIC_BASE_URL || null, env);
+        await flushNodeAndSubCachesUpstash(env);
+        await rebuildNodesSnapshot(env, env.PUBLIC_BASE_URL || null).catch(() => undefined);
 
         const protoList = Array.from(
           new Set(detected.inbounds.map((i) => i.protocol.toUpperCase()))
@@ -420,6 +530,9 @@ export async function tryHandleTelegramPanelCommandOrState(params: {
         detected_inbounds_json: JSON.stringify(detected.inbounds),
       });
       await clearWizardState(env, telegramId);
+      await invalidateNodesCache(env.DB, env.SENTRA_KV, env.PUBLIC_BASE_URL || null, env);
+      await flushNodeAndSubCachesUpstash(env);
+      await rebuildNodesSnapshot(env, env.PUBLIC_BASE_URL || null).catch(() => undefined);
 
       const inboundsSummary =
         detected.inbounds
@@ -501,6 +614,11 @@ export async function tryHandleTelegramPanelCallback(params: {
     if (delMatch) {
       const panelId = Number(delMatch[1]);
       const deleted = await deleteDonatedPanel(env, panelId);
+      if (deleted) {
+        await invalidateNodesCache(env.DB, env.SENTRA_KV, env.PUBLIC_BASE_URL || null, env);
+        await flushNodeAndSubCachesUpstash(env);
+        await rebuildNodesSnapshot(env, env.PUBLIC_BASE_URL || null).catch(() => undefined);
+      }
       await deps.sendMessage(
         chatId,
         deleted

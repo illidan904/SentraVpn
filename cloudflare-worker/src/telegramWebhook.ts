@@ -53,6 +53,7 @@ import {
 } from './deviceSessions.ts';
 import { invalidateEdgeVersionCache } from './edgeCache.ts';
 import { rebuildNodesSnapshot } from './snapshot.ts';
+import { flushNodeAndSubCachesUpstash } from './upstash.ts';
 import {
   GAMING_DNS_PLAN_DURATION_DAYS,
   GAMING_DNS_PLAN_PRICE_TOMAN,
@@ -126,6 +127,7 @@ import {
   getCachedHasActiveGaming,
   invalidateAppReleaseVersionsCache,
   invalidateNodesCache,
+  type UpstashEnvLike,
 } from './workerCache.ts';
 import {
   ADMIN_NODES_PAGE_SIZE,
@@ -1395,7 +1397,8 @@ async function insertOfficialOutboundD1(
   parsed: Awaited<ReturnType<typeof parseOutboundInput>>,
   allocationMode: string,
   kv?: KVNamespace,
-  bypassConditions = false
+  bypassConditions = false,
+  upstashEnv?: (UpstashEnvLike & { PUBLIC_BASE_URL?: string }) | null
 ): Promise<{ inserted: boolean; duplicate: boolean }> {
   await ensureSchemaColumns(db);
   const existing = await db
@@ -1456,7 +1459,10 @@ async function insertOfficialOutboundD1(
     )
     .run();
 
-  await invalidateNodesCache(db, kv);
+  await invalidateNodesCache(db, kv, upstashEnv?.PUBLIC_BASE_URL || null, upstashEnv);
+  if (upstashEnv) {
+    await flushNodeAndSubCachesUpstash(upstashEnv);
+  }
   return { inserted: true, duplicate: false };
 }
 
@@ -1465,7 +1471,8 @@ async function batchInsertOfficialOutboundsD1(
   nodes: Array<Awaited<ReturnType<typeof parseOutboundInput>>>,
   allocationMode: string,
   kv?: KVNamespace,
-  bypassConditions = false
+  bypassConditions = false,
+  upstashEnv?: (UpstashEnvLike & { PUBLIC_BASE_URL?: string }) | null
 ): Promise<{ added: number; duplicates: number }> {
   await ensureSchemaColumns(db);
   const limited = nodes.slice(0, 100);
@@ -1558,7 +1565,10 @@ async function batchInsertOfficialOutboundsD1(
 
   if (insertStmts.length > 0) {
     await executeD1Batch(db, insertStmts);
-    await invalidateNodesCache(db, kv);
+    await invalidateNodesCache(db, kv, upstashEnv?.PUBLIC_BASE_URL || null, upstashEnv);
+    if (upstashEnv) {
+      await flushNodeAndSubCachesUpstash(upstashEnv);
+    }
   }
 
   return { added: insertStmts.length, duplicates };
@@ -1600,7 +1610,8 @@ async function handleAdminOutboundSubmission(
       fetchDiag.nodes,
       allocationMode,
       env.SENTRA_KV,
-      bypassConditions
+      bypassConditions,
+      env
     );
 
     const category =
@@ -1628,7 +1639,9 @@ async function handleAdminOutboundSubmission(
       )
       .run();
 
-    await rebuildNodesSnapshot(env);
+    await invalidateNodesCache(env.DB, env.SENTRA_KV, env.PUBLIC_BASE_URL || null, env);
+    await flushNodeAndSubCachesUpstash(env);
+    await rebuildNodesSnapshot(env, env.PUBLIC_BASE_URL || null);
 
     const gamingNote =
       allocationMode === 'gaming_only' || allocationMode === 'all'
@@ -1686,9 +1699,10 @@ async function handleAdminOutboundSubmission(
       parsedMulti.nodes,
       allocationMode,
       env.SENTRA_KV,
-      bypassConditions
+      bypassConditions,
+      env
     );
-    await rebuildNodesSnapshot(env);
+    await rebuildNodesSnapshot(env, env.PUBLIC_BASE_URL || null);
 
     const gamingNote =
       allocationMode === 'gaming_only' || allocationMode === 'all'
@@ -1736,7 +1750,8 @@ async function handleAdminOutboundSubmission(
     parsed,
     allocationMode,
     env.SENTRA_KV,
-    bypassConditions
+    bypassConditions,
+    env
   );
   if (res.duplicate) {
     await tgSendMessage(
@@ -1746,7 +1761,7 @@ async function handleAdminOutboundSubmission(
     );
     return;
   }
-  await rebuildNodesSnapshot(env);
+  await rebuildNodesSnapshot(env, env.PUBLIC_BASE_URL || null);
 
   const gamingNote =
     allocationMode === 'gaming_only' || allocationMode === 'all'
@@ -2089,7 +2104,8 @@ async function verifyAndSaveWizardCorePanel(
     lastHealthMs: liveTest.latencyMs,
   });
 
-  await invalidateNodesCache(env.DB, env.SENTRA_KV, null, env);
+  await invalidateNodesCache(env.DB, env.SENTRA_KV, env.PUBLIC_BASE_URL || null, env);
+  await flushNodeAndSubCachesUpstash(env);
   await clearBotState(env.DB, params.telegramId);
   await tgSendMessage(
     env,
@@ -2497,7 +2513,8 @@ async function handleAdminSubSourceSubmission(
       fetchDiag.nodes,
       category,
       env.SENTRA_KV,
-      bypassConditions
+      bypassConditions,
+      env
     );
     addedNodes = batchRes.added;
     duplicates = batchRes.duplicates;
@@ -2528,8 +2545,9 @@ async function handleAdminSubSourceSubmission(
     )
     .run();
 
-  await invalidateNodesCache(env.DB, env.SENTRA_KV, null, env);
-  await rebuildNodesSnapshot(env);
+  await invalidateNodesCache(env.DB, env.SENTRA_KV, env.PUBLIC_BASE_URL || null, env);
+  await flushNodeAndSubCachesUpstash(env);
+  await rebuildNodesSnapshot(env, env.PUBLIC_BASE_URL || null);
 
   const gamingNote =
     category === 'gaming' && addedNodes > 0
@@ -4201,8 +4219,9 @@ async function handleCallbackQuery(
         return;
       }
 
-      await invalidateNodesCache(env.DB, env.SENTRA_KV, null, env);
-      await rebuildNodesSnapshot(env);
+      await invalidateNodesCache(env.DB, env.SENTRA_KV, env.PUBLIC_BASE_URL || null, env);
+      await flushNodeAndSubCachesUpstash(env);
+      await rebuildNodesSnapshot(env, env.PUBLIC_BASE_URL || null);
 
       let donorName = 'نامشخص';
       let donorUsername: string | null = null;
@@ -5578,7 +5597,8 @@ async function handleCallbackQuery(
             await sendOrEditView(env, chatId, messageId, listView);
             return;
           }
-          await invalidateNodesCache(env.DB, env.SENTRA_KV, null, env);
+          await invalidateNodesCache(env.DB, env.SENTRA_KV, env.PUBLIC_BASE_URL || null, env);
+          await flushNodeAndSubCachesUpstash(env);
           const notice =
             updated.is_active === 1
               ? '🟢 پنل با موفقیت <b>فعال</b> شد.'
@@ -5593,7 +5613,8 @@ async function handleCallbackQuery(
         if (data.startsWith('admin_panel_delete:')) {
           const panelId = Number(data.slice('admin_panel_delete:'.length));
           await deleteCorePanelRecord(env, panelId);
-          await invalidateNodesCache(env.DB, env.SENTRA_KV, null, env);
+          await invalidateNodesCache(env.DB, env.SENTRA_KV, env.PUBLIC_BASE_URL || null, env);
+          await flushNodeAndSubCachesUpstash(env);
           const listView = await buildAdminPanelsMenuView(env, '🗑 پنل با موفقیت حذف شد.');
           await sendOrEditView(env, chatId, messageId, listView);
           return;
@@ -5622,7 +5643,8 @@ async function handleCallbackQuery(
         const current = await getFirefoxEdgeSubEnabled(env);
         const nextVal = !current;
         await setFirefoxEdgeSubEnabled(env, nextVal);
-        await invalidateNodesCache(env.DB, env.SENTRA_KV, null, env);
+        await invalidateNodesCache(env.DB, env.SENTRA_KV, env.PUBLIC_BASE_URL || null, env);
+        await flushNodeAndSubCachesUpstash(env);
         const [wgEnabled, ffHealth] = await Promise.all([
           isWgGamingEnabled(env.DB, env.SENTRA_KV),
           getFirefoxRelayCacheHealth(env),
@@ -5665,7 +5687,8 @@ async function handleCallbackQuery(
         const nodeId = Number(data.slice('adm_wg_node_toggle:'.length));
         if (Number.isSafeInteger(nodeId) && nodeId > 0) {
           await toggleWgGamingNodeActive(env.DB, nodeId);
-          await invalidateNodesCache(env.DB, env.SENTRA_KV, null, env);
+          await invalidateNodesCache(env.DB, env.SENTRA_KV, env.PUBLIC_BASE_URL || null, env);
+          await flushNodeAndSubCachesUpstash(env);
         }
         const view = await buildAdminWgNodesView(env, adminAccess);
         await sendOrEditView(env, chatId, messageId, view);
@@ -5676,7 +5699,8 @@ async function handleCallbackQuery(
         const nodeId = Number(data.slice('adm_wg_node_del:'.length));
         if (Number.isSafeInteger(nodeId) && nodeId > 0) {
           await removeWgGamingNode(env.DB, nodeId);
-          await invalidateNodesCache(env.DB, env.SENTRA_KV, null, env);
+          await invalidateNodesCache(env.DB, env.SENTRA_KV, env.PUBLIC_BASE_URL || null, env);
+          await flushNodeAndSubCachesUpstash(env);
         }
         const view = await buildAdminWgNodesView(env, adminAccess);
         await sendOrEditView(env, chatId, messageId, view);
@@ -6119,8 +6143,9 @@ async function handleCallbackQuery(
         )
           .bind(nextStatus, srcId)
           .run();
-        await invalidateNodesCache(env.DB, env.SENTRA_KV, null, env);
-        await rebuildNodesSnapshot(env);
+        await invalidateNodesCache(env.DB, env.SENTRA_KV, env.PUBLIC_BASE_URL || null, env);
+        await flushNodeAndSubCachesUpstash(env);
+        await rebuildNodesSnapshot(env, env.PUBLIC_BASE_URL || null);
 
         if (srcRow.submitter_telegram_id) {
           await tgSendMessage(
@@ -6141,8 +6166,9 @@ async function handleCallbackQuery(
         const srcId = Number(data.slice('adm_subsrc_del_'.length));
         if (!Number.isInteger(srcId) || srcId <= 0) return;
         await env.DB.prepare('DELETE FROM subscription_sources WHERE id = ?').bind(srcId).run();
-        await invalidateNodesCache(env.DB, env.SENTRA_KV, null, env);
-        await rebuildNodesSnapshot(env);
+        await invalidateNodesCache(env.DB, env.SENTRA_KV, env.PUBLIC_BASE_URL || null, env);
+        await flushNodeAndSubCachesUpstash(env);
+        await rebuildNodesSnapshot(env, env.PUBLIC_BASE_URL || null);
         const view = await buildAdminSubSourcesView(env);
         await sendOrEditView(env, chatId, messageId, view);
         return;
@@ -6187,8 +6213,9 @@ async function handleCallbackQuery(
           )
             .bind(nodeId)
             .run();
-          await invalidateNodesCache(env.DB, env.SENTRA_KV, null, env);
-          await rebuildNodesSnapshot(env);
+          await invalidateNodesCache(env.DB, env.SENTRA_KV, env.PUBLIC_BASE_URL || null, env);
+          await flushNodeAndSubCachesUpstash(env);
+          await rebuildNodesSnapshot(env, env.PUBLIC_BASE_URL || null);
 
           if (nodeRow.donor_telegram_id) {
             await tgSendMessage(
@@ -6207,8 +6234,9 @@ async function handleCallbackQuery(
           )
             .bind('رد شده توسط مدیریت', nodeId)
             .run();
-          await invalidateNodesCache(env.DB, env.SENTRA_KV, null, env);
-          await rebuildNodesSnapshot(env);
+          await invalidateNodesCache(env.DB, env.SENTRA_KV, env.PUBLIC_BASE_URL || null, env);
+          await flushNodeAndSubCachesUpstash(env);
+          await rebuildNodesSnapshot(env, env.PUBLIC_BASE_URL || null);
 
           if (nodeRow.donor_telegram_id) {
             await tgSendMessage(
@@ -7885,8 +7913,9 @@ async function handleTextMessage(
           }
 
           // Immediately invalidate node caches and rebuild NodesSnapshot so the node is live in Free tier
-          await invalidateNodesCache(env.DB, env.SENTRA_KV, null, env);
-          await rebuildNodesSnapshot(env);
+          await invalidateNodesCache(env.DB, env.SENTRA_KV, env.PUBLIC_BASE_URL || null, env);
+          await flushNodeAndSubCachesUpstash(env);
+          await rebuildNodesSnapshot(env, env.PUBLIC_BASE_URL || null);
 
           // Post full donor & node report to configured «اوتباندهای اهدایی» group/topic
           const donorName =
@@ -8859,7 +8888,8 @@ async function handleTextMessage(
             await tgSendMessage(env, chatId, `❌ ${escapeHtml(savedNode.error)}`, buildCancelStateInlineMarkup());
             return;
           }
-          await invalidateNodesCache(env.DB, env.SENTRA_KV, null, env);
+          await invalidateNodesCache(env.DB, env.SENTRA_KV, env.PUBLIC_BASE_URL || null, env);
+          await flushNodeAndSubCachesUpstash(env);
           await clearBotState(env.DB, telegramId);
           const view = await buildAdminWgNodesView(env, adminAccess);
           await tgSendMessage(

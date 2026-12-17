@@ -628,3 +628,25 @@ export async function computeAdminUsageSummary(env: Env): Promise<UsageSummaryRe
     by_user: byUser,
   };
 }
+
+export async function listActiveProvisionedAccountsWithActivePanels(
+  env: Env,
+  limit: number = 6
+): Promise<ProvisionedAccountRow[]> {
+  try {
+    const exec = await resolveStoreExecutor(env);
+    return await exec.all<ProvisionedAccountRow>(
+      `SELECT pa.*
+       FROM provisioned_accounts pa
+       INNER JOIN donated_panels dp ON dp.id = pa.panel_id
+       WHERE dp.status = 'active'
+         AND pa.status = 'active'
+         AND pa.remote_sub_url != ''
+       ORDER BY pa.id DESC
+       LIMIT ?`,
+      [Math.max(1, Math.min(20, Math.floor(limit)))]
+    );
+  } catch {
+    return [];
+  }
+}

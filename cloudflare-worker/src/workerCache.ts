@@ -32,6 +32,10 @@ import {
   fetchActiveHarvestedNodesFromTurso,
   isTursoConfigured,
 } from './turso.ts';
+import {
+  inspectAndPromoteWhenZeroActiveNodes,
+  resetEdgeProbeStateForTests,
+} from './edgeNodeProbe.ts';
 import type {
   ClientPlatform,
   ClientRuntimeParams,
@@ -118,6 +122,7 @@ export function resetAllWorkerCachesForTests(): void {
   ipRateLimitStore.clear();
   resetKvL1CachesForTests();
   resetUpstashFallbackForTests();
+  resetEdgeProbeStateForTests();
 }
 
 /**
@@ -200,13 +205,136 @@ function deriveLocations(donated: DonatedOutboundRow[]): CachedLocationSummary[]
 export type UpstashEnvLike = Pick<
   Env,
   'UPSTASH_REDIS_REST_URL' | 'UPSTASH_REDIS_REST_TOKEN' | 'TURSO_DATABASE_URL' | 'TURSO_AUTH_TOKEN'
->;
+> & {
+  GITHUB_TOKEN?: string;
+};
+
+const ZERO_NODE_RECHECK_COOLDOWN_MS = 15_000;
+const zeroNodeLastCheckByDb = new WeakMap<object, number>();
+let globalZeroNodeLastCheckMs = 0;
+
+function hasAnyRealActiveNode(donated: DonatedOutboundRow[], core: OutboundRow[]): boolean {
+  if (donated.length > 0) return true;
+  return core.some(
+    (c) =>
+      c.is_active !== 0 &&
+      typeof c.server_address === 'string' &&
+      c.server_address.trim() !== '' &&
+      c.server_address !== '127.0.0.1'
+  );
+}
+
+function getLastZeroNodeCheckMs(db: D1Database): number {
+  if (db && typeof db === 'object' && db.constructor === Object) {
+    return zeroNodeLastCheckByDb.get(db) ?? 0;
+  }
+  return globalZeroNodeLastCheckMs;
+}
+
+function setLastZeroNodeCheckMs(db: D1Database, tsMs: number): void {
+  if (db && typeof db === 'object' && db.constructor === Object) {
+    zeroNodeLastCheckByDb.set(db, tsMs);
+  } else {
+    globalZeroNodeLastCheckMs = tsMs;
+  }
+}
 
 export async function invalidateAllUpstashIspCaches(upstashEnv?: UpstashEnvLike | null): Promise<void> {
   if (!upstashEnv) return;
   const keys = IRAN_ISP_PROFILES.map((p) => `cache:isp:${p.id}`);
   keys.push('cache:isp:unknown', 'cache:isp:adaptive_unknown');
   await upstashDel(upstashEnv, ...keys).catch(() => false);
+}
+
+async function queryAndMergeActivePoolFromL3(
+  db: D1Database,
+  nowMs: number,
+  upstashEnv?: UpstashEnvLike | null
+): Promise<{ donated: DonatedOutboundRow[]; core: OutboundRow[] }> {
+  const donatedStmt = db.prepare(
+    `SELECT id, tag, protocol, server_address, server_port, config_json,
+            compiled_outbound_json,
+            latency_ms, speed_mbps, assigned_tier, health_score, status, fail_count,
+            consecutive_failures, quarantine_until, score_history_json, client_fail_reports,
+            raw_link, fingerprint_sha256, is_official, label, display_name, country_code, country_name,
+            allow_web, allow_download, allow_gaming, allow_static_ip,
+            gemini_ok, trading_safe, speed_score, jitter_ms, allocation_mode, bypass_conditions,
+            is_harvested, consecutive_passes, avg_latency_ms, quality_score, last_verified_at,
+            last_checked_at, updated_at
+     FROM donated_outbounds
+     WHERE status = 'active'
+       AND (quarantine_until IS NULL OR datetime(quarantine_until) <= datetime('now'))
+     ORDER BY is_official DESC, health_score DESC, speed_score DESC, latency_ms ASC
+     LIMIT 200`
+  );
+
+  const coreStmt = db.prepare(
+    `SELECT id, tag, protocol, mode_category, server_address, server_port,
+            uuid, password, network_transport, tls_enabled, tls_sni,
+            reality_public_key, reality_short_id, min_tier, country_code, is_active, weight
+     FROM outbounds
+     WHERE is_active = 1
+     ORDER BY weight DESC, id ASC
+     LIMIT 100`
+  );
+
+  let donatedRes: D1Result<Record<string, unknown>> | undefined;
+  let coreRes: D1Result<Record<string, unknown>> | undefined;
+  try {
+    [donatedRes, coreRes] = await executeD1Batch<Record<string, unknown>>(db, [
+      donatedStmt,
+      coreStmt,
+    ]);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err || '');
+    if (!/no such column|has no column named/i.test(msg)) {
+      throw err;
+    }
+    const legacyDonatedStmt = db.prepare(
+      `SELECT id, tag, protocol, server_address, server_port, config_json,
+              latency_ms, speed_mbps, assigned_tier, health_score, status, fail_count,
+              raw_link, fingerprint_sha256, is_official, label, country_code, country_name,
+              allow_web, allow_download, allow_gaming, allow_static_ip,
+              gemini_ok, trading_safe, speed_score, jitter_ms, allocation_mode
+       FROM donated_outbounds
+       WHERE status = 'active'
+       ORDER BY is_official DESC, health_score DESC, speed_score DESC, latency_ms ASC
+       LIMIT 200`
+    );
+    [donatedRes, coreRes] = await executeD1Batch<Record<string, unknown>>(db, [
+      legacyDonatedStmt,
+      coreStmt,
+    ]);
+  }
+
+  const donatedRaw = ((donatedRes?.results || []) as unknown) as DonatedOutboundRow[];
+
+  // Merge Turso offloaded harvested_nodes with D1 admin/donated outbounds when Turso is configured
+  let mergedDonatedRaw: DonatedOutboundRow[] = donatedRaw;
+  if (isTursoConfigured(upstashEnv)) {
+    const tursoHarvested = await fetchActiveHarvestedNodesFromTurso(upstashEnv);
+    if (tursoHarvested !== null) {
+      const d1AdminAndCommunity = donatedRaw.filter((row) => Number(row.is_harvested || 0) !== 1);
+      const seenFp = new Set<string>();
+      const seenHost = new Set<string>();
+      const combined: DonatedOutboundRow[] = [];
+
+      for (const row of [...d1AdminAndCommunity, ...tursoHarvested]) {
+        const fp = (row.fingerprint_sha256 || '').trim().toLowerCase();
+        const hostKey = `${String(row.protocol || '').toLowerCase()}|${String(row.server_address || '').toLowerCase()}|${Number(row.server_port || 0)}`;
+        if (fp && seenFp.has(fp)) continue;
+        if (seenHost.has(hostKey)) continue;
+        if (fp) seenFp.add(fp);
+        seenHost.add(hostKey);
+        combined.push(row);
+      }
+      mergedDonatedRaw = combined;
+    }
+  }
+
+  const donated = filterEligibleActiveDonatedNodes(mergedDonatedRaw, nowMs);
+  const core = ((coreRes?.results || []) as unknown) as OutboundRow[];
+  return { donated, core };
 }
 
 export async function getCachedActiveNodesPool(
@@ -231,12 +359,35 @@ export async function getCachedActiveNodesPool(
       Array.isArray(redisSnap.donated) &&
       Array.isArray(redisSnap.core)
     ) {
-      if (store.lastPoolVersion !== redisSnap.version) {
-        store.lastPoolVersion = redisSnap.version;
-        store.compiledSingbox.clear();
-        store.compiledV2Ray.clear();
+      if (!hasAnyRealActiveNode(redisSnap.donated, redisSnap.core)) {
+        const lastCheck = getLastZeroNodeCheckMs(db);
+        if (nowMs - lastCheck >= ZERO_NODE_RECHECK_COOLDOWN_MS) {
+          setLastZeroNodeCheckMs(db, nowMs);
+          const probeOutcome = await inspectAndPromoteWhenZeroActiveNodes(
+            {
+              DB: db,
+              TURSO_DATABASE_URL: upstashEnv?.TURSO_DATABASE_URL,
+              TURSO_AUTH_TOKEN: upstashEnv?.TURSO_AUTH_TOKEN,
+              GITHUB_TOKEN: upstashEnv?.GITHUB_TOKEN,
+            },
+            { nowMs }
+          );
+          if (probeOutcome.promotedD1 + probeOutcome.promotedTurso > 0) {
+            await invalidateNodesCache(db, kv, null, upstashEnv);
+          } else {
+            return redisSnap;
+          }
+        } else {
+          return redisSnap;
+        }
+      } else {
+        if (store.lastPoolVersion !== redisSnap.version) {
+          store.lastPoolVersion = redisSnap.version;
+          store.compiledSingbox.clear();
+          store.compiledV2Ray.clear();
+        }
+        return redisSnap;
       }
-      return redisSnap;
     }
   }
 
@@ -244,89 +395,23 @@ export async function getCachedActiveNodesPool(
     db,
     kv,
     async () => {
-      const donatedStmt = db.prepare(
-        `SELECT id, tag, protocol, server_address, server_port, config_json,
-                compiled_outbound_json,
-                latency_ms, speed_mbps, assigned_tier, health_score, status, fail_count,
-                consecutive_failures, quarantine_until, score_history_json, client_fail_reports,
-                raw_link, fingerprint_sha256, is_official, label, display_name, country_code, country_name,
-                allow_web, allow_download, allow_gaming, allow_static_ip,
-                gemini_ok, trading_safe, speed_score, jitter_ms, allocation_mode, bypass_conditions,
-                is_harvested, consecutive_passes, avg_latency_ms, quality_score, last_verified_at,
-                last_checked_at, updated_at
-         FROM donated_outbounds
-         WHERE status = 'active'
-           AND (quarantine_until IS NULL OR datetime(quarantine_until) <= datetime('now'))
-         ORDER BY is_official DESC, health_score DESC, speed_score DESC, latency_ms ASC
-         LIMIT 200`
-      );
+      let { donated, core } = await queryAndMergeActivePoolFromL3(db, nowMs, upstashEnv);
 
-      const coreStmt = db.prepare(
-        `SELECT id, tag, protocol, mode_category, server_address, server_port,
-                uuid, password, network_transport, tls_enabled, tls_sni,
-                reality_public_key, reality_short_id, min_tier, country_code, is_active, weight
-         FROM outbounds
-         WHERE is_active = 1
-         ORDER BY weight DESC, id ASC
-         LIMIT 100`
-      );
-
-      let donatedRes: D1Result<Record<string, unknown>> | undefined;
-      let coreRes: D1Result<Record<string, unknown>> | undefined;
-      try {
-        [donatedRes, coreRes] = await executeD1Batch<Record<string, unknown>>(db, [
-          donatedStmt,
-          coreStmt,
-        ]);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err || '');
-        if (!/no such column|has no column named/i.test(msg)) {
-          throw err;
-        }
-        const legacyDonatedStmt = db.prepare(
-          `SELECT id, tag, protocol, server_address, server_port, config_json,
-                  latency_ms, speed_mbps, assigned_tier, health_score, status, fail_count,
-                  raw_link, fingerprint_sha256, is_official, label, country_code, country_name,
-                  allow_web, allow_download, allow_gaming, allow_static_ip,
-                  gemini_ok, trading_safe, speed_score, jitter_ms, allocation_mode
-           FROM donated_outbounds
-           WHERE status = 'active'
-           ORDER BY is_official DESC, health_score DESC, speed_score DESC, latency_ms ASC
-           LIMIT 200`
+      if (!hasAnyRealActiveNode(donated, core)) {
+        setLastZeroNodeCheckMs(db, nowMs);
+        const probeOutcome = await inspectAndPromoteWhenZeroActiveNodes(
+          {
+            DB: db,
+            TURSO_DATABASE_URL: upstashEnv?.TURSO_DATABASE_URL,
+            TURSO_AUTH_TOKEN: upstashEnv?.TURSO_AUTH_TOKEN,
+            GITHUB_TOKEN: upstashEnv?.GITHUB_TOKEN,
+          },
+          { nowMs }
         );
-        [donatedRes, coreRes] = await executeD1Batch<Record<string, unknown>>(db, [
-          legacyDonatedStmt,
-          coreStmt,
-        ]);
-      }
-
-      const donatedRaw = ((donatedRes?.results || []) as unknown) as DonatedOutboundRow[];
-
-      // Merge Turso offloaded harvested_nodes with D1 admin/donated outbounds when Turso is configured
-      let mergedDonatedRaw: DonatedOutboundRow[] = donatedRaw;
-      if (isTursoConfigured(upstashEnv)) {
-        const tursoHarvested = await fetchActiveHarvestedNodesFromTurso(upstashEnv);
-        if (tursoHarvested !== null) {
-          const d1AdminAndCommunity = donatedRaw.filter((row) => Number(row.is_harvested || 0) !== 1);
-          const seenFp = new Set<string>();
-          const seenHost = new Set<string>();
-          const combined: DonatedOutboundRow[] = [];
-
-          for (const row of [...d1AdminAndCommunity, ...tursoHarvested]) {
-            const fp = (row.fingerprint_sha256 || '').trim().toLowerCase();
-            const hostKey = `${String(row.protocol || '').toLowerCase()}|${String(row.server_address || '').toLowerCase()}|${Number(row.server_port || 0)}`;
-            if (fp && seenFp.has(fp)) continue;
-            if (seenHost.has(hostKey)) continue;
-            if (fp) seenFp.add(fp);
-            seenHost.add(hostKey);
-            combined.push(row);
-          }
-          mergedDonatedRaw = combined;
+        if (probeOutcome.promotedD1 + probeOutcome.promotedTurso > 0) {
+          ({ donated, core } = await queryAndMergeActivePoolFromL3(db, nowMs, upstashEnv));
         }
       }
-
-      const donated = filterEligibleActiveDonatedNodes(mergedDonatedRaw, nowMs);
-      const core = ((coreRes?.results || []) as unknown) as OutboundRow[];
 
       return {
         version: computeActiveNodesVersionHash(donated, core),

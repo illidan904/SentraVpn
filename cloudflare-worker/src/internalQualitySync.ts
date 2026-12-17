@@ -9,6 +9,7 @@ import { ensureSchemaColumns } from './supportSessions.ts';
 import { executeD1Batch, invalidateNodesCache } from './workerCache.ts';
 import { invalidateActiveNodesKvCache } from './kvCache.ts';
 import { invalidateEdgeNodesCache } from './edgeCache.ts';
+import { flushNodeAndSubCachesUpstash } from './upstash.ts';
 import { logTelemetryToTurso } from './tursoClient.ts';
 import { reportWorkerError } from './errorReporter.ts';
 import type {
@@ -860,7 +861,8 @@ export async function handleInternalNodesSync(
     // Execute all writes atomically in a single D1 batch transaction
     if (statements.length > 0) {
       await env.DB.batch(statements);
-      await invalidateNodesCache(env.DB, env.SENTRA_KV);
+      await invalidateNodesCache(env.DB, env.SENTRA_KV, request, env);
+      await flushNodeAndSubCachesUpstash(env);
       await invalidateActiveNodesKvCache(env.DB, env.SENTRA_KV);
       await invalidateEdgeNodesCache(request);
     }

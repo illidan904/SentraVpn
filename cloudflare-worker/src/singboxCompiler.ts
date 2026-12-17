@@ -1377,25 +1377,31 @@ export function compileIosTierExportConfig(
   const meta = getIosExportTierMeta(options.tier);
   const planTier = meta.planTier;
 
-  const healthyTierDonated = filterDonatedForPlanTier(donatedOutbounds, planTier)
-    .filter((row) => {
-      const baseHealth = row.health_score ?? 100;
-      if (baseHealth <= 0) return false;
-      return computeEffectiveNodeScore(baseHealth, row.client_fail_reports) > 0;
-    })
-    .sort((a, b) => {
-      const scoreA = computeEffectiveNodeScore(a.health_score ?? 100, a.client_fail_reports);
-      const scoreB = computeEffectiveNodeScore(b.health_score ?? 100, b.client_fail_reports);
-      if (scoreB !== scoreA) return scoreB - scoreA;
-      if ((b.is_official || 0) !== (a.is_official || 0)) {
-        return (b.is_official || 0) - (a.is_official || 0);
-      }
-      const pingA = Number(a.latency_ms) > 0 ? Number(a.latency_ms) : 9999;
-      const pingB = Number(b.latency_ms) > 0 ? Number(b.latency_ms) : 9999;
-      return pingA - pingB;
-    });
+  const sortHealthyDonated = (rows: DonatedOutboundRow[]): DonatedOutboundRow[] =>
+    rows
+      .filter((row) => {
+        if (row.status && row.status !== 'active') return false;
+        const baseHealth = row.health_score ?? 100;
+        if (baseHealth <= 0) return false;
+        return computeEffectiveNodeScore(baseHealth, row.client_fail_reports) > 0;
+      })
+      .sort((a, b) => {
+        const scoreA = computeEffectiveNodeScore(a.health_score ?? 100, a.client_fail_reports);
+        const scoreB = computeEffectiveNodeScore(b.health_score ?? 100, b.client_fail_reports);
+        if (scoreB !== scoreA) return scoreB - scoreA;
+        if ((b.is_official || 0) !== (a.is_official || 0)) {
+          return (b.is_official || 0) - (a.is_official || 0);
+        }
+        const pingA = Number(a.latency_ms) > 0 ? Number(a.latency_ms) : 9999;
+        const pingB = Number(b.latency_ms) > 0 ? Number(b.latency_ms) : 9999;
+        return pingA - pingB;
+      });
 
-  const tierCore = coreOutbounds.filter((ob) => {
+  let healthyTierDonated = sortHealthyDonated(
+    filterDonatedForPlanTier(donatedOutbounds, planTier)
+  );
+
+  let tierCore = coreOutbounds.filter((ob) => {
     if (ob.is_active === 0) return false;
     if (planTier === 'flow_plus') return true;
     if (planTier === 'pro') return ob.mode_category !== 'gaming';
@@ -1405,6 +1411,16 @@ export function compileIosTierExportConfig(
       ob.mode_category === 'all'
     );
   });
+
+  if (
+    healthyTierDonated.length === 0 &&
+    !tierCore.some((ob) => ob.is_active !== 0 && ob.server_address !== '127.0.0.1')
+  ) {
+    healthyTierDonated = sortHealthyDonated(donatedOutbounds);
+    tierCore = coreOutbounds.filter(
+      (ob) => ob.is_active !== 0 && ob.server_address !== '127.0.0.1'
+    );
+  }
 
   const tagAllocator = createUniqueTagAllocator(['Auto-Best', 'SentraVPN', 'direct']);
   const outboundTags: string[] = [];

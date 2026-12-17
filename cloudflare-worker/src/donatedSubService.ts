@@ -43,9 +43,21 @@ import {
   extractBearerOrHeaderSecret,
   validateExternalHttpsUrl,
 } from './security.ts';
-import { isValidProxyUri } from './subscriptionFormatter.ts';
+import {
+  buildValidatedCoreNode,
+  buildValidatedSubscriptionNode,
+  isValidProxyUri,
+} from './subscriptionFormatter.ts';
+import {
+  createUniqueTagAllocator,
+  renameOutboundNonDestructively,
+} from './nodeRenamer.ts';
+import { PUBLIC_NODES_MAX_CAP } from './nodeFilters.ts';
+import { computeEffectiveNodeScore } from './circuitBreaker.ts';
+import { getCachedActiveNodesPool, invalidateNodesCache } from './workerCache.ts';
+import { rebuildNodesSnapshot } from './snapshot.ts';
 import type { Env } from './types.ts';
-import { upstashGetJson, upstashSetJson } from './upstash.ts';
+import { flushNodeAndSubCachesUpstash, upstashGetJson, upstashSetJson } from './upstash.ts';
 
 const USAGE_STALE_WINDOW_MS = 5 * 60 * 1000;
 const REMOTE_SUB_CACHE_TTL_SEC = 120;
@@ -531,6 +543,96 @@ export async function fetchProvisionedAccountNodes(
   }
 }
 
+export async function mergePanelAndRepositoryNodes(
+  env: Env,
+  panelNodes: { uris: string[]; outbounds: Record<string, unknown>[] },
+  maxRepoNodes: number = PUBLIC_NODES_MAX_CAP
+): Promise<{ uris: string[]; outbounds: Record<string, unknown>[] }> {
+  const uris = [...panelNodes.uris];
+  const outbounds = [...panelNodes.outbounds];
+
+  const seenEndpoints = new Set<string>();
+  const reservedTags: string[] = [];
+  for (const ob of outbounds) {
+    const t = String(ob.type || '').toLowerCase();
+    const s = String(ob.server || '').toLowerCase();
+    const p = Number(ob.server_port || 0);
+    if (t && s && p > 0) seenEndpoints.add(`${t}|${s}|${p}`);
+    if (typeof ob.tag === 'string' && ob.tag.trim()) {
+      reservedTags.push(ob.tag.trim());
+    }
+  }
+
+  let pool;
+  try {
+    pool = await getCachedActiveNodesPool(env.DB, env.SENTRA_KV, undefined, env);
+  } catch {
+    return { uris, outbounds };
+  }
+
+  const sortedDonated = [...pool.donated].sort((a, b) => {
+    const scoreA = computeEffectiveNodeScore(a.health_score, a.client_fail_reports);
+    const scoreB = computeEffectiveNodeScore(b.health_score, b.client_fail_reports);
+    if (scoreB !== scoreA) return scoreB - scoreA;
+    return (Number(a.latency_ms) || 9999) - (Number(b.latency_ms) || 9999);
+  });
+
+  const tagAllocator = createUniqueTagAllocator([
+    'SentraVPN',
+    'Sentra Auto',
+    'Sentra Game',
+    'direct',
+    ...reservedTags,
+  ]);
+
+  let added = 0;
+  for (const row of sortedDonated) {
+    if (added >= maxRepoNodes) break;
+    const epKey = `${String(row.protocol || '').toLowerCase()}|${String(row.server_address || '').toLowerCase()}|${Number(row.server_port || 0)}`;
+    if (seenEndpoints.has(epKey)) continue;
+    const label = tagAllocator.reserveForNode({
+      displayName: row.display_name,
+      countryCode: row.country_code,
+      countryName: row.country_name,
+    })!;
+    const valid = buildValidatedSubscriptionNode(row, label);
+    if (!valid) continue;
+    seenEndpoints.add(epKey);
+    uris.push(valid.uri);
+    if (valid.outbound) {
+      outbounds.push(renameOutboundNonDestructively(valid.outbound, label));
+    } else {
+      const parsedOb = parseProxyUriToSingboxOutbound(valid.uri, outbounds.length);
+      if (parsedOb) {
+        parsedOb.tag = label;
+        outbounds.push(parsedOb);
+      }
+    }
+    added += 1;
+  }
+
+  for (const ob of pool.core) {
+    if (added >= maxRepoNodes) break;
+    if (ob.is_active === 0 || ob.server_address === '127.0.0.1') continue;
+    const epKey = `${String(ob.protocol || '').toLowerCase()}|${String(ob.server_address || '').toLowerCase()}|${Number(ob.server_port || 0)}`;
+    if (seenEndpoints.has(epKey)) continue;
+    const label = tagAllocator.reserveForNode({
+      countryCode: ob.country_code,
+      countryName: null,
+    })!;
+    const validCore = buildValidatedCoreNode(ob, label);
+    if (!validCore) continue;
+    seenEndpoints.add(epKey);
+    uris.push(validCore.uri);
+    if (validCore.outbound) {
+      outbounds.push(renameOutboundNonDestructively(validCore.outbound, label));
+    }
+    added += 1;
+  }
+
+  return { uris, outbounds };
+}
+
 export function buildTieredSingboxProfile(
   concreteOutbounds: Record<string, unknown>[],
   tier: UsageTierRow,
@@ -792,13 +894,14 @@ export async function tryHandleProvisionedSubRequest(
     );
   }
 
-  const fetched = await fetchProvisionedAccountNodes(env, account);
+  const fetchedPanel = await fetchProvisionedAccountNodes(env, account);
+  const mergedNodes = await mergePanelAndRepositoryNodes(env, fetchedPanel);
   const isSingbox = shouldReturnSingboxForProvisionedSub(request, url);
   const headers = buildProvisionedSubscriptionHeaders({ account, tier, isSingbox });
 
   if (isSingbox) {
     const profile = buildTieredSingboxProfile(
-      fetched.outbounds,
+      mergedNodes.outbounds,
       tier,
       url.searchParams.get('isp')
     );
@@ -806,7 +909,7 @@ export async function tryHandleProvisionedSubRequest(
     return new Response(request.method === 'HEAD' ? null : body, { status: 200, headers });
   }
 
-  const base64Body = encodeBase64Utf8(fetched.uris.join('\n'));
+  const base64Body = encodeBase64Utf8(mergedNodes.uris.join('\n'));
   return new Response(request.method === 'HEAD' ? null : base64Body, { status: 200, headers });
 }
 
@@ -974,14 +1077,23 @@ export async function handleProvisionedUsageEndpoint(
         { status: 403, headers: { 'Content-Type': 'application/json; charset=utf-8' } }
       );
     }
-    const fetched = await fetchProvisionedAccountNodes(env, account);
+    const fetchedPanel = await fetchProvisionedAccountNodes(env, account);
+    const mergedNodes = await mergePanelAndRepositoryNodes(env, fetchedPanel);
+    const normalizedNodes = mergedNodes.outbounds.map((ob, idx) => ({
+      ...ob,
+      server_address: String(ob.server || ''),
+      server_port: Number(ob.server_port || 0),
+      protocol: String(ob.type || ''),
+      uri: mergedNodes.uris[idx] || null,
+    }));
     return new Response(
       JSON.stringify({
         success: true,
         tier_slug: account.tier_slug,
-        nodes: fetched.outbounds,
-        uris: fetched.uris,
-        total: fetched.outbounds.length,
+        nodes: normalizedNodes,
+        outbounds: mergedNodes.outbounds,
+        uris: mergedNodes.uris,
+        total: mergedNodes.outbounds.length,
         usage: {
           ...usage,
           active_devices_count: devCheck.boundDevices.length,
@@ -1191,6 +1303,11 @@ export async function handleAdminCreatePanel(request: Request, env: Env): Promis
       donor_tg_id: donorTgId,
       detected_inbounds_json: JSON.stringify(detected.inbounds),
     });
+    await Promise.allSettled([
+      invalidateNodesCache(env.DB, env.SENTRA_KV, env.PUBLIC_BASE_URL || null, env),
+      flushNodeAndSubCachesUpstash(env),
+      rebuildNodesSnapshot(env, env.PUBLIC_BASE_URL || null).catch(() => undefined),
+    ]);
     return adminPanelJsonResponse(
       {
         success: true,
@@ -1242,6 +1359,12 @@ export async function handleAdminDeletePanel(
       404
     );
   }
+
+  await Promise.allSettled([
+    invalidateNodesCache(env.DB, env.SENTRA_KV, env.PUBLIC_BASE_URL || null, env),
+    flushNodeAndSubCachesUpstash(env),
+    rebuildNodesSnapshot(env, env.PUBLIC_BASE_URL || null).catch(() => undefined),
+  ]);
 
   return adminPanelJsonResponse({
     success: true,
