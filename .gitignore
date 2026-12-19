@@ -1,7 +1,9 @@
 # Dependencies
 node_modules/
 bun.lock
+**/bun.lock
 bun.lockb
+**/bun.lockb
 
 # Build outputs & caches
 dist/
@@ -57,7 +59,6 @@ secrets.json
 .env
 .env.*
 !.env.example
-!.github/docs/.env.example
 !sentra-client/.env.example
 .dev.vars
 .dev.vars.*

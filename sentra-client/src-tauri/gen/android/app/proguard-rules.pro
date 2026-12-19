@@ -1,26 +1,54 @@
-# Add project specific ProGuard rules here.
-# You can control the set of applied configuration files using the
-# proguardFiles setting in build.gradle.
-#
-# For more details, see
-#   http://developer.android.com/guide/developing/tools/proguard.html
+# Sentra Connect Android ProGuard / R8 Keep Rules
+# Preserve all classes, methods, and annotations invoked via JNI, Tauri v2 reflection,
+# Android VpnService lifecycle, or optional libbox dynamic reflection.
 
-# If your project uses WebView with JS, uncomment the following
-# and specify the fully qualified class name to the JavaScript interface
-# class:
-#-keepclassmembers class fqcn.of.javascript.interface.for.webview {
-#   public *;
-#}
-
-# Uncomment this to preserve the line number information for
-# debugging stack traces.
-#-keepattributes SourceFile,LineNumberTable
-
-# If you keep the line number information, uncomment this to
-# hide the original source file name.
-#-renamesourcefileattribute SourceFile
-
-# Preserve JNI method names used by libsentra_connect_lib.so (android_tun_spawn.rs)
--keepclassmembers class com.sentra.connect.SentraVpnService {
-    native <methods>;
+# Preserve SentraVpnService and its JNI native methods (libsentra_connect_lib.so -> android_tun_spawn.rs)
+-keep class com.sentra.connect.SentraVpnService {
+    *;
 }
+-keep class com.sentra.connect.SentraVpnService$* {
+    *;
+}
+
+# Preserve SentraVpnPlugin, @Command / @ActivityCallback methods, and Companion callbacks
+-keep class com.sentra.connect.SentraVpnPlugin {
+    *;
+}
+-keep class com.sentra.connect.SentraVpnPlugin$* {
+    *;
+}
+
+# Preserve all Tauri v2 @InvokeArg argument classes & plugin annotations
+-keep @app.tauri.annotation.TauriPlugin class * {
+    *;
+}
+-keep @app.tauri.annotation.InvokeArg class * {
+    *;
+}
+-keepclassmembers class * {
+    @app.tauri.annotation.Command <methods>;
+    @app.tauri.annotation.ActivityCallback <methods>;
+}
+
+# Preserve MainActivity (TauriActivity JNI bridge) and supporting native utilities
+-keep class com.sentra.connect.MainActivity {
+    *;
+}
+-keep class com.sentra.connect.SentraDeviceIdentity {
+    *;
+}
+-keep class com.sentra.connect.SentraErrorReporter {
+    *;
+}
+-keep class com.sentra.connect.ApiEndpointResolver {
+    *;
+}
+
+# Preserve Tauri Android runtime & optional dynamic libbox reflection bindings
+-keep class app.tauri.** {
+    *;
+}
+-keep class io.nekohasekai.libbox.** {
+    *;
+}
+-dontwarn io.nekohasekai.libbox.**
