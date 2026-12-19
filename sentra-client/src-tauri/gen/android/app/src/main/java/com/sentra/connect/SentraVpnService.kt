@@ -281,6 +281,19 @@ class SentraVpnService : VpnService() {
             "fd_diag[orig_fd=$originalTunFd, child_fd=$childTunFd, orig_flags=$origFdFlagsBefore->$origFdFlagsAfter, dup_flags=$dupFdFlagsAfter, cloexec_cleared=$cloexecCleared, method=$launchMethod, jni=$nativeLibLoaded, errno=$nativeSpawnErrno, pid=$nativePid, vpn_open=$vpnInterfaceOpen, sdk=$sdkInt]"
     }
 
+    private fun Process.isProcessAliveCompat(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            isAlive
+        } else {
+            try {
+                exitValue()
+                false
+            } catch (_: IllegalThreadStateException) {
+                true
+            }
+        }
+    }
+
     private inner class ManagedTun2socksProcess(
         val nativePid: Int = -1,
         val javaProcess: Process? = null
@@ -292,7 +305,7 @@ class SentraVpnService : VpnService() {
         val isAlive: Boolean
             get() {
                 if (javaProcess != null) {
-                    return javaProcess.isAlive
+                    return javaProcess.isProcessAliveCompat()
                 }
                 if (nativePid <= 0 || stopped.get()) return false
                 if (cachedExitCode != null) return false
@@ -620,7 +633,7 @@ class SentraVpnService : VpnService() {
     private fun waitForMixedInboundReady(port: Int, proc: Process, timeoutMs: Long = 2_000L): Boolean {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
-            if (!proc.isAlive) {
+            if (!proc.isProcessAliveCompat()) {
                 return false
             }
             try {
@@ -636,7 +649,7 @@ class SentraVpnService : VpnService() {
                 }
             }
         }
-        return proc.isAlive
+        return proc.isProcessAliveCompat()
     }
 
     private fun startNativeSingboxBinary(
@@ -689,7 +702,7 @@ class SentraVpnService : VpnService() {
         attachStreamReader(sbProc.errorStream, "[sing-box:err]")
 
         val ready = waitForMixedInboundReady(mixedPort, sbProc, 2_000L)
-        if (!sbProc.isAlive) {
+        if (!sbProc.isProcessAliveCompat()) {
             try {
                 Thread.sleep(100)
             } catch (_: InterruptedException) {
@@ -1300,7 +1313,7 @@ class SentraVpnService : VpnService() {
                     if (!isServiceRunning.get()) return@Thread
 
                     val sbProc = singboxProcess
-                    if (sbProc != null && !sbProc.isAlive) {
+                    if (sbProc != null && !sbProc.isProcessAliveCompat()) {
                         val exitCode = try { sbProc.exitValue() } catch (_: Exception) { -1 }
                         val logs = getRecentCoreLogs()
                         val logSuffix = if (logs.isNotBlank()) " | logs: $logs" else ""
