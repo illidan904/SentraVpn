@@ -1,0 +1,97 @@
+{
+  "version": 2,
+  "description": "Curated high-frequency public anti-censorship repositories prioritizing VLESS-Reality, Hysteria2, TUIC, and TLS/WS/gRPC transports",
+  "defaults": {
+    "timeoutMs": 10000,
+    "maxBodyBytes": 2097152,
+    "maxNodesPerSource": 150,
+    "maxCandidates": 350
+  },
+  "telegram_defaults": {
+    "delayMs": 1200,
+    "maxMessages": 50
+  },
+  "telegram_channels": [
+    {
+      "username": "meliproxyy",
+      "name": "MeliProxyy Public Channel",
+      "enabled": true,
+      "priority": 1,
+      "max_nodes": 150
+    }
+  ],
+  "sources": [
+    {
+      "id": "soroush-reality",
+      "name": "SoroushMirzaei — Reality Collector",
+      "url": "https://raw.githubusercontent.com/soroushmirzaei/telegram-configs-collector/main/protocols/reality",
+      "format": "auto",
+      "priority": 1,
+      "enabled": true,
+      "max_nodes": 150
+    },
+    {
+      "id": "soroush-hysteria",
+      "name": "SoroushMirzaei — Hysteria/TUIC Collector",
+      "url": "https://raw.githubusercontent.com/soroushmirzaei/telegram-configs-collector/main/protocols/hysteria",
+      "format": "auto",
+      "priority": 1,
+      "enabled": true,
+      "max_nodes": 150
+    },
+    {
+      "id": "yebekhe-tvc-vless",
+      "name": "Yebekhe TVC — VLESS/Reality Feed",
+      "url": "https://raw.githubusercontent.com/yebekhe/TVC/main/subscriptions/xray/normal/vless",
+      "format": "auto",
+      "priority": 1,
+      "enabled": true,
+      "max_nodes": 150
+    },
+    {
+      "id": "yebekhe-tvc-hysteria2-json",
+      "name": "Yebekhe TVC — Hysteria2 JSON",
+      "url": "https://raw.githubusercontent.com/yebekhe/TVC/main/subscriptions/singbox/normal/hysteria2.json",
+      "format": "json",
+      "priority": 1,
+      "enabled": true,
+      "max_nodes": 120
+    },
+    {
+      "id": "barry-far-vless",
+      "name": "Barry-Far — VLESS Splitted",
+      "url": "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Splitted-By-Protocol/vless.txt",
+      "format": "text",
+      "priority": 2,
+      "enabled": true,
+      "max_nodes": 150
+    },
+    {
+      "id": "barry-far-trojan",
+      "name": "Barry-Far — Trojan Splitted",
+      "url": "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Splitted-By-Protocol/trojan.txt",
+      "format": "text",
+      "priority": 2,
+      "enabled": true,
+      "max_nodes": 120
+    },
+    {
+      "id": "epodonios-vless",
+      "name": "Epodonios — VLESS Splitted",
+      "url": "https://raw.githubusercontent.com/Epodonios/v2ray-configs/main/Splitted-By-Protocol/vless.txt",
+      "format": "text",
+      "priority": 2,
+      "enabled": true,
+      "max_nodes": 150
+    },
+    {
+      "id": "matinghanbari-filtered-vless",
+      "name": "MatinGhanbari — Filtered VLESS",
+      "url": "https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/main/subscriptions/filtered/subs/vless.txt",
+      "format": "auto",
+      "priority": 2,
+      "enabled": true,
+      "max_nodes": 150
+    }
+  ]
+}

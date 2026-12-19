@@ -41,7 +41,7 @@ jobs:
 
       - name: Install QA monitor dependencies
         working-directory: qa-monitor
-        run: npm install --no-audit --no-fund
+        run: npm ci --no-audit --no-fund
 
       - name: Install Playwright Chromium
         working-directory: qa-monitor

@@ -171,8 +171,8 @@ jobs:
         run: |
           set -euo pipefail
           echo "Install workspace dependencies" > "$STEP_TRACKER_FILE"
-          npm install --prefer-offline --no-audit --no-fund --legacy-peer-deps 2>&1 | tee -a "$BUILD_LOG_FILE"
-          npm --prefix cloudflare-worker install --prefer-offline --no-audit --no-fund 2>&1 | tee -a "$BUILD_LOG_FILE"
+          npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps 2>&1 | tee -a "$BUILD_LOG_FILE"
+          npm --prefix cloudflare-worker ci --prefer-offline --no-audit --no-fund 2>&1 | tee -a "$BUILD_LOG_FILE"
 
       - name: Typecheck & Lint Sentra Client
         if: steps.resolve-version.outputs.should_release == 'true'
@@ -332,7 +332,7 @@ jobs:
         run: |
           set -euo pipefail
           echo "Install dependencies & Tauri CLI v2" > "$STEP_TRACKER_FILE"
-          npm install --prefer-offline --no-audit --no-fund --legacy-peer-deps 2>&1 | tee -a "$BUILD_LOG_FILE"
+          npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps 2>&1 | tee -a "$BUILD_LOG_FILE"
           npm install --prefer-offline --no-save --no-audit --no-fund --legacy-peer-deps @tauri-apps/cli@2 2>&1 | tee -a "$BUILD_LOG_FILE"
 
       - name: Sync version into client configs
@@ -715,12 +715,17 @@ jobs:
             console.log("Verified build.gradle.kts:\n" + fs.readFileSync(rootBuildPath, "utf8"));
           ' | tee -a "$BUILD_LOG_FILE"
 
-      - name: Build production frontend bundle
+      - name: Build production frontend bundle & populate Android assets
         shell: bash
         run: |
           set -euo pipefail
           echo "Build production frontend bundle" > "$STEP_TRACKER_FILE"
           npm run build --workspace=sentra-connect 2>&1 | tee -a "$BUILD_LOG_FILE"
+          ANDROID_ASSETS_DIR="sentra-client/src-tauri/gen/android/app/src/main/assets"
+          rm -rf "$ANDROID_ASSETS_DIR"
+          mkdir -p "$ANDROID_ASSETS_DIR"
+          cp -a sentra-client/dist/. "$ANDROID_ASSETS_DIR/"
+          echo "Freshly populated $ANDROID_ASSETS_DIR from sentra-client/dist" | tee -a "$BUILD_LOG_FILE"
 
       - name: Compile Rust Android libraries & Gradle APKs (Universal, ARMv8, ARMv7)
         working-directory: sentra-client
@@ -733,7 +738,7 @@ jobs:
         run: |
           set -euo pipefail
           echo "Compile Rust Android libraries & Gradle APKs" > "$STEP_TRACKER_FILE"
-          ANDROID_BUILD_LOG="android-build.log"
+          ANDROID_BUILD_LOG="${RUNNER_TEMP}/android-build.log"
           : > "$ANDROID_BUILD_LOG"
 
           run_android_tauri() {
@@ -780,7 +785,7 @@ jobs:
           awk '/\* What went wrong:/,0' "$DIAG_LOG" | head -n 60 | tee -a "$BUILD_LOG_FILE" || true
           echo "=== Matching Gradle Caused by / Could not resolve lines ===" | tee -a "$BUILD_LOG_FILE"
           {
-            [ -f "../../../android-build.log" ] && cat "../../../android-build.log"
+            [ -f "${RUNNER_TEMP}/android-build.log" ] && cat "${RUNNER_TEMP}/android-build.log"
             cat "$DIAG_LOG"
           } | grep -E "FAILURE:|Caused by:|Could not resolve|Could not find|Could not GET" | tail -n 30 | tee -a "$BUILD_LOG_FILE"
           exit 0
@@ -1115,7 +1120,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           "Install dependencies & Tauri CLI v2" | Set-Content -Path $env:STEP_TRACKER_FILE -Encoding utf8
-          npm install --prefer-offline --no-audit --no-fund --legacy-peer-deps 2>&1 | Tee-Object -FilePath $env:BUILD_LOG_FILE -Append
+          npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps 2>&1 | Tee-Object -FilePath $env:BUILD_LOG_FILE -Append
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm install --prefer-offline --no-save --no-audit --no-fund --legacy-peer-deps @tauri-apps/cli@2 2>&1 | Tee-Object -FilePath $env:BUILD_LOG_FILE -Append
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

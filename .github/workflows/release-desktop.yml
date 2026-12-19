@@ -1,9 +1,8 @@
 name: Release Sentra Desktop (Windows, Linux & macOS)
 
+# Superseded for automated releases by .github/workflows/release-clients.yml.
+# Kept manual-only (workflow_dispatch) to avoid duplicate GitHub Releases on version tags.
 on:
-  push:
-    tags:
-      - 'v*'
   workflow_dispatch:
     inputs:
       release_tag:
@@ -85,8 +84,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          npm install --prefer-offline --no-audit --no-fund --legacy-peer-deps
-          npm --prefix cloudflare-worker install --prefer-offline --no-audit --no-fund
+          npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps
+          npm --prefix cloudflare-worker ci --prefer-offline --no-audit --no-fund
 
       - name: Run client & worker typechecks and unit tests
         shell: bash

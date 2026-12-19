@@ -10,7 +10,6 @@ on:
       - main
     paths:
       - 'node-harvester-go/**'
-      - 'node-harvester/sources.json'
       - '.github/workflows/node-harvester.yml'
 
 concurrency:
@@ -98,7 +97,7 @@ jobs:
             exit 1
           fi
           /tmp/sentra-harvester \
-            --sources node-harvester/sources.json \
+            --sources node-harvester-go/sources.json \
             --max-candidates 300 \
             --top 40 \
             --workers 64 \

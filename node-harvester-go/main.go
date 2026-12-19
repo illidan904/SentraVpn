@@ -21,7 +21,7 @@ func firstNonEmptyEnv(keys ...string) string {
 
 func main() {
 	var (
-		sourcesPath        = flag.String("sources", "../node-harvester/sources.json", "Path to sources.json manifest")
+		sourcesPath        = flag.String("sources", "sources.json", "Path to sources.json manifest")
 		maxCandidates      = flag.Int("max-candidates", 300, "Maximum deduplicated candidates to probe")
 		topN               = flag.Int("top", 40, "Maximum top-ranked nodes to sync to Worker")
 		workers            = flag.Int("workers", 64, "Concurrent goroutine workers for probing")

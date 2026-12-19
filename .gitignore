@@ -1,5 +1,7 @@
 # Dependencies
 node_modules/
+bun.lock
+bun.lockb
 
 # Build outputs & caches
 dist/
@@ -14,6 +16,7 @@ target/
 
 # Release staging outputs
 release-dist/
+release-dist/*.apk
 release-android/
 release-windows/
 release-desktop/
@@ -31,6 +34,7 @@ sentra-client/src-tauri/gen/android/app/src/main/jniLibs/**/*.so
 .gradle/
 **/local.properties
 sentra-client/src-tauri/gen/android/app/build/
+sentra-client/src-tauri/gen/android/app/src/main/assets/
 keystore/
 keystore.properties
 keystore.json

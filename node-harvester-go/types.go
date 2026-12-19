@@ -1,6 +1,6 @@
 package main
 
-// SourcesManifest mirrors node-harvester/sources.json.
+// SourcesManifest mirrors node-harvester-go/sources.json.
 type SourcesManifest struct {
 	Version          int                     `json:"version"`
 	Description      string                  `json:"description"`
