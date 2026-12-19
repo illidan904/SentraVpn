@@ -19,3 +19,8 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+# Preserve JNI method names used by libsentra_connect_lib.so (android_tun_spawn.rs)
+-keepclassmembers class com.sentra.connect.SentraVpnService {
+    native <methods>;
+}

@@ -1,3 +1,5 @@
+#[cfg(target_os = "android")]
+pub mod android_tun_spawn;
 pub mod api_endpoint_resolver;
 pub mod auth;
 pub mod bridge;

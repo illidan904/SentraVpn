@@ -53,13 +53,17 @@ class SentraVpnService : VpnService() {
     private var vpnInterface: ParcelFileDescriptor? = null
     @Volatile
     private var detachedTunFd: Int = -1
+    @Volatile
+    private var fallbackDupTunFd: Int = -1
+    @Volatile
+    private var lastTunFdDiagnostics: TunFdDiagnostics? = null
     private var isServiceRunning = AtomicBoolean(false)
     private var isReconnecting = AtomicBoolean(false)
     private var userDisconnected = AtomicBoolean(false)
     private var lostNetworkPending = AtomicBoolean(false)
     private var libboxService: Any? = null
     private var singboxProcess: Process? = null
-    private var tun2socksProcess: Process? = null
+    private var tun2socksProcess: ManagedTun2socksProcess? = null
     private val coreLogRingBuffer = ArrayDeque<String>(64)
     private var activeConfig: String? = null
     private var activeMode: String = "Sentra Auto"
@@ -106,6 +110,12 @@ class SentraVpnService : VpnService() {
 
         private const val SLEEP_WAKE_GAP_MS = 15_000L
         private const val RECONNECT_DEBOUNCE_MS = 1_500L
+        private const val NATIVE_PROCESS_STILL_RUNNING = Int.MIN_VALUE
+
+        private val nativeLibLock = Any()
+
+        @Volatile
+        private var nativeTunLibLoaded: Boolean = false
 
         fun getPersistentDeviceId(context: Context): String =
             SentraDeviceIdentity.getPersistentDeviceId(context)
@@ -220,6 +230,153 @@ class SentraVpnService : VpnService() {
     }
 
     // =========================================================================
+    // Android-Only Native JNI Bridge for Reliable TUN FD Inheritance (API 24-36)
+    // =========================================================================
+
+    private external fun nativeSpawnTun2socks(
+        binaryPath: String,
+        workDir: String,
+        tunFd: Int,
+        mixedPort: Int,
+        mtu: Int,
+        logLevel: String
+    ): IntArray?
+
+    private external fun nativeGetFdFlags(fd: Int): Int
+    private external fun nativePollProcessExit(pid: Int): Int
+    private external fun nativeStopProcess(pid: Int): Int
+
+    private data class TunFdDiagnostics(
+        val originalTunFd: Int,
+        val childTunFd: Int,
+        val origFdFlagsBefore: Int,
+        val origFdFlagsAfter: Int,
+        val dupFdFlagsAfter: Int,
+        val cloexecCleared: Boolean,
+        val launchMethod: String,
+        val nativeLibLoaded: Boolean,
+        val nativeSpawnErrno: Int,
+        val nativePid: Int,
+        val vpnInterfaceOpen: Boolean,
+        val sdkInt: Int
+    ) {
+        fun toContextMap(): Map<String, Any?> = mapOf(
+            "tun_orig_fd" to originalTunFd,
+            "tun_child_fd" to childTunFd,
+            "tun_orig_flags_before" to origFdFlagsBefore,
+            "tun_orig_flags_after" to origFdFlagsAfter,
+            "tun_dup_flags_after" to dupFdFlagsAfter,
+            "tun_cloexec_cleared" to cloexecCleared,
+            "tun_launch_method" to launchMethod,
+            "tun_native_lib_loaded" to nativeLibLoaded,
+            "tun_native_spawn_errno" to nativeSpawnErrno,
+            "tun_native_pid" to nativePid,
+            "tun_vpn_interface_open" to vpnInterfaceOpen,
+            "tun_android_sdk" to sdkInt
+        )
+
+        fun toSummary(): String =
+            "fd_diag[orig_fd=$originalTunFd, child_fd=$childTunFd, orig_flags=$origFdFlagsBefore->$origFdFlagsAfter, dup_flags=$dupFdFlagsAfter, cloexec_cleared=$cloexecCleared, method=$launchMethod, jni=$nativeLibLoaded, errno=$nativeSpawnErrno, pid=$nativePid, vpn_open=$vpnInterfaceOpen, sdk=$sdkInt]"
+    }
+
+    private inner class ManagedTun2socksProcess(
+        val nativePid: Int = -1,
+        val javaProcess: Process? = null
+    ) {
+        @Volatile
+        private var cachedExitCode: Int? = null
+        private val stopped = AtomicBoolean(false)
+
+        val isAlive: Boolean
+            get() {
+                if (javaProcess != null) {
+                    return javaProcess.isAlive
+                }
+                if (nativePid <= 0 || stopped.get()) return false
+                if (cachedExitCode != null) return false
+                val poll = try {
+                    nativePollProcessExit(nativePid)
+                } catch (_: Throwable) {
+                    -1
+                }
+                if (poll == NATIVE_PROCESS_STILL_RUNNING) {
+                    return true
+                }
+                cachedExitCode = poll
+                return false
+            }
+
+        fun exitValue(): Int {
+            if (javaProcess != null) {
+                return try {
+                    javaProcess.exitValue()
+                } catch (_: Exception) {
+                    -1
+                }
+            }
+            cachedExitCode?.let { return it }
+            if (nativePid <= 0) return -1
+            val poll = try {
+                nativePollProcessExit(nativePid)
+            } catch (_: Throwable) {
+                -1
+            }
+            if (poll != NATIVE_PROCESS_STILL_RUNNING) {
+                cachedExitCode = poll
+                return poll
+            }
+            return -1
+        }
+
+        fun destroy() {
+            if (!stopped.compareAndSet(false, true)) return
+            if (javaProcess != null) {
+                try {
+                    javaProcess.destroy()
+                } catch (_: Exception) {
+                }
+                return
+            }
+            if (nativePid > 0) {
+                try {
+                    nativeStopProcess(nativePid)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Error stopping native tun2socks pid=$nativePid: ${t.message}")
+                }
+            }
+        }
+    }
+
+    private fun ensureNativeTunLibLoaded(): Boolean {
+        if (nativeTunLibLoaded) return true
+        synchronized(nativeLibLock) {
+            if (nativeTunLibLoaded) return true
+            return try {
+                System.loadLibrary("sentra_connect_lib")
+                nativeTunLibLoaded = true
+                true
+            } catch (t: Throwable) {
+                Log.w(TAG, "Could not load libsentra_connect_lib.so for native tun2socks spawn: ${t.message}")
+                false
+            }
+        }
+    }
+
+    private fun queryFdFlags(fdObj: java.io.FileDescriptor, fdNum: Int, nativeLoaded: Boolean): Int {
+        try {
+            return Os.fcntlInt(fdObj, OsConstants.F_GETFD, 0)
+        } catch (_: Throwable) {
+        }
+        if (nativeLoaded && fdNum >= 0) {
+            try {
+                return nativeGetFdFlags(fdNum)
+            } catch (_: Throwable) {
+            }
+        }
+        return -1
+    }
+
+    // =========================================================================
     // Android TUN & Sing-box Core Engine Bridge (libbox reflection + native binary)
     // =========================================================================
 
@@ -257,9 +414,9 @@ class SentraVpnService : VpnService() {
                 -1
             } else {
                 try {
-                    // Clear FD_CLOEXEC before detaching so child libtun2socks.so inherits the TUN FD cleanly
+                    // Clear FD_CLOEXEC so child libtun2socks.so can inherit the TUN FD cleanly
                     Os.fcntlInt(established.fileDescriptor, OsConstants.F_SETFD, 0)
-                } catch (fdErr: Exception) {
+                } catch (fdErr: Throwable) {
                     Log.w(TAG, "Could not clear FD_CLOEXEC on TUN fd=${established.fd}: ${fdErr.message}")
                 }
                 if (detachFd) {
@@ -481,9 +638,26 @@ class SentraVpnService : VpnService() {
             DEFAULT_TUN2SOCKS_LOGLEVEL
         }
 
-        // Detach TUN FD via vpnInterface.detachFd() so Android GC never closes it under libtun2socks.so
-        val detachedFd = establishTunInterface(safeMtu, detachFd = true)
-        if (detachedFd < 0) {
+        // Keep vpnInterface (ParcelFileDescriptor) strongly referenced for the entire tunnel
+        // lifetime (detachFd = false) so Android GC / fdsan never closes the TUN interface while
+        // tun2socks is starting or running.
+        val tunFd = establishTunInterface(safeMtu, detachFd = false)
+        val tunPfd = vpnInterface
+        if (tunFd < 0 || tunPfd == null) {
+            lastTunFdDiagnostics = TunFdDiagnostics(
+                originalTunFd = tunFd,
+                childTunFd = -1,
+                origFdFlagsBefore = -1,
+                origFdFlagsAfter = -1,
+                dupFdFlagsAfter = -1,
+                cloexecCleared = false,
+                launchMethod = "establish_failed",
+                nativeLibLoaded = nativeTunLibLoaded,
+                nativeSpawnErrno = -1,
+                nativePid = -1,
+                vpnInterfaceOpen = (tunPfd != null),
+                sdkInt = Build.VERSION.SDK_INT
+            )
             throw IllegalStateException("امکان ایجاد رابط شبکه مجازی TUN در اندروید وجود نداشت.")
         }
 
@@ -512,9 +686,151 @@ class SentraVpnService : VpnService() {
             Log.w(TAG, "Proceeding with tun2socks launch while mixed inbound 127.0.0.1:$mixedPort warms up.")
         }
 
+        // Pre-launch FD verification & FD_CLOEXEC check
+        val nativeLoaded = ensureNativeTunLibLoaded()
+        val origFlagsBefore = queryFdFlags(tunPfd.fileDescriptor, tunFd, nativeLoaded)
+        try {
+            Os.fcntlInt(tunPfd.fileDescriptor, OsConstants.F_SETFD, 0)
+        } catch (fdErr: Throwable) {
+            Log.w(TAG, "Os.fcntlInt(F_SETFD, 0) on TUN fd=$tunFd failed: ${fdErr.message}")
+        }
+        val origFlagsAfter = queryFdFlags(tunPfd.fileDescriptor, tunFd, nativeLoaded)
+        val origCloexecCleared = origFlagsAfter >= 0 && (origFlagsAfter and OsConstants.FD_CLOEXEC) == 0
+
+        Log.i(
+            TAG,
+            "Pre-launch TUN FD check: tunFd=$tunFd, flags=$origFlagsBefore->$origFlagsAfter, cloexecCleared=$origCloexecCleared, nativeJni=$nativeLoaded, vpnOpen=${vpnInterface != null}, sdk=${Build.VERSION.SDK_INT}"
+        )
+
+        // Primary Android 16 (SDK 36)-safe path: spawn libtun2socks.so via Rust JNI using
+        // fcntl(F_DUPFD, 3) + Command::spawn (bypasses Java ProcessBuilder.closeDescriptors()
+        // which unconditionally closes all FDs >= 3 before execve on Android).
+        var nativeSpawnErrno = 0
+        var nativeChildTunFd = -1
+        var nativeDupFlagsAfter = -1
+        if (nativeLoaded) {
+            try {
+                val res = nativeSpawnTun2socks(
+                    tun2socksBin.absolutePath,
+                    workDir.absolutePath,
+                    tunFd,
+                    mixedPort,
+                    safeMtu,
+                    safeLogLevel
+                )
+                if (res != null && res.size >= 7) {
+                    val pid = res[0]
+                    val stdoutFd = res[1]
+                    val stderrFd = res[2]
+                    nativeChildTunFd = res[3]
+                    val nativeOrigFlags = if (res[4] >= 0) res[4] else origFlagsAfter
+                    nativeDupFlagsAfter = res[5]
+                    nativeSpawnErrno = res[6]
+                    val dupCloexecCleared =
+                        nativeDupFlagsAfter >= 0 && (nativeDupFlagsAfter and OsConstants.FD_CLOEXEC) == 0
+
+                    if (pid > 0) {
+                        val diag = TunFdDiagnostics(
+                            originalTunFd = tunFd,
+                            childTunFd = nativeChildTunFd,
+                            origFdFlagsBefore = origFlagsBefore,
+                            origFdFlagsAfter = nativeOrigFlags,
+                            dupFdFlagsAfter = nativeDupFlagsAfter,
+                            cloexecCleared = dupCloexecCleared,
+                            launchMethod = "native_jni_fdupfd",
+                            nativeLibLoaded = true,
+                            nativeSpawnErrno = 0,
+                            nativePid = pid,
+                            vpnInterfaceOpen = (vpnInterface != null),
+                            sdkInt = Build.VERSION.SDK_INT
+                        )
+                        lastTunFdDiagnostics = diag
+                        tun2socksProcess = ManagedTun2socksProcess(nativePid = pid)
+
+                        if (stdoutFd >= 0) {
+                            try {
+                                val outPfd = ParcelFileDescriptor.adoptFd(stdoutFd)
+                                attachStreamReader(
+                                    ParcelFileDescriptor.AutoCloseInputStream(outPfd),
+                                    "[tun2socks:out]"
+                                )
+                            } catch (e: Exception) {
+                                Log.w(TAG, "Could not attach native tun2socks stdout fd=$stdoutFd: ${e.message}")
+                            }
+                        }
+                        if (stderrFd >= 0) {
+                            try {
+                                val errPfd = ParcelFileDescriptor.adoptFd(stderrFd)
+                                attachStreamReader(
+                                    ParcelFileDescriptor.AutoCloseInputStream(errPfd),
+                                    "[tun2socks:err]"
+                                )
+                            } catch (e: Exception) {
+                                Log.w(TAG, "Could not attach native tun2socks stderr fd=$stderrFd: ${e.message}")
+                            }
+                        }
+
+                        Log.i(
+                            TAG,
+                            "Native sing-box (${singboxBin.absolutePath}) & JNI tun2socks (${tun2socksBin.absolutePath}) launched (mixed=127.0.0.1:$mixedPort, mtu=$safeMtu, loglevel=$safeLogLevel, ${diag.toSummary()})."
+                        )
+                        writeCoreLog("[Core] tun2socks started via native FD bridge (${diag.toSummary()})")
+                        return true
+                    } else {
+                        Log.w(
+                            TAG,
+                            "nativeSpawnTun2socks returned pid=$pid (errno=$nativeSpawnErrno, childFd=$nativeChildTunFd, dupFlags=$nativeDupFlagsAfter); falling back to ProcessBuilder."
+                        )
+                    }
+                } else {
+                    nativeSpawnErrno = -99
+                    Log.w(TAG, "nativeSpawnTun2socks returned invalid array; falling back to ProcessBuilder.")
+                }
+            } catch (jniErr: Throwable) {
+                nativeSpawnErrno = -98
+                Log.w(TAG, "nativeSpawnTun2socks threw ${jniErr.javaClass.simpleName}: ${jniErr.message}; falling back to ProcessBuilder.")
+            }
+        }
+
+        // Safe fallback if native JNI bridge is unavailable: duplicate the TUN FD with FD_CLOEXEC
+        // cleared while keeping vpnInterface strongly referenced, and record exact fallback diagnostics.
+        var fallbackFd = tunFd
+        var fallbackDupFlags = origFlagsAfter
+        try {
+            val dupPfd = ParcelFileDescriptor.dup(tunPfd.fileDescriptor)
+            try {
+                Os.fcntlInt(dupPfd.fileDescriptor, OsConstants.F_SETFD, 0)
+            } catch (fdErr: Throwable) {
+                Log.w(TAG, "Could not clear FD_CLOEXEC on duplicated fallback TUN fd=${dupPfd.fd}: ${fdErr.message}")
+            }
+            fallbackDupFlags = queryFdFlags(dupPfd.fileDescriptor, dupPfd.fd, nativeLoaded)
+            fallbackFd = dupPfd.detachFd()
+            fallbackDupTunFd = fallbackFd
+        } catch (dupErr: Throwable) {
+            Log.w(TAG, "ParcelFileDescriptor.dup fallback failed (${dupErr.message}); using original tunFd=$tunFd")
+        }
+
+        val fallbackCloexecCleared =
+            fallbackDupFlags >= 0 && (fallbackDupFlags and OsConstants.FD_CLOEXEC) == 0
+        val fallbackDiag = TunFdDiagnostics(
+            originalTunFd = tunFd,
+            childTunFd = fallbackFd,
+            origFdFlagsBefore = origFlagsBefore,
+            origFdFlagsAfter = origFlagsAfter,
+            dupFdFlagsAfter = if (nativeDupFlagsAfter >= 0) nativeDupFlagsAfter else fallbackDupFlags,
+            cloexecCleared = fallbackCloexecCleared,
+            launchMethod = "process_builder_fallback",
+            nativeLibLoaded = nativeLoaded,
+            nativeSpawnErrno = nativeSpawnErrno,
+            nativePid = -1,
+            vpnInterfaceOpen = (vpnInterface != null),
+            sdkInt = Build.VERSION.SDK_INT
+        )
+        lastTunFdDiagnostics = fallbackDiag
+
         val t2sProc = ProcessBuilder(
             tun2socksBin.absolutePath,
-            "-d", "fd://$detachedFd",
+            "-d", "fd://$fallbackFd",
             "-p", "socks5://127.0.0.1:$mixedPort",
             "--mtu", safeMtu.toString(),
             "--loglevel", safeLogLevel
@@ -522,15 +838,16 @@ class SentraVpnService : VpnService() {
             .directory(workDir)
             .redirectErrorStream(false)
             .start()
-        tun2socksProcess = t2sProc
+        tun2socksProcess = ManagedTun2socksProcess(javaProcess = t2sProc)
 
         attachStreamReader(t2sProc.inputStream, "[tun2socks:out]")
         attachStreamReader(t2sProc.errorStream, "[tun2socks:err]")
 
         Log.i(
             TAG,
-            "Native sing-box (${singboxBin.absolutePath}) & tun2socks (${tun2socksBin.absolutePath}) launched (mixed=127.0.0.1:$mixedPort, fd=$detachedFd, mtu=$safeMtu, loglevel=$safeLogLevel)."
+            "Native sing-box (${singboxBin.absolutePath}) & fallback tun2socks (${tun2socksBin.absolutePath}) launched (mixed=127.0.0.1:$mixedPort, mtu=$safeMtu, loglevel=$safeLogLevel, ${fallbackDiag.toSummary()})."
         )
+        writeCoreLog("[Core] tun2socks started via fallback (${fallbackDiag.toSummary()})")
         return true
     }
 
@@ -632,12 +949,31 @@ class SentraVpnService : VpnService() {
     }
 
     private fun performAutoRollback(reason: String, mode: String, stage: String): Boolean {
+        val fdDiagSnapshot = lastTunFdDiagnostics
+        val vpnOpenAtFailure = (vpnInterface != null)
         val recentLogs = getRecentCoreLogs()
-        val enrichedReason = if (recentLogs.isNotBlank() && !reason.contains("logs:")) {
+        var enrichedReason = if (recentLogs.isNotBlank() && !reason.contains("logs:")) {
             "$reason | logs: $recentLogs"
         } else {
             reason
         }
+        if (fdDiagSnapshot != null &&
+            (enrichedReason.contains("bad file descriptor", ignoreCase = true) ||
+                enrichedReason.contains("SetNonblock", ignoreCase = true)) &&
+            !enrichedReason.contains("fd_diag[")
+        ) {
+            enrichedReason = "$enrichedReason | ${fdDiagSnapshot.toSummary()}"
+        }
+
+        val rollbackContext = mutableMapOf<String, Any?>(
+            "mode" to mode,
+            "stage" to stage,
+            "tun_vpn_interface_open_at_failure" to vpnOpenAtFailure
+        )
+        if (fdDiagSnapshot != null) {
+            rollbackContext.putAll(fdDiagSnapshot.toContextMap())
+        }
+
         val lastGoodFile = when {
             lastKnownGoodConfigFile().exists() -> lastKnownGoodConfigFile()
             lastValidConfigFile().exists() -> lastValidConfigFile()
@@ -648,7 +984,7 @@ class SentraVpnService : VpnService() {
                 context = applicationContext,
                 singboxError = enrichedReason,
                 rolledBackToGoodConfig = false,
-                extraContext = mapOf("mode" to mode, "stage" to stage)
+                extraContext = rollbackContext
             )
             return false
         }
@@ -678,7 +1014,7 @@ class SentraVpnService : VpnService() {
                 context = applicationContext,
                 singboxError = enrichedReason,
                 rolledBackToGoodConfig = true,
-                extraContext = mapOf("mode" to mode, "stage" to stage)
+                extraContext = rollbackContext
             )
             true
         } catch (rbErr: Exception) {
@@ -687,7 +1023,7 @@ class SentraVpnService : VpnService() {
                 context = applicationContext,
                 singboxError = "$enrichedReason | rollback failed: ${rbErr.message}",
                 rolledBackToGoodConfig = false,
-                extraContext = mapOf("mode" to mode, "stage" to stage)
+                extraContext = rollbackContext
             )
             false
         }
@@ -956,6 +1292,10 @@ class SentraVpnService : VpnService() {
 
                     val t2sProc = tun2socksProcess
                     if (t2sProc != null && !t2sProc.isAlive) {
+                        try {
+                            Thread.sleep(80)
+                        } catch (_: InterruptedException) {
+                        }
                         val exitCode = try { t2sProc.exitValue() } catch (_: Exception) { -1 }
                         val logs = getRecentCoreLogs()
                         val logSuffix = if (logs.isNotBlank()) " | logs: $logs" else ""
@@ -982,6 +1322,7 @@ class SentraVpnService : VpnService() {
         activeMixedPort = 0
         activeClashPort = 0
 
+        // 1. Stop tun2socks FIRST (reaping native child) before closing TUN FDs / vpnInterface
         try {
             tun2socksProcess?.destroy()
             tun2socksProcess = null
@@ -1006,11 +1347,14 @@ class SentraVpnService : VpnService() {
             Log.w(TAG, "Error stopping sing-box process: ${e.message}")
         }
 
-        try {
-            vpnInterface?.close()
-            vpnInterface = null
-        } catch (e: Exception) {
-            Log.w(TAG, "Error closing TUN interface: ${e.message}")
+        val fallbackFdToClose = fallbackDupTunFd
+        if (fallbackFdToClose >= 0) {
+            fallbackDupTunFd = -1
+            try {
+                ParcelFileDescriptor.adoptFd(fallbackFdToClose).close()
+            } catch (e: Exception) {
+                Log.w(TAG, "Error closing fallback duplicated TUN fd=$fallbackFdToClose: ${e.message}")
+            }
         }
 
         val fdToClose = detachedTunFd
@@ -1021,6 +1365,13 @@ class SentraVpnService : VpnService() {
             } catch (e: Exception) {
                 Log.w(TAG, "Error closing detached TUN fd=$fdToClose: ${e.message}")
             }
+        }
+
+        try {
+            vpnInterface?.close()
+            vpnInterface = null
+        } catch (e: Exception) {
+            Log.w(TAG, "Error closing TUN interface: ${e.message}")
         }
     }
 
