@@ -741,8 +741,87 @@ export async function analyzeGamingConnection(gameProfile, providers, options = 
 }
 
 /**
- * Applies the selected Gaming DNS via native sing-box direct DNS-only TUN (Tauri)
- * or activates the Web preview session banner with copyable OS DNS settings.
+ * Builds a game- and ISP-aware candidate pool from `GAMING_DNS_PROVIDERS`.
+ * - For `dns_ping_boost` games: prioritizes ultra-low-ping global/regional anycast resolvers
+ *   and game-specific recommendations first (no unnecessary anti-sanction rerouting).
+ * - For `anti_sanction_dns` games: prioritizes game-specific anti-sanction resolvers,
+ *   crowdsourced ISP winners, and Iranian gaming DNS providers first.
+ *
+ * @param {any} gameProfile
+ * @param {any} activeIspProfile
+ * @param {any} ispInfo
+ * @param {any[]} allProviders
+ * @param {{ includeUdpOnly?: boolean; limit?: number }} [options]
+ * @returns {any[]}
+ */
+export function buildGameAwareDnsCandidatePool(
+  gameProfile,
+  activeIspProfile,
+  ispInfo,
+  allProviders = [],
+  options = {}
+) {
+  const includeUdpOnly = options.includeUdpOnly ?? isTauriRuntime();
+  const limit = Number(options.limit || 24);
+  const isDnsPingBoost = gameProfile?.optimizationType === 'dns_ping_boost';
+
+  /** @type {Set<string>} */
+  const priorityIds = new Set();
+  const gameRecs = Array.isArray(gameProfile?.recommendedDnsIds) ? gameProfile.recommendedDnsIds : [];
+  for (const rawId of gameRecs) {
+    if (rawId) priorityIds.add(String(rawId).trim());
+  }
+
+  const telemetryRecs = Array.isArray(ispInfo?.recommendations) ? ispInfo.recommendations : [];
+  for (const item of telemetryRecs) {
+    if (item?.dns_id) priorityIds.add(String(item.dns_id).trim());
+  }
+
+  const ispRecs = [
+    ...(Array.isArray(activeIspProfile?.recommendedDns) ? activeIspProfile.recommendedDns : []),
+    ...(Array.isArray(ispInfo?.recommendedDns) ? ispInfo.recommendedDns : []),
+    ...(Array.isArray(ispInfo?.recommended_dns_ids) ? ispInfo.recommended_dns_ids : []),
+  ];
+  for (const rawId of ispRecs) {
+    if (rawId) priorityIds.add(String(rawId).trim());
+  }
+
+  const prioritized = [];
+  const tier2 = [];
+  const tier3 = [];
+  for (const provider of allProviders) {
+    if (!provider || !provider.id) continue;
+    if (!includeUdpOnly && !provider.doh) continue;
+    if (priorityIds.has(provider.id)) {
+      prioritized.push(provider);
+    } else if (isDnsPingBoost) {
+      if (provider.category === 'gaming-pro' || provider.category === 'global-fast') {
+        tier2.push(provider);
+      } else {
+        tier3.push(provider);
+      }
+    } else if (provider.supportsAntiSanction || provider.category === 'gaming-pro') {
+      tier2.push(provider);
+    } else {
+      tier3.push(provider);
+    }
+  }
+
+  // Keep explicit gameProfile.recommendedDnsIds at the very front in their declared priority order
+  const gameRecOrder = new Map(gameRecs.map((id, idx) => [String(id).trim(), idx]));
+  prioritized.sort((a, b) => {
+    const aIdx = gameRecOrder.has(a.id) ? gameRecOrder.get(a.id) : 999;
+    const bIdx = gameRecOrder.has(b.id) ? gameRecOrder.get(b.id) : 999;
+    if (aIdx !== bIdx) return aIdx - bIdx;
+    return 0;
+  });
+
+  return [...prioritized, ...tier2, ...tier3].slice(0, limit);
+}
+
+/**
+ * Applies the selected Gaming DNS via native sing-box direct DNS-only TUN (Desktop)
+ * or Android DNS-only VpnService (zero-tunnel overhead), or activates the Web preview session banner.
  * @param {{
  *   provider: any;
  *   secondaryDnsOverride?: string;
@@ -757,6 +836,7 @@ export async function connectGamingDns({ provider, secondaryDnsOverride, gamePro
       : provider.secondary || '';
   const gameName = gameProfile?.name?.[lang] || gameProfile?.shortName || 'All Games';
   const gameId = gameProfile?.id || 'all';
+  const optimizationType = gameProfile?.optimizationType || 'anti_sanction_dns';
 
   if (isTauriRuntime()) {
     const clientState = await invokeTauriRaw('apply_gaming_dns', {
@@ -766,6 +846,7 @@ export async function connectGamingDns({ provider, secondaryDnsOverride, gamePro
       secondaryDns: effectiveSecondary,
       gameId,
       gameName,
+      optimizationType,
     });
     return clientState?.active_gaming_dns || null;
   }
@@ -780,6 +861,7 @@ export async function connectGamingDns({ provider, secondaryDnsOverride, gamePro
     game_name: gameName,
     applied_at: new Date().toISOString(),
     apply_mode: 'web_guide',
+    optimization_type: optimizationType,
   };
   if (typeof localStorage !== 'undefined') {
     try {

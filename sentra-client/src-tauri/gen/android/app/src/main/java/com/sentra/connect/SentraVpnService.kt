@@ -382,15 +382,26 @@ class SentraVpnService : VpnService() {
 
     private fun establishTunInterface(mtu: Int = DEFAULT_MTU, detachFd: Boolean = true): Int {
         val safeMtu = if (mtu in 1280..9000) mtu else DEFAULT_MTU
+        val isDnsOnlyMode = activeMode == "gaming_dns_only"
         return try {
             val builder = Builder()
-                .setSession("Sentra Connect")
+                .setSession(if (isDnsOnlyMode) "Sentra Gaming DNS" else "Sentra Connect")
                 .setMtu(safeMtu)
                 .addAddress("172.19.0.1", 30)
-                .addDnsServer("1.1.1.1")
-                .addDnsServer("8.8.8.8")
-                .addRoute("0.0.0.0", 0)
                 .setBlocking(false)
+
+            if (isDnsOnlyMode) {
+                // DNS-only zero-tunnel mode: capture ONLY DNS queries sent to 172.19.0.2/32
+                // so 100% of mobile game UDP/TCP packets go straight over Wi-Fi/4G/5G with zero VPN overhead.
+                builder
+                    .addDnsServer("172.19.0.2")
+                    .addRoute("172.19.0.2", 32)
+            } else {
+                builder
+                    .addDnsServer("1.1.1.1")
+                    .addDnsServer("8.8.8.8")
+                    .addRoute("0.0.0.0", 0)
+            }
 
             try {
                 builder.addDisallowedApplication(packageName)

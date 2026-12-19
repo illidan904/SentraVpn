@@ -1,0 +1,289 @@
+name: Static Bug Hunt & Security Scan (Clippy, Android Lint & CodeQL)
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'sentra-client/**'
+      - 'cloudflare-worker/**'
+      - 'node-harvester-go/**'
+      - '.github/workflows/static-bug-hunt.yml'
+  pull_request:
+    paths:
+      - 'sentra-client/**'
+      - 'cloudflare-worker/**'
+      - 'node-harvester-go/**'
+      - '.github/workflows/static-bug-hunt.yml'
+  schedule:
+    # Weekly deep security & static bug scan every Monday at 04:00 UTC
+    - cron: '0 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: static-bug-hunt-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  rust-clippy:
+    name: Rust Clippy (sentra-client/src-tauri)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Initialize failure tracker
+        shell: bash
+        run: |
+          echo "STEP_TRACKER_FILE=${RUNNER_TEMP}/clippy-step.txt" >> "$GITHUB_ENV"
+          echo "BUILD_LOG_FILE=${RUNNER_TEMP}/clippy-build.log" >> "$GITHUB_ENV"
+          echo "Initialize Rust Clippy environment" > "${RUNNER_TEMP}/clippy-step.txt"
+          : > "${RUNNER_TEMP}/clippy-build.log"
+
+      - name: Install Linux Tauri system libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Install Linux Tauri system libraries" > "$STEP_TRACKER_FILE"
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            patchelf
+
+      - name: Setup Rust stable with Clippy
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+          shared-key: rust-clippy-desktop
+
+      - name: Ensure frontendDist & sidecar placeholder for Tauri desktop target
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Prepare Tauri desktop placeholders" > "$STEP_TRACKER_FILE"
+          mkdir -p sentra-client/dist sentra-client/src-tauri/binaries
+          if [ ! -f sentra-client/dist/index.html ]; then
+            echo '<!doctype html><html><body>Sentra Connect</body></html>' > sentra-client/dist/index.html
+          fi
+          if [ ! -f sentra-client/src-tauri/binaries/sing-box-x86_64-unknown-linux-gnu ]; then
+            touch sentra-client/src-tauri/binaries/sing-box-x86_64-unknown-linux-gnu
+            chmod +x sentra-client/src-tauri/binaries/sing-box-x86_64-unknown-linux-gnu
+          fi
+
+      - name: Run cargo clippy --all-targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Run cargo clippy --all-targets (sentra-client/src-tauri)" > "$STEP_TRACKER_FILE"
+          cargo clippy \
+            --manifest-path sentra-client/src-tauri/Cargo.toml \
+            --all-targets \
+            -- -D clippy::correctness -W clippy::all -W clippy::suspicious 2>&1 | tee -a "$BUILD_LOG_FILE"
+
+      - name: Report rust-clippy failure (AI-Ready)
+        if: failure()
+        shell: bash
+        env:
+          BUILD_PLATFORM: rust-clippy
+          WORKFLOW_FILE: .github/workflows/static-bug-hunt.yml
+          ERROR_NAME: RustClippyFailure
+          FAILURE_FILE_REF: sentra-client/src-tauri/src/
+          SENTRA_WORKER_URL: ${{ secrets.SENTRA_WORKER_URL || vars.SENTRA_API_BASE_URL || 'https://pol.cyberservice.sbs' }}
+          QUALITY_ENGINE_SECRET: ${{ secrets.QUALITY_ENGINE_SECRET }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID || secrets.ADMIN_TELEGRAM_ID }}
+          TELEGRAM_LOG_TOPIC_ID: ${{ secrets.TELEGRAM_LOG_TOPIC_ID }}
+        run: node .github/scripts/report-build-failure.mjs
+
+  android-lint:
+    name: Android Lint (Kotlin & Manifest Diagnostics)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      GRADLE_OPTS: "-Djava.net.preferIPv4Stack=true -Dorg.gradle.internal.http.connectionTimeout=60000 -Dorg.gradle.internal.http.socketTimeout=60000"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Initialize failure tracker
+        shell: bash
+        run: |
+          echo "STEP_TRACKER_FILE=${RUNNER_TEMP}/android-lint-step.txt" >> "$GITHUB_ENV"
+          echo "BUILD_LOG_FILE=${RUNNER_TEMP}/android-lint.log" >> "$GITHUB_ENV"
+          echo "Initialize Android Lint environment" > "${RUNNER_TEMP}/android-lint-step.txt"
+          : > "${RUNNER_TEMP}/android-lint.log"
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Gradle & Enable Caching
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+          cache-cleanup: on-success
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-35 build-tools;35.0.0'
+
+      - name: Prepare Android Gradle repositories & minimal assets
+        working-directory: sentra-client/src-tauri/gen/android
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Prepare Android Gradle repositories" > "$STEP_TRACKER_FILE"
+          mkdir -p app/src/main/assets
+          if [ ! -f app/src/main/assets/index.html ]; then
+            echo '<!doctype html><html><body>Sentra Connect</body></html>' > app/src/main/assets/index.html
+          fi
+          node -e '
+            const fs = require("fs");
+            const repoLines = [
+              "        mavenCentral()",
+              "        google()",
+              "        gradlePluginPortal()",
+              "        maven { url = uri(\"https://jitpack.io\") }",
+            ].join("\n");
+            const settingsPath = "settings.gradle.kts";
+            const settingsContent = fs.readFileSync(settingsPath, "utf8");
+            const bodyStart = settingsContent.indexOf("rootProject.name");
+            const settingsTail = bodyStart >= 0 ? settingsContent.slice(bodyStart) : settingsContent;
+            const settingsHeader = [
+              "pluginManagement {",
+              "    repositories {",
+              repoLines,
+              "    }",
+              "}",
+              "dependencyResolutionManagement {",
+              "    repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)",
+              "    repositories {",
+              repoLines,
+              "    }",
+              "}",
+              ""
+            ].join("\n");
+            fs.writeFileSync(settingsPath, settingsHeader + settingsTail);
+          ' 2>&1 | tee -a "$BUILD_LOG_FILE"
+
+      - name: Run ./gradlew :app:lintDebug
+        working-directory: sentra-client/src-tauri/gen/android
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Run ./gradlew :app:lintDebug" > "$STEP_TRACKER_FILE"
+          chmod +x ./gradlew
+          ./gradlew :app:lintDebug --no-daemon --stacktrace 2>&1 | tee -a "$BUILD_LOG_FILE"
+
+      - name: Upload Android Lint HTML & XML reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-lint-report
+          path: |
+            sentra-client/src-tauri/gen/android/app/build/reports/lint-results-debug.html
+            sentra-client/src-tauri/gen/android/app/build/reports/lint-results-debug.xml
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Report android-lint failure (AI-Ready)
+        if: failure()
+        shell: bash
+        env:
+          BUILD_PLATFORM: android-lint
+          WORKFLOW_FILE: .github/workflows/static-bug-hunt.yml
+          ERROR_NAME: AndroidLintFailure
+          FAILURE_FILE_REF: sentra-client/src-tauri/gen/android/app/src/main/java/com/sentra/connect/
+          SENTRA_WORKER_URL: ${{ secrets.SENTRA_WORKER_URL || vars.SENTRA_API_BASE_URL || 'https://pol.cyberservice.sbs' }}
+          QUALITY_ENGINE_SECRET: ${{ secrets.QUALITY_ENGINE_SECRET }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID || secrets.ADMIN_TELEGRAM_ID }}
+          TELEGRAM_LOG_TOPIC_ID: ${{ secrets.TELEGRAM_LOG_TOPIC_ID }}
+        run: node .github/scripts/report-build-failure.mjs
+
+  codeql:
+    name: CodeQL (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language:
+          - javascript-typescript
+          - go
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Initialize failure tracker
+        shell: bash
+        run: |
+          echo "STEP_TRACKER_FILE=${RUNNER_TEMP}/codeql-step.txt" >> "$GITHUB_ENV"
+          echo "BUILD_LOG_FILE=${RUNNER_TEMP}/codeql.log" >> "$GITHUB_ENV"
+          echo "Initialize CodeQL (${{ matrix.language }})" > "${RUNNER_TEMP}/codeql-step.txt"
+          : > "${RUNNER_TEMP}/codeql.log"
+
+      - name: Setup Go 1.22 (for Go CodeQL extraction)
+        if: matrix.language == 'go'
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+          cache-dependency-path: node-harvester-go/go.mod
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: ${{ matrix.language }}
+          queries: security-and-quality
+
+      - name: Build Go harvester for CodeQL analysis
+        if: matrix.language == 'go'
+        working-directory: node-harvester-go
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Build node-harvester-go for CodeQL" > "$STEP_TRACKER_FILE"
+          go build ./... 2>&1 | tee -a "$BUILD_LOG_FILE"
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@v3
+        with:
+          category: "/language:${{ matrix.language }}"
+
+      - name: Report CodeQL failure (AI-Ready)
+        if: failure()
+        shell: bash
+        env:
+          BUILD_PLATFORM: codeql-${{ matrix.language }}
+          WORKFLOW_FILE: .github/workflows/static-bug-hunt.yml
+          ERROR_NAME: CodeQLAnalysisFailure
+          SENTRA_WORKER_URL: ${{ secrets.SENTRA_WORKER_URL || vars.SENTRA_API_BASE_URL || 'https://pol.cyberservice.sbs' }}
+          QUALITY_ENGINE_SECRET: ${{ secrets.QUALITY_ENGINE_SECRET }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID || secrets.ADMIN_TELEGRAM_ID }}
+          TELEGRAM_LOG_TOPIC_ID: ${{ secrets.TELEGRAM_LOG_TOPIC_ID }}
+        run: node .github/scripts/report-build-failure.mjs

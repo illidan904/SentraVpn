@@ -1,9 +1,12 @@
 /**
- * Hybrid Gaming Mode sing-box 1.14+ Config Builder
- * Split-tunneling architecture:
- *  - Selected game traffic, UDP game ports, and DNS bypass tunnel (`direct` + #1 Gaming DNS)
- *  - Discord, Telegram, YouTube, and sanction-blocked store/auth portals tunnel via `urltest` VPN
- *  - Ads blocked via modern sing-box 1.14+ remote rule_set + `action: "reject"`
+ * Gaming Mode sing-box 1.14+ Config Builders:
+ * 1. `buildDnsOnlyGamingSingboxConfig`: Pure DNS-only direct routing with zero VPN tunnel
+ *    overhead (used for `dns_ping_boost` games and Android one-tap Gaming DNS).
+ * 2. `buildHybridGamingSingboxConfig`: Split-tunneling architecture for `anti_sanction_dns`
+ *    games (keeps game traffic & UDP ports direct on #1 Gaming DNS while tunneling Discord,
+ *    Telegram, YouTube, and sanction-blocked auth portals via `urltest` VPN). Automatically
+ *    delegates to `buildDnsOnlyGamingSingboxConfig` when `gameProfile.optimizationType === 'dns_ping_boost'`
+ *    or `dnsOnly === true` so non-blocked games never suffer full-tunnel latency spikes.
  */
 
 import { isValidDnsIpv4, isValidDnsIpv6 } from '../data/gamingDns';
@@ -91,12 +94,171 @@ function buildHybridProxyOutbounds(outbounds, personalConfigs) {
 }
 
 /**
- * Generates a strict sing-box 1.14+ Hybrid Gaming Mode JSON config.
+ * Normalizes game domains from a GameProfile with a safe fallback.
+ * @param {any} gameProfile
+ * @returns {string[]}
+ */
+function extractGameDomains(gameProfile) {
+  if (Array.isArray(gameProfile?.testDomains)) {
+    const clean = gameProfile.testDomains
+      .map((d) => String(d || '').trim().toLowerCase())
+      .filter((d) => d.includes('.'));
+    if (clean.length > 0) return clean;
+  }
+  return ['auth.riotgames.com'];
+}
+
+/**
+ * Generates a pure DNS-only direct sing-box 1.14+ config with ZERO proxy tunnel overhead.
+ * Ideal for `dns_ping_boost` mobile/desktop games and one-tap Gaming DNS optimization on
+ * Iranian mobile/fiber ISPs where tunneling game traffic would increase ping or jitter.
+ *
+ * @param {{
+ *   primaryDns: string;
+ *   secondaryDns?: string;
+ *   ipv6Primary?: string | null;
+ *   gameProfile?: any;
+ *   ispProfile?: import('../../../shared/iranIsps.js').IranIspProfile | null;
+ *   platform?: 'desktop' | 'android';
+ *   mixedPort?: number;
+ * }} params
+ */
+export function buildDnsOnlyGamingSingboxConfig({
+  primaryDns,
+  secondaryDns,
+  ipv6Primary = null,
+  gameProfile,
+  ispProfile = null,
+  platform = 'desktop',
+  mixedPort = 2080,
+}) {
+  const safePrimary = isValidDnsIpv4(primaryDns) ? String(primaryDns).trim() : '1.1.1.1';
+  const safeSecondary =
+    secondaryDns && isValidDnsIpv4(secondaryDns) && String(secondaryDns).trim() !== safePrimary
+      ? String(secondaryDns).trim()
+      : null;
+  const safeIpv6Primary =
+    ipv6Primary && isValidDnsIpv6(ipv6Primary) ? String(ipv6Primary).trim() : null;
+  const gameDomains = extractGameDomains(gameProfile);
+  const isAndroid = platform === 'android';
+
+  /** @type {Record<string, unknown>[]} */
+  const dnsServers = [
+    {
+      type: 'udp',
+      tag: 'dns-gaming',
+      server: safePrimary,
+      server_port: 53,
+    },
+  ];
+  if (safeSecondary) {
+    dnsServers.push({
+      type: 'udp',
+      tag: 'dns-gaming-secondary',
+      server: safeSecondary,
+      server_port: 53,
+    });
+  }
+  if (safeIpv6Primary) {
+    dnsServers.push({
+      type: 'udp',
+      tag: 'dns-gaming-ipv6',
+      server: safeIpv6Primary,
+      server_port: 53,
+    });
+  }
+
+  /** @type {Record<string, unknown>[]} */
+  const inbounds = isAndroid
+    ? [
+        {
+          type: 'mixed',
+          tag: 'mixed-in',
+          listen: '127.0.0.1',
+          listen_port: mixedPort,
+          set_system_proxy: false,
+        },
+      ]
+    : [
+        {
+          type: 'tun',
+          tag: 'tun-gaming-dns',
+          interface_name: 'sentra-gdns-tun',
+          address: ['172.19.0.1/30'],
+          mtu: 1400,
+          auto_route: true,
+          strict_route: true,
+          stack: 'gvisor',
+        },
+      ];
+
+  /** @type {Record<string, unknown>} */
+  const route = {
+    default_domain_resolver: 'dns-gaming',
+    final: 'direct',
+    rules: [
+      { action: 'sniff', timeout: '300ms' },
+      { protocol: 'dns', action: 'hijack-dns' },
+      { ip_is_private: true, outbound: 'direct' },
+      { domain_suffix: gameDomains, outbound: 'direct' },
+    ],
+  };
+  if (!isAndroid) {
+    route.auto_detect_interface = true;
+  }
+
+  const rawConfig = {
+    log: {
+      level: 'warn',
+      timestamp: true,
+    },
+    dns: {
+      servers: dnsServers,
+      rules: [
+        {
+          domain_suffix: gameDomains,
+          server: 'dns-gaming',
+        },
+      ],
+      final: 'dns-gaming',
+      strategy: 'prefer_ipv4',
+    },
+    inbounds,
+    outbounds: [
+      {
+        type: 'direct',
+        tag: 'direct',
+      },
+    ],
+    route,
+  };
+
+  const adapted = ispProfile ? applyIspTuningToSingboxConfig(rawConfig, ispProfile) : rawConfig;
+  const validated = validateSingbox114Config(adapted, {
+    platform,
+    ispProfile,
+    applyHysteresis: false,
+    bypassIranSites: false,
+  });
+
+  return {
+    ...validated,
+    mode: 'dns_only',
+    optimizationType: gameProfile?.optimizationType || 'dns_ping_boost',
+  };
+}
+
+/**
+ * Generates a strict sing-box 1.14+ Gaming Mode JSON config.
+ * Automatically produces a zero-proxy DNS-only config when `gameProfile.optimizationType === 'dns_ping_boost'`
+ * or `dnsOnly === true`.
+ *
  * @param {{
  *   primaryDns: string;
  *   secondaryDns?: string;
  *   ipv6Primary?: string | null;
  *   bypassIranSites?: boolean;
+ *   dnsOnly?: boolean;
  *   gameProfile?: any;
  *   outbounds?: any[];
  *   personalConfigs?: any[];
@@ -109,12 +271,26 @@ export function buildHybridGamingSingboxConfig({
   secondaryDns,
   ipv6Primary = null,
   bypassIranSites = true,
+  dnsOnly = false,
   gameProfile,
   outbounds = [],
   personalConfigs = [],
   ispProfile = null,
   platform = 'desktop',
 }) {
+  // Games tagged `dns_ping_boost` apply the fastest benchmarked Gaming DNS strictly
+  // via direct routing — never forcing full-tunnel proxy overhead.
+  if (dnsOnly || gameProfile?.optimizationType === 'dns_ping_boost') {
+    return buildDnsOnlyGamingSingboxConfig({
+      primaryDns,
+      secondaryDns,
+      ipv6Primary,
+      gameProfile,
+      ispProfile,
+      platform,
+    });
+  }
+
   const safePrimary = isValidDnsIpv4(primaryDns) ? String(primaryDns).trim() : '10.202.10.10';
   const safeSecondary =
     secondaryDns && isValidDnsIpv4(secondaryDns) && String(secondaryDns).trim() !== safePrimary
@@ -123,11 +299,7 @@ export function buildHybridGamingSingboxConfig({
   const safeIpv6Primary =
     ipv6Primary && isValidDnsIpv6(ipv6Primary) ? String(ipv6Primary).trim() : null;
 
-  const gameDomains = Array.isArray(gameProfile?.testDomains)
-    ? gameProfile.testDomains
-        .map((d) => String(d || '').trim().toLowerCase())
-        .filter((d) => d.includes('.'))
-    : ['auth.riotgames.com'];
+  const gameDomains = extractGameDomains(gameProfile);
 
   const isDesktop = platform !== 'android';
   const gameProcessNames =
@@ -270,6 +442,30 @@ export function buildHybridGamingSingboxConfig({
     }
   );
 
+  /** @type {Record<string, unknown>[]} */
+  const inbounds = isDesktop
+    ? [
+        {
+          type: 'tun',
+          tag: 'tun-hybrid-gaming',
+          interface_name: 'sentra-hybrid-tun',
+          address: ['172.19.0.1/30'],
+          mtu: 1400,
+          auto_route: true,
+          strict_route: true,
+          stack: 'gvisor',
+        },
+      ]
+    : [
+        {
+          type: 'mixed',
+          tag: 'mixed-in',
+          listen: '127.0.0.1',
+          listen_port: 2080,
+          set_system_proxy: false,
+        },
+      ];
+
   const rawConfig = {
     log: {
       level: 'warn',
@@ -281,21 +477,10 @@ export function buildHybridGamingSingboxConfig({
       final: 'dns-gaming',
       strategy: 'prefer_ipv4',
     },
-    inbounds: [
-      {
-        type: 'tun',
-        tag: 'tun-hybrid-gaming',
-        interface_name: 'sentra-hybrid-tun',
-        address: ['172.19.0.1/30'],
-        mtu: 1400,
-        auto_route: true,
-        strict_route: true,
-        stack: 'gvisor',
-      },
-    ],
+    inbounds,
     outbounds: compiledOutbounds,
     route: {
-      auto_detect_interface: true,
+      ...(isDesktop ? { auto_detect_interface: true } : {}),
       default_domain_resolver: 'dns-gaming',
       final: 'direct',
       rule_set: [
@@ -312,10 +497,16 @@ export function buildHybridGamingSingboxConfig({
   };
 
   const adapted = ispProfile ? applyIspTuningToSingboxConfig(rawConfig, ispProfile) : rawConfig;
-  return validateSingbox114Config(adapted, {
+  const validated = validateSingbox114Config(adapted, {
     platform,
     ispProfile,
     applyHysteresis: true,
     bypassIranSites,
   });
+
+  return {
+    ...validated,
+    mode: hasProxyPool ? 'hybrid' : 'dns_only',
+    optimizationType: gameProfile?.optimizationType || 'anti_sanction_dns',
+  };
 }

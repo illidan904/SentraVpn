@@ -122,7 +122,7 @@ pub async fn connect_vpn(
     connect_code: Option<String>,
 ) -> Result<ClientState, String> {
     info!("Connect VPN requested by UI");
-    let _ = gaming.stop_gaming_dns(state.inner()).await;
+    let _ = gaming.stop_gaming_dns_with_handle(Some(&app), state.inner()).await;
     let proxy_port = crate::vpn_manager::find_available_port(2080);
     let mut clash_port = crate::vpn_manager::find_available_port(9090);
     if clash_port == proxy_port {
@@ -1792,6 +1792,7 @@ pub async fn probe_gaming_dns(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn apply_gaming_dns(
     provider_id: String,
     provider_name: String,
@@ -1799,6 +1800,7 @@ pub async fn apply_gaming_dns(
     secondary_dns: String,
     game_id: String,
     game_name: String,
+    optimization_type: Option<String>,
     app: AppHandle,
     state: State<'_, AppState>,
     gaming: State<'_, Arc<crate::gaming_dns::GamingDnsManager>>,
@@ -1813,6 +1815,7 @@ pub async fn apply_gaming_dns(
             secondary_dns,
             game_id,
             game_name,
+            optimization_type,
         )
         .await?;
     let s = state.lock().await;
@@ -1821,10 +1824,13 @@ pub async fn apply_gaming_dns(
 
 #[tauri::command]
 pub async fn restore_default_dns(
+    app: AppHandle,
     state: State<'_, AppState>,
     gaming: State<'_, Arc<crate::gaming_dns::GamingDnsManager>>,
 ) -> Result<ClientState, String> {
-    gaming.stop_gaming_dns(state.inner()).await?;
+    gaming
+        .stop_gaming_dns_with_handle(Some(&app), state.inner())
+        .await?;
     let s = state.lock().await;
     Ok(s.clone())
 }

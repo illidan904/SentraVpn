@@ -1,0 +1,57 @@
+appId: com.sentra.connect
+name: SentraVPN Android Smoke & Navigation E2E
+---
+# 1. Fresh launch and verify WebView renders main screen (no crash or blank screen)
+- launchApp:
+    clearState: true
+    stopApp: true
+
+- extendedWaitUntil:
+    visible:
+      text: ".*(Sentra|خانه|Home|اتصال|Connect).*"
+    timeout: 25000
+
+- takeScreenshot: "01-home-screen"
+
+# 2. Trigger initial node refresh if visible on Home
+- tapOn:
+    text: ".*(بروزرسانی|Refresh).*"
+    optional: true
+
+# 3. Navigate to Servers & Profiles view and verify nodes/profile screen renders
+- tapOn:
+    text: ".*(سرورها|Servers|پروفایل).*"
+
+- extendedWaitUntil:
+    visible:
+      text: ".*(سرور|پروفایل|Server|Profile|Auto|خودکار|بروزرسانی|Refresh).*"
+    timeout: 12000
+
+- takeScreenshot: "02-profiles-screen"
+
+# 4. Trigger node refresh from Profiles view
+- tapOn:
+    text: ".*(بروزرسانی|Refresh).*"
+    optional: true
+
+# 5. Navigate to Settings view and verify core settings controls render
+- tapOn:
+    text: ".*(تنظیمات|Settings).*"
+
+- extendedWaitUntil:
+    visible:
+      text: ".*(تنظیمات|Settings|زبان|Language|DNS|پوسته|Theme).*"
+    timeout: 12000
+
+- takeScreenshot: "03-settings-screen"
+
+# 6. Return to Home view and confirm app stays responsive
+- tapOn:
+    text: ".*(خانه|Home).*"
+
+- extendedWaitUntil:
+    visible:
+      text: ".*(اتصال|Connect|Sentra).*"
+    timeout: 10000
+
+- takeScreenshot: "04-home-return"

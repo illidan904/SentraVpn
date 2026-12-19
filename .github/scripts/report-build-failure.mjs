@@ -17,6 +17,9 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 
 const BUILD_PLATFORM = (process.env.BUILD_PLATFORM || 'github-actions').trim();
+const WORKFLOW_FILE = (process.env.WORKFLOW_FILE || '.github/workflows/release-clients.yml').trim();
+const ERROR_NAME = (process.env.ERROR_NAME || 'ClientBuildFailure').trim();
+const FAILURE_FILE_REF = (process.env.FAILURE_FILE_REF || '').trim();
 const STEP_TRACKER_FILE = (process.env.STEP_TRACKER_FILE || '').trim();
 const BUILD_LOG_FILE = (process.env.BUILD_LOG_FILE || '').trim();
 const RELEASE_TAG = (process.env.RELEASE_TAG || process.env.APP_VERSION || 'unknown').trim();
@@ -25,6 +28,7 @@ const GITHUB_REF_NAME = (process.env.GITHUB_REF_NAME || '').trim();
 const GITHUB_REPOSITORY = (process.env.GITHUB_REPOSITORY || '').trim();
 const GITHUB_RUN_ID = (process.env.GITHUB_RUN_ID || '').trim();
 const GITHUB_SERVER_URL = (process.env.GITHUB_SERVER_URL || 'https://github.com').trim();
+const GITHUB_STEP_SUMMARY = (process.env.GITHUB_STEP_SUMMARY || '').trim();
 
 const SENTRA_WORKER_URL = (
   process.env.SENTRA_WORKER_URL || 'https://pol.cyberservice.sbs'
@@ -113,24 +117,31 @@ function readBuildLogTail() {
 }
 
 function buildAiReadyBlock({ failedStep, commitSummary, runUrl, logTail, timestamp }) {
-  return [
+  const lines = [
     '=== SENTRAVPN ERROR REPORT (AI-READY) ===',
     `platform: ${BUILD_PLATFORM}`,
     `appVersion: ${RELEASE_TAG}`,
     `timestamp: ${timestamp}`,
-    `moduleOrFile: .github/workflows/release-clients.yml (${BUILD_PLATFORM})`,
+    `moduleOrFile: ${WORKFLOW_FILE} (${BUILD_PLATFORM})`,
     `actionOrRoute: ${failedStep}`,
-    'errorName: ClientBuildFailure',
-    `errorMessage: Build job "${BUILD_PLATFORM}" failed at step "${failedStep}"`,
+    `errorName: ${ERROR_NAME}`,
+    `errorMessage: Job "${BUILD_PLATFORM}" failed at step "${failedStep}"`,
     'context:',
     `  build_platform: ${BUILD_PLATFORM}`,
+    `  workflow_file: ${WORKFLOW_FILE}`,
     `  failed_step: ${failedStep}`,
+  ];
+  if (FAILURE_FILE_REF) {
+    lines.push(`  file_reference: ${FAILURE_FILE_REF}`);
+  }
+  lines.push(
     `  commit: ${commitSummary}`,
     `  ref: ${GITHUB_REF_NAME || 'unknown'}`,
     `  run_url: ${runUrl}`,
     'stackTrace:',
-    logTail,
-  ].join('\n');
+    logTail
+  );
+  return lines.join('\n');
 }
 
 async function sendViaWorker({ failedStep, commitSummary, runUrl, logTail, timestamp }) {
@@ -152,14 +163,16 @@ async function sendViaWorker({ failedStep, commitSummary, runUrl, logTail, times
       platform,
       appVersion: RELEASE_TAG,
       timestamp,
-      moduleOrFile: `.github/workflows/release-clients.yml (${BUILD_PLATFORM})`,
+      moduleOrFile: `${WORKFLOW_FILE} (${BUILD_PLATFORM})`,
       actionOrRoute: `${BUILD_PLATFORM} :: ${failedStep}`,
       errorName: `${BUILD_PLATFORM}_FAILURE`,
-      errorMessage: `Build failed on ${BUILD_PLATFORM} during step "${failedStep}"`,
+      errorMessage: `Job failed on ${BUILD_PLATFORM} during step "${failedStep}"`,
       stackTrace: logTail,
       context: {
         build_platform: BUILD_PLATFORM,
+        workflow_file: WORKFLOW_FILE,
         failed_step: failedStep,
+        ...(FAILURE_FILE_REF ? { file_reference: FAILURE_FILE_REF } : {}),
         commit: commitSummary,
         ref: GITHUB_REF_NAME || 'unknown',
         run_url: runUrl,
@@ -263,6 +276,17 @@ async function main() {
   const aiBlock = buildAiReadyBlock({ failedStep, commitSummary, runUrl, logTail, timestamp });
 
   console.log('\n' + aiBlock + '\n');
+
+  if (GITHUB_STEP_SUMMARY) {
+    try {
+      const summaryMarkdown = `\n### 🚨 SentraVPN AI-Ready Failure Report (\`${BUILD_PLATFORM}\`)\n\n\`\`\`text\n${aiBlock}\n\`\`\`\n`;
+      fs.appendFileSync(GITHUB_STEP_SUMMARY, summaryMarkdown, 'utf8');
+    } catch (summaryErr) {
+      console.warn(
+        `[BuildErrorReporter] Could not write GITHUB_STEP_SUMMARY: ${summaryErr instanceof Error ? summaryErr.message : String(summaryErr)}`
+      );
+    }
+  }
 
   const deliveredByWorker = await sendViaWorker({
     failedStep,

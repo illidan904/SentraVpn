@@ -1,17 +1,21 @@
 <div align="center" dir="rtl">
 
-# 🛡️ SentraVPN (سنترا وی‌پی‌ان)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="sentra-client/src/assets/logo-full-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="sentra-client/src/assets/logo-full-light.png" />
+  <img src="sentra-client/src/assets/logo-full.png" alt="SentraVPN" width="240" />
+</picture>
 
-**دسترسی آزاد، سریع و امن به اینترنت بدون محدودیت**
+# SentraVPN
 
-SentraVPN یک اپلیکیشن هوشمند و پرسرعت برای **اندروید**، **ویندوز** و **آیفون (iOS)** است که با استفاده از پروتکل‌های مدرن ضد فیلترینگ، انتخاب خودکار سریع‌ترین سرورها، تفکیک هوشمند ترافیک داخلی (Split Tunneling) و آپدیت خودکار، تجربه‌ای پایدار و روان برای وب‌گردی، شبکه‌های اجتماعی، استریم و دانلود فراهم می‌کند.
+**فیلترشکن رایگان، سریع و ساده — همیشه آماده اتصال، حتی در شدیدترین محدودیت‌های اینترنت.**
 
 <p>
-  <a href="https://t.me/sentraconnect_bot">
-    <img src="https://img.shields.io/badge/Telegram_Bot-@sentraconnect_bot-26A5E4?style=for-the-badge&logo=telegram&logoColor=white" alt="ربات تلگرام SentraVPN" />
-  </a>
   <a href="https://github.com/illidan904/SentraVpn/releases/latest">
-    <img src="https://img.shields.io/github/v/release/illidan904/SentraVpn?style=for-the-badge&label=%D8%A2%D8%AE%D8%B1%DB%8C%D9%86%20%D9%86%D8%B3%D8%AE%D9%87&color=10B981" alt="آخرین نسخه" />
+    <img src="https://img.shields.io/github/v/release/illidan904/SentraVpn?style=for-the-badge&label=%D8%A2%D8%AE%D8%B1%DB%8C%D9%86%20%D9%86%D8%B3%D8%AE%D9%87&color=10B981" alt="آخرین نسخه SentraVPN" />
+  </a>
+  <a href="https://t.me/sentraconnect_bot">
+    <img src="https://img.shields.io/badge/Telegram-@sentraconnect_bot-26A5E4?style=for-the-badge&logo=telegram&logoColor=white" alt="ربات تلگرام SentraVPN" />
   </a>
 </p>
 
@@ -21,119 +25,80 @@ SentraVPN یک اپلیکیشن هوشمند و پرسرعت برای **اندر
 
 <div dir="rtl">
 
-## ✨ ویژگی‌های کلیدی
+## 📥 دانلود مستقیم
 
-- **اتصال یک‌کلیکی و هوشمند:** انتخاب خودکار سریع‌ترین و پایدارترین سرور متناسب با اینترنت همراه یا خانگی شما.
-- **مقاوم در برابر محدودیت‌های شبکه:** پشتیبانی از پروتکل‌های رمزنگاری‌شده مدرن و به‌روزرسانی خودکار مسیر اتصال.
-- **باز شدن هم‌زمان سایت‌ها و اپ‌های داخلی:** عبور مستقیم ترافیک ایران بدون نیاز به قطع کردن فیلترشکن (Split Tunneling).
-- **دریافت آنی اشتراک از تلگرام:** کد ورود ۸ رقمی یا پروفایل خودآپدیت آیفون را مستقیماً از ربات رسمی [@sentraconnect_bot](https://t.me/sentraconnect_bot) دریافت کنید.
-- **پشتیبانی از به‌روزرسانی درون‌برنامه‌ای:** دریافت خودکار آخرین نسخه اپلیکیشن در اندروید و ویندوز بدون نیاز به نصب مجدد دستی.
+نسخه مناسب دستگاه خود را انتخاب کنید:
+
+</div>
+
+<div align="center" dir="rtl">
+
+| دستگاه | لینک دانلود | توضیح کوتاه |
+| :---: | :---: | :--- |
+| **ویندوز (Windows)** | <a href="https://github.com/illidan904/SentraVpn/releases/latest/download/SentraVPN-Windows-Setup-x64.exe"><img src="https://img.shields.io/badge/%D8%AF%D8%A7%D9%86%D9%84%D9%88%D8%AF%20%D9%88%DB%8C%D9%86%D8%AF%D9%88%D8%B2-.exe-0078D6?style=for-the-badge&logo=windows&logoColor=white" alt="دانلود نسخه ویندوز" /></a> | فایل نصب رسمی ویندوز ([مشاهده همه فایل‌ها](https://github.com/illidan904/SentraVpn/releases/latest)) |
+| **اندروید (Android)** | <a href="https://github.com/illidan904/SentraVpn/releases/latest/download/SentraVPN-Android-Universal.apk"><img src="https://img.shields.io/badge/%D8%AF%D8%A7%D9%86%D9%84%D9%88%D8%AF%20%D8%A7%D9%86%D8%AF%D8%B1%D9%88%DB%8C%D8%AF-.apk-3DDC84?style=for-the-badge&logo=android&logoColor=white" alt="دانلود نسخه اندروید" /></a> | مناسب برای تمام گوشی‌های اندروید ([مشاهده همه فایل‌ها](https://github.com/illidan904/SentraVpn/releases/latest)) |
+| **آیفون و سایر دستگاه‌ها (iOS)** | <a href="https://t.me/sentraconnect_bot"><img src="https://img.shields.io/badge/%D8%AF%D8%B1%DB%8C%D8%A7%D9%81%D8%AA%20%D9%84%DB%8C%D9%86%DA%A9%20%D8%A7%D8%B4%D8%AA%D8%B1%D8%A7%DA%A9-%D8%B1%D8%A8%D8%A7%D8%AA%20%D8%AA%D9%84%DA%AF%D8%B1%D8%A7%D9%85-555555?style=for-the-badge&logo=apple&logoColor=white" alt="اتصال در آیفون" /></a> | از طریق ربات تلگرام لینک اشتراک خود را بگیرید و با یک لمس به برنامه **Hiddify** اضافه کنید |
+
+</div>
 
 ---
-
-## 📥 دانلود آخرین نسخه (اندروید و ویندوز)
-
-نسخه مناسب دستگاه خود را از جدول زیر انتخاب و دانلود کنید:
-
-</div>
-
-<div align="center">
-
-<table>
-  <thead>
-    <tr>
-      <th align="center">Platform</th>
-      <th align="center">Download</th>
-    </tr>
-  </thead>
-  <tbody>
-    <tr>
-      <td align="center"><strong>Android</strong></td>
-      <td align="center">
-        <a href="https://github.com/illidan904/SentraVpn/releases/latest/download/SentraVPN-Android-Universal.apk">
-          <img src="https://img.shields.io/badge/APK-Universal-3DDC84?style=for-the-badge&logo=android&logoColor=white" alt="Download Android Universal APK" />
-        </a>
-        <a href="https://github.com/illidan904/SentraVpn/releases/latest/download/SentraVPN-Android-ARMv8.apk">
-          <img src="https://img.shields.io/badge/APK-ARMv8-3DDC84?style=for-the-badge&logo=android&logoColor=white" alt="Download Android ARMv8 APK" />
-        </a>
-        <a href="https://github.com/illidan904/SentraVpn/releases/latest/download/SentraVPN-Android-ARMv7.apk">
-          <img src="https://img.shields.io/badge/APK-ARMv7-3DDC84?style=for-the-badge&logo=android&logoColor=white" alt="Download Android ARMv7 APK" />
-        </a>
-        <a href="https://github.com/illidan904/SentraVpn/releases/latest/download/SentraVPN-Android-x64.apk">
-          <img src="https://img.shields.io/badge/APK-x64-3DDC84?style=for-the-badge&logo=android&logoColor=white" alt="Download Android x64 APK" />
-        </a>
-      </td>
-    </tr>
-    <tr>
-      <td align="center"><strong>Windows</strong></td>
-      <td align="center">
-        <a href="https://github.com/illidan904/SentraVpn/releases/latest/download/SentraVPN-Windows-Setup-x64.exe">
-          <img src="https://img.shields.io/badge/Setup-x64-0078D6?style=for-the-badge&logo=windows&logoColor=white" alt="Download Windows Setup x64" />
-        </a>
-        <a href="https://github.com/illidan904/SentraVpn/releases/latest/download/SentraVPN-Windows-Portable-x64.zip">
-          <img src="https://img.shields.io/badge/Portable-x64-0078D6?style=for-the-badge&logo=windows&logoColor=white" alt="Download Windows Portable x64" />
-        </a>
-      </td>
-    </tr>
-  </tbody>
-</table>
-
-</div>
 
 <div dir="rtl">
 
-> **راهنمای انتخاب نسخه مناسب:**
-> - **اندروید:** اگر مطمئن نیستید کدام نسخه برای گوشی شما مناسب است، نسخه **Universal** را دانلود کنید. برای گوشی‌های ۶۴ بیتی جدید با حجم کمتر، نسخه **ARMv8** پیشنهادی است.
-> - **ویندوز:** برای نصب رسمی همراه با میانبر و آپدیت خودکار نسخه **Setup x64** و برای اجرا بدون نیاز به نصب نسخه **Portable x64** را انتخاب کنید.
+## 🚀 شروع سریع در ۳ مرحله
+
+1. **دانلود کنید:** از جدول بالا نسخه مناسب ویندوز یا اندروید خود را دانلود کنید.
+2. **نصب کنید:** فایل دانلودشده را باز کنید و مراحل ساده نصب را انجام دهید.
+3. **اتصال را بزنید:** برنامه **SentraVPN** را باز کنید، کد ورود خود را از ربات [@sentraconnect_bot](https://t.me/sentraconnect_bot) بگیرید، وارد کنید و روی دکمه **اتصال** بزنید.
 
 ---
 
-## 🚀 راهنمای شروع سریع (اندروید و ویندوز)
+## ❓ سوالات متداول کوتاه
 
-1. **دریافت اشتراک از ربات تلگرام:**
-   وارد ربات رسمی [@sentraconnect_bot](https://t.me/sentraconnect_bot) شوید، دکمه **Start** را بزنید و کد ورود ۸ رقمی خود را دریافت کنید.
-2. **نصب اپلیکیشن:**
-   از جدول بالا نسخه مناسب **اندروید** یا **ویندوز** را دانلود و نصب کنید.
-3. **ورود و اتصال:**
-   برنامه **SentraVPN** را باز کنید، کد ۸ رقمی خود را وارد کنید و روی دکمه **اتصال** بزنید.
+<details>
+<summary><strong>۱. در ویندوز پیام آبی‌رنگ «Windows protected your PC» نشان داده شد، چکار کنم؟</strong></summary>
+<br />
+این پیام به‌طور عادی برای برنامه‌های تازه‌منتشرشده نمایش داده می‌شود و جای نگرانی ندارد. کافیست روی گزینه <strong>More info</strong> (اطلاعات بیشتر) کلیک کنید و سپس دکمه <strong>Run anyway</strong> (اجرا در هر صورت) را بزنید.
+</details>
 
----
+<details>
+<summary><strong>۲. در اندروید پیام «نصب از منابع ناشناس» (Install unknown apps) نمایش داده شد، چکار کنم؟</strong></summary>
+<br />
+در پنجره‌ای که باز می‌شود روی <strong>Settings / تنظیمات</strong> بزنید، گزینه اجازه نصب (<strong>Allow from this source</strong>) را روشن کنید و سپس به عقب برگردید تا نصب کامل شود.
+</details>
 
-## 🍎 راهنمای اتصال در آیفون و آیپد (iOS)
+<details>
+<summary><strong>۳. چطور برنامه را به آخرین نسخه آپدیت کنم؟</strong></summary>
+<br />
+خود برنامه هر زمان نسخه جدیدی منتشر شود به شما اطلاع می‌دهد و می‌توانید با یک کلیک آپدیت کنید. همچنین همیشه می‌توانید جدیدترین فایل را از جدول بالای همین صفحه دانلود و روی نسخه قبلی نصب کنید.
+</details>
 
-کاربران iOS می‌توانند با یک لمس پروفایل خودآپدیت SentraVPN را به اپلیکیشن‌های **Hiddify** یا **sing-box** اضافه کنند:
+<details>
+<summary><strong>۴. آیا هنگام اتصال، سایت‌ها و برنامه‌های ایرانی (بانک‌ها، اسنپ و...) باز می‌شوند؟</strong></summary>
+<br />
+بله؛ سایت‌ها و اپلیکیشن‌های داخلی به‌صورت خودکار بدون نیاز به قطع کردن SentraVPN باز می‌شوند.
+</details>
 
-1. یکی از اپلیکیشن‌های رایگان **Hiddify** (پیشنهادی) یا **sing-box** را از **App Store** نصب کنید.
-2. وارد ربات تلگرام [@sentraconnect_bot](https://t.me/sentraconnect_bot) شوید و گزینه **دریافت اشتراک / اتصال آیفون (iOS)** را انتخاب کنید.
-3. روی دکمه **افزودن خودکار به Hiddify** یا **افزودن به sing-box** بزنید تا پروفایل خودآپدیت به‌صورت خودکار وارد برنامه شود.
-   - *(در صورت نیاز به استفاده آفلاین، گزینه دریافت فایل پشتیبان `.json` نیز در منوی ربات در دسترس است.)*
-4. دکمه اتصال را در اپلیکیشن بزنید و از اینترنت آزاد لذت ببرید..
-
----
-
-## ⚙️ روند انتشار و استقرار (CI/CD)
-
-استقرار اجزای زیر با هر `push` به شاخه `main` (فقط هنگام تغییر فایل‌های مربوطه) به‌صورت خودکار انجام می‌شود و باعث انتشار نسخه جدید کلاینت نمی‌شود:
-
-- **بک‌اند، Worker و ربات تلگرام:** تغییرات `cloudflare-worker/**` (ورک‌فلوی `deploy-cloudflare.yml`)
-- **مینی‌اپ و صفحات وب:** تغییرات `miniapp/**` و `sentra-client/public/**` (ورک‌فلوی `deploy-pages.yml`)
-- **هاروستر و همگام‌سازی مصرف پنل‌ها:** تغییرات `node-harvester-go/**` (ورک‌فلوهای `node-harvester.yml` و `sync-panel-usage.yml`)
-- **بررسی سبک کلاینت (بدون انتشار):** تغییرات `sentra-client/**` فقط بررسی تایپ و تست واحد را اجرا می‌کند (ورک‌فلوی `client-ci.yml`)
-
-انتشار نسخه جدید اپلیکیشن‌های **ویندوز** و **اندروید** (و به‌روزرسانی `latest.json`) **فقط** با ارسال یک تگ نسخه با قالب `vX.Y.Z` یا اجرای دستی ورک‌فلوی `release-clients.yml` انجام می‌شود:
-
-```bash
-git tag v1.2.3
-git push origin v1.2.3
-```
+</div>
 
 ---
 
-## 💬 پشتیبانی و دریافت اشتراک
+<details>
+<summary><strong>English Quick Guide</strong></summary>
+<br />
 
-برای دریافت اشتراک، تمدید، ارتقای پلن یا ارتباط با پشتیبانی از طریق ربات رسمی تلگرام با ما در ارتباط باشید:
+**SentraVPN** is a free, fast, and easy-to-use VPN built to stay connected reliably even under heavy network restrictions.
 
-- ربات رسمی تلگرام: [@sentraconnect_bot](https://t.me/sentraconnect_bot)
-- آخرین نسخه‌ها و فایل‌های راستی‌آزمایی (`SHA256SUMS.txt`): [GitHub Releases](https://github.com/illidan904/SentraVpn/releases/latest)
+1. **Download:** Grab the latest installer from [Latest Releases](https://github.com/illidan904/SentraVpn/releases/latest) — [Windows (.exe)](https://github.com/illidan904/SentraVpn/releases/latest/download/SentraVPN-Windows-Setup-x64.exe) or [Android (.apk)](https://github.com/illidan904/SentraVpn/releases/latest/download/SentraVPN-Android-Universal.apk). For iOS and other devices, get your subscription link directly from [@sentraconnect_bot](https://t.me/sentraconnect_bot).
+2. **Install:** Open the downloaded file to install. (On Windows SmartScreen click **More info → Run anyway**; on Android allow installation from unknown sources when prompted.)
+3. **Tap Connect:** Open **SentraVPN**, enter your login code from [@sentraconnect_bot](https://t.me/sentraconnect_bot), and tap **Connect**.
+
+</details>
+
+---
+
+<div align="center" dir="rtl">
+
+ربات رسمی تلگرام و پشتیبانی: **[@sentraconnect_bot](https://t.me/sentraconnect_bot)** · [مجوز انتشار (MIT License)](LICENSE) · [مستندات توسعه‌دهندگان](docs/DEVELOPER.md)
 
 </div>

@@ -37,6 +37,7 @@ if (isCiReleaseBuild && !hasReleaseSigning) {
 
 val resolvedVersionName = (findProperty("versionName") as? String)?.trim()?.removePrefix("v")?.ifEmpty { null } ?: "1.0.15"
 val resolvedVersionCode = (findProperty("versionCode") as? String)?.trim()?.toIntOrNull() ?: 10015
+val includeX86_64 = (findProperty("includeX86_64") as? String)?.trim().equals("true", ignoreCase = true)
 
 plugins {
     id("com.android.application")
@@ -58,7 +59,11 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+            if (includeX86_64) {
+                abiFilters += listOf("x86_64", "arm64-v8a", "armeabi-v7a")
+            } else {
+                abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+            }
         }
     }
 

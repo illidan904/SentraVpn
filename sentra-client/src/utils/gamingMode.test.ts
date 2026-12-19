@@ -9,9 +9,20 @@ import gamingDnsDefault, {
   loadCustomGamingDns,
   removeCustomGamingDns,
 } from '../data/gamingDns';
-import { CATALOG_GAMES, GAME_PROFILES, GAME_SERVER_REGIONS, getGameProfileById } from '../data/gameProfiles';
+import {
+  CATALOG_GAMES,
+  GAME_PROFILES,
+  GAME_SERVER_REGIONS,
+  detectGamingPlatform,
+  getCatalogGamesForPlatform,
+  getDefaultGameIdForPlatform,
+  getGameProfileById,
+  getGameProfilesForPlatform,
+  getOptimizationBadgeInfo,
+} from '../data/gameProfiles';
 import {
   analyzeGamingConnection,
+  buildGameAwareDnsCandidatePool,
   classifySinkholeIpv4,
   detectIpv6Support,
   probeDualHopLatency,
@@ -19,7 +30,10 @@ import {
   resolveEffectiveSecondaryDns,
   runAdaptiveConnectionProbe,
 } from '../services/gamingAnalyzer';
-import { buildHybridGamingSingboxConfig } from './hybridGamingConfig';
+import {
+  buildDnsOnlyGamingSingboxConfig,
+  buildHybridGamingSingboxConfig,
+} from './hybridGamingConfig';
 import { validateSingbox114Config } from './singboxConfig';
 import {
   GAMING_DNS_PLAN_PRICE_TOMAN,
@@ -35,6 +49,7 @@ import { buildQrSvgPath, generateQrMatrix } from './qrSvg';
 import {
   IRAN_ISP_PROFILES,
   applyIspTuningToSingboxConfig,
+  getIranIspById,
   matchIranIsp,
   resolveCanonicalGamingDnsId,
   resolveIranIspOrAdaptive,
@@ -590,5 +605,197 @@ test('Game profiles include exact processNames, region endpoints, Desktop proces
   assert.ok(typeof spark.jitterMs === 'number' && spark.jitterMs >= 0);
   assert.ok(spark.polyline.split(' ').length === 14);
 });
+
+test('Android platform filtering returns only mobile games (PUBG Mobile & COD Mobile first) and excludes PC-only titles', () => {
+  assert.equal(
+    detectGamingPlatform('Mozilla/5.0 (Linux; Android 15; SM-A546E) AppleWebKit/537.36'),
+    'android'
+  );
+  assert.equal(
+    detectGamingPlatform('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'),
+    'desktop'
+  );
+  assert.equal(getDefaultGameIdForPlatform('android'), 'pubg_mobile');
+  assert.equal(getDefaultGameIdForPlatform('desktop'), 'valorant');
+
+  const androidGames = getCatalogGamesForPlatform('android');
+  const androidIds = androidGames.map((g) => g.id);
+
+  // PUBG Mobile and Call of Duty: Mobile MUST appear at the top on Android
+  assert.equal(androidIds[0], 'pubg_mobile');
+  assert.equal(androidIds[1], 'cod_mobile');
+
+  const expectedMobileAntiSanction = [
+    'pubg_mobile',
+    'cod_mobile',
+    'brawl_stars',
+    'clash_of_clans',
+    'clash_royale',
+    'wild_rift',
+    'tft_mobile',
+    'eafc_mobile',
+    'warzone_mobile',
+  ];
+  const expectedMobileDnsBoost = [
+    'free_fire',
+    'mlbb',
+    'efootball_mobile',
+    'genshin_mobile',
+    'minecraft_bedrock',
+    'arena_breakout',
+    'roblox_mobile',
+    'stumble_guys',
+    'eight_ball_pool',
+  ];
+
+  for (const id of expectedMobileAntiSanction) {
+    const profile = androidGames.find((g) => g.id === id);
+    assert.ok(profile, `Expected mobile anti-sanction game ${id} on Android`);
+    assert.equal(profile.optimizationType, 'anti_sanction_dns');
+    assert.ok(profile.platforms.includes('android'));
+    assert.ok(profile.testDomains.length >= 2);
+    assert.ok(profile.regionEndpoints.BH && profile.regionEndpoints.DE);
+  }
+
+  for (const id of expectedMobileDnsBoost) {
+    const profile = androidGames.find((g) => g.id === id);
+    assert.ok(profile, `Expected mobile DNS-ping-boost game ${id} on Android`);
+    assert.equal(profile.optimizationType, 'dns_ping_boost');
+    assert.ok(profile.platforms.includes('android'));
+    assert.ok(profile.testDomains.length >= 2);
+    assert.ok(profile.regionEndpoints.BH && profile.regionEndpoints.DE);
+  }
+
+  // PC-only titles MUST NOT appear in Android game catalog
+  for (const pcOnlyId of ['valorant', 'cs2', 'dota2', 'tarkov', 'rust', 'warzone', 'wow', 'poe2']) {
+    assert.ok(!androidIds.includes(pcOnlyId), `PC-only game ${pcOnlyId} must be excluded on Android`);
+  }
+
+  // Desktop platform filtering preserves PC games and excludes Android-only titles
+  const desktopGames = getCatalogGamesForPlatform('desktop');
+  const desktopIds = desktopGames.map((g) => g.id);
+  for (const pcId of ['valorant', 'cs2', 'dota2', 'fortnite', 'warzone', 'eafc', 'tarkov', 'rust']) {
+    assert.ok(desktopIds.includes(pcId), `Desktop catalog must retain PC title ${pcId}`);
+  }
+  for (const mobileOnlyId of ['pubg_mobile', 'cod_mobile', 'free_fire', 'mlbb', 'eight_ball_pool']) {
+    assert.ok(
+      !desktopIds.includes(mobileOnlyId),
+      `Mobile-only game ${mobileOnlyId} should not clutter Desktop catalog`
+    );
+  }
+
+  // Universal meta profile supports both platforms when includeMeta is true
+  const androidWithMeta = getGameProfilesForPlatform('android', { includeMeta: true });
+  assert.ok(androidWithMeta.some((g) => g.id === 'all'));
+
+  // Every recommendedDnsId across all profiles must resolve to a real provider in GAMING_DNS_PROVIDERS
+  const validDnsIds = new Set(GAMING_DNS_PROVIDERS.map((p) => p.id));
+  for (const profile of GAME_PROFILES) {
+    assert.ok(Array.isArray(profile.platforms) && profile.platforms.length >= 1);
+    assert.ok(
+      ['anti_sanction_dns', 'dns_ping_boost', 'vpn_gaming'].includes(profile.optimizationType)
+    );
+    for (const dnsId of profile.recommendedDnsIds || []) {
+      assert.ok(
+        validDnsIds.has(dnsId),
+        `Profile ${profile.id} references unknown DNS provider id: ${dnsId}`
+      );
+    }
+  }
+
+  // Persian optimization badge labels
+  assert.equal(getOptimizationBadgeInfo('dns_ping_boost', 'fa').label, 'بهبود پینگ با DNS');
+  assert.equal(getOptimizationBadgeInfo('anti_sanction_dns', 'fa').label, 'ضدتحریم + DNS');
+});
+
+test('Android mobile games generate valid sing-box 1.14+ configs and dns_ping_boost enforces zero-proxy DNS-only mode', () => {
+  const irancell = getIranIspById('irancell');
+  const sampleOutbounds = [
+    { id: 'de-1', tag: 'DE-Frankfurt', server_address: '198.51.100.20', server_port: 443, is_online: true },
+  ];
+
+  // 1. Non-blocked mobile game (`dns_ping_boost`, e.g., Free Fire & MLBB) MUST NOT force VPN proxy tunneling
+  for (const gameId of ['free_fire', 'mlbb', 'efootball_mobile']) {
+    const profile = getGameProfileById(gameId, 'android');
+    const built = buildHybridGamingSingboxConfig({
+      primaryDns: '1.1.1.1',
+      secondaryDns: '1.0.0.1',
+      gameProfile: profile,
+      outbounds: sampleOutbounds,
+      ispProfile: irancell,
+      platform: 'android',
+    });
+
+    assert.equal(built.valid, true, `${gameId} config errors: ${built.errors.join('; ')}`);
+    assert.equal(built.mode, 'dns_only');
+    assert.equal(built.optimizationType, 'dns_ping_boost');
+
+    const cfg = built.config as Record<string, any>;
+    assert.equal(cfg.route.final, 'direct');
+    assert.equal(cfg.route.auto_detect_interface, undefined);
+    assert.equal(cfg.outbounds.length, 1);
+    assert.equal(cfg.outbounds[0].type, 'direct');
+    assert.ok(!cfg.outbounds.some((o: any) => o.tag === 'proxy-auto' || o.type === 'socks'));
+    assert.ok(cfg.inbounds.every((ib: any) => ib.type !== 'tun'));
+    assert.ok(cfg.inbounds.some((ib: any) => ib.type === 'mixed'));
+    assert.equal(cfg.dns.final, 'dns-gaming');
+    assert.equal(cfg.dns.servers[0].server, '1.1.1.1');
+  }
+
+  // 2. Sanctioned mobile game (`anti_sanction_dns`, e.g., PUBG Mobile & COD Mobile) produces valid Android sing-box 1.14+ config
+  for (const gameId of ['pubg_mobile', 'cod_mobile', 'brawl_stars']) {
+    const profile = getGameProfileById(gameId, 'android');
+
+    const hybridAndroid = buildHybridGamingSingboxConfig({
+      primaryDns: '10.202.10.10',
+      secondaryDns: '78.157.42.100',
+      gameProfile: profile,
+      outbounds: sampleOutbounds,
+      ispProfile: irancell,
+      platform: 'android',
+    });
+    assert.equal(
+      hybridAndroid.valid,
+      true,
+      `${gameId} hybrid Android config errors: ${hybridAndroid.errors.join('; ')}`
+    );
+    const hybridCfg = hybridAndroid.config as Record<string, any>;
+    assert.equal(hybridCfg.route.auto_detect_interface, undefined);
+    assert.ok(hybridCfg.inbounds.every((ib: any) => ib.type !== 'tun'));
+    assert.equal(hybridCfg.dns.servers[0].server, '10.202.10.10');
+
+    // Explicit DNS-only mode also works cleanly for anti_sanction_dns games on Android
+    const dnsOnlyAndroid = buildDnsOnlyGamingSingboxConfig({
+      primaryDns: '10.202.10.10',
+      secondaryDns: '78.157.42.100',
+      gameProfile: profile,
+      ispProfile: irancell,
+      platform: 'android',
+    });
+    assert.equal(dnsOnlyAndroid.valid, true);
+    assert.equal(dnsOnlyAndroid.mode, 'dns_only');
+    assert.equal((dnsOnlyAndroid.config as Record<string, any>).outbounds.length, 1);
+  }
+
+  // 3. Game-aware DNS candidate pool prioritizes game recommendations accurately
+  const freeFirePool = buildGameAwareDnsCandidatePool(
+    getGameProfileById('free_fire', 'android'),
+    irancell,
+    null,
+    GAMING_DNS_PROVIDERS,
+    { includeUdpOnly: true, limit: 12 }
+  );
+  assert.equal(freeFirePool[0].id, 'cloudflare_gaming');
+
+  const pubgPool = buildGameAwareDnsCandidatePool(
+    getGameProfileById('pubg_mobile', 'android'),
+    irancell,
+    null,
+    GAMING_DNS_PROVIDERS,
+    { includeUdpOnly: true, limit: 12 }
+  );
+  assert.equal(pubgPool[0].id, 'radar_game');
+});
+
 
 

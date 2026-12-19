@@ -233,6 +233,7 @@ export interface ActiveGamingDnsState {
   game_name: string;
   applied_at: string;
   apply_mode: string;
+  optimization_type?: 'anti_sanction_dns' | 'dns_ping_boost' | 'vpn_gaming' | string;
 }
 
 export interface GamingAccessInfo {

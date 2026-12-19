@@ -605,6 +605,78 @@ pub fn build_gaming_dns_singbox_config(
     })
 }
 
+/// Builds a pure DNS-only direct sing-box 1.14+ config for Android VpnService (`gaming_dns_only` mode).
+/// Contains ZERO Netlink/TUN fields and ZERO proxy outbounds so mobile game traffic never incurs
+/// VPN tunneling latency overhead while all DNS queries resolve through the fastest benchmarked Gaming DNS.
+pub fn build_android_gaming_dns_singbox_config(
+    primary_ip: Ipv4Addr,
+    secondary_ip: Option<IpAddr>,
+    mixed_port: u16,
+) -> Value {
+    let mut servers = vec![json!({
+        "type": "udp",
+        "tag": "dns-gaming-primary",
+        "server": primary_ip.to_string(),
+        "server_port": 53
+    })];
+    if let Some(sec) = secondary_ip {
+        if sec != IpAddr::V4(primary_ip) {
+            servers.push(json!({
+                "type": "udp",
+                "tag": "dns-gaming-secondary",
+                "server": sec.to_string(),
+                "server_port": 53
+            }));
+        }
+    }
+
+    let safe_port = if mixed_port >= 1024 { mixed_port } else { 2080 };
+
+    json!({
+        "log": {
+            "level": "warn",
+            "timestamp": true
+        },
+        "dns": {
+            "servers": servers,
+            "final": "dns-gaming-primary",
+            "strategy": "prefer_ipv4"
+        },
+        "inbounds": [
+            {
+                "type": "mixed",
+                "tag": "mixed-in",
+                "listen": "127.0.0.1",
+                "listen_port": safe_port,
+                "set_system_proxy": false
+            }
+        ],
+        "outbounds": [
+            {
+                "type": "direct",
+                "tag": "direct"
+            }
+        ],
+        "route": {
+            "default_domain_resolver": "dns-gaming-primary",
+            "final": "direct",
+            "rules": [
+                { "action": "sniff", "timeout": "300ms" },
+                { "protocol": "dns", "action": "hijack-dns" },
+                { "ip_is_private": true, "outbound": "direct" }
+            ]
+        }
+    })
+}
+
+fn normalize_optimization_type(raw: Option<String>) -> String {
+    match raw.as_deref().map(str::trim) {
+        Some("dns_ping_boost") => "dns_ping_boost".to_string(),
+        Some("vpn_gaming") => "vpn_gaming".to_string(),
+        _ => "anti_sanction_dns".to_string(),
+    }
+}
+
 pub struct GamingDnsManager {
     #[cfg(not(target_os = "android"))]
     child_process: Arc<Mutex<Option<Child>>>,
@@ -675,11 +747,20 @@ impl GamingDnsManager {
     }
 
     pub async fn stop_gaming_dns(&self, app_state: &AppState) -> Result<(), String> {
+        self.stop_gaming_dns_with_handle(None, app_state).await
+    }
+
+    pub async fn stop_gaming_dns_with_handle(
+        &self,
+        app_handle: Option<&AppHandle>,
+        app_state: &AppState,
+    ) -> Result<(), String> {
         #[cfg(not(target_os = "android"))]
         let mut flushed = false;
 
         #[cfg(not(target_os = "android"))]
         {
+            let _ = app_handle;
             let mut guard = self.child_process.lock().await;
             if let Some(mut child) = guard.take() {
                 let _ = child.kill().await;
@@ -693,6 +774,20 @@ impl GamingDnsManager {
             flushed = Self::flush_os_dns_cache().await;
         }
 
+        #[cfg(target_os = "android")]
+        {
+            let had_active_dns = {
+                let s = app_state.lock().await;
+                s.active_gaming_dns.is_some()
+            };
+            if had_active_dns {
+                if let Some(handle) = app_handle {
+                    use tauri_plugin_sentra_vpn::SentraVpnPluginExt;
+                    let _ = handle.sentra_vpn().disconnect();
+                }
+            }
+        }
+
         let mut s = app_state.lock().await;
         if let Some(prev) = s.active_gaming_dns.take() {
             #[cfg(not(target_os = "android"))]
@@ -703,7 +798,7 @@ impl GamingDnsManager {
             ));
             #[cfg(target_os = "android")]
             s.logs.push(format!(
-                "[DNS] Restored default DNS (disconnected {}).",
+                "[DNS] Restored default Android DNS (disconnected {}).",
                 prev.provider_name
             ));
         }
@@ -721,11 +816,13 @@ impl GamingDnsManager {
         secondary_dns: String,
         game_id: String,
         game_name: String,
+        optimization_type: Option<String>,
     ) -> Result<ActiveGamingDnsState, String> {
         let primary_v4 = validate_dns_ipv4(&primary_dns)?;
         let secondary_opt = validate_optional_secondary_ip(&secondary_dns)?;
+        let normalized_opt_type = normalize_optimization_type(optimization_type);
 
-        {
+        let (active_proxy_port, active_clash_port) = {
             let s = app_state.lock().await;
             if matches!(
                 s.status,
@@ -736,19 +833,100 @@ impl GamingDnsManager {
                         .to_string(),
                 );
             }
-        }
+            (s.active_proxy_port, s.active_clash_port)
+        };
 
         #[cfg(target_os = "android")]
         {
-            let _ = (app_handle, &secondary_opt);
-            return Err(
-                "تغییر DNS سیستمی بدون VPN روی اندروید از طریق تنظیمات Private DNS یا کپی آی‌پی انجام می‌شود."
-                    .to_string(),
+            use tauri_plugin_sentra_vpn::SentraVpnPluginExt;
+
+            // Tear down any previous DNS-only session so SentraVpnService reloads the fresh DNS server cleanly.
+            let had_prev = {
+                let s = app_state.lock().await;
+                s.active_gaming_dns.is_some()
+            };
+            if had_prev {
+                let _ = self.stop_gaming_dns_with_handle(Some(app_handle), app_state).await;
+                tokio::time::sleep(Duration::from_millis(160)).await;
+            }
+
+            let mut android_cfg = build_android_gaming_dns_singbox_config(
+                primary_v4,
+                secondary_opt,
+                active_proxy_port,
             );
+            ConfigManager::strip_android_netlink_fields(&mut android_cfg);
+            let config_str = serde_json::to_string(&android_cfg)
+                .map_err(|e| format!("خطا در ساخت پیکربندی DNS گیمینگ اندروید: {}", e))?;
+
+            let clean_provider_name = provider_name.trim().to_string();
+            let clean_game_name = game_name.trim().to_string();
+            let server_label = format!("Gaming DNS · {} ({})", clean_provider_name, clean_game_name);
+
+            app_handle
+                .sentra_vpn()
+                .connect_with_runtime_params(
+                    config_str,
+                    false,
+                    "gaming_dns_only".to_string(),
+                    server_label,
+                    false,
+                    active_proxy_port,
+                    1500,
+                    "warn".to_string(),
+                    active_clash_port,
+                )
+                .map_err(|e| format!("خطا در فعال‌سازی DNS گیمینگ اندروید: {}", e))?;
+
+            let sec_display = secondary_opt
+                .map(|ip| ip.to_string())
+                .unwrap_or_default();
+
+            let active = ActiveGamingDnsState {
+                provider_id: provider_id.trim().to_string(),
+                provider_name: clean_provider_name,
+                primary_dns: primary_v4.to_string(),
+                secondary_dns: sec_display,
+                game_id: game_id.trim().to_string(),
+                game_name: clean_game_name,
+                applied_at: Utc::now().to_rfc3339(),
+                apply_mode: "android_dns_only".to_string(),
+                optimization_type: normalized_opt_type,
+            };
+
+            info!(
+                "Android Gaming DNS applied in zero-tunnel DNS-only mode: {} ({} / {}) for {} [{}]",
+                active.provider_name,
+                active.primary_dns,
+                active.secondary_dns,
+                active.game_name,
+                active.optimization_type
+            );
+
+            {
+                let mut s = app_state.lock().await;
+                s.dns_config.selected_dns_address = primary_v4.to_string();
+                s.active_gaming_dns = Some(active.clone());
+                s.logs.push(format!(
+                    "[DNS] [Android Gaming DNS-Only] Applied {} ({} / {}) for {} ({}).",
+                    active.provider_name,
+                    active.primary_dns,
+                    if active.secondary_dns.is_empty() {
+                        "-"
+                    } else {
+                        &active.secondary_dns
+                    },
+                    active.game_name,
+                    active.optimization_type
+                ));
+            }
+
+            Ok(active)
         }
 
         #[cfg(not(target_os = "android"))]
         {
+            let _ = (active_proxy_port, active_clash_port);
             #[cfg(target_os = "windows")]
             {
                 if !crate::commands::is_windows_admin() {
@@ -834,11 +1012,16 @@ impl GamingDnsManager {
                 game_name: game_name.trim().to_string(),
                 applied_at: Utc::now().to_rfc3339(),
                 apply_mode: "singbox_tun".to_string(),
+                optimization_type: normalized_opt_type,
             };
 
             info!(
-                "Gaming DNS applied via sing-box direct DNS hijack: {} ({} / {}), dns_flushed={}",
-                active.provider_name, active.primary_dns, active.secondary_dns, flushed
+                "Gaming DNS applied via sing-box direct DNS hijack: {} ({} / {}) [{}], dns_flushed={}",
+                active.provider_name,
+                active.primary_dns,
+                active.secondary_dns,
+                active.optimization_type,
+                flushed
             );
 
             {
@@ -846,7 +1029,7 @@ impl GamingDnsManager {
                 s.dns_config.selected_dns_address = primary_v4.to_string();
                 s.active_gaming_dns = Some(active.clone());
                 s.logs.push(format!(
-                    "[DNS] [Gaming] Applied {} ({} / {}) for {}{}.",
+                    "[DNS] [Gaming] Applied {} ({} / {}) for {} ({}){}.",
                     active.provider_name,
                     active.primary_dns,
                     if active.secondary_dns.is_empty() {
@@ -855,6 +1038,7 @@ impl GamingDnsManager {
                         &active.secondary_dns
                     },
                     active.game_name,
+                    active.optimization_type,
                     if flushed { " (OS DNS cache flushed)" } else { "" }
                 ));
             }
@@ -1228,5 +1412,27 @@ mod tests {
         assert_eq!(loaded.etag, envelope.etag);
         assert_eq!(loaded.snapshot["version"], json!("2026.12.15-abcd1234"));
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn builds_android_dns_only_config_without_netlink_or_proxy_overhead() {
+        let cfg = build_android_gaming_dns_singbox_config(
+            Ipv4Addr::new(1, 1, 1, 1),
+            Some(IpAddr::V4(Ipv4Addr::new(1, 0, 0, 1))),
+            2080,
+        );
+        assert_eq!(cfg["route"]["final"], json!("direct"));
+        assert!(cfg["route"].get("auto_detect_interface").is_none());
+        let outbounds = cfg["outbounds"].as_array().expect("outbounds array");
+        assert_eq!(outbounds.len(), 1);
+        assert_eq!(outbounds[0]["type"], json!("direct"));
+        let inbounds = cfg["inbounds"].as_array().expect("inbounds array");
+        assert_eq!(inbounds.len(), 1);
+        assert_eq!(inbounds[0]["type"], json!("mixed"));
+        assert_eq!(inbounds[0]["listen_port"], json!(2080));
+        let dns_servers = cfg["dns"]["servers"].as_array().expect("dns servers");
+        assert_eq!(dns_servers.len(), 2);
+        assert_eq!(dns_servers[0]["server"], json!("1.1.1.1"));
+        assert_eq!(dns_servers[1]["server"], json!("1.0.0.1"));
     }
 }

@@ -96,6 +96,7 @@ pub struct ActiveGamingDnsState {
     pub game_name: String,
     pub applied_at: String,
     pub apply_mode: String,
+    pub optimization_type: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

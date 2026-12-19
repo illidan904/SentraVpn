@@ -1,0 +1,461 @@
+name: Client E2E QA (Android Maestro & Windows Smoke)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*.*.*'
+  pull_request:
+    paths:
+      - 'sentra-client/**'
+      - 'sentra-core/**'
+      - '.maestro/**'
+      - '.github/workflows/client-e2e-qa.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: client-e2e-qa-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  VITE_API_BASE_URL: https://pol.cyberservice.sbs
+  SENTRA_API_BASE_URL: https://pol.cyberservice.sbs
+  SINGBOX_FALLBACK_VERSION: 1.12.12
+
+jobs:
+  android-e2e:
+    name: Android Emulator + Maestro E2E (API 34 x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GRADLE_OPTS: "-Djava.net.preferIPv4Stack=true -Dorg.gradle.internal.http.connectionTimeout=60000 -Dorg.gradle.internal.http.socketTimeout=60000"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Initialize Android E2E failure tracker
+        shell: bash
+        run: |
+          echo "STEP_TRACKER_FILE=${RUNNER_TEMP}/android-e2e-step.txt" >> "$GITHUB_ENV"
+          echo "BUILD_LOG_FILE=${RUNNER_TEMP}/android-e2e.log" >> "$GITHUB_ENV"
+          echo "Initialize Android E2E environment" > "${RUNNER_TEMP}/android-e2e-step.txt"
+          : > "${RUNNER_TEMP}/android-e2e.log"
+          mkdir -p e2e-artifacts/screenshots
+
+      - name: Enable KVM permissions for Android Emulator
+        shell: bash
+        run: |
+          if [ -e /dev/kvm ]; then
+            sudo chmod 666 /dev/kvm || true
+          fi
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: |
+            package.json
+            sentra-client/package.json
+            package-lock.json
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Gradle & Enable Caching
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: ${{ github.ref_type != 'tag' }}
+          cache-cleanup: on-success
+
+      - name: Setup Android SDK & NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018'
+
+      - name: Configure Android SDK/NDK env vars
+        shell: bash
+        run: |
+          echo "Configure Android SDK/NDK env vars" > "$STEP_TRACKER_FILE"
+          echo "ANDROID_HOME=${ANDROID_HOME:-$ANDROID_SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "NDK_HOME=${ANDROID_HOME:-$ANDROID_SDK_ROOT}/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Setup Rust with Android x86_64 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-linux-android
+
+      - name: Cache Rust dependencies (Android x86_64 E2E)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+          shared-key: android-e2e-x86_64
+
+      - name: Install workspace dependencies & Tauri CLI v2
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Install workspace dependencies & Tauri CLI v2" > "$STEP_TRACKER_FILE"
+          npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps 2>&1 | tee -a "$BUILD_LOG_FILE"
+          npm install --prefer-offline --no-save --no-audit --no-fund --legacy-peer-deps @tauri-apps/cli@2 2>&1 | tee -a "$BUILD_LOG_FILE"
+
+      - name: Stage x86_64 sing-box & tun2socks binaries for emulator debug APK
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "Stage x86_64 native binaries for Android emulator" > "$STEP_TRACKER_FILE"
+          JNI_X64="sentra-client/src-tauri/gen/android/app/src/main/jniLibs/x86_64"
+          SIDECAR_DIR="sentra-client/src-tauri/binaries"
+          mkdir -p "$JNI_X64" "$SIDECAR_DIR"
+
+          tmpdir=$(mktemp -d)
+          SB_VER="${SINGBOX_FALLBACK_VERSION}"
+          if curl -fsSL --retry 3 --retry-delay 2 \
+            "https://github.com/SagerNet/sing-box/releases/download/v${SB_VER}/sing-box-${SB_VER}-android-amd64.tar.gz" \
+            -o "$tmpdir/sb.tar.gz" || \
+            curl -fsSL --retry 3 --retry-delay 2 \
+            "https://github.com/SagerNet/sing-box/releases/download/v${SB_VER}/sing-box-${SB_VER}-linux-amd64.tar.gz" \
+            -o "$tmpdir/sb.tar.gz"; then
+            tar -xzf "$tmpdir/sb.tar.gz" -C "$tmpdir"
+            sb_bin=$(find "$tmpdir" -type f -name "sing-box" | head -n 1 || true)
+            if [ -n "$sb_bin" ] && [ -s "$sb_bin" ]; then
+              cp "$sb_bin" "$JNI_X64/libsingbox.so"
+              cp "$sb_bin" "$SIDECAR_DIR/sing-box-x86_64-linux-android"
+              chmod +x "$JNI_X64/libsingbox.so" "$SIDECAR_DIR/sing-box-x86_64-linux-android"
+            fi
+          fi
+
+          if [ ! -s "$SIDECAR_DIR/sing-box-x86_64-linux-android" ]; then
+            touch "$SIDECAR_DIR/sing-box-x86_64-linux-android"
+            chmod +x "$SIDECAR_DIR/sing-box-x86_64-linux-android"
+          fi
+
+          if curl -fsSL --retry 3 --retry-delay 2 \
+            "https://github.com/xjasonlyu/tun2socks/releases/download/v2.5.2/tun2socks-linux-amd64.zip" \
+            -o "$tmpdir/t2s.zip"; then
+            unzip -q "$tmpdir/t2s.zip" -d "$tmpdir/t2s"
+            t2s_bin=$(find "$tmpdir/t2s" -type f -name "tun2socks-*" | head -n 1 || true)
+            if [ -n "$t2s_bin" ] && [ -s "$t2s_bin" ]; then
+              cp "$t2s_bin" "$JNI_X64/libtun2socks.so"
+              chmod +x "$JNI_X64/libtun2socks.so"
+            fi
+          fi
+          rm -rf "$tmpdir"
+
+      - name: Ensure Android Gradle Maven repositories
+        working-directory: sentra-client/src-tauri/gen/android
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Ensure Android Gradle Maven repositories" > "$STEP_TRACKER_FILE"
+          node -e '
+            const fs = require("fs");
+            const repoLines = [
+              "        mavenCentral()",
+              "        google()",
+              "        gradlePluginPortal()",
+              "        maven { url = uri(\"https://jitpack.io\") }",
+            ].join("\n");
+            const settingsPath = "settings.gradle.kts";
+            const settingsContent = fs.readFileSync(settingsPath, "utf8");
+            const bodyStart = settingsContent.indexOf("rootProject.name");
+            const settingsTail = bodyStart >= 0 ? settingsContent.slice(bodyStart) : settingsContent;
+            const settingsHeader = [
+              "pluginManagement {",
+              "    repositories {",
+              repoLines,
+              "    }",
+              "}",
+              "dependencyResolutionManagement {",
+              "    repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)",
+              "    repositories {",
+              repoLines,
+              "    }",
+              "}",
+              ""
+            ].join("\n");
+            fs.writeFileSync(settingsPath, settingsHeader + settingsTail);
+          ' 2>&1 | tee -a "$BUILD_LOG_FILE"
+
+      - name: Build frontend bundle & Android x86_64 debug APK
+        shell: bash
+        env:
+          ORG_GRADLE_PROJECT_includeX86_64: "true"
+        run: |
+          set -euo pipefail
+          echo "Build frontend bundle & Android x86_64 debug APK" > "$STEP_TRACKER_FILE"
+          npm run build --workspace=sentra-connect 2>&1 | tee -a "$BUILD_LOG_FILE"
+          ANDROID_ASSETS_DIR="sentra-client/src-tauri/gen/android/app/src/main/assets"
+          rm -rf "$ANDROID_ASSETS_DIR"
+          mkdir -p "$ANDROID_ASSETS_DIR"
+          cp -a sentra-client/dist/. "$ANDROID_ASSETS_DIR/"
+
+          cd sentra-client
+          npm run tauri -- android build --debug --apk --target x86_64 2>&1 | tee -a "$BUILD_LOG_FILE"
+
+      - name: Locate built Android debug APK
+        id: find-apk
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Locate built Android debug APK" > "$STEP_TRACKER_FILE"
+          APK_ROOT="sentra-client/src-tauri/gen/android/app/build/outputs/apk"
+          DEBUG_APK=$(find "$APK_ROOT" -type f -name "*debug*.apk" | sort | head -n 1 || true)
+          if [ -z "$DEBUG_APK" ] || [ ! -s "$DEBUG_APK" ]; then
+            echo "::error::Built Android debug APK not found under $APK_ROOT" | tee -a "$BUILD_LOG_FILE"
+            find "$APK_ROOT" -type f 2>/dev/null | tee -a "$BUILD_LOG_FILE" || true
+            exit 1
+          fi
+          echo "Found debug APK: $DEBUG_APK ($(stat -c%s "$DEBUG_APK") bytes)" | tee -a "$BUILD_LOG_FILE"
+          echo "DEBUG_APK=${GITHUB_WORKSPACE}/${DEBUG_APK}" >> "$GITHUB_ENV"
+
+      - name: Run Maestro E2E & Logcat Crash Gate on Android Emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          profile: pixel_6
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          disable-animations: true
+          script: |
+            set -euo pipefail
+            echo "Install Maestro CLI & debug APK on Android emulator" > "$STEP_TRACKER_FILE"
+            curl -fsSL "https://get.maestro.mobile.dev" | bash
+            export PATH="$HOME/.maestro/bin:$PATH"
+            maestro --version | tee -a "$BUILD_LOG_FILE"
+
+            adb wait-for-device
+            adb install -r -g "$DEBUG_APK" 2>&1 | tee -a "$BUILD_LOG_FILE"
+            adb logcat -c
+
+            echo "Run Maestro smoke E2E (.maestro/smoke.yaml)" > "$STEP_TRACKER_FILE"
+            MAESTRO_EXIT=0
+            maestro test --debug-output e2e-artifacts/maestro-debug .maestro/smoke.yaml 2>&1 | tee -a "$BUILD_LOG_FILE" || MAESTRO_EXIT=$?
+
+            # Collect screenshots generated by Maestro in workspace root or debug dir
+            find . -maxdepth 2 -type f -name "*.png" -exec mv {} e2e-artifacts/screenshots/ \; 2>/dev/null || true
+
+            echo "Capture adb logcat & assert zero fatal crashes" > "$STEP_TRACKER_FILE"
+            adb logcat -d > e2e-artifacts/android-logcat.txt || true
+
+            CRASH_HITS=$(grep -nE "FATAL EXCEPTION|ANR in|SingboxAutoRollback|bad file descriptor" e2e-artifacts/android-logcat.txt || true)
+            if [ -n "$CRASH_HITS" ]; then
+              {
+                echo "=== FORBIDDEN ANDROID LOGCAT CRASH SIGNATURES DETECTED ==="
+                echo "$CRASH_HITS" | head -n 40
+              } | tee -a "$BUILD_LOG_FILE"
+              exit 1
+            fi
+
+            if [ "$MAESTRO_EXIT" -ne 0 ]; then
+              echo "Maestro E2E smoke test exited with status $MAESTRO_EXIT" | tee -a "$BUILD_LOG_FILE"
+              echo "=== Last 40 Android logcat lines ===" >> "$BUILD_LOG_FILE"
+              tail -n 40 e2e-artifacts/android-logcat.txt >> "$BUILD_LOG_FILE" || true
+              exit "$MAESTRO_EXIT"
+            fi
+
+      - name: Upload Android E2E screenshots, Maestro report & logcat
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-e2e-artifacts
+          path: e2e-artifacts/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Report android-e2e failure (AI-Ready)
+        if: failure()
+        shell: bash
+        env:
+          BUILD_PLATFORM: android-e2e
+          WORKFLOW_FILE: .github/workflows/client-e2e-qa.yml
+          ERROR_NAME: AndroidMaestroE2EFailure
+          FAILURE_FILE_REF: .maestro/smoke.yaml / SentraVpnService.kt
+          SENTRA_WORKER_URL: ${{ secrets.SENTRA_WORKER_URL || vars.SENTRA_API_BASE_URL || 'https://pol.cyberservice.sbs' }}
+          QUALITY_ENGINE_SECRET: ${{ secrets.QUALITY_ENGINE_SECRET }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID || secrets.ADMIN_TELEGRAM_ID }}
+          TELEGRAM_LOG_TOPIC_ID: ${{ secrets.TELEGRAM_LOG_TOPIC_ID }}
+        run: node .github/scripts/report-build-failure.mjs
+
+  windows-smoke:
+    name: Windows Client Smoke Test (x86_64)
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Initialize Windows smoke failure tracker
+        shell: pwsh
+        run: |
+          $stepFile = Join-Path $env:RUNNER_TEMP "windows-smoke-step.txt"
+          $logFile = Join-Path $env:RUNNER_TEMP "windows-smoke.log"
+          "STEP_TRACKER_FILE=$stepFile" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "BUILD_LOG_FILE=$logFile" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "Initialize Windows smoke environment" | Set-Content -Path $stepFile -Encoding utf8
+          "" | Set-Content -Path $logFile -Encoding utf8
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: |
+            package.json
+            sentra-client/package.json
+            package-lock.json
+
+      - name: Setup Rust stable (x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Rust dependencies (Windows smoke)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+          shared-key: windows-smoke-x64
+
+      - name: Install workspace dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          "Install workspace dependencies" | Set-Content -Path $env:STEP_TRACKER_FILE -Encoding utf8
+          npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps 2>&1 | Tee-Object -FilePath $env:BUILD_LOG_FILE -Append
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run sentra-client TypeScript typecheck, unit tests & web build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          "Run sentra-client typecheck, tests & web build" | Set-Content -Path $env:STEP_TRACKER_FILE -Encoding utf8
+          npm --prefix sentra-client run typecheck 2>&1 | Tee-Object -FilePath $env:BUILD_LOG_FILE -Append
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm --prefix sentra-client test 2>&1 | Tee-Object -FilePath $env:BUILD_LOG_FILE -Append
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm --prefix sentra-client run build 2>&1 | Tee-Object -FilePath $env:BUILD_LOG_FILE -Append
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Stage Windows sing-box sidecar binary
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          "Stage Windows sing-box sidecar binary" | Set-Content -Path $env:STEP_TRACKER_FILE -Encoding utf8
+          $binDir = "sentra-client/src-tauri/binaries"
+          New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+          $targetSidecar = Join-Path $binDir "sing-box-x86_64-pc-windows-msvc.exe"
+          $sbVer = $env:SINGBOX_FALLBACK_VERSION
+          $zipPath = Join-Path $env:RUNNER_TEMP "sing-box-win.zip"
+          $extractDir = Join-Path $env:RUNNER_TEMP "sing-box-win"
+          try {
+            Invoke-WebRequest -Uri "https://github.com/SagerNet/sing-box/releases/download/v$sbVer/sing-box-$sbVer-windows-amd64.zip" -OutFile $zipPath -MaximumRedirection 5
+            if (Test-Path $extractDir) { Remove-Item -Recurse -Force $extractDir }
+            Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+            $sbExe = Get-ChildItem -Path $extractDir -Recurse -Filter "sing-box.exe" | Select-Object -First 1
+            if ($sbExe) {
+              Copy-Item -Path $sbExe.FullName -Destination $targetSidecar -Force
+            }
+          } catch {
+            Write-Warning "Could not download sing-box Windows archive ($($_.Exception.Message)); creating placeholder for smoke test."
+          }
+          if (-not (Test-Path $targetSidecar)) {
+            New-Item -ItemType File -Path $targetSidecar -Force | Out-Null
+          }
+
+      - name: Run cargo test on Windows target
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          "Run cargo test (x86_64-pc-windows-msvc)" | Set-Content -Path $env:STEP_TRACKER_FILE -Encoding utf8
+          cargo test --manifest-path sentra-client/src-tauri/Cargo.toml --target x86_64-pc-windows-msvc 2>&1 | Tee-Object -FilePath $env:BUILD_LOG_FILE -Append
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Compile Windows binary, verify PE header & run startup smoke launch
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          "Build Windows binary & run PE + startup smoke check" | Set-Content -Path $env:STEP_TRACKER_FILE -Encoding utf8
+          cargo build --manifest-path sentra-client/src-tauri/Cargo.toml --target x86_64-pc-windows-msvc 2>&1 | Tee-Object -FilePath $env:BUILD_LOG_FILE -Append
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $workspaceDebugDir = "target/x86_64-pc-windows-msvc/debug"
+          $legacyDebugDir = "sentra-client/src-tauri/target/x86_64-pc-windows-msvc/debug"
+          $debugDir = if (Test-Path $workspaceDebugDir) { $workspaceDebugDir } else { $legacyDebugDir }
+
+          $exe = Get-ChildItem -Path $debugDir -Filter "*.exe" | Where-Object {
+            $_.Name -notlike "*build-script*" -and $_.Name -notlike "sing-box*"
+          } | Select-Object -First 1
+          if (-not $exe) {
+            throw "Compiled Windows executable not found in $debugDir"
+          }
+          Write-Host "Inspecting PE header of $($exe.FullName) ($($exe.Length) bytes)..."
+
+          # 1. Verify valid x64 Windows PE header (MZ -> e_lfanew -> PE\0\0 -> Machine 0x8664)
+          $bytes = [System.IO.File]::ReadAllBytes($exe.FullName)
+          if ($bytes.Length -lt 256) {
+            throw "Windows binary is unexpectedly small ($($bytes.Length) bytes)"
+          }
+          if ($bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) {
+            throw "Invalid DOS MZ header in $($exe.FullName)"
+          }
+          $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+          if ($peOffset -le 0 -or ($peOffset + 6) -gt $bytes.Length) {
+            throw "Invalid PE header offset ($peOffset) in $($exe.FullName)"
+          }
+          if ($bytes[$peOffset] -ne 0x50 -or $bytes[$peOffset + 1] -ne 0x45 -or $bytes[$peOffset + 2] -ne 0x00 -or $bytes[$peOffset + 3] -ne 0x00) {
+            throw "Invalid PE signature at offset $peOffset in $($exe.FullName)"
+          }
+          $machine = [BitConverter]::ToUInt16($bytes, $peOffset + 4)
+          if ($machine -ne 0x8664) {
+            throw ("Expected PE Machine 0x8664 (AMD64), got 0x{0:X4}" -f $machine)
+          }
+          Write-Host ("PE header verified: MZ + PE\0\0 + AMD64 (0x{0:X4})" -f $machine) | Tee-Object -FilePath $env:BUILD_LOG_FILE -Append
+
+          # 2. Startup smoke launch: ensure binary launches without immediate panic/crash
+          $stdoutFile = Join-Path $env:RUNNER_TEMP "win-smoke-stdout.log"
+          $stderrFile = Join-Path $env:RUNNER_TEMP "win-smoke-stderr.log"
+          $proc = Start-Process -FilePath $exe.FullName -PassThru -RedirectStandardOutput $stdoutFile -RedirectStandardError $stderrFile
+          Start-Sleep -Seconds 4
+          if ($proc.HasExited) {
+            $code = $proc.ExitCode
+            if (Test-Path $stdoutFile) { Get-Content $stdoutFile | Tee-Object -FilePath $env:BUILD_LOG_FILE -Append }
+            if (Test-Path $stderrFile) { Get-Content $stderrFile | Tee-Object -FilePath $env:BUILD_LOG_FILE -Append }
+            if ($code -ne 0) {
+              throw "Windows binary crashed immediately on startup (exit code $code)"
+            }
+            Write-Host "Windows binary exited cleanly with code 0 during smoke window." | Tee-Object -FilePath $env:BUILD_LOG_FILE -Append
+          } else {
+            Write-Host "Windows binary stayed alive for 4s smoke window (PID $($proc.Id)); stopping cleanly." | Tee-Object -FilePath $env:BUILD_LOG_FILE -Append
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            if (Test-Path $stderrFile) {
+              $errText = Get-Content $stderrFile -Raw
+              if ($errText -and ($errText -match "panicked at|fatal runtime error")) {
+                $errText | Out-File -FilePath $env:BUILD_LOG_FILE -Append -Encoding utf8
+                throw "Panic detected in Windows startup stderr output"
+              }
+            }
+          }
+
+      - name: Report windows-smoke failure (AI-Ready)
+        if: failure()
+        shell: pwsh
+        env:
+          BUILD_PLATFORM: windows-smoke
+          WORKFLOW_FILE: .github/workflows/client-e2e-qa.yml
+          ERROR_NAME: WindowsClientSmokeFailure
+          FAILURE_FILE_REF: sentra-client/src-tauri/src/lib.rs
+          SENTRA_WORKER_URL: ${{ secrets.SENTRA_WORKER_URL || vars.SENTRA_API_BASE_URL || 'https://pol.cyberservice.sbs' }}
+          QUALITY_ENGINE_SECRET: ${{ secrets.QUALITY_ENGINE_SECRET }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID || secrets.ADMIN_TELEGRAM_ID }}
+          TELEGRAM_LOG_TOPIC_ID: ${{ secrets.TELEGRAM_LOG_TOPIC_ID }}
+        run: node .github/scripts/report-build-failure.mjs

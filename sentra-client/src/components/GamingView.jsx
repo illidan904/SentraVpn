@@ -30,10 +30,14 @@ import {
 } from 'lucide-react';
 import { GAMING_DNS_PROVIDERS } from '../data/gamingDns';
 import {
-  CATALOG_GAMES,
-  GAME_PROFILES,
   GAME_SERVER_REGIONS,
+  detectGamingPlatform,
+  getCatalogGamesForPlatform,
+  getDefaultGameIdForPlatform,
+  getDefaultPinnedGameIdsForPlatform,
   getGameProfileById,
+  getOptimizationBadgeInfo,
+  normalizeGamingPlatform,
 } from '../data/gameProfiles.js';
 import {
   buildAdaptiveUnknownIspProfile,
@@ -43,6 +47,7 @@ import {
 import {
   analyzeGamingConnection,
   benchmarkWireguardGamingNodes,
+  buildGameAwareDnsCandidatePool,
   connectGamingDns,
   connectWireguardGamingNode,
   detectIpv6Support,
@@ -67,23 +72,13 @@ import {
 import { buildQrSvgPath, generateQrMatrix } from '../utils/qrSvg';
 import {
   activateGamingSession,
+  detectClientPlatform,
   fetchWireguardGamingNodes,
   isTauriRuntime,
 } from '../services/api';
 import { t } from '../i18n/translations';
 
-const PINNED_GAMES_STORAGE_KEY = 'sentra_pinned_games_v1';
 const TARGET_REGION_STORAGE_KEY = 'sentra_gaming_target_region_v1';
-const DEFAULT_PINNED_GAME_IDS = [
-  'valorant',
-  'cs2',
-  'dota2',
-  'lol',
-  'fortnite',
-  'warzone',
-  'apex',
-  'pubg',
-];
 
 const LOCKED_WG_REGIONS = [
   { code: 'BH', nameEn: 'Bahrain Gaming', nameFa: 'وایرگارد بحرین', regionEn: 'Middle East', regionFa: 'خاورمیانه' },
@@ -107,26 +102,33 @@ const GAME_ICON_MAP = {
   globe: Globe,
 };
 
-function loadPinnedGameIds() {
-  if (typeof localStorage === 'undefined') return [...DEFAULT_PINNED_GAME_IDS];
+function getPinnedStorageKey(platform) {
+  return platform === 'android' ? 'sentra_pinned_games_android_v1' : 'sentra_pinned_games_v1';
+}
+
+function loadPinnedGameIds(platform, catalogGames) {
+  const defaults = getDefaultPinnedGameIdsForPlatform(platform);
+  if (typeof localStorage === 'undefined') return defaults;
   try {
-    const raw = localStorage.getItem(PINNED_GAMES_STORAGE_KEY);
-    if (!raw) return [...DEFAULT_PINNED_GAME_IDS];
+    const raw = localStorage.getItem(getPinnedStorageKey(platform));
+    if (!raw) return defaults;
     const parsed = JSON.parse(raw);
     if (Array.isArray(parsed)) {
-      const valid = parsed.filter((id) => typeof id === 'string' && CATALOG_GAMES.some((g) => g.id === id));
-      return valid.length > 0 ? valid : [...DEFAULT_PINNED_GAME_IDS];
+      const valid = parsed.filter(
+        (id) => typeof id === 'string' && catalogGames.some((g) => g.id === id)
+      );
+      return valid.length > 0 ? valid : defaults;
     }
   } catch {
     // ignore storage errors
   }
-  return [...DEFAULT_PINNED_GAME_IDS];
+  return defaults;
 }
 
-function savePinnedGameIds(ids) {
+function savePinnedGameIds(platform, ids) {
   if (typeof localStorage === 'undefined') return;
   try {
-    localStorage.setItem(PINNED_GAMES_STORAGE_KEY, JSON.stringify(ids));
+    localStorage.setItem(getPinnedStorageKey(platform), JSON.stringify(ids));
   } catch {
     // ignore storage errors
   }
@@ -158,39 +160,50 @@ function getLatencyColorClass(ms) {
 }
 
 /**
- * Selects a fast, prioritized internal DNS candidate subset for silent background optimization:
- * puts ISP-recommended + crowdsourced resolvers first, plus top anti-sanction & low-ping global resolvers.
+ * Selects a fast, prioritized internal DNS candidate subset tailored to the game's
+ * optimization mode (`dns_ping_boost` vs `anti_sanction_dns`) and detected Iranian ISP.
  */
-function buildSilentDnsCandidatePool(activeIspProfile, ispInfo) {
-  const priorityIds = new Set();
-  const recList = Array.isArray(ispInfo?.recommendations) ? ispInfo.recommendations : [];
-  for (const item of recList) {
-    if (item?.dns_id) priorityIds.add(resolveCanonicalGamingDnsId(item.dns_id));
-  }
-  const ispIds = [
-    ...(Array.isArray(activeIspProfile?.recommendedDns) ? activeIspProfile.recommendedDns : []),
-    ...(Array.isArray(ispInfo?.recommendedDns) ? ispInfo.recommendedDns : []),
-    ...(Array.isArray(ispInfo?.recommended_dns_ids) ? ispInfo.recommended_dns_ids : []),
-  ];
-  for (const rawId of ispIds) {
-    priorityIds.add(resolveCanonicalGamingDnsId(rawId));
-  }
+function buildSilentDnsCandidatePool(gameProfile, activeIspProfile, ispInfo) {
+  const normalizedIspInfo = ispInfo
+    ? {
+        ...ispInfo,
+        recommendations: Array.isArray(ispInfo.recommendations)
+          ? ispInfo.recommendations.map((item) => ({
+              ...item,
+              dns_id: item?.dns_id ? resolveCanonicalGamingDnsId(item.dns_id) : item?.dns_id,
+            }))
+          : [],
+        recommendedDns: Array.isArray(ispInfo.recommendedDns)
+          ? ispInfo.recommendedDns.map((id) => resolveCanonicalGamingDnsId(id))
+          : [],
+        recommended_dns_ids: Array.isArray(ispInfo.recommended_dns_ids)
+          ? ispInfo.recommended_dns_ids.map((id) => resolveCanonicalGamingDnsId(id))
+          : [],
+      }
+    : null;
 
-  const prioritized = [];
-  const secondary = [];
-  for (const provider of GAMING_DNS_PROVIDERS) {
-    if (priorityIds.has(provider.id)) {
-      prioritized.push(provider);
-    } else if (provider.doh || isTauriRuntime()) {
-      secondary.push(provider);
-    }
-  }
-  return [...prioritized, ...secondary].slice(0, 24);
+  const normalizedIspProfile = activeIspProfile
+    ? {
+        ...activeIspProfile,
+        recommendedDns: Array.isArray(activeIspProfile.recommendedDns)
+          ? activeIspProfile.recommendedDns.map((id) => resolveCanonicalGamingDnsId(id))
+          : [],
+      }
+    : null;
+
+  return buildGameAwareDnsCandidatePool(
+    gameProfile,
+    normalizedIspProfile,
+    normalizedIspInfo,
+    GAMING_DNS_PROVIDERS,
+    { includeUdpOnly: isTauriRuntime(), limit: 24 }
+  );
 }
 
 /**
  * @param {{
  *   lang: import('../i18n/translations').Language;
+ *   platformOverride?: 'desktop' | 'android';
  *   session?: import('../types/sentra').PersistedSession | null;
  *   subscription?: import('../types/sentra').BootstrapResponse['subscription'] | null;
  *   gamingAccess?: import('../types/sentra').GamingAccessInfo | null;
@@ -208,6 +221,7 @@ function buildSilentDnsCandidatePool(activeIspProfile, ispInfo) {
  */
 export const GamingView = ({
   lang,
+  platformOverride,
   session = null,
   subscription = null,
   gamingAccess = null,
@@ -223,17 +237,39 @@ export const GamingView = ({
   onPushLog,
 }) => {
   const isTauri = isTauriRuntime();
-  const [selectedGameId, setSelectedGameId] = useState(
-    () => activeGamingDns?.game_id || 'valorant'
+  const gamingPlatform = useMemo(
+    () =>
+      normalizeGamingPlatform(
+        platformOverride || detectClientPlatform() || detectGamingPlatform()
+      ),
+    [platformOverride]
   );
-  const [viewMode, setViewMode] = useState(() => (isTauri ? 'my_games' : 'all_games'));
+  const isAndroid = gamingPlatform === 'android';
+  const platformCatalogGames = useMemo(
+    () => getCatalogGamesForPlatform(gamingPlatform),
+    [gamingPlatform]
+  );
+
+  const [selectedGameId, setSelectedGameId] = useState(() => {
+    const activeId = activeGamingDns?.game_id;
+    if (activeId && platformCatalogGames.some((g) => g.id === activeId)) {
+      return activeId;
+    }
+    return getDefaultGameIdForPlatform(gamingPlatform);
+  });
+  const [viewMode, setViewMode] = useState(() =>
+    isTauri && !isAndroid ? 'my_games' : 'all_games'
+  );
+  const [optimizationFilter, setOptimizationFilter] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedRegion, setSelectedRegion] = useState(getInitialTargetRegion);
 
-  // Desktop auto-detected installed games & Web pinned games
+  // Desktop auto-detected installed games & platform-scoped pinned games
   const [installedGamesMap, setInstalledGamesMap] = useState({});
   const [scanningInstalled, setScanningInstalled] = useState(false);
-  const [pinnedGameIds, setPinnedGameIds] = useState(() => loadPinnedGameIds());
+  const [pinnedGameIds, setPinnedGameIds] = useState(() =>
+    loadPinnedGameIds(gamingPlatform, platformCatalogGames)
+  );
 
   // Access & 24h Trial Live Clock
   const [localGamingAccess, setLocalGamingAccess] = useState(gamingAccess);
@@ -304,8 +340,12 @@ export const GamingView = ({
   }, [entitlement.isTrialActive]);
 
   const selectedGame = useMemo(
-    () => getGameProfileById(selectedGameId),
-    [selectedGameId]
+    () => getGameProfileById(selectedGameId, gamingPlatform),
+    [selectedGameId, gamingPlatform]
+  );
+  const selectedGameBadge = useMemo(
+    () => getOptimizationBadgeInfo(selectedGame?.optimizationType, lang),
+    [selectedGame?.optimizationType, lang]
   );
 
   // Strictly automatic ISP detection + roaming refresh (no manual ISP selector)
@@ -368,9 +408,9 @@ export const GamingView = ({
     };
   }, []);
 
-  // Desktop: auto-detect installed games on mount via native Rust `scan_installed_games`
+  // Desktop only: auto-detect installed PC games via native Rust `scan_installed_games`
   const runInstalledGamesScan = useCallback(async () => {
-    if (!isTauri) return;
+    if (!isTauri || isAndroid) return;
     setScanningInstalled(true);
     try {
       const detected = await scanInstalledGames();
@@ -387,7 +427,7 @@ export const GamingView = ({
     } finally {
       setScanningInstalled(false);
     }
-  }, [isTauri, onPushLog]);
+  }, [isTauri, isAndroid, onPushLog]);
 
   useEffect(() => {
     void runInstalledGamesScan();
@@ -425,7 +465,10 @@ export const GamingView = ({
   useEffect(() => {
     if (!hasActiveGamingSession) return;
     let cancelled = false;
-    const activeGameProfile = getGameProfileById(activeGamingDns?.game_id || selectedGameId);
+    const activeGameProfile = getGameProfileById(
+      activeGamingDns?.game_id || selectedGameId,
+      gamingPlatform
+    );
     const runProbe = async () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       const sample = await probeDualHopLatency(activeGameProfile);
@@ -451,17 +494,17 @@ export const GamingView = ({
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [hasActiveGamingSession, activeGamingDns?.game_id, selectedGameId]);
+  }, [hasActiveGamingSession, activeGamingDns?.game_id, selectedGameId, gamingPlatform]);
 
-  // Restore Desktop OS DNS cleanly on window unload
+  // Restore Desktop OS DNS cleanly on window unload (on Android, VpnService runs in background)
   useEffect(() => {
-    if (!isTauri || !activeGamingDns) return;
+    if (!isTauri || isAndroid || !activeGamingDns) return;
     const handleUnload = () => {
       void disconnectGamingDns();
     };
     window.addEventListener('beforeunload', handleUnload);
     return () => window.removeEventListener('beforeunload', handleUnload);
-  }, [isTauri, activeGamingDns]);
+  }, [isTauri, isAndroid, activeGamingDns]);
 
   useEffect(() => {
     return () => {
@@ -493,15 +536,18 @@ export const GamingView = ({
   );
   const telegramBuyGamingDnsUrl = `https://t.me/${safeBotUsername}?start=buy_gaming_dns`;
 
-  const handleTogglePin = useCallback((gameId, event) => {
-    event?.stopPropagation?.();
-    setPinnedGameIds((prev) => {
-      const exists = prev.includes(gameId);
-      const next = exists ? prev.filter((id) => id !== gameId) : [gameId, ...prev];
-      savePinnedGameIds(next);
-      return next;
-    });
-  }, []);
+  const handleTogglePin = useCallback(
+    (gameId, event) => {
+      event?.stopPropagation?.();
+      setPinnedGameIds((prev) => {
+        const exists = prev.includes(gameId);
+        const next = exists ? prev.filter((id) => id !== gameId) : [gameId, ...prev];
+        savePinnedGameIds(gamingPlatform, next);
+        return next;
+      });
+    },
+    [gamingPlatform]
+  );
 
   const handleSelectRegion = useCallback((nextRegion) => {
     setSelectedRegion(nextRegion);
@@ -568,7 +614,7 @@ export const GamingView = ({
         const permitted = await verifyGamingSessionEntitlement();
         if (!permitted || controller.signal.aborted) return;
 
-        const candidatePool = buildSilentDnsCandidatePool(activeIspProfile, ispInfo);
+        const candidatePool = buildSilentDnsCandidatePool(game, activeIspProfile, ispInfo);
 
         const [regionRes, dnsBench, adaptiveRes] = await Promise.all([
           probeGameServerRegions(game),
@@ -708,16 +754,18 @@ export const GamingView = ({
       GAMING_DNS_PROVIDERS[0].secondary;
 
     try {
+      const isDnsOnlyGame = selectedGame?.optimizationType === 'dns_ping_boost';
       const compiled = buildHybridGamingSingboxConfig({
         primaryDns: chosenPrimary,
         secondaryDns: chosenSecondary,
         ipv6Primary: ipv6Supported ? lastBestDnsResult?.provider?.ipv6Primary || null : null,
         bypassIranSites,
+        dnsOnly: isDnsOnlyGame,
         gameProfile: selectedGame,
-        outbounds,
-        personalConfigs,
+        outbounds: isDnsOnlyGame ? [] : outbounds,
+        personalConfigs: isDnsOnlyGame ? [] : personalConfigs,
         ispProfile: activeIspProfile,
-        platform: 'desktop',
+        platform: gamingPlatform,
       });
       await navigator.clipboard.writeText(JSON.stringify(compiled.config, null, 2));
       onShowToast?.('success', t(lang, 'gamingHybridCopiedToast'));
@@ -734,6 +782,7 @@ export const GamingView = ({
     outbounds,
     personalConfigs,
     activeIspProfile,
+    gamingPlatform,
     lang,
     onShowToast,
   ]);
@@ -830,7 +879,7 @@ export const GamingView = ({
           primaryDns: chosenPrimary,
           secondaryDns: chosenSecondary,
           bypassIranSites,
-          platform: 'desktop',
+          platform: gamingPlatform,
         });
         setActiveWgTunnel(res.activeState);
         onShowToast?.(
@@ -853,6 +902,7 @@ export const GamingView = ({
       selectedGame,
       activeIspProfile,
       bypassIranSites,
+      gamingPlatform,
       lang,
       onShowToast,
     ]
@@ -907,22 +957,31 @@ export const GamingView = ({
     [activeGamingDns, lastBestDnsResult, activeIspProfile]
   );
 
-  // Build visible games list: installed games first on Desktop, pinned games first on Web
+  // Build visible platform-scoped games list:
+  // - Android: strictly mobile games (PUBG Mobile & COD Mobile first), optional optimization filter
+  // - Desktop: PC games with installed games first on Desktop, pinned games first on Web
   const visibleGames = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const installedIds = new Set(Object.keys(installedGamesMap));
     const pinnedSet = new Set(pinnedGameIds);
 
-    let list = CATALOG_GAMES;
-    if (viewMode === 'my_games' && !q && installedIds.size > 0) {
-      const mySubset = CATALOG_GAMES.filter((g) => installedIds.has(g.id) || pinnedSet.has(g.id));
+    let list = platformCatalogGames;
+
+    if (isAndroid) {
+      if (optimizationFilter !== 'all') {
+        list = list.filter((g) => g.optimizationType === optimizationFilter);
+      }
+    } else if (viewMode === 'my_games' && !q && installedIds.size > 0) {
+      const mySubset = platformCatalogGames.filter(
+        (g) => installedIds.has(g.id) || pinnedSet.has(g.id)
+      );
       if (mySubset.length > 0) {
         list = mySubset;
       }
     }
 
     if (q) {
-      list = CATALOG_GAMES.filter(
+      list = list.filter(
         (g) =>
           g.shortName.toLowerCase().includes(q) ||
           g.name.en.toLowerCase().includes(q) ||
@@ -936,6 +995,14 @@ export const GamingView = ({
       const aActive = activeGamingDns?.game_id === a.id ? 2 : 0;
       const bActive = activeGamingDns?.game_id === b.id ? 2 : 0;
       if (aActive !== bActive) return bActive - aActive;
+
+      if (isAndroid) {
+        const aPrio = typeof a.mobilePriority === 'number' ? a.mobilePriority : 999;
+        const bPrio = typeof b.mobilePriority === 'number' ? b.mobilePriority : 999;
+        if (aPrio !== bPrio) return aPrio - bPrio;
+        return a.shortName.localeCompare(b.shortName);
+      }
+
       const aInst = installedIds.has(a.id) ? 1 : 0;
       const bInst = installedIds.has(b.id) ? 1 : 0;
       if (aInst !== bInst) return bInst - aInst;
@@ -944,7 +1011,16 @@ export const GamingView = ({
       if (aPin !== bPin) return bPin - aPin;
       return a.shortName.localeCompare(b.shortName);
     });
-  }, [searchQuery, viewMode, installedGamesMap, pinnedGameIds, activeGamingDns?.game_id]);
+  }, [
+    platformCatalogGames,
+    isAndroid,
+    optimizationFilter,
+    searchQuery,
+    viewMode,
+    installedGamesMap,
+    pinnedGameIds,
+    activeGamingDns?.game_id,
+  ]);
 
   const detectedIspDisplay = activeIspProfile
     ? lang === 'fa'
@@ -994,7 +1070,7 @@ export const GamingView = ({
                 </h1>
               </div>
               <p className="mt-1 text-xs text-slate-400">
-                {t(lang, 'gamingSubtitle')}
+                {isAndroid ? t(lang, 'gamingMobileSubtitle') : t(lang, 'gamingSubtitle')}
               </p>
             </div>
 
@@ -1145,6 +1221,24 @@ export const GamingView = ({
                       </span>
                     </>
                   )}
+                  {(activeGamingDns?.optimization_type === 'dns_ping_boost' ||
+                    activeGamingDns?.apply_mode === 'android_dns_only') && (
+                    <>
+                      <span aria-hidden="true" className="text-slate-600">·</span>
+                      <span className="text-[11px] font-medium text-cyan-400">
+                        {t(lang, 'gamingDnsOnlyActiveHint')}
+                      </span>
+                    </>
+                  )}
+                  {activeGamingDns?.primary_dns && (
+                    <>
+                      <span aria-hidden="true" className="text-slate-600">·</span>
+                      <span className="font-mono text-[11px] text-slate-300" dir="ltr">
+                        DNS {activeGamingDns.primary_dns}
+                        {activeGamingDns.secondary_dns ? ` / ${activeGamingDns.secondary_dns}` : ''}
+                      </span>
+                    </>
+                  )}
                 </div>
               </div>
 
@@ -1155,7 +1249,11 @@ export const GamingView = ({
                   className="inline-flex items-center gap-1.5 rounded-lg border border-[#262A34] bg-[#1C1F26] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-slate-500 transition-colors"
                 >
                   <Copy size={13} strokeWidth={1.5} />
-                  <span>{t(lang, 'gamingHybridShortBtn')}</span>
+                  <span>
+                    {selectedGame?.optimizationType === 'dns_ping_boost'
+                      ? t(lang, 'gamingDnsOnlyShortBtn')
+                      : t(lang, 'gamingHybridShortBtn')}
+                  </span>
                 </button>
                 {activeWgTunnel && (
                   <button
@@ -1231,36 +1329,143 @@ export const GamingView = ({
           </section>
         )}
 
-        {/* Games Library Controls: My Games / All Games Toggle + Search + Desktop Rescan */}
+        {/* One-Tap Best Gaming DNS Bar (Highlighted on Android for Both Anti-Sanction & DNS Ping Boost) */}
+        <section
+          data-testid="gaming-quick-apply-bar"
+          className="rounded-xl border border-[#262A34] bg-[#14161B] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3.5"
+        >
+          <div className="min-w-0 space-y-1.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-sm font-bold text-slate-100">
+                {selectedGame.name[lang] || selectedGame.shortName}
+              </span>
+              <span
+                data-testid="gaming-selected-optimization-badge"
+                className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[11px] font-semibold ${
+                  selectedGameBadge.tone === 'cyan'
+                    ? 'border-cyan-500/35 bg-cyan-500/10 text-cyan-300'
+                    : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
+                }`}
+              >
+                {selectedGameBadge.label}
+              </span>
+            </div>
+            <p className="text-xs text-slate-400">
+              {selectedGameBadge.shortHint}
+            </p>
+            {Object.keys(regionPings).length > 0 && (
+              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-slate-400 tabular-nums">
+                {GAME_SERVER_REGIONS.filter((r) => r.id !== 'auto').map((reg) => {
+                  const ms = regionPings[reg.id];
+                  if (typeof ms !== 'number') return null;
+                  const isBest = fastestRegionCode === reg.id;
+                  return (
+                    <span
+                      key={reg.id}
+                      className={isBest ? 'font-semibold text-emerald-400' : 'text-slate-400'}
+                    >
+                      {reg.shortLabel[lang]}:{' '}
+                      <span className="font-mono" dir="ltr">
+                        {ms}ms
+                      </span>
+                    </span>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          <button
+            type="button"
+            data-testid="gaming-apply-best-dns-btn"
+            disabled={Boolean(optimizingGameId) || trialExpired}
+            onClick={() => void handleOptimizeGame(selectedGame)}
+            className="inline-flex shrink-0 items-center justify-center gap-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 px-4 py-2.5 text-xs font-semibold text-white transition-colors"
+          >
+            {optimizingGameId === selectedGame.id ? (
+              <Loader2 size={15} strokeWidth={1.75} className="animate-spin" />
+            ) : (
+              <Zap size={15} strokeWidth={1.75} />
+            )}
+            <span>
+              {optimizingGameId === selectedGame.id
+                ? t(lang, 'gamingApplyingBestDnsBtn')
+                : t(lang, 'gamingApplyBestDnsBtn')}
+            </span>
+          </button>
+        </section>
+
+        {/* Games Library Controls: Platform-Scoped Tabs + Search + Desktop Rescan */}
         <section className="space-y-4">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="flex items-center gap-1 rounded-lg border border-[#262A34] bg-[#14161B] p-1 self-start">
-              <button
-                type="button"
-                data-testid="gaming-tab-my-games"
-                onClick={() => setViewMode('my_games')}
-                className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
-                  viewMode === 'my_games'
-                    ? 'bg-[#1C1F26] text-slate-100'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                {t(lang, 'gamingMyGamesTab')}
-                {installedCount > 0 ? ` (${installedCount})` : ''}
-              </button>
-              <button
-                type="button"
-                data-testid="gaming-tab-all-games"
-                onClick={() => setViewMode('all_games')}
-                className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
-                  viewMode === 'all_games'
-                    ? 'bg-[#1C1F26] text-slate-100'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                {t(lang, 'gamingCatalogTab')} ({CATALOG_GAMES.length})
-              </button>
-            </div>
+            {isAndroid ? (
+              <div className="flex flex-wrap items-center gap-1 rounded-lg border border-[#262A34] bg-[#14161B] p-1 self-start">
+                <button
+                  type="button"
+                  data-testid="gaming-filter-all-mobile"
+                  onClick={() => setOptimizationFilter('all')}
+                  className={`rounded-md px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+                    optimizationFilter === 'all'
+                      ? 'bg-[#1C1F26] text-slate-100'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {t(lang, 'gamingFilterAllTypes')} ({platformCatalogGames.length})
+                </button>
+                <button
+                  type="button"
+                  data-testid="gaming-filter-anti-sanction"
+                  onClick={() => setOptimizationFilter('anti_sanction_dns')}
+                  className={`rounded-md px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+                    optimizationFilter === 'anti_sanction_dns'
+                      ? 'bg-[#1C1F26] text-emerald-300'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {t(lang, 'gamingFilterAntiSanctionType')}
+                </button>
+                <button
+                  type="button"
+                  data-testid="gaming-filter-dns-boost"
+                  onClick={() => setOptimizationFilter('dns_ping_boost')}
+                  className={`rounded-md px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+                    optimizationFilter === 'dns_ping_boost'
+                      ? 'bg-[#1C1F26] text-cyan-300'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {t(lang, 'gamingFilterDnsBoostType')}
+                </button>
+              </div>
+            ) : (
+              <div className="flex items-center gap-1 rounded-lg border border-[#262A34] bg-[#14161B] p-1 self-start">
+                <button
+                  type="button"
+                  data-testid="gaming-tab-my-games"
+                  onClick={() => setViewMode('my_games')}
+                  className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
+                    viewMode === 'my_games'
+                      ? 'bg-[#1C1F26] text-slate-100'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {t(lang, 'gamingMyGamesTab')}
+                  {installedCount > 0 ? ` (${installedCount})` : ''}
+                </button>
+                <button
+                  type="button"
+                  data-testid="gaming-tab-all-games"
+                  onClick={() => setViewMode('all_games')}
+                  className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
+                    viewMode === 'all_games'
+                      ? 'bg-[#1C1F26] text-slate-100'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {t(lang, 'gamingCatalogTab')} ({platformCatalogGames.length})
+                </button>
+              </div>
+            )}
 
             <div className="flex items-center gap-2 flex-1 sm:max-w-sm">
               <div className="relative flex-1">
@@ -1274,11 +1479,15 @@ export const GamingView = ({
                   data-testid="gaming-games-search"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder={t(lang, 'gamingSearchGamesPlaceholder')}
+                  placeholder={
+                    isAndroid
+                      ? t(lang, 'gamingMobileSearchPlaceholder')
+                      : t(lang, 'gamingSearchGamesPlaceholder')
+                  }
                   className="w-full rounded-lg border border-[#262A34] bg-[#14161B] ps-9 pe-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
                 />
               </div>
-              {isTauri && (
+              {isTauri && !isAndroid && (
                 <button
                   type="button"
                   onClick={() => void runInstalledGamesScan()}
@@ -1312,17 +1521,19 @@ export const GamingView = ({
             >
               {visibleGames.map((game) => {
                 const IconComp = GAME_ICON_MAP[game.iconKey] || Gamepad2;
-                const isInstalled = Boolean(installedGamesMap[game.id]);
+                const isInstalled = !isAndroid && Boolean(installedGamesMap[game.id]);
                 const isPinned = pinnedGameIds.includes(game.id);
                 const isOptimizing = optimizingGameId === game.id;
                 const isActive = activeGamingDns?.game_id === game.id;
                 const livePing = gamePings[game.id];
+                const optBadge = getOptimizationBadgeInfo(game.optimizationType, lang);
 
                 return (
                   <div
                     key={game.id}
                     data-testid="gaming-game-card"
                     data-game-id={game.id}
+                    data-optimization-type={game.optimizationType}
                     onClick={() => void handleOptimizeGame(game)}
                     role="button"
                     tabIndex={0}
@@ -1362,15 +1573,27 @@ export const GamingView = ({
                             <Check size={14} strokeWidth={2} className="shrink-0 text-emerald-400" />
                           )}
                         </div>
-                        <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-slate-400 truncate">
-                          <span>{game.launcher}</span>
+                        <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400">
+                          <span
+                            data-testid="gaming-optimization-badge"
+                            className={`inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-semibold leading-none ${
+                              optBadge.tone === 'cyan'
+                                ? 'border-cyan-500/35 bg-cyan-500/10 text-cyan-300'
+                                : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
+                            }`}
+                          >
+                            {optBadge.label}
+                          </span>
+                          {!isAndroid && (
+                            <span className="truncate text-slate-400">{game.launcher}</span>
+                          )}
                           {isInstalled && (
                             <>
                               <span aria-hidden="true" className="text-slate-600">·</span>
                               <span className="text-emerald-400">{t(lang, 'gamingInstalledTag')}</span>
                             </>
                           )}
-                          {!isInstalled && isPinned && viewMode === 'all_games' && (
+                          {!isAndroid && !isInstalled && isPinned && viewMode === 'all_games' && (
                             <>
                               <span aria-hidden="true" className="text-slate-600">·</span>
                               <span className="text-amber-400">{t(lang, 'gamingPinnedTag')}</span>
