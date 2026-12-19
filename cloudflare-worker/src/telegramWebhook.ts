@@ -545,6 +545,49 @@ export async function tgApi(
       ) {
         return true;
       }
+      const isEntityParseError =
+        (resp.status === 400 || parsed?.error_code === 400) &&
+        Boolean(safePayload.parse_mode) &&
+        /can't parse entities/i.test(desc);
+
+      if (isEntityParseError) {
+        console.warn('[Telegram API HTML Parse Fallback]', {
+          method,
+          http_status: resp.status,
+          description: desc,
+        });
+        const plainPayload: Record<string, unknown> = { ...safePayload };
+        delete plainPayload.parse_mode;
+        const retryResp = await fetch(`https://api.telegram.org/bot${botToken}/${method}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(plainPayload),
+        });
+        const retryRaw = await retryResp.text();
+        let retryParsed: TelegramApiResponse | null = null;
+        try {
+          retryParsed = JSON.parse(retryRaw) as TelegramApiResponse;
+        } catch {
+          retryParsed = null;
+        }
+        if (retryResp.ok && retryParsed?.ok === true) {
+          return true;
+        }
+        const retryDesc = safeTruncate(retryParsed?.description ?? retryRaw, 500);
+        console.error('[Telegram API Plain-Text Retry Error]', {
+          method,
+          http_status: retryResp.status,
+          error_code: retryParsed?.error_code ?? null,
+          description: retryDesc,
+        });
+        await sendErrorAlert(
+          env,
+          `Telegram API (${method})`,
+          `HTTP ${retryResp.status} | code=${retryParsed?.error_code ?? 'unknown'} | ${retryDesc}`
+        );
+        return false;
+      }
+
       console.error('[Telegram API Error]', {
         method,
         http_status: resp.status,

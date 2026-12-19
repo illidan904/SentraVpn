@@ -398,7 +398,7 @@ async function sendAdminDebugNodes(
         ? `• <code>kept_d1_over_stale_turso</code>: <b>${funnel.kept_d1_over_stale_turso}</b>\n`
         : '') +
       (funnel.stale_fallback_kept > 0
-        ? `• <code>stale_fallback_kept</code>: <b>${funnel.stale_fallback_kept}</b> (fresh<=${funnel.fresh_window_minutes}m)\n`
+        ? `• <code>stale_fallback_kept</code>: <b>${funnel.stale_fallback_kept}</b> (${escapeTelegramHtml(`fresh<=${funnel.fresh_window_minutes}m`)})\n`
         : '') +
       `• <code>dropped_by_dedup_or_country_cap</code>: <b>${funnel.dropped_by_dedup_or_country_cap}</b>\n` +
       `• <code>dropped_by_tier_or_category</code>: <b>${funnel.dropped_by_tier_or_category}</b>\n` +

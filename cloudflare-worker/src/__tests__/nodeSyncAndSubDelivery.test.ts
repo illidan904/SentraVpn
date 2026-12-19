@@ -1937,4 +1937,143 @@ test('38 active D1 nodes survive stale (>90m) Turso rows, fallback keeps last-kn
   }
 });
 
+test('/debug_nodes escapes <, <=, >, & in HTML output and tgApi retries once without parse_mode on HTTP 400 entity parse error', async () => {
+  resetAllWorkerCachesForTests();
+  resetTelegramPanelFlowStateForTests();
+  resetEdgeProbeStateForTests();
+  resetTursoClientForTests();
+
+  const nowMs = Date.now();
+  const stale6hIso = new Date(nowMs - 6 * 3600_000).toISOString();
+  const { db, sqlite } = createSqliteD1Adapter();
+
+  // Seed 2 stale active harvested nodes (triggers stale_fallback_kept & fresh<=90m line)
+  // plus special characters (<, <=, >, &) inside display_name/tag
+  const insertStmt = sqlite.prepare(`
+    INSERT INTO donated_outbounds (
+      tag, label, display_name, protocol, server_address, server_port,
+      config_json, compiled_outbound_json, raw_link, fingerprint_sha256,
+      country_code, country_name, latency_ms, avg_latency_ms,
+      speed_mbps, speed_score, quality_score, health_score,
+      status, is_official, is_harvested,
+      allow_web, allow_download, allow_gaming, allow_static_ip,
+      last_verified_at, last_checked_at
+    ) VALUES (?, ?, ?, 'vless', ?, 443, ?, ?, ?, ?, 'DE', 'Germany', 55, 55, 20, 80, 90, 95, 'active', 0, 1, 1, 1, 0, 0, ?, ?)
+  `);
+
+  for (let i = 1; i <= 2; i += 1) {
+    const ip = `198.51.100.${10 + i}`;
+    const uuid = `cccccccc-dddd-4eee-8fff-${String(i).padStart(12, '0')}`;
+    const rawUri = `vless://${uuid}@${ip}:443?encryption=none&security=reality&sni=www.cloudflare.com&fp=chrome&pbk=${VALID_REALITY_PBK}&sid=01020304&type=tcp#Special-${i}`;
+    const outboundObj = {
+      type: 'vless',
+      tag: `node<=${i}>&test`,
+      server: ip,
+      server_port: 443,
+      uuid,
+      tls: {
+        enabled: true,
+        server_name: 'www.cloudflare.com',
+        utls: { enabled: true, fingerprint: 'chrome' },
+        reality: { enabled: true, public_key: VALID_REALITY_PBK, short_id: '01020304' },
+      },
+    };
+    insertStmt.run(
+      `node<=${i}>&test`,
+      `Node <${i}> & <=90m`,
+      `DE <${i}> & <=90m`,
+      ip,
+      JSON.stringify(outboundObj),
+      JSON.stringify(outboundObj),
+      rawUri,
+      `fp-html-esc-${i}`,
+      stale6hIso,
+      stale6hIso
+    );
+  }
+
+  const env = createTestEnv(db, {
+    TURSO_DATABASE_URL: undefined,
+    TURSO_AUTH_TOKEN: undefined,
+    UPSTASH_REDIS_REST_URL: undefined,
+    UPSTASH_REDIS_REST_TOKEN: undefined,
+  });
+
+  // 1. Verify /debug_nodes HTML output has NO raw unescaped <, <=, >, or & outside valid Telegram tags
+  const capturedPayloads: Array<{ text?: string; parse_mode?: string }> = [];
+  await withMockedFetch(async (url, init) => {
+    if (url.startsWith('https://api.telegram.org/bot')) {
+      const payload = JSON.parse(String(init?.body || '{}')) as { text?: string; parse_mode?: string };
+      capturedPayloads.push(payload);
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 301 } }), { status: 200 });
+    }
+    throw new Error(`Unexpected fetch URL: ${url}`);
+  }, async () => {
+    await handleTelegramWebhook(
+      makeWebhookRequest({
+        update_id: 301,
+        message: {
+          message_id: 301,
+          chat: { id: 990001, type: 'private' },
+          from: { id: 990001, first_name: 'Admin' },
+          text: '/debug_nodes',
+        },
+      }),
+      env
+    );
+  });
+
+  assert.equal(capturedPayloads.length, 1);
+  assert.equal(capturedPayloads[0].parse_mode, 'HTML');
+  const htmlText = String(capturedPayloads[0].text || '');
+  assert.ok(htmlText.includes('stale_fallback_kept'), 'Must render stale_fallback_kept line');
+  assert.ok(htmlText.includes('fresh&lt;=90m'), 'Must escape fresh<=90m as fresh&lt;=90m');
+  assert.equal(htmlText.includes('fresh<=90m'), false, 'Must not contain raw fresh<=90m');
+
+  // Strip valid Telegram HTML tags & entities and assert zero stray <, >, or & remain
+  const strippedTags = htmlText.replace(/<\/?(?:b|strong|i|em|u|ins|s|strike|del|code|pre|blockquote|tg-spoiler)\s*>/gi, '');
+  assert.equal(/[<>]/.test(strippedTags), false, `Found unescaped < or > outside valid Telegram HTML tags: ${strippedTags}`);
+  const strippedEntities = strippedTags.replace(/&(?:lt|gt|amp|quot);/g, '');
+  assert.equal(strippedEntities.includes('&'), false, `Found unescaped & outside HTML entities: ${strippedEntities}`);
+
+  // 2. Verify tgApi retries once WITHOUT parse_mode when Telegram returns HTTP 400 "can't parse entities"
+  const retryAttempts: Array<{ parse_mode?: string; text?: string }> = [];
+  await withMockedFetch(async (url, init) => {
+    if (url.startsWith('https://api.telegram.org/bot')) {
+      const payload = JSON.parse(String(init?.body || '{}')) as { parse_mode?: string; text?: string };
+      retryAttempts.push(payload);
+      if (retryAttempts.length === 1) {
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            error_code: 400,
+            description: 'Bad Request: can\'t parse entities: Unsupported start tag "=90m)" at byte offset 1220',
+          }),
+          { status: 400 }
+        );
+      }
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 302 } }), { status: 200 });
+    }
+    throw new Error(`Unexpected fetch URL: ${url}`);
+  }, async () => {
+    await handleTelegramWebhook(
+      makeWebhookRequest({
+        update_id: 302,
+        message: {
+          message_id: 302,
+          chat: { id: 990001, type: 'private' },
+          from: { id: 990001, first_name: 'Admin' },
+          text: '/debug_nodes',
+        },
+      }),
+      env
+    );
+  });
+
+  assert.equal(retryAttempts.length, 2, 'Must retry exactly once without parse_mode (and not emit an error alert)');
+  assert.equal(retryAttempts[0].parse_mode, 'HTML');
+  assert.equal(retryAttempts[1].parse_mode, undefined, 'Retry payload must omit parse_mode');
+  assert.equal(retryAttempts[1].text, retryAttempts[0].text);
+});
+
 
