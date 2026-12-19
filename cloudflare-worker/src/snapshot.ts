@@ -1,5 +1,6 @@
 import {
   buildEdgeCacheKeyRequest,
+  buildVersionedCachePath,
   EDGE_CACHE_PATHS,
   EDGE_TTL_NODES_SECONDS,
   getDefaultEdgeCache,
@@ -9,8 +10,8 @@ import { computeEffectiveNodeScore } from './circuitBreaker.ts';
 import type { CachedLocationSummary } from './kvCache.ts';
 import { compilePlanTierSingboxConfig, resolveCleanCountryName } from './singboxCompiler.ts';
 export { resolveCleanCountryName };
-import { filterEligibleActiveDonatedNodes } from './nodeFilters.ts';
-import { executeD1Batch } from './workerCache.ts';
+import { getSubCacheEpochRedis } from './upstash.ts';
+import { getCachedActiveNodesPool, loadFreshActiveNodesPoolFromL3 } from './workerCache.ts';
 import type { DonatedOutboundRow, Env, OutboundRow, PlanTier } from './types.ts';
 
 /**
@@ -57,6 +58,7 @@ export interface SnapshotTierBundle {
 
 export interface NodesSnapshot {
   nodes_rev: string;
+  sub_v?: string;
   updated_at: string;
   healthy_count: number;
   countries_count: number;
@@ -218,72 +220,23 @@ function safeCompileTierConfig(
   }
 }
 
-async function queryActiveNodesFromDb(
-  db: D1Database
-): Promise<{ donated: DonatedOutboundRow[]; core: OutboundRow[] }> {
-  let donated: DonatedOutboundRow[] = [];
-  let core: OutboundRow[] = [];
-
-  try {
-    const [donatedRes, coreRes] = await executeD1Batch<Record<string, unknown>>(db, [
-      db.prepare(
-        `SELECT id, tag, protocol, server_address, server_port, config_json,
-                compiled_outbound_json, latency_ms, health_score, status,
-                consecutive_failures, quarantine_until, score_history_json, client_fail_reports,
-                is_official, label, display_name, country_code, country_name, assigned_tier,
-                allow_web, allow_download, allow_gaming, allow_static_ip,
-                gemini_ok, trading_safe, speed_score, jitter_ms, bypass_conditions,
-                is_harvested, consecutive_passes, avg_latency_ms, quality_score, last_verified_at,
-                last_checked_at, updated_at
-         FROM donated_outbounds
-         WHERE status = 'active'
-           AND (quarantine_until IS NULL OR datetime(quarantine_until) <= datetime('now'))
-         ORDER BY is_official DESC, health_score DESC, latency_ms ASC
-         LIMIT 200`
-      ),
-      db.prepare(
-        `SELECT id, tag, protocol, mode_category, server_address, server_port,
-                uuid, password, network_transport, tls_enabled, tls_sni,
-                reality_public_key, reality_short_id, min_tier, country_code,
-                is_active, weight
-         FROM outbounds
-         WHERE is_active = 1
-         ORDER BY weight DESC, id ASC
-         LIMIT 50`
-      ),
-    ]);
-    donated = ((donatedRes?.results || []) as unknown) as DonatedOutboundRow[];
-    core = ((coreRes?.results || []) as unknown) as OutboundRow[];
-  } catch {
-    // Fallback for schemas without migration 004/008/014 columns or `outbounds`
-    try {
-      const res = await db
-        .prepare(
-          `SELECT id, tag, protocol, server_address, server_port, config_json,
-                  latency_ms, health_score, status, is_official, label,
-                  country_code, country_name, assigned_tier,
-                  allow_web, allow_download, allow_gaming, allow_static_ip
-           FROM donated_outbounds
-           WHERE status = 'active'
-           ORDER BY is_official DESC, health_score DESC, latency_ms ASC
-           LIMIT 200`
-        )
-        .all<DonatedOutboundRow>();
-      donated = res.results || [];
-    } catch {
-      donated = [];
-    }
-    core = [];
-  }
-
-  return { donated: filterEligibleActiveDonatedNodes(donated), core };
+async function queryActiveNodesFromPool(
+  env: Env,
+  nowMs: number,
+  forceRefresh = false
+): Promise<{ donated: DonatedOutboundRow[]; core: OutboundRow[]; subEpoch?: string }> {
+  const pool = await getCachedActiveNodesPool(env.DB, env.SENTRA_KV, nowMs, env, {
+    forceRefresh,
+  });
+  return { donated: pool.donated, core: pool.core, subEpoch: pool.subEpoch };
 }
 
 function buildSnapshotPayload(
   donated: DonatedOutboundRow[],
   core: OutboundRow[],
   nowMs: number,
-  forceUniqueNonce = false
+  forceUniqueNonce = false,
+  subEpoch?: string
 ): NodesSnapshot {
   const sortedDonated = [...donated].sort((a, b) => {
     const scoreA = computeEffectiveNodeScore(a.health_score, a.client_fail_reports);
@@ -337,6 +290,7 @@ function buildSnapshotPayload(
 
   return {
     nodes_rev: nodesRev,
+    ...(subEpoch ? { sub_v: subEpoch } : {}),
     updated_at: new Date(nowMs).toISOString(),
     healthy_count: sortedDonated.length + core.length,
     countries_count: locations.length,
@@ -364,16 +318,24 @@ function buildSnapshotPayload(
 }
 
 async function readSnapshotFromEdgeCache(
-  origin?: string | Request | null
+  origin?: string | Request | null,
+  subEpoch?: string
 ): Promise<NodesSnapshot | null> {
   const cache = getDefaultEdgeCache();
   if (!cache) return null;
   try {
-    const keyReq = buildEdgeCacheKeyRequest(EDGE_CACHE_PATHS.NODES_SNAPSHOT, origin);
+    const cachePath = buildVersionedCachePath(EDGE_CACHE_PATHS.INTERNAL_SNAPSHOT, subEpoch);
+    const keyReq = buildEdgeCacheKeyRequest(cachePath, origin);
     const cached = await cache.match(keyReq);
     if (!cached) return null;
     const parsed = (await cached.json()) as NodesSnapshot;
-    if (parsed && typeof parsed.nodes_rev === 'string' && parsed.tiers) {
+    if (
+      parsed &&
+      typeof parsed.nodes_rev === 'string' &&
+      parsed.tiers &&
+      parsed.healthy_count > 0 &&
+      (!subEpoch || !parsed.sub_v || parsed.sub_v === subEpoch)
+    ) {
       return parsed;
     }
   } catch (err) {
@@ -387,16 +349,19 @@ async function writeSnapshotToEdgeCache(
   origin?: string | Request | null,
   ctx?: ExecutionContext
 ): Promise<void> {
+  if (snapshot.healthy_count <= 0) return;
   const cache = getDefaultEdgeCache();
   if (!cache) return;
   try {
-    const keyReq = buildEdgeCacheKeyRequest(EDGE_CACHE_PATHS.NODES_SNAPSHOT, origin);
+    const cachePath = buildVersionedCachePath(EDGE_CACHE_PATHS.INTERNAL_SNAPSHOT, snapshot.sub_v);
+    const keyReq = buildEdgeCacheKeyRequest(cachePath, origin);
     const resp = new Response(JSON.stringify(snapshot), {
       status: 200,
       headers: {
         'Content-Type': 'application/json; charset=utf-8',
         'Cache-Control': `public, max-age=${EDGE_TTL_NODES_SECONDS}`,
         ETag: `W/"${snapshot.nodes_rev}"`,
+        ...(snapshot.sub_v ? { 'X-Sentra-Sub-Version': snapshot.sub_v } : {}),
       },
     });
     const putPromise = Promise.resolve(cache.put(keyReq, resp)).catch((err) => {
@@ -412,13 +377,21 @@ async function writeSnapshotToEdgeCache(
   }
 }
 
-async function readSnapshotFromKv(kv?: KVNamespace): Promise<NodesSnapshot | null> {
+async function readSnapshotFromKv(
+  kv?: KVNamespace,
+  subEpoch?: string
+): Promise<NodesSnapshot | null> {
   if (!kv) return null;
   try {
     const raw = await kv.get(KV_KEY_NODES_SNAPSHOT, 'json');
     if (raw && typeof raw === 'object') {
       const candidate = raw as NodesSnapshot;
-      if (typeof candidate.nodes_rev === 'string' && candidate.tiers) {
+      if (
+        typeof candidate.nodes_rev === 'string' &&
+        candidate.tiers &&
+        candidate.healthy_count > 0 &&
+        (!subEpoch || !candidate.sub_v || candidate.sub_v === subEpoch)
+      ) {
         return candidate;
       }
     }
@@ -432,7 +405,7 @@ async function writeSnapshotToKv(
   kv: KVNamespace | undefined,
   snapshot: NodesSnapshot
 ): Promise<void> {
-  if (!kv) return;
+  if (!kv || snapshot.healthy_count <= 0) return;
   try {
     await kv.put(KV_KEY_NODES_SNAPSHOT, JSON.stringify(snapshot), {
       expirationTtl: SNAPSHOT_KV_TTL_SEC,
@@ -443,8 +416,8 @@ async function writeSnapshotToKv(
 }
 
 /**
- * Resolves the unified `NodesSnapshot` with multi-layer caching:
- *   RAM -> Cloudflare Edge Cache -> Cloudflare KV (`SENTRA_NODES_SNAPSHOT`) -> D1 Cold-Start Build.
+ * Resolves the unified `NodesSnapshot` with multi-layer caching keyed by `sub_v`:
+ *   RAM -> Cloudflare Edge Cache (`INTERNAL_SNAPSHOT`) -> Cloudflare KV (`SENTRA_NODES_SNAPSHOT`) -> Unified Pool Build.
  */
 export async function getOrBuildNodesSnapshot(
   env: Env,
@@ -452,38 +425,45 @@ export async function getOrBuildNodesSnapshot(
   ctx?: ExecutionContext,
   nowMs = Date.now()
 ): Promise<{ snapshot: NodesSnapshot; source: SnapshotCacheSource }> {
+  const hasRedis = Boolean(env.UPSTASH_REDIS_REST_URL && env.UPSTASH_REDIS_REST_TOKEN);
+  const subEpoch = hasRedis ? await getSubCacheEpochRedis(env).catch(() => undefined) : undefined;
+  const epochOk = (snap: NodesSnapshot): boolean =>
+    snap.healthy_count > 0 && (!subEpoch || !snap.sub_v || snap.sub_v === subEpoch);
+
   // 1. L0 Isolate RAM
   const fromRam = getRamSnapshot(env.DB, nowMs);
-  if (fromRam) {
+  if (fromRam && epochOk(fromRam)) {
     return { snapshot: fromRam, source: 'ram' };
   }
 
-  // 2. L1 Cloudflare Edge Cache (`caches.default`)
-  const fromEdge = await readSnapshotFromEdgeCache(origin);
-  if (fromEdge) {
+  // 2. L1 Cloudflare Edge Cache (`caches.default`, separate INTERNAL_SNAPSHOT key)
+  const fromEdge = await readSnapshotFromEdgeCache(origin, subEpoch);
+  if (fromEdge && epochOk(fromEdge)) {
     setRamSnapshot(env.DB, fromEdge, nowMs);
     return { snapshot: fromEdge, source: 'edge' };
   }
 
   // 3. L2 Cloudflare KV (`SENTRA_NODES_SNAPSHOT`)
-  const fromKv = await readSnapshotFromKv(env.SENTRA_KV);
-  if (fromKv) {
+  const fromKv = await readSnapshotFromKv(env.SENTRA_KV, subEpoch);
+  if (fromKv && epochOk(fromKv)) {
     setRamSnapshot(env.DB, fromKv, nowMs);
     await writeSnapshotToEdgeCache(fromKv, origin, ctx);
     return { snapshot: fromKv, source: 'kv' };
   }
 
-  // 4. L3 Cold-Start Fallback: Build once from D1, persist into KV + Edge Cache + RAM
-  const { donated, core } = await queryActiveNodesFromDb(env.DB);
-  const fresh = buildSnapshotPayload(donated, core, nowMs, false);
-  setRamSnapshot(env.DB, fresh, nowMs);
-  await writeSnapshotToKv(env.SENTRA_KV, fresh);
-  await writeSnapshotToEdgeCache(fresh, origin, ctx);
+  // 4. L3 Cold-Start Fallback: Build from the exact same unified pool (D1 + Turso + stale fallback)
+  const { donated, core, subEpoch: poolEpoch } = await queryActiveNodesFromPool(env, nowMs, false);
+  const fresh = buildSnapshotPayload(donated, core, nowMs, false, poolEpoch || subEpoch);
+  if (fresh.healthy_count > 0) {
+    setRamSnapshot(env.DB, fresh, nowMs);
+    await writeSnapshotToKv(env.SENTRA_KV, fresh);
+    await writeSnapshotToEdgeCache(fresh, origin, ctx);
+  }
   return { snapshot: fresh, source: 'd1-cold' };
 }
 
 /**
- * Rebuilds `SENTRA_NODES_SNAPSHOT` immediately from D1, writes the new snapshot to
+ * Rebuilds `SENTRA_NODES_SNAPSHOT` immediately from the unified active pool, writes the new snapshot to
  * `SENTRA_KV`, refreshes Isolate RAM, and invalidates `caches.default` Edge Cache.
  * Called whenever QualityEngine writes health updates or an Admin mutates nodes/sublinks.
  */
@@ -492,10 +472,21 @@ export async function rebuildNodesSnapshot(
   origin?: string | Request | null,
   nowMs = Date.now()
 ): Promise<NodesSnapshot> {
-  const { donated, core } = await queryActiveNodesFromDb(env.DB);
-  const snapshot = buildSnapshotPayload(donated, core, nowMs, true);
-  setRamSnapshot(env.DB, snapshot, nowMs);
-  await writeSnapshotToKv(env.SENTRA_KV, snapshot);
+  const { donated, core, subEpoch } = await loadFreshActiveNodesPoolFromL3(env.DB, nowMs, env);
+  const snapshot = buildSnapshotPayload(donated, core, nowMs, true, subEpoch);
+  if (snapshot.healthy_count > 0) {
+    setRamSnapshot(env.DB, snapshot, nowMs);
+    await writeSnapshotToKv(env.SENTRA_KV, snapshot);
+  } else {
+    clearSnapshotRamCacheForTests(env.DB);
+    if (env.SENTRA_KV) {
+      try {
+        await env.SENTRA_KV.delete(KV_KEY_NODES_SNAPSHOT);
+      } catch (err) {
+        console.warn('[Sentra Snapshot KV Delete Error]', err);
+      }
+    }
+  }
   await invalidateEdgeNodesCache(origin);
   return snapshot;
 }

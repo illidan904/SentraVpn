@@ -263,6 +263,180 @@ async function sendAdminUsageStats(
   );
 }
 
+const SELF_CHECK_META_TYPES = new Set(['selector', 'urltest', 'direct', 'block', 'dns']);
+
+function maskConnectCode(code: string): string {
+  const clean = code.trim();
+  if (clean.length <= 4) return '****';
+  return `${clean.slice(0, 2)}****${clean.slice(-2)}`;
+}
+
+async function parseSelfCheckNodeCount(resp: Response): Promise<number> {
+  try {
+    const text = await resp.clone().text();
+    const trimmed = text.trim();
+    if (!trimmed) return 0;
+    const ct = (resp.headers.get('Content-Type') || '').toLowerCase();
+    if (ct.includes('json') || trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (Array.isArray(parsed)) return parsed.length;
+      if (parsed && typeof parsed === 'object') {
+        const obj = parsed as Record<string, unknown>;
+        if (Array.isArray(obj.nodes)) return obj.nodes.length;
+        if (Array.isArray(obj.outbounds)) {
+          return obj.outbounds.filter((ob) => {
+            if (!ob || typeof ob !== 'object') return false;
+            const t = String((ob as Record<string, unknown>).type || '').trim().toLowerCase();
+            return Boolean(t) && !SELF_CHECK_META_TYPES.has(t);
+          }).length;
+        }
+      }
+      return 0;
+    }
+    const headerCnt = resp.headers.get('X-Sentra-Nodes-Count');
+    if (headerCnt && /^\d+$/.test(headerCnt.trim())) return Number(headerCnt.trim());
+    return trimmed.split(/\r?\n/).filter((l) => l.trim().length > 0).length;
+  } catch {
+    return 0;
+  }
+}
+
+interface LiveRouteCheckLine {
+  label: string;
+  status: number;
+  xCache: string;
+  etag: string;
+  subV: string;
+  nodesCount: number;
+}
+
+async function runLiveHttpSelfCheck(
+  env: Env,
+  fallbackSubV: string
+): Promise<LiveRouteCheckLine[]> {
+  const origin = (() => {
+    const raw = (env.PUBLIC_BASE_URL || '').trim();
+    try {
+      if (raw) return new URL(raw).origin;
+    } catch {
+      // ignore invalid PUBLIC_BASE_URL
+    }
+    return 'https://pol.cyberservice.sbs';
+  })();
+
+  let sampleCode: string | null = null;
+  try {
+    const row = await env.DB.prepare(
+      `SELECT s.connect_code
+       FROM subscriptions s
+       JOIN users u ON u.id = s.user_id
+       WHERE s.status = 'active'
+         AND u.status = 'active'
+         AND s.connect_code IS NOT NULL
+         AND LENGTH(TRIM(s.connect_code)) = 8
+       ORDER BY s.id DESC
+       LIMIT 1`
+    ).first<{ connect_code: string }>();
+    if (row?.connect_code && /^\d{8}$/.test(row.connect_code.trim())) {
+      sampleCode = row.connect_code.trim();
+    }
+  } catch {
+    sampleCode = null;
+  }
+
+  let routeRequestFn: (request: Request, env: Env, ctx?: ExecutionContext) => Promise<Response>;
+  try {
+    const mod = await import('./routes.ts');
+    routeRequestFn = mod.routeRequest;
+  } catch {
+    return [];
+  }
+
+  const probes: Array<{ label: string; request: Request }> = [
+    {
+      label: 'GET /nodes (App)',
+      request: new Request(`${origin}/nodes`, {
+        method: 'GET',
+        headers: {
+          'User-Agent': 'SentraVPN/1.0 (Windows)',
+          'X-Sentra-Client': 'windows',
+          'CF-Connecting-IP': '127.0.0.10',
+        },
+      }),
+    },
+    ...(sampleCode
+      ? [
+          {
+            label: `GET /v1/nodes (${maskConnectCode(sampleCode)})`,
+            request: new Request(`${origin}/v1/nodes`, {
+              method: 'GET',
+              headers: {
+                Authorization: `Bearer ${sampleCode}`,
+                'User-Agent': 'SentraVPN/1.0 (Android)',
+                'X-Sentra-Client': 'android',
+                'CF-Connecting-IP': '127.0.0.11',
+              },
+            }),
+          },
+        ]
+      : []),
+    {
+      label: 'GET /sub (Hiddify, no code)',
+      request: new Request(`${origin}/sub`, {
+        method: 'GET',
+        headers: {
+          'User-Agent': 'HiddifyNext/2.5.7',
+          'CF-Connecting-IP': '127.0.0.12',
+        },
+      }),
+    },
+    ...(sampleCode
+      ? [
+          {
+            label: `GET /sub/${maskConnectCode(sampleCode)} (Hiddify)`,
+            request: new Request(`${origin}/sub/${sampleCode}`, {
+              method: 'GET',
+              headers: {
+                'User-Agent': 'HiddifyNext/2.5.7',
+                'CF-Connecting-IP': '127.0.0.13',
+              },
+            }),
+          },
+        ]
+      : []),
+  ];
+
+  const results: LiveRouteCheckLine[] = [];
+  for (const probe of probes) {
+    try {
+      const resp = await routeRequestFn(probe.request, env);
+      const nodesCount = resp.status === 200 ? await parseSelfCheckNodeCount(resp) : 0;
+      results.push({
+        label: probe.label,
+        status: resp.status,
+        xCache:
+          resp.headers.get('X-Sentra-Cache') ||
+          resp.headers.get('X-Cache') ||
+          resp.headers.get('X-Sentra-Sub-Cache') ||
+          'none',
+        etag: resp.headers.get('ETag') || 'none',
+        subV: resp.headers.get('X-Sentra-Sub-Version') || fallbackSubV || 'v1',
+        nodesCount,
+      });
+    } catch {
+      results.push({
+        label: probe.label,
+        status: 500,
+        xCache: 'ERROR',
+        etag: 'none',
+        subV: fallbackSubV || 'v1',
+        nodesCount: 0,
+      });
+    }
+  }
+  return results;
+}
+
 async function sendAdminDebugNodes(
   env: Env,
   chatId: number,
@@ -415,6 +589,18 @@ async function sendAdminDebugNodes(
       (rejectionBlock.length > 0 ? `\n${rejectionBlock.join('\n')}` : '');
   }
 
+  const liveChecks = await runLiveHttpSelfCheck(env, subEpoch).catch(() => []);
+  const liveSection =
+    liveChecks.length > 0
+      ? `\n\n🌐 <b>بررسی زنده HTTP (Live Self-Check):</b>\n` +
+        liveChecks
+          .map(
+            (c) =>
+              `• <code>${escapeTelegramHtml(c.label)}</code>: HTTP <b>${c.status}</b> | nodes=<b>${c.nodesCount}</b> | <code>X-Cache=${escapeTelegramHtml(c.xCache)}</code> | <code>sub_v=${escapeTelegramHtml(c.subV)}</code> | <code>ETag=${escapeTelegramHtml(c.etag.slice(0, 32))}</code>`
+          )
+          .join('\n')
+      : '';
+
   await deps.sendMessage(
     chatId,
     `🧪 <b>وضعیت تشخیصی مخزن نودها و سابسکریپشن (/debug_nodes)</b>\n\n` +
@@ -423,7 +609,8 @@ async function sendAdminDebugNodes(
       `🖥 <b>پنل‌های اهدایی (donated_panels):</b> <b>${diag.panelsActive}</b> فعال از <b>${diag.panelsTotal}</b> (نودهای پنل: <b>${panelExtra.outbounds.length}</b>)\n` +
       `⚡ <b>Upstash Redis:</b> ${escapeTelegramHtml(redisStatus)} | <code>sub_v=${escapeTelegramHtml(subEpoch)}</code>\n` +
       `📦 <b>نمونه خروجی Hiddify / sing-box (${sampleOutbounds.length} اوتباند):</b>\n${sampleLines}` +
-      funnelSection
+      funnelSection +
+      liveSection
   );
 }
 

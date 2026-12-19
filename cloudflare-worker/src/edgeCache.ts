@@ -19,6 +19,7 @@ export const DEFAULT_EDGE_ORIGIN = 'https://pol.cyberservice.sbs';
 export const EDGE_CACHE_PATHS = {
   NODES_ACTIVE: '/__edge_cache/v1/nodes/active',
   NODES_SNAPSHOT: '/__edge_cache/v1/nodes/snapshot',
+  INTERNAL_SNAPSHOT: '/__edge_cache/v1/internal/snapshot',
   PUBLIC_NODES: '/__edge_cache/v1/public/nodes',
   CLIENT_LOCATIONS: '/__edge_cache/v1/client/locations',
   CLIENT_VERSION: '/__edge_cache/v1/client/version',
@@ -162,6 +163,28 @@ export function buildProtocolAwareCachePath(
   if (!cleanKey) return basePath;
   const sep = basePath.includes('?') ? '&' : '?';
   return `${basePath}${sep}proto=${encodeURIComponent(cleanKey)}`;
+}
+
+/**
+ * Keys an Edge Cache path by `sub_v` (and optional protocol filter) so bumping
+ * Upstash `cache:sub:version` immediately busts every POP-local `caches.default`
+ * entry without relying on POP-local `cache.delete()`.
+ */
+export function buildVersionedCachePath(
+  basePath: string,
+  subVersion: string | number | null | undefined,
+  canonicalProtocolKey?: string | null
+): string {
+  const cleanVersion = String(subVersion ?? '')
+    .trim()
+    .replace(/[^A-Za-z0-9._-]/g, '')
+    .slice(0, 48);
+  let nextPath = basePath;
+  if (cleanVersion) {
+    const sep = nextPath.includes('?') ? '&' : '?';
+    nextPath = `${nextPath}${sep}v=${encodeURIComponent(cleanVersion)}`;
+  }
+  return buildProtocolAwareCachePath(nextPath, canonicalProtocolKey);
 }
 
 const META_OUTBOUND_TYPES = new Set(['selector', 'urltest', 'direct', 'block', 'dns']);
@@ -391,8 +414,10 @@ export async function invalidateEdgeNodesCache(
     [
       EDGE_CACHE_PATHS.NODES_ACTIVE,
       EDGE_CACHE_PATHS.NODES_SNAPSHOT,
+      EDGE_CACHE_PATHS.INTERNAL_SNAPSHOT,
       EDGE_CACHE_PATHS.PUBLIC_NODES,
       EDGE_CACHE_PATHS.CLIENT_LOCATIONS,
+      EDGE_CACHE_PATHS.BOOTSTRAP,
       '/nodes',
       '/v1/nodes',
       '/api/nodes',

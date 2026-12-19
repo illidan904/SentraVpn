@@ -84,6 +84,7 @@ import { sanitizeTelegramPayload } from './telegramUtf8.ts';
 import {
   checkUpstashRateLimit,
   getCachedSubPayloadRedis,
+  getSubCacheEpochRedis,
   peekUpstashRateLimit,
   setCachedSubPayloadRedis,
 } from './upstash.ts';
@@ -142,6 +143,7 @@ import {
   buildNotModifiedResponse,
   buildProtocolAwareCachePath,
   buildRevisionEtag,
+  buildVersionedCachePath,
   computeDeterministicPayloadEtag,
   invalidateEdgeNodesCache,
   invalidateEdgeVersionCache,
@@ -241,6 +243,13 @@ function encodeUtf8Base64(value: string): string {
   return btoa(binary);
 }
 
+async function resolveEdgeSubVersion(env: Env): Promise<string | undefined> {
+  if (!env.UPSTASH_REDIS_REST_URL || !env.UPSTASH_REDIS_REST_TOKEN) {
+    return undefined;
+  }
+  return await getSubCacheEpochRedis(env).catch(() => undefined);
+}
+
 function buildIosSubscriptionHeaders(params: {
   titleLabel: string;
   usedBytes: number;
@@ -257,6 +266,7 @@ function buildIosSubscriptionHeaders(params: {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store, no-cache, must-revalidate',
+    Pragma: 'no-cache',
     'profile-title': `base64:${encodeUtf8Base64(params.titleLabel)}`,
     'profile-update-interval': '2',
     'subscription-userinfo': `upload=0; download=${safeUsed}; total=${safeTotal}; expire=${expireUnixSeconds}`,
@@ -1057,8 +1067,10 @@ export async function routeRequest(
   // and caches for 60s with `stale-while-revalidate=300`.
   if (method === 'GET' && (path === '/nodes' || path === '/api/v1/nodes/snapshot')) {
     const caps = parseClientProtocolCapabilities(request);
-    const cachePath = buildProtocolAwareCachePath(
+    const subVersion = await resolveEdgeSubVersion(env);
+    const cachePath = buildVersionedCachePath(
       path === '/api/v1/nodes/snapshot' ? EDGE_CACHE_PATHS.NODES_SNAPSHOT : EDGE_CACHE_PATHS.PUBLIC_NODES,
+      subVersion,
       caps.canonicalKey
     );
 
@@ -1071,6 +1083,7 @@ export async function routeRequest(
       ctx,
       producer: async () => {
         const pool = await getCachedActiveNodesPool(env.DB, env.SENTRA_KV, undefined, env);
+        const effectiveSubV = pool.subEpoch || subVersion || 'v1';
         const funnelRes = await buildUnifiedClientNodesListWithFunnel(env, pool, caps, {
           maxCap: PUBLIC_NODES_MAX_CAP,
           diversePublicSelect: true,
@@ -1080,6 +1093,7 @@ export async function routeRequest(
         const headers: Record<string, string> = {
           'Content-Type': 'application/json; charset=utf-8',
           'X-Sentra-Nodes-Count': String(publicNodes.length),
+          'X-Sentra-Sub-Version': effectiveSubV,
         };
 
         if (publicNodes.length === 0) {
@@ -1104,6 +1118,7 @@ export async function routeRequest(
           success: true,
           schema_version: 1,
           nodes_rev: pool.version,
+          sub_v: effectiveSubV,
           generated_at: new Date().toISOString(),
           count: publicNodes.length,
           total: publicNodes.length,
@@ -1112,7 +1127,7 @@ export async function routeRequest(
           outbounds: publicNodes,
         });
         if (publicNodes.length > 0) {
-          headers.ETag = computeDeterministicPayloadEtag(bodyJson);
+          headers.ETag = computeDeterministicPayloadEtag(`${effectiveSubV}:${bodyJson}`);
         }
 
         return new Response(bodyJson, {
@@ -1686,9 +1701,10 @@ export async function routeRequest(
     }
 
     const caps = parseClientProtocolCapabilities(request);
+    const subVersion = await resolveEdgeSubVersion(env);
 
     return await withEdgeCache({
-      cachePath: buildProtocolAwareCachePath(EDGE_CACHE_PATHS.NODES_ACTIVE, caps.canonicalKey),
+      cachePath: buildVersionedCachePath(EDGE_CACHE_PATHS.NODES_ACTIVE, subVersion, caps.canonicalKey),
       ttlSeconds: EDGE_TTL_NODES_SECONDS,
       origin: request,
       request,
@@ -1832,8 +1848,10 @@ export async function routeRequest(
           last_sync_at: src.last_sync_at || null,
         })),
       }, 200, {
+        'X-Sentra-Sub-Version': subVersion || 'v1',
         ETag: buildRevisionEtag([
           'nodes-active',
+          ...(subVersion ? [subVersion] : []),
           filteredNodeRows.length,
           subSourceRows.length,
           filteredNodeRows.map((n) => `${n.id}:${n.status}:${n.fail_count ?? 0}`).join(',').slice(0, 40),
@@ -2793,6 +2811,7 @@ export async function routeRequest(
       userAgent,
     });
     const cacheKeySuffix = `${rawCode}:${negotiatedFormat}:${subMode || 'default'}`;
+    const subEpoch = await getSubCacheEpochRedis(env).catch(() => 'v1');
 
     const cachedSub = await getCachedSubPayloadRedis(env, cacheKeySuffix);
     if (cachedSub) {
@@ -2800,12 +2819,17 @@ export async function routeRequest(
         status: 200,
         headers: {
           ...cachedSub.headers,
+          'Cache-Control': 'no-store, no-cache, must-revalidate',
+          Pragma: 'no-cache',
+          'X-Sentra-Sub-Version': subEpoch,
+          'X-Sentra-Cache': 'HIT',
           'X-Sentra-Sub-Cache': 'HIT',
         },
       });
     }
 
     const pool = await getCachedActiveNodesPool(env.DB, env.SENTRA_KV, undefined, env);
+    const effectiveSubEpoch = pool.subEpoch || subEpoch;
     const sortedDonated = [...pool.donated].sort((a, b) => {
       const scoreA = computeEffectiveNodeScore(a.health_score, a.client_fail_reports);
       const scoreB = computeEffectiveNodeScore(b.health_score, b.client_fail_reports);
@@ -2849,13 +2873,20 @@ export async function routeRequest(
         quotaBytes: quotaSnap.quotaBytes,
         expiresAt: found.sub.expires_at,
       });
+      const totalSingboxNodes = withPanels.totalNodeCount + firefoxOutbounds.length;
       const headers: Record<string, string> = {
         ...baseHeaders,
+        'Cache-Control': 'no-store, no-cache, must-revalidate',
+        Pragma: 'no-cache',
         'profile-update-interval': '2',
         'Content-Type': 'application/json; charset=utf-8',
         'X-Sentra-Sub-Format': 'singbox',
-        'X-Sentra-Nodes-Count': String(withPanels.totalNodeCount + firefoxOutbounds.length),
+        'X-Sentra-Nodes-Count': String(totalSingboxNodes),
         'X-Firefox-Edge-Count': String(firefoxOutbounds.length),
+        'X-Sentra-Sub-Version': effectiveSubEpoch,
+        'X-Sentra-Cache': totalSingboxNodes > 0 ? 'MISS' : 'BYPASS-EMPTY',
+        'X-Sentra-Sub-Cache': totalSingboxNodes > 0 ? 'MISS' : 'BYPASS-EMPTY',
+        ETag: buildRevisionEtag(['sub', effectiveSubEpoch, 'singbox', totalSingboxNodes, pool.version]),
       };
 
       if (withPanels.totalNodeCount > 0 || firefoxOutbounds.length > 0) {
@@ -2891,7 +2922,7 @@ export async function routeRequest(
     const validatedNodes: ValidatedSubscriptionNode[] = [];
     const subFormatterSkips: Record<string, number> = {};
     const seenValidatedEndpoints = new Set<string>();
-    for (const row of sortedDonated.slice(0, 100)) {
+    for (const row of sortedDonated.slice(0, 200)) {
       const label = tagAllocator.reserveForNode({
         displayName: row.display_name,
         countryCode: row.country_code,
@@ -2941,8 +2972,14 @@ export async function routeRequest(
           expiresAt: found.sub.expires_at,
         }),
         'Content-Type': 'application/yaml; charset=utf-8',
+        'Cache-Control': 'no-store, no-cache, must-revalidate',
+        Pragma: 'no-cache',
         'X-Sentra-Sub-Format': 'clash',
         'X-Sentra-Nodes-Count': String(validatedNodes.length),
+        'X-Sentra-Sub-Version': effectiveSubEpoch,
+        'X-Sentra-Cache': validatedNodes.length > 0 ? 'MISS' : 'BYPASS-EMPTY',
+        'X-Sentra-Sub-Cache': validatedNodes.length > 0 ? 'MISS' : 'BYPASS-EMPTY',
+        ETag: buildRevisionEtag(['sub', effectiveSubEpoch, 'clash', validatedNodes.length, pool.version]),
       };
 
       if (validatedNodes.length > 0) {
@@ -2995,10 +3032,16 @@ export async function routeRequest(
         expiresAt: found.sub.expires_at,
       }),
       'Content-Type': 'text/plain; charset=utf-8',
+      'Cache-Control': 'no-store, no-cache, must-revalidate',
+      Pragma: 'no-cache',
       'X-Sentra-Sub-Format': negotiatedFormat,
       'X-Sentra-Nodes-Count': String(count),
       'X-V2Box-Nodes-Count': String(count),
       'X-Firefox-Edge-Count': '0',
+      'X-Sentra-Sub-Version': effectiveSubEpoch,
+      'X-Sentra-Cache': count > 0 ? 'MISS' : 'BYPASS-EMPTY',
+      'X-Sentra-Sub-Cache': count > 0 ? 'MISS' : 'BYPASS-EMPTY',
+      ETag: buildRevisionEtag(['sub', effectiveSubEpoch, negotiatedFormat, count, pool.version]),
     };
 
     const bodyText = negotiatedFormat === 'raw' ? rawText : base64Text;
@@ -3133,12 +3176,16 @@ export async function routeRequest(
     const personalPanelId = found.sub.panel_id ?? found.user.panel_id ?? null;
 
     if (path === '/v1/nodes' || path === '/api/nodes' || path === '/api/v1/nodes') {
+      const effectiveSubEpoch = pool.subEpoch || (await getSubCacheEpochRedis(env).catch(() => 'v1'));
       const nodeHeaders: Record<string, string> = {
+        'Cache-Control': 'no-store, no-cache, must-revalidate',
+        Pragma: 'no-cache',
         'X-Sentra-Nodes-Count': String(sharedNodes.length),
+        'X-Sentra-Sub-Version': effectiveSubEpoch,
+        'X-Sentra-Cache': sharedNodes.length === 0 ? 'BYPASS-EMPTY' : 'LIVE',
+        ETag: buildRevisionEtag(['v1-nodes', effectiveSubEpoch, pool.version, sharedNodes.length]),
       };
       if (sharedNodes.length === 0) {
-        nodeHeaders['Cache-Control'] = 'no-store, no-cache, must-revalidate';
-        nodeHeaders['X-Sentra-Cache'] = 'BYPASS-EMPTY';
         console.warn(
           '[Sentra Node Funnel Drop]',
           JSON.stringify({
@@ -3439,8 +3486,10 @@ export async function routeRequest(
       !preferFirst;
 
     const caps = parseClientProtocolCapabilities(request);
+    const effectiveSubEpoch = pool.subEpoch || (await getSubCacheEpochRedis(env).catch(() => 'v1'));
     const etag = computeWeakEtag([
       'cfg-v2',
+      effectiveSubEpoch,
       pool.version,
       Number(found.sub.account_rev ?? 1),
       clientPlatform,
@@ -3462,6 +3511,7 @@ export async function routeRequest(
           ETag: etag,
           'Cache-Control': 'private, max-age=1800',
           'X-Sentra-Cache': 'HIT-304',
+          'X-Sentra-Sub-Version': effectiveSubEpoch,
         },
       });
     }
@@ -3545,6 +3595,7 @@ export async function routeRequest(
         ETag: etag,
         'Cache-Control': 'private, max-age=1800',
         'X-Sentra-Cache': cacheSource,
+        'X-Sentra-Sub-Version': effectiveSubEpoch,
         'X-Sentra-Config-Hash': configHash,
       },
     });
@@ -3935,8 +3986,9 @@ export async function routeRequest(
   // 9. Client Locations: GET /api/v1/client/locations (Cloudflare Edge Cache 180s -> Unified Snapshot)
   if (method === 'GET' && path === '/api/v1/client/locations') {
     const caps = parseClientProtocolCapabilities(request);
+    const subVersion = await resolveEdgeSubVersion(env);
     return await withEdgeCache({
-      cachePath: buildProtocolAwareCachePath(EDGE_CACHE_PATHS.CLIENT_LOCATIONS, caps.canonicalKey),
+      cachePath: buildVersionedCachePath(EDGE_CACHE_PATHS.CLIENT_LOCATIONS, subVersion, caps.canonicalKey),
       ttlSeconds: EDGE_TTL_NODES_SECONDS,
       origin: request,
       request,
@@ -3969,7 +4021,10 @@ export async function routeRequest(
             })),
           ],
           200,
-          { ETag: buildRevisionEtag(['locations', snapshot.nodes_rev]) }
+          {
+            'X-Sentra-Sub-Version': snapshot.sub_v || subVersion || 'v1',
+            ETag: buildRevisionEtag(['locations', snapshot.sub_v || subVersion || 'v1', snapshot.nodes_rev]),
+          }
         );
       },
     });
@@ -5178,8 +5233,10 @@ export async function routeRequest(
     );
     const clientPlanTier = resolvePlanTier(found.sub);
     const clientAccountRev = Number(found.sub.account_rev ?? 1);
+    const clientSubEpoch = clientSnap.sub_v || (await getSubCacheEpochRedis(env).catch(() => 'v1'));
     const clientBootstrapEtag = buildRevisionEtag([
       'cboot',
+      clientSubEpoch,
       clientSnap.nodes_rev,
       clientAccountRev,
       clientPlanTier,
@@ -5211,49 +5268,13 @@ export async function routeRequest(
       created_at: d.created_at,
     }));
 
-    // Serve active outbounds + gaming status from L1 RAM / L2 KV cache (zero extra D1 reads)
+    // Serve active outbounds + gaming status from unified pool (matching /v1/nodes & /debug_nodes)
     const pool = await getCachedActiveNodesPool(env.DB, env.SENTRA_KV, undefined, env);
-    const compatibleDonated = filterCompatibleProtocols(pool.donated, caps.allowedProtocols);
-    const sortedDonated = [...compatibleDonated].sort((a, b) => {
-      const scoreA = computeEffectiveNodeScore(a.health_score, a.client_fail_reports);
-      const scoreB = computeEffectiveNodeScore(b.health_score, b.client_fail_reports);
-      if (scoreB !== scoreA) return scoreB - scoreA;
-      if ((b.is_official || 0) !== (a.is_official || 0)) {
-        return (b.is_official || 0) - (a.is_official || 0);
-      }
-      const pingA = Number(a.latency_ms) > 0 ? Number(a.latency_ms) : 9999;
-      const pingB = Number(b.latency_ms) > 0 ? Number(b.latency_ms) : 9999;
-      return pingA - pingB;
+    const bootstrapFunnel = await buildUnifiedClientNodesListWithFunnel(env, pool, caps, {
+      maxCap: PUBLIC_NODES_MAX_CAP,
+      diversePublicSelect: false,
     });
-    const uriNameAllocator = createUniqueTagAllocator();
-    const outbounds = assignStandardizedNodeNames(
-      sortedDonated.slice(0, PUBLIC_NODES_MAX_CAP).map((row) => {
-        const brandedDisplayName = uriNameAllocator.reserveForNode({
-          displayName: row.display_name,
-          countryCode: row.country_code,
-          countryName: row.country_name,
-        })!;
-        return {
-          id: `donated_${row.id}`,
-          db_id: row.id,
-          name: '',
-          display_name: brandedDisplayName,
-          tag: row.tag,
-          protocol: row.protocol,
-          category: row.assigned_tier || 'web_browsing',
-          country_code: (row.country_code || 'XX').toUpperCase(),
-          country_name: row.country_name || 'Global 🌐',
-          flag: (row.country_name || '🌍').split(' ').pop() || '🌍',
-          latency_ms: row.latency_ms,
-          health_score: computeEffectiveNodeScore(row.health_score, row.client_fail_reports),
-          is_official: row.is_official === 1,
-          is_online: row.status === 'active',
-          server_address: row.server_address,
-          server_port: row.server_port,
-          uri: row.raw_link ? renameUriNonDestructively(row.raw_link, brandedDisplayName) : null,
-        };
-      })
-    );
+    const outbounds = bootstrapFunnel.nodes;
 
     const clientStateRow = await env.DB.prepare(
       'SELECT personal_configs_json, preferences_json, updated_at FROM client_states WHERE user_id = ? LIMIT 1'
@@ -5417,6 +5438,7 @@ export async function routeRequest(
       ETag: clientBootstrapEtag,
       'Cache-Control': 'private, max-age=60, must-revalidate',
       'X-Sentra-Cache': clientSnapSource.toUpperCase(),
+      'X-Sentra-Sub-Version': clientSubEpoch,
     });
   }
 
@@ -6189,9 +6211,11 @@ export async function routeRequest(
         : { isAdmin: false, isSuperAdmin: false, permissions: [] as const };
     const canManageOutboundsBootstrap = hasAdminPermission(adminAccessBootstrap, 'outbounds');
     const accountRev = sub ? Number(sub.account_rev ?? 1) : 0;
+    const bootstrapSubEpoch = snapshot.sub_v || (await getSubCacheEpochRedis(env).catch(() => 'v1'));
     const etag = isAuthenticated
       ? buildRevisionEtag([
           canManageOutboundsBootstrap ? 'adm' : 'usr',
+          bootstrapSubEpoch,
           snapshot.nodes_rev,
           accountRev,
           appVersion,
@@ -6199,6 +6223,7 @@ export async function routeRequest(
         ])
       : buildRevisionEtag([
           'pub',
+          bootstrapSubEpoch,
           snapshot.nodes_rev,
           appVersion,
           ...(caps.isRestricted && caps.canonicalKey ? [caps.canonicalKey] : []),
@@ -6290,6 +6315,7 @@ export async function routeRequest(
           ETag: etag,
           'Cache-Control': cacheControl,
           'X-Sentra-Cache': snapshotSource.toUpperCase(),
+          'X-Sentra-Sub-Version': bootstrapSubEpoch,
         }
       );
     }

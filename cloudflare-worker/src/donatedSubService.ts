@@ -61,7 +61,12 @@ import { computeEffectiveNodeScore } from './circuitBreaker.ts';
 import { computeNodeDedupKey, getCachedActiveNodesPool, invalidateNodesCache } from './workerCache.ts';
 import { rebuildNodesSnapshot } from './snapshot.ts';
 import type { Env } from './types.ts';
-import { flushNodeAndSubCachesUpstash, upstashGetJson, upstashSetJson } from './upstash.ts';
+import {
+  flushNodeAndSubCachesUpstash,
+  getSubCacheEpochRedis,
+  upstashGetJson,
+  upstashSetJson,
+} from './upstash.ts';
 
 const USAGE_STALE_WINDOW_MS = 5 * 60 * 1000;
 const REMOTE_SUB_CACHE_TTL_SEC = 120;
@@ -600,6 +605,7 @@ export function buildProvisionedSubscriptionHeaders(params: {
     'Profile-Update-Interval': '1',
     'Content-Disposition': `attachment; filename="SentraVPN-${params.tier.slug}.${ext}"`,
     'Cache-Control': 'no-store, no-cache, must-revalidate',
+    Pragma: 'no-cache',
     'Content-Type': params.isSingbox
       ? 'application/json; charset=utf-8'
       : 'text/plain; charset=utf-8',
@@ -719,11 +725,13 @@ export async function tryHandleProvisionedSubRequest(
   const fetchedPanel = await fetchProvisionedAccountNodes(env, account);
   const mergedNodes = await mergePanelAndRepositoryNodes(env, fetchedPanel);
   const isSingbox = shouldReturnSingboxForProvisionedSub(request, url);
+  const subEpoch = await getSubCacheEpochRedis(env).catch(() => 'v1');
   const realNodesCount = isSingbox ? mergedNodes.outbounds.length : mergedNodes.uris.length;
-  const headers = {
+  const headers: Record<string, string> = {
     ...buildProvisionedSubscriptionHeaders({ account, tier, isSingbox }),
     'X-Sentra-Nodes-Count': String(realNodesCount),
-    ...(realNodesCount === 0 ? { 'X-Sentra-Cache': 'BYPASS-EMPTY' } : {}),
+    'X-Sentra-Sub-Version': subEpoch,
+    'X-Sentra-Cache': realNodesCount === 0 ? 'BYPASS-EMPTY' : 'LIVE',
   };
 
   if (isSingbox) {
@@ -913,13 +921,16 @@ export async function handleProvisionedUsageEndpoint(
       protocol: String(ob.type || ''),
       uri: mergedNodes.uris[idx] || null,
     }));
+    const subEpoch = await getSubCacheEpochRedis(env).catch(() => 'v1');
     const nodeHeaders: Record<string, string> = {
       'Content-Type': 'application/json; charset=utf-8',
       'Cache-Control': 'no-store, no-cache, must-revalidate',
+      Pragma: 'no-cache',
       'X-Sentra-Nodes-Count': String(mergedNodes.outbounds.length),
+      'X-Sentra-Sub-Version': subEpoch,
+      'X-Sentra-Cache': mergedNodes.outbounds.length === 0 ? 'BYPASS-EMPTY' : 'LIVE',
     };
     if (mergedNodes.outbounds.length === 0) {
-      nodeHeaders['X-Sentra-Cache'] = 'BYPASS-EMPTY';
       console.warn(
         '[Sentra Node Funnel Drop]',
         JSON.stringify({

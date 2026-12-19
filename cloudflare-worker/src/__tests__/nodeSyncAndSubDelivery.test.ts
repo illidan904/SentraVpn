@@ -55,6 +55,7 @@ import {
   setCachedSubPayloadRedis,
   UPSTASH_SUB_CACHE_VERSION_KEY,
 } from '../upstash.ts';
+import { clearSnapshotRamCacheForTests } from '../snapshot.ts';
 import {
   getCachedActiveNodesPool,
   mergeD1AndTursoActiveNodes,
@@ -2075,5 +2076,220 @@ test('/debug_nodes escapes <, <=, >, & in HTML output and tgApi retries once wit
   assert.equal(retryAttempts[1].parse_mode, undefined, 'Retry payload must omit parse_mode');
   assert.equal(retryAttempts[1].text, retryAttempts[0].text);
 });
+
+test('Live HTTP responses (/nodes, /api/v1/nodes/snapshot, /v1/nodes, /sub/:code, /api/v1/bootstrap) match /debug_nodes, bust caches on sub_v bump, and avoid snapshot edge-cache collisions', async () => {
+  resetAllWorkerCachesForTests();
+  resetKvL1CachesForTests();
+  resetTursoClientForTests();
+  resetEdgeProbeStateForTests();
+  clearSnapshotRamCacheForTests();
+
+  const { db, sqlite } = createSqliteD1Adapter();
+  clearSnapshotRamCacheForTests(db);
+  seedActiveSubscriber(sqlite, '55667788');
+  const { kv } = createMemoryKv();
+  const { cache } = createMemoryEdgeCache();
+  setEdgeCacheOverrideForTests(cache);
+  const redis = createMemoryRedisStore();
+
+  const insertNode = sqlite.prepare(`
+    INSERT INTO donated_outbounds (
+      tag, label, display_name, protocol, server_address, server_port,
+      config_json, compiled_outbound_json, raw_link, fingerprint_sha256,
+      country_code, country_name, latency_ms, avg_latency_ms,
+      speed_mbps, speed_score, quality_score, health_score,
+      status, is_official, is_harvested,
+      allow_web, allow_download, allow_gaming, allow_static_ip,
+      last_verified_at, last_checked_at
+    ) VALUES (?, ?, ?, 'vless', ?, 443, ?, ?, ?, ?, 'DE', 'Germany', 55, 55, 25, 85, 92, 95, 'active', 0, 1, 1, 1, 0, 0, ?, ?)
+  `);
+
+  const stale6hIso = new Date(Date.now() - 6 * 3600_000).toISOString();
+  const addNode = (i: number) => {
+    const ip = `198.51.100.${50 + i}`;
+    const uuid = `12345678-1111-4222-8333-${String(i).padStart(12, '0')}`;
+    const rawUri = `vless://${uuid}@${ip}:443?encryption=none&security=reality&sni=www.cloudflare.com&fp=chrome&pbk=${VALID_REALITY_PBK}&sid=01020304&type=tcp#LiveNode-${i}`;
+    const ob = JSON.stringify({
+      type: 'vless',
+      tag: `DE-Live-${i}`,
+      server: ip,
+      server_port: 443,
+      uuid,
+      tls: {
+        enabled: true,
+        server_name: 'www.cloudflare.com',
+        utls: { enabled: true, fingerprint: 'chrome' },
+        reality: { enabled: true, public_key: VALID_REALITY_PBK, short_id: '01020304' },
+      },
+    });
+    insertNode.run(`DE-Live-${i}`, `DE Live ${i}`, `DE Live ${i}`, ip, ob, ob, rawUri, `fp-live-http-${i}`, stale6hIso, stale6hIso);
+  };
+
+  // Start with 2 stale active nodes (kept via 72h stale fallback)
+  addNode(1);
+  addNode(2);
+
+  const env = createTestEnv(db, {
+    SENTRA_KV: kv,
+    TURSO_DATABASE_URL: undefined,
+    TURSO_AUTH_TOKEN: undefined,
+    UPSTASH_REDIS_REST_URL: 'https://mock-upstash.example.com',
+    UPSTASH_REDIS_REST_TOKEN: 'mock-redis-token',
+  });
+
+  const telegramMessages: string[] = [];
+  try {
+    await withMockedFetch(async (url, init) => {
+      const redisResp = redis.handleUpstashUrl(url, init);
+      if (redisResp) return redisResp;
+      if (url.startsWith('https://api.telegram.org/bot')) {
+        const payload = JSON.parse(String(init?.body || '{}')) as { text?: string };
+        telegramMessages.push(String(payload.text || ''));
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 901 } }), { status: 200 });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    }, async () => {
+      // 1. Call /api/v1/bootstrap FIRST and verify it sees stale fallback nodes (NOT 0!)
+      const boot1 = await routeRequest(new Request('https://pol.cyberservice.sbs/api/v1/bootstrap'), env);
+      assert.equal(boot1.status, 200);
+      const boot1Json = (await boot1.json()) as { healthy_count: number };
+      assert.equal(boot1Json.healthy_count, 2, 'Bootstrap must see the 2 stale-fallback active nodes');
+      const boot1Etag = boot1.headers.get('ETag') || '';
+      assert.ok(boot1Etag);
+
+      // 2. Call /api/v1/nodes/snapshot AFTER /api/v1/bootstrap (previously collided & returned NodesSnapshot without `nodes`!)
+      const snap1 = await routeRequest(new Request('https://pol.cyberservice.sbs/api/v1/nodes/snapshot'), env);
+      assert.equal(snap1.status, 200);
+      const snap1Json = (await snap1.json()) as { count: number; nodes?: unknown[]; sub_v?: string };
+      assert.equal(Array.isArray(snap1Json.nodes), true, '/api/v1/nodes/snapshot must not collide with internal snapshot cache');
+      assert.equal(snap1Json.count, 2);
+      const snap1Etag = snap1.headers.get('ETag') || '';
+      assert.equal(snap1.headers.get('X-Sentra-Sub-Version'), '1');
+
+      // 3. Call /nodes (Edge-cached public app pool) and /v1/nodes (live app endpoint)
+      const nodes1 = await routeRequest(new Request('https://pol.cyberservice.sbs/nodes'), env);
+      assert.equal(nodes1.status, 200);
+      assert.equal(((await nodes1.json()) as { count: number }).count, 2);
+
+      const v1Nodes1 = await routeRequest(
+        new Request('https://pol.cyberservice.sbs/v1/nodes', {
+          headers: { Authorization: 'Bearer 55667788' },
+        }),
+        env
+      );
+      assert.equal(v1Nodes1.status, 200);
+      assert.ok((v1Nodes1.headers.get('Cache-Control') || '').includes('no-store'));
+      assert.equal(((await v1Nodes1.json()) as { nodes: unknown[] }).nodes.length, 2);
+
+      // 4. Call /sub/:code with Hiddify UA (must return Cache-Control: no-store + Pragma: no-cache + real outbounds)
+      const sub1 = await routeRequest(
+        new Request('https://pol.cyberservice.sbs/sub/55667788', {
+          headers: { 'User-Agent': 'HiddifyNext/2.5.7' },
+        }),
+        env
+      );
+      assert.equal(sub1.status, 200);
+      assert.ok((sub1.headers.get('Cache-Control') || '').includes('no-store'));
+      assert.equal(sub1.headers.get('Pragma'), 'no-cache');
+      assert.equal(sub1.headers.get('X-Sentra-Sub-Version'), '1');
+      const sub1Json = (await sub1.json()) as { outbounds: Array<{ type: string }> };
+      const sub1Concrete = sub1Json.outbounds.filter(
+        (o) => !['selector', 'urltest', 'direct', 'block', 'dns'].includes(o.type)
+      );
+      assert.equal(sub1Concrete.length, 2);
+
+      // 5. Add 3 more nodes to D1 AND bump `cache:sub:version` (`sub_v`: 1 -> 2) externally
+      //    WITHOUT manually calling `invalidateEdgeNodesCache` or deleting KV/RAM/Redis keys!
+      addNode(3);
+      addNode(4);
+      addNode(5);
+      await fetch(`https://mock-upstash.example.com/INCR/${UPSTASH_SUB_CACHE_VERSION_KEY}`, { method: 'POST' });
+
+      // All endpoints must immediately bust stale caches and return 5 nodes with a new ETag!
+      const snap2 = await routeRequest(
+        new Request('https://pol.cyberservice.sbs/api/v1/nodes/snapshot', {
+          headers: { 'If-None-Match': snap1Etag },
+        }),
+        env
+      );
+      assert.equal(snap2.status, 200, 'Old ETag must NOT return 304 after sub_v bumps');
+      const bumpedSubV = snap2.headers.get('X-Sentra-Sub-Version') || '';
+      assert.ok(Number(bumpedSubV) >= 2, `Expected bumped sub_v >= 2, got ${bumpedSubV}`);
+      assert.equal(((await snap2.json()) as { count: number }).count, 5);
+      assert.notEqual(snap2.headers.get('ETag'), snap1Etag);
+
+      const nodes2 = await routeRequest(new Request('https://pol.cyberservice.sbs/nodes'), env);
+      assert.equal(nodes2.status, 200);
+      assert.equal(nodes2.headers.get('X-Sentra-Sub-Version'), bumpedSubV);
+      assert.equal(((await nodes2.json()) as { count: number }).count, 5);
+
+      const v1Nodes2 = await routeRequest(
+        new Request('https://pol.cyberservice.sbs/v1/nodes', {
+          headers: { Authorization: 'Bearer 55667788' },
+        }),
+        env
+      );
+      assert.equal(v1Nodes2.status, 200);
+      assert.equal(v1Nodes2.headers.get('X-Sentra-Sub-Version'), bumpedSubV);
+      assert.equal(((await v1Nodes2.json()) as { nodes: unknown[] }).nodes.length, 5);
+
+      const sub2 = await routeRequest(
+        new Request('https://pol.cyberservice.sbs/sub/55667788', {
+          headers: { 'User-Agent': 'HiddifyNext/2.5.7' },
+        }),
+        env
+      );
+      assert.equal(sub2.status, 200);
+      assert.equal(sub2.headers.get('X-Sentra-Sub-Version'), bumpedSubV);
+      const sub2Json = (await sub2.json()) as { outbounds: Array<{ type: string }> };
+      const sub2Concrete = sub2Json.outbounds.filter(
+        (o) => !['selector', 'urltest', 'direct', 'block', 'dns'].includes(o.type)
+      );
+      assert.equal(sub2Concrete.length, 5);
+
+      const boot2 = await routeRequest(
+        new Request('https://pol.cyberservice.sbs/api/v1/bootstrap', {
+          headers: { 'If-None-Match': boot1Etag },
+        }),
+        env
+      );
+      assert.equal(boot2.status, 200, 'Bootstrap ETag must bust after sub_v bumps');
+      assert.equal(boot2.headers.get('X-Sentra-Sub-Version'), bumpedSubV);
+      assert.equal(((await boot2.json()) as { healthy_count: number }).healthy_count, 5);
+
+      // 6. Verify /debug_nodes runs live HTTP self-check, masks connect_code, matches counts, and escapes HTML
+      await handleTelegramWebhook(
+        makeWebhookRequest({
+          update_id: 901,
+          message: {
+            message_id: 901,
+            chat: { id: 990001, type: 'private' },
+            from: { id: 990001, first_name: 'Admin' },
+            text: '/debug_nodes',
+          },
+        }),
+        env
+      );
+    });
+  } finally {
+    setEdgeCacheOverrideForTests(undefined);
+    clearSnapshotRamCacheForTests(db);
+  }
+
+  assert.equal(telegramMessages.length, 1);
+  const debugHtml = telegramMessages[0];
+  assert.ok(debugHtml.includes('Live Self-Check'), 'Must include live HTTP self-check section');
+  assert.ok(debugHtml.includes('GET /nodes (App)'), 'Must check GET /nodes');
+  assert.ok(debugHtml.includes('GET /v1/nodes (55****88)'), 'Must check masked GET /v1/nodes');
+  assert.ok(debugHtml.includes('GET /sub (Hiddify, no code)'), 'Must check GET /sub without code');
+  assert.ok(debugHtml.includes('GET /sub/55****88 (Hiddify)'), 'Must check masked GET /sub/:code');
+  assert.equal(debugHtml.includes('55667788'), false, 'Must NEVER leak unmasked connect_code in /debug_nodes');
+  assert.ok(debugHtml.includes('nodes=<b>5</b>'), 'Live self-check must report 5 nodes matching funnel');
+  assert.ok(debugHtml.includes('sub_v=3'), 'Live self-check must report current bumped sub_v');
+
+  const strippedTags = debugHtml.replace(/<\/?(?:b|strong|i|em|u|ins|s|strike|del|code|pre|blockquote|tg-spoiler)\s*>/gi, '');
+  assert.equal(/[<>]/.test(strippedTags), false, `Found unescaped < or > in /debug_nodes: ${strippedTags}`);
+});
+
 
 

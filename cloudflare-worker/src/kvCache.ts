@@ -63,6 +63,7 @@ export interface CachedLocationSummary {
 
 export interface ActiveNodesPoolSnapshot {
   version: string;
+  subEpoch?: string;
   fetchedAtMs: number;
   donated: DonatedOutboundRow[];
   core: OutboundRow[];
@@ -99,6 +100,7 @@ export interface CachedTopicRoutingConfig {
 interface ActiveNodesKvPayload {
   v: 1;
   version: string;
+  subEpoch?: string;
   cachedAt: number;
   donated: DonatedOutboundRow[];
   core: OutboundRow[];
@@ -326,27 +328,35 @@ export async function getOrLoadActiveNodesCache(
   db: D1Database,
   kv: KVNamespace | undefined,
   loader: () => Promise<Omit<ActiveNodesPoolSnapshot, 'fetchedAtMs'>>,
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  expectedSubEpoch?: string
 ): Promise<{ snapshot: ActiveNodesPoolSnapshot; source: 'l1' | 'l2' | 'l3' }> {
   const l1 = getL1Store(db);
+  const epochMatches = (cachedEpoch?: string): boolean => {
+    if (!expectedSubEpoch) return true;
+    return cachedEpoch === expectedSubEpoch;
+  };
 
-  // 1. L1 Isolate RAM check (0 KV reads, 0 D1 reads) — never return a poisoned empty snapshot
+  // 1. L1 Isolate RAM check (0 KV reads, 0 D1 reads) — never return a poisoned empty or stale-epoch snapshot
   if (
     l1.activeNodes &&
     nowMs - l1.activeNodes.fetchedAtMs < L1_ACTIVE_NODES_TTL_MS &&
-    hasRealNodesInSnapshot(l1.activeNodes.donated, l1.activeNodes.core)
+    hasRealNodesInSnapshot(l1.activeNodes.donated, l1.activeNodes.core) &&
+    epochMatches(l1.activeNodes.subEpoch)
   ) {
     return { snapshot: l1.activeNodes, source: 'l1' };
   }
 
-  // 2. L2 Cloudflare KV check (0 D1 reads, 0 KV writes) — ignore poisoned empty snapshots
+  // 2. L2 Cloudflare KV check (0 D1 reads, 0 KV writes) — ignore poisoned empty or stale-epoch snapshots
   const kvPayload = await safeKvGetJson<ActiveNodesKvPayload>(kv, KV_KEY_ACTIVE_NODES);
   if (
     isValidActiveNodesKvPayload(kvPayload) &&
-    hasRealNodesInSnapshot(kvPayload.donated, kvPayload.core)
+    hasRealNodesInSnapshot(kvPayload.donated, kvPayload.core) &&
+    epochMatches(kvPayload.subEpoch)
   ) {
     const snapshot: ActiveNodesPoolSnapshot = {
       version: kvPayload.version,
+      subEpoch: kvPayload.subEpoch,
       fetchedAtMs: nowMs,
       donated: kvPayload.donated,
       core: kvPayload.core,
@@ -361,6 +371,7 @@ export async function getOrLoadActiveNodesCache(
   const loaded = await loader();
   const snapshot: ActiveNodesPoolSnapshot = {
     ...loaded,
+    ...(expectedSubEpoch ? { subEpoch: expectedSubEpoch } : {}),
     fetchedAtMs: nowMs,
   };
 
@@ -369,6 +380,7 @@ export async function getOrLoadActiveNodesCache(
     const toStore: ActiveNodesKvPayload = {
       v: 1,
       version: snapshot.version,
+      ...(snapshot.subEpoch ? { subEpoch: snapshot.subEpoch } : {}),
       cachedAt: nowMs,
       donated: snapshot.donated,
       core: snapshot.core,

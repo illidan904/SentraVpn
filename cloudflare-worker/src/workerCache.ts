@@ -30,6 +30,7 @@ import {
 import { IRAN_ISP_PROFILES } from '../../shared/iranIsps.js';
 import {
   bumpSubCacheEpochRedis,
+  getSubCacheEpochRedis,
   resetUpstashFallbackForTests,
   upstashDel,
   upstashGet,
@@ -547,6 +548,24 @@ async function queryAndMergeActivePoolFromL3(
   return { donated, core };
 }
 
+/**
+ * Pure L3 loader for snapshot rebuilds: queries and merges active D1 + Turso nodes
+ * (with stale fallback) WITHOUT triggering extra KV deletes or re-populating flushed
+ * Upstash Redis keys.
+ */
+export async function loadFreshActiveNodesPoolFromL3(
+  db: D1Database,
+  nowMs: number = Date.now(),
+  upstashEnv?: UpstashEnvLike | null
+): Promise<{ donated: DonatedOutboundRow[]; core: OutboundRow[]; subEpoch?: string }> {
+  const { donated, core } = await queryAndMergeActivePoolFromL3(db, nowMs, upstashEnv);
+  const hasRedis = Boolean(
+    upstashEnv?.UPSTASH_REDIS_REST_URL && upstashEnv?.UPSTASH_REDIS_REST_TOKEN
+  );
+  const subEpoch = hasRedis ? await getSubCacheEpochRedis(upstashEnv).catch(() => undefined) : undefined;
+  return { donated, core, subEpoch };
+}
+
 export async function getCachedActiveNodesPool(
   db: D1Database,
   kv?: KVNamespace,
@@ -561,15 +580,21 @@ export async function getCachedActiveNodesPool(
   );
 
   let previousRedisSnap: ActiveNodesPoolSnapshot | null = null;
+  let currentSubEpoch: string | undefined = undefined;
   if (hasRedis) {
-    previousRedisSnap = await upstashGetJson<ActiveNodesPoolSnapshot>(
-      upstashEnv,
-      UPSTASH_CACHE_KEY_ACTIVE_NODES
-    );
-    // Never trust or serve a poisoned empty snapshot from Upstash Redis
+    const [redisSnap, epoch] = await Promise.all([
+      upstashGetJson<ActiveNodesPoolSnapshot>(upstashEnv, UPSTASH_CACHE_KEY_ACTIVE_NODES),
+      getSubCacheEpochRedis(upstashEnv),
+    ]);
+    previousRedisSnap = redisSnap;
+    currentSubEpoch = epoch;
+    const redisEpochMatches =
+      !previousRedisSnap?.subEpoch || previousRedisSnap.subEpoch === currentSubEpoch;
+    // Never trust or serve a poisoned empty or stale-epoch snapshot from Upstash Redis
     if (
       !forceRefresh &&
       previousRedisSnap &&
+      redisEpochMatches &&
       typeof previousRedisSnap.version === 'string' &&
       Array.isArray(previousRedisSnap.donated) &&
       Array.isArray(previousRedisSnap.core) &&
@@ -580,7 +605,9 @@ export async function getCachedActiveNodesPool(
         store.compiledSingbox.clear();
         store.compiledV2Ray.clear();
       }
-      return previousRedisSnap;
+      return previousRedisSnap.subEpoch
+        ? previousRedisSnap
+        : { ...previousRedisSnap, subEpoch: currentSubEpoch };
     }
   }
 
@@ -615,13 +642,15 @@ export async function getCachedActiveNodesPool(
 
       return {
         version: computeActiveNodesVersionHash(donated, core),
+        ...(currentSubEpoch ? { subEpoch: currentSubEpoch } : {}),
         donated,
         core,
         hasActiveGaming: deriveHasActiveGaming(donated, core),
         locations: deriveLocations(donated),
       };
     },
-    nowMs
+    nowMs,
+    currentSubEpoch
   );
 
   if (store.lastPoolVersion !== snapshot.version) {
@@ -646,16 +675,26 @@ export async function getCachedActiveNodesPool(
       previousRedisSnap !== null &&
       (previousRedisSnap.version !== snapshot.version || prevCount !== nextCount);
 
+    let effectiveSubEpoch = currentSubEpoch || snapshot.subEpoch;
+    if (versionChanged) {
+      const bumped = await bumpSubCacheEpochRedis(upstashEnv).catch(() => false);
+      if (bumped) {
+        effectiveSubEpoch = await getSubCacheEpochRedis(upstashEnv).catch(() => effectiveSubEpoch);
+      }
+    }
+
+    const snapshotToStore: ActiveNodesPoolSnapshot = effectiveSubEpoch
+      ? { ...snapshot, subEpoch: effectiveSubEpoch }
+      : snapshot;
+
     await upstashSetJson(
       upstashEnv,
       UPSTASH_CACHE_KEY_ACTIVE_NODES,
-      snapshot,
+      snapshotToStore,
       UPSTASH_ACTIVE_NODES_TTL_SEC
     ).catch(() => false);
 
-    if (versionChanged) {
-      await bumpSubCacheEpochRedis(upstashEnv).catch(() => false);
-    }
+    return snapshotToStore;
   }
 
   return snapshot;
