@@ -98,25 +98,193 @@ function readFailedStep() {
   return process.env.FAILED_STEP || `${BUILD_PLATFORM} step`;
 }
 
+const MAX_EXCERPT_CHARS = 1700;
+
+const GRADLE_NOISE_FRAME_RE = /^\s*at\s+(?:org\.gradle\.(?:launcher\.(?:daemon|cli|exec)|internal\.(?:dispatch|concurrent|operations|work|build|buildtree|execution|id|invocation|remote|serialize|session|classpath|reflect)|execution\.(?:plan|taskgraph)|api\.internal\.tasks\.execution|initialization)\.|java\.base\/(?:java\.util\.concurrent|jdk\.internal\.reflect|java\.lang\.Thread\.run))/;
+
+const COMPILER_ERROR_RE =
+  /(?:^e:\s+(?:file:\/\/|\/|[A-Za-z]:\\|\S+:\d+)|^error(?:\[E\d+\]|\s+TS\d+)?:|\berror:\s+(?!\(.*ignored\))|FAILED\s*$)/;
+
+function isGradleNoiseFrame(line) {
+  return GRADLE_NOISE_FRAME_RE.test(line);
+}
+
+function truncatePreservingStart(text, maxLen = MAX_EXCERPT_CHARS) {
+  if (text.length <= maxLen) return text;
+  const suffix = '\n...[truncated]';
+  return `${text.slice(0, Math.max(0, maxLen - suffix.length))}${suffix}`;
+}
+
+function extractFailureExcerpt(raw) {
+  const allLines = String(raw || '')
+    .split(/\r?\n/)
+    .map((l) => l.trimEnd());
+  const nonEmptyLines = allLines.filter((l) => l.trim().length > 0);
+  if (nonEmptyLines.length === 0) {
+    return { excerpt: 'Build log file is empty.', summary: '' };
+  }
+
+  const picked = [];
+  const seen = new Set();
+  const pushUnique = (line) => {
+    const trimmed = line.trimEnd();
+    if (!trimmed.trim()) return;
+    if (seen.has(trimmed)) return;
+    seen.add(trimmed);
+    picked.push(trimmed);
+  };
+
+  let summary = '';
+  const hasGradleFailure = nonEmptyLines.some(
+    (l) =>
+      l.includes('FAILURE: Build failed with an exception') ||
+      l.includes('* What went wrong:') ||
+      l.includes('Execution failed for task') ||
+      l.startsWith('Caused by:')
+  );
+
+  // 1. Capture high-signal compiler / lint error lines (e.g. Kotlin `e: file://...`, Java `error:`, Rust `error[E...]`)
+  const compilerLines = [];
+  for (const line of nonEmptyLines) {
+    if (isGradleNoiseFrame(line)) continue;
+    if (COMPILER_ERROR_RE.test(line.trim())) {
+      compilerLines.push(line);
+      if (compilerLines.length >= 15) break;
+    }
+  }
+
+  // 2. Extract Gradle exception blocks (* What went wrong:, Execution failed for task, Caused by:)
+  if (hasGradleFailure) {
+    let inWhatWentWrong = false;
+    let inCausedBy = false;
+    let causedByExtraLines = 0;
+
+    for (let i = 0; i < allLines.length; i += 1) {
+      const line = allLines[i];
+      const trimmed = line.trim();
+      if (!trimmed) {
+        if (inWhatWentWrong) inWhatWentWrong = false;
+        continue;
+      }
+
+      if (trimmed.startsWith('FAILURE: Build failed with an exception')) {
+        inWhatWentWrong = false;
+        inCausedBy = false;
+        pushUnique(line);
+        continue;
+      }
+
+      if (trimmed.startsWith('* What went wrong:')) {
+        inWhatWentWrong = true;
+        inCausedBy = false;
+        pushUnique(line);
+        continue;
+      }
+
+      if (trimmed.startsWith('* Try:') || trimmed.startsWith('* Exception is:') || trimmed.startsWith('* Get more help')) {
+        inWhatWentWrong = false;
+        inCausedBy = false;
+        continue;
+      }
+
+      if (inWhatWentWrong) {
+        pushUnique(line);
+        if (!summary && trimmed.startsWith('>')) {
+          summary = trimmed.replace(/^>\s*/, '').slice(0, 220);
+        } else if (!summary && trimmed.startsWith('Execution failed for task')) {
+          summary = trimmed.slice(0, 220);
+        }
+        continue;
+      }
+
+      if (trimmed.startsWith('Execution failed for task')) {
+        pushUnique(line);
+        if (!summary) summary = trimmed.slice(0, 220);
+        // Also capture immediate `>` reason lines right below Execution failed for task
+        for (let j = i + 1; j < Math.min(allLines.length, i + 6); j += 1) {
+          const next = allLines[j];
+          const nextTrimmed = next.trim();
+          if (!nextTrimmed || nextTrimmed.startsWith('* ')) break;
+          if (nextTrimmed.startsWith('>') || !nextTrimmed.startsWith('at ')) {
+            pushUnique(next);
+            if (!summary && nextTrimmed.startsWith('>')) {
+              summary = nextTrimmed.replace(/^>\s*/, '').slice(0, 220);
+            }
+          }
+        }
+        continue;
+      }
+
+      if (trimmed.startsWith('Caused by:')) {
+        inCausedBy = true;
+        causedByExtraLines = 0;
+        pushUnique(line);
+        if (!summary) summary = trimmed.slice(0, 220);
+        continue;
+      }
+
+      if (inCausedBy) {
+        if (isGradleNoiseFrame(line)) {
+          continue;
+        }
+        if (causedByExtraLines < 3) {
+          pushUnique(line);
+          causedByExtraLines += 1;
+        } else {
+          inCausedBy = false;
+        }
+      }
+    }
+  }
+
+  // 3. Append compiler / lint error lines right after (or before if no Gradle header)
+  for (const line of compilerLines) {
+    if (!summary && (line.trim().startsWith('e:') || line.trim().startsWith('error'))) {
+      summary = line.trim().slice(0, 220);
+    }
+    pushUnique(line);
+  }
+
+  if (picked.length > 0) {
+    const cleaned = scrubSecrets(picked.join('\n'));
+    return {
+      excerpt: truncatePreservingStart(cleaned, MAX_EXCERPT_CHARS),
+      summary: scrubSecrets(summary),
+    };
+  }
+
+  // 4. Fallback: last 45 non-noise lines
+  const filteredTail = nonEmptyLines.filter((l) => !isGradleNoiseFrame(l));
+  const fallbackSource = (filteredTail.length > 0 ? filteredTail : nonEmptyLines).slice(-45);
+  const cleaned = scrubSecrets(fallbackSource.join('\n'));
+  return {
+    excerpt: cleaned.length > MAX_EXCERPT_CHARS ? `...\n${cleaned.slice(-MAX_EXCERPT_CHARS)}` : cleaned,
+    summary: '',
+  };
+}
+
 function readBuildLogTail() {
   if (!BUILD_LOG_FILE || !fs.existsSync(BUILD_LOG_FILE)) {
-    return 'No captured build log file found; inspect GitHub Actions run logs via run_url.';
+    return {
+      excerpt: 'No captured build log file found; inspect GitHub Actions run logs via run_url.',
+      summary: '',
+    };
   }
   try {
     const raw = fs.readFileSync(BUILD_LOG_FILE, 'utf8');
-    const lines = raw
-      .split(/\r?\n/)
-      .map((l) => l.trimEnd())
-      .filter((l) => l.length > 0);
-    const tail = lines.slice(-45).join('\n');
-    const cleaned = scrubSecrets(tail);
-    return cleaned.length > 1700 ? `...\n${cleaned.slice(-1700)}` : cleaned;
+    return extractFailureExcerpt(raw);
   } catch (err) {
-    return `Failed to read build log file: ${err instanceof Error ? err.message : String(err)}`;
+    return {
+      excerpt: `Failed to read build log file: ${err instanceof Error ? err.message : String(err)}`,
+      summary: '',
+    };
   }
 }
 
-function buildAiReadyBlock({ failedStep, commitSummary, runUrl, logTail, timestamp }) {
+function buildAiReadyBlock({ failedStep, commitSummary, runUrl, logTail, errorSummary, timestamp }) {
+  const errorMessage = errorSummary
+    ? `Job "${BUILD_PLATFORM}" failed at step "${failedStep}": ${errorSummary}`
+    : `Job "${BUILD_PLATFORM}" failed at step "${failedStep}"`;
   const lines = [
     '=== SENTRAVPN ERROR REPORT (AI-READY) ===',
     `platform: ${BUILD_PLATFORM}`,
@@ -125,7 +293,7 @@ function buildAiReadyBlock({ failedStep, commitSummary, runUrl, logTail, timesta
     `moduleOrFile: ${WORKFLOW_FILE} (${BUILD_PLATFORM})`,
     `actionOrRoute: ${failedStep}`,
     `errorName: ${ERROR_NAME}`,
-    `errorMessage: Job "${BUILD_PLATFORM}" failed at step "${failedStep}"`,
+    `errorMessage: ${errorMessage}`,
     'context:',
     `  build_platform: ${BUILD_PLATFORM}`,
     `  workflow_file: ${WORKFLOW_FILE}`,
@@ -144,7 +312,7 @@ function buildAiReadyBlock({ failedStep, commitSummary, runUrl, logTail, timesta
   return lines.join('\n');
 }
 
-async function sendViaWorker({ failedStep, commitSummary, runUrl, logTail, timestamp }) {
+async function sendViaWorker({ failedStep, commitSummary, runUrl, logTail, errorSummary, timestamp }) {
   if (!QUALITY_ENGINE_SECRET || !SENTRA_WORKER_URL) {
     return false;
   }
@@ -166,7 +334,9 @@ async function sendViaWorker({ failedStep, commitSummary, runUrl, logTail, times
       moduleOrFile: `${WORKFLOW_FILE} (${BUILD_PLATFORM})`,
       actionOrRoute: `${BUILD_PLATFORM} :: ${failedStep}`,
       errorName: `${BUILD_PLATFORM}_FAILURE`,
-      errorMessage: `Job failed on ${BUILD_PLATFORM} during step "${failedStep}"`,
+      errorMessage: errorSummary
+        ? `Job failed on ${BUILD_PLATFORM} during step "${failedStep}": ${errorSummary}`
+        : `Job failed on ${BUILD_PLATFORM} during step "${failedStep}"`,
       stackTrace: logTail,
       context: {
         build_platform: BUILD_PLATFORM,
@@ -272,8 +442,8 @@ async function main() {
     GITHUB_REPOSITORY && GITHUB_RUN_ID
       ? `${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}`
       : 'unavailable';
-  const logTail = readBuildLogTail();
-  const aiBlock = buildAiReadyBlock({ failedStep, commitSummary, runUrl, logTail, timestamp });
+  const { excerpt: logTail, summary: errorSummary } = readBuildLogTail();
+  const aiBlock = buildAiReadyBlock({ failedStep, commitSummary, runUrl, logTail, errorSummary, timestamp });
 
   console.log('\n' + aiBlock + '\n');
 
@@ -293,6 +463,7 @@ async function main() {
     commitSummary,
     runUrl,
     logTail,
+    errorSummary,
     timestamp,
   });
 

@@ -46,7 +46,16 @@ open class RustPlugin : Plugin<Project> {
             }
         }
 
+        val skipRustBuild = (findProperty("skipRustBuild") as? String)
+            ?.trim()
+            .equals("true", ignoreCase = true)
+
         afterEvaluate {
+            if (skipRustBuild) {
+                logger.lifecycle("RustPlugin: -PskipRustBuild=true detected; skipping rustBuild* task dependencies.")
+                return@afterEvaluate
+            }
+
             for (profile in listOf("debug", "release")) {
                 val profileCapitalized = profile.replaceFirstChar { it.uppercase() }
                 val buildTask = tasks.maybeCreate(
@@ -57,7 +66,8 @@ open class RustPlugin : Plugin<Project> {
                     description = "Build dynamic library in $profile mode for all targets"
                 }
 
-                tasks["mergeUniversal${profileCapitalized}JniLibFolders"].dependsOn(buildTask)
+                tasks.findByName("mergeUniversal${profileCapitalized}JniLibFolders")
+                    ?.dependsOn(buildTask)
 
                 for (targetPair in targetsList.withIndex()) {
                     val targetName = targetPair.value
@@ -76,9 +86,8 @@ open class RustPlugin : Plugin<Project> {
                     }
 
                     buildTask.dependsOn(targetBuildTask)
-                    tasks["merge$targetArchCapitalized${profileCapitalized}JniLibFolders"].dependsOn(
-                        targetBuildTask
-                    )
+                    tasks.findByName("merge$targetArchCapitalized${profileCapitalized}JniLibFolders")
+                        ?.dependsOn(targetBuildTask)
                 }
             }
         }

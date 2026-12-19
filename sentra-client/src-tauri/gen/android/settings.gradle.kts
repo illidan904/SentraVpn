@@ -17,7 +17,11 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "Sentra Connect"
-gradle.startParameter.showStacktrace = org.gradle.api.logging.configuration.ShowStacktrace.ALWAYS
+val quietStacktrace = providers.gradleProperty("quietStacktrace").orNull
+    ?.equals("true", ignoreCase = true) == true
+if (!quietStacktrace) {
+    gradle.startParameter.showStacktrace = org.gradle.api.logging.configuration.ShowStacktrace.ALWAYS
+}
 include(":app")
 if (file("tauri.settings.gradle").exists()) {
     apply(from = "tauri.settings.gradle")
