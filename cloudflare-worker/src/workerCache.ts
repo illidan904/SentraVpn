@@ -19,7 +19,14 @@ import {
   type CompiledPlanConfigSnapshot,
 } from './kvCache.ts';
 import { invalidateEdgeNodesCache } from './edgeCache.ts';
-import { filterEligibleActiveDonatedNodesWithDiagnostics } from './nodeFilters.ts';
+import {
+  FALLBACK_MAX_STALE_MS,
+  filterEligibleActiveDonatedNodesWithDiagnostics,
+  getNodeCheckTimestampMs,
+  MIN_FRESH_NODES_BEFORE_FALLBACK,
+  parseUtcTimestampMs,
+  resolveNodeStaleWindowMs,
+} from './nodeFilters.ts';
 import { IRAN_ISP_PROFILES } from '../../shared/iranIsps.js';
 import {
   bumpSubCacheEpochRedis,
@@ -208,7 +215,11 @@ function deriveLocations(donated: DonatedOutboundRow[]): CachedLocationSummary[]
  */
 export type UpstashEnvLike = Pick<
   Env,
-  'UPSTASH_REDIS_REST_URL' | 'UPSTASH_REDIS_REST_TOKEN' | 'TURSO_DATABASE_URL' | 'TURSO_AUTH_TOKEN'
+  | 'UPSTASH_REDIS_REST_URL'
+  | 'UPSTASH_REDIS_REST_TOKEN'
+  | 'TURSO_DATABASE_URL'
+  | 'TURSO_AUTH_TOKEN'
+  | 'NODE_STALE_MINUTES'
 > & {
   GITHUB_TOKEN?: string;
 };
@@ -321,6 +332,113 @@ export function computeNodeDedupKey(row: Pick<DonatedOutboundRow, 'fingerprint_s
   return `ep:${proto}|${host}|${port}|${credHint}`;
 }
 
+export interface D1TursoMergeResult {
+  merged: DonatedOutboundRow[];
+  droppedByTursoOverride: number;
+  keptD1OverStaleTurso: number;
+  tursoAdded: number;
+}
+
+function isRowHealthyAndActive(row: DonatedOutboundRow, nowMs: number): boolean {
+  const st = String(row.status || '').trim().toLowerCase();
+  if (st && st !== 'active') return false;
+  const qRaw = String(row.quarantine_until || '').trim();
+  if (qRaw) {
+    const qMs = parseUtcTimestampMs(qRaw);
+    if (Number.isFinite(qMs) && qMs > nowMs) return false;
+  }
+  if (typeof row.health_score === 'number' && Number.isFinite(row.health_score) && row.health_score <= 0) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Merges active D1 `donated_outbounds` with Turso `harvested_nodes` safely:
+ * - Never drops an active D1 row simply because Turso returned non-empty rows.
+ * - Non-harvested D1 rows (`is_harvested != 1`) are never overridden by Turso.
+ * - A Turso row may override a matching harvested D1 row ONLY when the Turso row is
+ *   healthy/active, fresh within `staleWindowMs`, AND has a strictly newer check timestamp
+ *   (or the D1 row lacks a valid timestamp).
+ */
+export function mergeD1AndTursoActiveNodes(
+  d1Rows: DonatedOutboundRow[],
+  tursoRows: DonatedOutboundRow[] | null,
+  options: {
+    harvesterEnabled: boolean;
+    nowMs: number;
+    staleWindowMs: number;
+  }
+): D1TursoMergeResult {
+  const { harvesterEnabled, nowMs, staleWindowMs } = options;
+  const byKey = new Map<string, DonatedOutboundRow>();
+
+  for (const row of d1Rows) {
+    if (!harvesterEnabled && Number(row.is_harvested || 0) === 1) {
+      continue;
+    }
+    const key = computeNodeDedupKey(row);
+    const prev = byKey.get(key);
+    if (!prev) {
+      byKey.set(key, row);
+      continue;
+    }
+    // Preserve non-harvested or newer D1 row when duplicate keys exist inside D1
+    const prevHarvested = Number(prev.is_harvested || 0) === 1;
+    const rowHarvested = Number(row.is_harvested || 0) === 1;
+    if (prevHarvested && !rowHarvested) {
+      byKey.set(key, row);
+    } else if (prevHarvested === rowHarvested) {
+      const prevTs = getNodeCheckTimestampMs(prev);
+      const rowTs = getNodeCheckTimestampMs(row);
+      if (Number.isFinite(rowTs) && (!Number.isFinite(prevTs) || rowTs > prevTs)) {
+        byKey.set(key, row);
+      }
+    }
+  }
+
+  let droppedByTursoOverride = 0;
+  let keptD1OverStaleTurso = 0;
+  let tursoAdded = 0;
+
+  if (harvesterEnabled && Array.isArray(tursoRows) && tursoRows.length > 0) {
+    for (const tursoRow of tursoRows) {
+      if (!isRowHealthyAndActive(tursoRow, nowMs)) {
+        continue;
+      }
+      const key = computeNodeDedupKey(tursoRow);
+      const existing = byKey.get(key);
+      if (!existing) {
+        byKey.set(key, tursoRow);
+        tursoAdded += 1;
+        continue;
+      }
+      if (Number(existing.is_harvested || 0) !== 1) {
+        // Never overwrite an admin/community donated node with a harvested Turso copy
+        continue;
+      }
+      const tursoTs = getNodeCheckTimestampMs(tursoRow);
+      const d1Ts = getNodeCheckTimestampMs(existing);
+      const isTursoFresh = Number.isFinite(tursoTs) && nowMs - tursoTs <= staleWindowMs;
+      const isTursoNewer = Number.isFinite(tursoTs) && (!Number.isFinite(d1Ts) || tursoTs > d1Ts);
+
+      if (isTursoFresh && isTursoNewer) {
+        byKey.set(key, tursoRow);
+        droppedByTursoOverride += 1;
+      } else {
+        keptD1OverStaleTurso += 1;
+      }
+    }
+  }
+
+  return {
+    merged: Array.from(byKey.values()),
+    droppedByTursoOverride,
+    keptD1OverStaleTurso,
+    tursoAdded,
+  };
+}
+
 async function queryAndMergeActivePoolFromL3(
   db: D1Database,
   nowMs: number,
@@ -392,42 +510,26 @@ async function queryAndMergeActivePoolFromL3(
     ? await isHarvesterNodesEnabled(upstashEnv ? { ...upstashEnv, DB: db } : { DB: db })
     : true;
 
-  // Merge Turso offloaded harvested_nodes with D1 admin/donated outbounds ONLY when Turso
-  // actually has active rows. Never let an empty Turso `[]` wipe out active D1 harvested nodes!
-  let mergedDonatedRaw: DonatedOutboundRow[] = donatedRaw;
+  const staleWindowMs = resolveNodeStaleWindowMs(upstashEnv);
+  let tursoHarvested: DonatedOutboundRow[] | null = null;
   if (harvesterEnabled && isTursoConfigured(upstashEnv)) {
-    const tursoHarvested = await fetchActiveHarvestedNodesFromTurso(upstashEnv);
-    if (tursoHarvested !== null && tursoHarvested.length > 0) {
-      const d1AdminAndCommunity = donatedRaw.filter((row) => Number(row.is_harvested || 0) !== 1);
-      const seenKeys = new Set<string>();
-      const combined: DonatedOutboundRow[] = [];
-
-      for (const row of [...d1AdminAndCommunity, ...tursoHarvested]) {
-        const dedupKey = computeNodeDedupKey(row);
-        if (seenKeys.has(dedupKey)) continue;
-        seenKeys.add(dedupKey);
-        combined.push(row);
-      }
-      mergedDonatedRaw = combined;
-    } else if (tursoHarvested !== null && tursoHarvested.length === 0) {
-      // Preserve active D1 rows (including is_harvested=1) when Turso is empty
-      const seenKeys = new Set<string>();
-      const combined: DonatedOutboundRow[] = [];
-      for (const row of donatedRaw) {
-        const dedupKey = computeNodeDedupKey(row);
-        if (seenKeys.has(dedupKey)) continue;
-        seenKeys.add(dedupKey);
-        combined.push(row);
-      }
-      mergedDonatedRaw = combined;
-    }
-  } else if (!harvesterEnabled) {
-    mergedDonatedRaw = donatedRaw.filter((row) => Number(row.is_harvested || 0) !== 1);
+    tursoHarvested = await fetchActiveHarvestedNodesFromTurso(upstashEnv);
   }
+
+  const mergeResult = mergeD1AndTursoActiveNodes(donatedRaw, tursoHarvested, {
+    harvesterEnabled,
+    nowMs,
+    staleWindowMs,
+  });
+  const mergedDonatedRaw = mergeResult.merged;
 
   const { eligible: donated, diagnostics: filterDiag } =
     filterEligibleActiveDonatedNodesWithDiagnostics(mergedDonatedRaw, nowMs, {
       harvesterEnabled,
+      staleWindowMs,
+      allowStaleFallback: true,
+      minFreshNodes: MIN_FRESH_NODES_BEFORE_FALLBACK,
+      fallbackMaxAgeMs: FALLBACK_MAX_STALE_MS,
     });
   if (mergedDonatedRaw.length > 0 && donated.length === 0) {
     console.warn(

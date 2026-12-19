@@ -4,10 +4,13 @@ import { fetchProvisionedAccountNodes } from './donatedSubService.ts';
 import { getLastEdgeProbeSummary, type LastEdgeProbeSummary } from './edgeNodeProbe.ts';
 import type { ActiveNodesPoolSnapshot } from './kvCache.ts';
 import {
+  FALLBACK_MAX_STALE_MS,
   filterCompatibleProtocols,
   filterEligibleActiveDonatedNodesWithDiagnostics,
+  MIN_FRESH_NODES_BEFORE_FALLBACK,
   parseUtcTimestampMs,
   PUBLIC_NODES_MAX_CAP,
+  resolveNodeStaleWindowMs,
   selectDiverseLowestLatencyNodes,
   type ClientProtocolCapabilities,
 } from './nodeFilters.ts';
@@ -29,6 +32,7 @@ import type { DonatedOutboundRow, Env, OutboundRow } from './types.ts';
 import {
   computeNodeDedupKey,
   isHarvesterNodesEnabled,
+  mergeD1AndTursoActiveNodes,
 } from './workerCache.ts';
 
 export interface UnifiedClientNodeItem {
@@ -55,6 +59,12 @@ export interface NodePipelineFunnelDiagnostics {
   raw_db_nodes: number;
   d1_raw_nodes: number;
   turso_raw_nodes: number;
+  turso_stats: {
+    total: number;
+    active: number;
+    pending: number;
+    offline: number;
+  };
   turso_configured: boolean;
   core_active_nodes: number;
   panel_nodes: number;
@@ -62,6 +72,7 @@ export interface NodePipelineFunnelDiagnostics {
   active_in_d1: number;
   dropped_by_quarantine: number;
   dropped_by_turso_override: number;
+  kept_d1_over_stale_turso: number;
   dropped_by_dedup_or_country_cap: number;
   dropped_by_tier_or_category: number;
   dropped_by_core_or_health_score: number;
@@ -71,6 +82,9 @@ export interface NodePipelineFunnelDiagnostics {
   after_status_and_staleness_filter: number;
   after_tier_and_category_filter: number;
   after_formatter_validation: number;
+  stale_fallback_used: boolean;
+  stale_fallback_kept: number;
+  fresh_window_minutes: number;
   formatter_skip_reasons: Record<string, number>;
   status_staleness_rejection_reasons: string[];
   edge_probe_summary: LastEdgeProbeSummary | null;
@@ -607,31 +621,35 @@ export async function computeNodePipelineFunnel(
     const st = String(row.status || '').trim().toLowerCase();
     return !st || st === 'active';
   });
-  const droppedByTursoOverride =
-    harvesterEnabled && tursoConfigured && activeTursoRows.length > 0
-      ? unquarantinedD1Active.filter((r) => Number(r.is_harvested || 0) === 1).length
-      : 0;
-
-  const mergedCandidateRows: DonatedOutboundRow[] =
-    harvesterEnabled && tursoConfigured && activeTursoRows.length > 0
-      ? [
-          ...unquarantinedD1Active.filter((r) => Number(r.is_harvested || 0) !== 1),
-          ...activeTursoRows,
-        ]
-      : unquarantinedD1Active;
-
-  const seenDedupKeys = new Set<string>();
-  const dedupedActiveRows: DonatedOutboundRow[] = [];
-  let droppedByDedupOrCountryCap = 0;
-  for (const row of mergedCandidateRows) {
-    const key = computeNodeDedupKey(row);
-    if (seenDedupKeys.has(key)) {
-      droppedByDedupOrCountryCap += 1;
-      continue;
-    }
-    seenDedupKeys.add(key);
-    dedupedActiveRows.push(row);
+  const tursoStats = { total: tursoRows.length, active: 0, pending: 0, offline: 0 };
+  for (const row of tursoRows) {
+    const st = String(row.status || '').trim().toLowerCase();
+    if (!st || st === 'active') tursoStats.active += 1;
+    else if (st === 'pending') tursoStats.pending += 1;
+    else tursoStats.offline += 1;
   }
+
+  const staleWindowMs = resolveNodeStaleWindowMs(env);
+  const mergeResult = mergeD1AndTursoActiveNodes(
+    unquarantinedD1Active,
+    tursoConfigured ? activeTursoRows : null,
+    {
+      harvesterEnabled,
+      nowMs,
+      staleWindowMs,
+    }
+  );
+  const droppedByTursoOverride = mergeResult.droppedByTursoOverride;
+  const keptD1OverStaleTurso = mergeResult.keptD1OverStaleTurso;
+  const dedupedActiveRows = mergeResult.merged;
+  const droppedByDedupFromD1 = Math.max(
+    0,
+    unquarantinedD1Active.filter((r) => (harvesterEnabled ? true : Number(r.is_harvested || 0) !== 1)).length +
+      mergeResult.tursoAdded -
+      dedupedActiveRows.length -
+      droppedByTursoOverride
+  );
+  let droppedByDedupOrCountryCap = droppedByDedupFromD1;
 
   const allDbDonatedRows: DonatedOutboundRow[] = [...d1RawRows, ...tursoRows];
   const rawDbNodes = tursoRows.length + d1RawRows.length + coreActiveRows.length;
@@ -641,14 +659,17 @@ export async function computeNodePipelineFunnel(
   );
   const afterHarvesterToggle = afterHarvesterToggleRows.length + coreActiveRows.length;
 
-  const filterRes = filterEligibleActiveDonatedNodesWithDiagnostics(allDbDonatedRows, nowMs, {
+  const filterOpts = {
     harvesterEnabled,
-  });
+    staleWindowMs,
+    allowStaleFallback: true,
+    minFreshNodes: MIN_FRESH_NODES_BEFORE_FALLBACK,
+    fallbackMaxAgeMs: FALLBACK_MAX_STALE_MS,
+  };
+  const filterRes = filterEligibleActiveDonatedNodesWithDiagnostics(allDbDonatedRows, nowMs, filterOpts);
   const afterStatusAndStaleness = filterRes.eligible.length + coreActiveRows.length;
 
-  const dedupedFilterRes = filterEligibleActiveDonatedNodesWithDiagnostics(dedupedActiveRows, nowMs, {
-    harvesterEnabled,
-  });
+  const dedupedFilterRes = filterEligibleActiveDonatedNodesWithDiagnostics(dedupedActiveRows, nowMs, filterOpts);
 
   const poolForFunnel = {
     version: '',
@@ -762,6 +783,7 @@ export async function computeNodePipelineFunnel(
     raw_db_nodes: rawDbNodes,
     d1_raw_nodes: d1RawRows.length,
     turso_raw_nodes: tursoRows.length,
+    turso_stats: tursoStats,
     turso_configured: tursoConfigured,
     core_active_nodes: coreActiveRows.length,
     panel_nodes: panelExtra.outbounds.length,
@@ -769,6 +791,7 @@ export async function computeNodePipelineFunnel(
     active_in_d1: activeInD1,
     dropped_by_quarantine: droppedByQuarantine,
     dropped_by_turso_override: droppedByTursoOverride,
+    kept_d1_over_stale_turso: keptD1OverStaleTurso,
     dropped_by_dedup_or_country_cap: droppedByDedupOrCountryCap,
     dropped_by_tier_or_category: droppedByTierOrCategory,
     dropped_by_core_or_health_score: droppedByCoreOrHealthScore,
@@ -778,6 +801,12 @@ export async function computeNodePipelineFunnel(
     after_status_and_staleness_filter: afterStatusAndStaleness,
     after_tier_and_category_filter: afterTierAndCategory,
     after_formatter_validation: afterFormatterValidation,
+    stale_fallback_used: dedupedFilterRes.diagnostics.stale_fallback_used || filterRes.diagnostics.stale_fallback_used,
+    stale_fallback_kept: Math.max(
+      dedupedFilterRes.diagnostics.stale_fallback_kept,
+      filterRes.diagnostics.stale_fallback_kept
+    ),
+    fresh_window_minutes: filterRes.diagnostics.fresh_window_minutes,
     formatter_skip_reasons: formatterSkipReasons,
     status_staleness_rejection_reasons: filterRes.diagnostics.rejection_reasons,
     edge_probe_summary: getLastEdgeProbeSummary(),

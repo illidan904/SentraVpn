@@ -5,9 +5,8 @@ on:
     branches:
       - main
     paths:
-      - 'sentra-client/**'
-      - 'shared/**'
-      - 'package.json'
+      - 'miniapp/**'
+      - 'sentra-client/public/**'
       - '.github/workflows/deploy-pages.yml'
   workflow_dispatch:
 

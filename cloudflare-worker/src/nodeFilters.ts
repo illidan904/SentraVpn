@@ -1,6 +1,9 @@
 import type { DonatedOutboundRow } from './types.ts';
 
 export const HARVESTED_FRESH_WINDOW_MS = 90 * 60 * 1000; // 90 minutes (3 missed 30-min harvester cycles)
+export const DEFAULT_NODE_STALE_MINUTES = 24 * 60; // 24 hours recommended override window
+export const FALLBACK_MAX_STALE_MS = 72 * 60 * 60 * 1000; // 72 hours last-known-active ceiling
+export const MIN_FRESH_NODES_BEFORE_FALLBACK = 10;
 
 export function parseUtcTimestampMs(raw: string | null | undefined): number {
   const str = String(raw || '').trim();
@@ -10,6 +13,48 @@ export function parseUtcTimestampMs(raw: string | null | undefined): number {
     ? `${str.replace(' ', 'T')}Z`
     : str;
   return Date.parse(normalized);
+}
+
+/**
+ * Extracts the most relevant check/verification timestamp (epoch ms) for a node row.
+ */
+export function getNodeCheckTimestampMs(row: DonatedOutboundRow): number {
+  const rowAny = row as unknown as Record<string, unknown>;
+  const createdAtRaw =
+    typeof rowAny.created_at === 'string' ? rowAny.created_at : '';
+  const verifiedIso = String(
+    row.last_verified_at ||
+      row.last_checked_at ||
+      row.last_online_at ||
+      row.updated_at ||
+      createdAtRaw ||
+      ''
+  ).trim();
+  if (!verifiedIso) return NaN;
+  return parseUtcTimestampMs(verifiedIso);
+}
+
+/**
+ * Resolves the primary fresh-node window (ms) from `NODE_STALE_MINUTES` env var,
+ * falling back to `HARVESTED_FRESH_WINDOW_MS` (90m) so fresh nodes are always preferred
+ * while two-tier fallback protects against empty/collapsed pools.
+ */
+export function resolveNodeStaleWindowMs(
+  envOrMinutes?: { NODE_STALE_MINUTES?: string } | number | null
+): number {
+  if (typeof envOrMinutes === 'number' && Number.isFinite(envOrMinutes) && envOrMinutes >= 1) {
+    return Math.floor(envOrMinutes) * 60 * 1000;
+  }
+  if (envOrMinutes && typeof envOrMinutes === 'object') {
+    const raw = String(envOrMinutes.NODE_STALE_MINUTES || '').trim();
+    if (raw) {
+      const parsed = Number.parseInt(raw, 10);
+      if (Number.isFinite(parsed) && parsed >= 1) {
+        return Math.min(parsed, 7 * 24 * 60) * 60 * 1000;
+      }
+    }
+  }
+  return HARVESTED_FRESH_WINDOW_MS;
 }
 
 export interface HarvestedFilterDiagnostics {
@@ -23,29 +68,60 @@ export interface HarvestedFilterDiagnostics {
   dropped_status_offline: number;
   dropped_stale_timestamp: number;
   dropped_invalid_timestamp: number;
+  dropped_beyond_fallback_window: number;
+  stale_fallback_used: boolean;
+  stale_fallback_kept: number;
+  fresh_window_minutes: number;
   missing_timestamp_kept: number;
   rejection_reasons: string[];
 }
 
+export interface FilterEligibleOptions {
+  harvesterEnabled?: boolean;
+  staleWindowMs?: number;
+  allowStaleFallback?: boolean;
+  minFreshNodes?: number;
+  fallbackMaxAgeMs?: number;
+}
+
 /**
- * Serves all active admin/donated nodes alongside freshly verified harvested nodes,
+ * Serves all active admin/donated nodes alongside verified harvested nodes,
  * returning exact rejection counts for funnel diagnostics:
  * - Status comparison is case-insensitive (`'ACTIVE'` / `'active'` / omitted -> active).
  * - Non-harvested (`is_harvested != 1`) nodes are kept when active (or status omitted).
  * - Harvested (`is_harvested == 1`) nodes are kept when `harvesterEnabled !== false`,
  *   status is active (or omitted), and either:
  *   - at least one timestamp (`last_verified_at` | `last_checked_at` | `last_online_at` | `updated_at` | `created_at`)
- *     is valid and within `HARVESTED_FRESH_WINDOW_MS` (90 min), OR
+ *     is valid and within `staleWindowMs` (default 90 min, configurable via `NODE_STALE_MINUTES`), OR
  *   - all optional timestamp fields are missing/blank (prevents silent drop of legacy rows).
+ * - When `allowStaleFallback` is enabled and fewer than `minFreshNodes` (default 10) fresh nodes
+ *   exist, automatically rescues last-known-active nodes checked within `fallbackMaxAgeMs` (default 72h)
+ *   so the app and Hiddify subscriptions never collapse to a handful of nodes.
  */
 export function filterEligibleActiveDonatedNodesWithDiagnostics(
   rows: DonatedOutboundRow[],
   nowMs: number = Date.now(),
-  options: { harvesterEnabled?: boolean } = {}
+  options: FilterEligibleOptions = {}
 ): { eligible: DonatedOutboundRow[]; diagnostics: HarvestedFilterDiagnostics } {
   const harvesterEnabled = options.harvesterEnabled !== false;
+  const freshWindowMs =
+    typeof options.staleWindowMs === 'number' && Number.isFinite(options.staleWindowMs) && options.staleWindowMs > 0
+      ? options.staleWindowMs
+      : HARVESTED_FRESH_WINDOW_MS;
+  const freshWindowMinutes = Math.max(1, Math.round(freshWindowMs / 60000));
+  const allowStaleFallback = options.allowStaleFallback === true;
+  const minFreshNodes =
+    typeof options.minFreshNodes === 'number' && Number.isFinite(options.minFreshNodes) && options.minFreshNodes >= 1
+      ? Math.floor(options.minFreshNodes)
+      : MIN_FRESH_NODES_BEFORE_FALLBACK;
+  const fallbackMaxAgeMs =
+    typeof options.fallbackMaxAgeMs === 'number' && Number.isFinite(options.fallbackMaxAgeMs) && options.fallbackMaxAgeMs > freshWindowMs
+      ? options.fallbackMaxAgeMs
+      : Math.max(FALLBACK_MAX_STALE_MS, freshWindowMs);
+
   const nonHarvested: DonatedOutboundRow[] = [];
   const activeHarvested: DonatedOutboundRow[] = [];
+  const fallbackCandidates: Array<{ row: DonatedOutboundRow; tsMs: number }> = [];
   const diag: HarvestedFilterDiagnostics = {
     input_total: rows.length,
     non_harvested_kept: 0,
@@ -57,6 +133,10 @@ export function filterEligibleActiveDonatedNodesWithDiagnostics(
     dropped_status_offline: 0,
     dropped_stale_timestamp: 0,
     dropped_invalid_timestamp: 0,
+    dropped_beyond_fallback_window: 0,
+    stale_fallback_used: false,
+    stale_fallback_kept: 0,
+    fresh_window_minutes: freshWindowMinutes,
     missing_timestamp_kept: 0,
     rejection_reasons: [],
   };
@@ -111,8 +191,14 @@ export function filterEligibleActiveDonatedNodesWithDiagnostics(
       diag.dropped_invalid_timestamp += 1;
       continue;
     }
-    if (nowMs - verifiedMs > HARVESTED_FRESH_WINDOW_MS) {
+    const ageMs = nowMs - verifiedMs;
+    if (ageMs > freshWindowMs) {
       diag.dropped_stale_timestamp += 1;
+      if (allowStaleFallback && ageMs <= fallbackMaxAgeMs) {
+        fallbackCandidates.push({ row, tsMs: verifiedMs });
+      } else {
+        diag.dropped_beyond_fallback_window += 1;
+      }
       continue;
     }
 
@@ -127,6 +213,29 @@ export function filterEligibleActiveDonatedNodesWithDiagnostics(
     return (b.quality_score ?? b.health_score ?? 0) - (a.quality_score ?? a.health_score ?? 0);
   });
 
+  if (
+    allowStaleFallback &&
+    nonHarvested.length + activeHarvested.length < minFreshNodes &&
+    fallbackCandidates.length > 0
+  ) {
+    fallbackCandidates.sort((a, b) => {
+      if (b.tsMs !== a.tsMs) return b.tsMs - a.tsMs;
+      const latA = Number(a.row.avg_latency_ms || a.row.latency_ms || 9999);
+      const latB = Number(b.row.avg_latency_ms || b.row.latency_ms || 9999);
+      if (latA !== latB) return latA - latB;
+      return (
+        (b.row.quality_score ?? b.row.health_score ?? 0) -
+        (a.row.quality_score ?? a.row.health_score ?? 0)
+      );
+    });
+    for (const candidate of fallbackCandidates) {
+      activeHarvested.push(candidate.row);
+    }
+    diag.stale_fallback_used = true;
+    diag.stale_fallback_kept = fallbackCandidates.length;
+    diag.harvested_kept += fallbackCandidates.length;
+  }
+
   if (diag.dropped_harvester_disabled > 0) {
     diag.rejection_reasons.push(`harvester_disabled=${diag.dropped_harvester_disabled}`);
   }
@@ -137,7 +246,12 @@ export function filterEligibleActiveDonatedNodesWithDiagnostics(
     diag.rejection_reasons.push(`status=offline/inactive(${diag.dropped_status_offline})`);
   }
   if (diag.dropped_stale_timestamp > 0) {
-    diag.rejection_reasons.push(`stale_timestamp>${Math.round(HARVESTED_FRESH_WINDOW_MS / 60000)}m(${diag.dropped_stale_timestamp})`);
+    diag.rejection_reasons.push(`stale_timestamp>${freshWindowMinutes}m(${diag.dropped_stale_timestamp})`);
+  }
+  if (diag.stale_fallback_kept > 0) {
+    diag.rejection_reasons.push(
+      `stale_fallback_kept=${diag.stale_fallback_kept}(<=${Math.round(fallbackMaxAgeMs / 3600000)}h)`
+    );
   }
   if (diag.dropped_invalid_timestamp > 0) {
     diag.rejection_reasons.push(`invalid_timestamp(${diag.dropped_invalid_timestamp})`);
@@ -148,9 +262,10 @@ export function filterEligibleActiveDonatedNodesWithDiagnostics(
 
 export function filterEligibleActiveDonatedNodes(
   rows: DonatedOutboundRow[],
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  options?: FilterEligibleOptions
 ): DonatedOutboundRow[] {
-  return filterEligibleActiveDonatedNodesWithDiagnostics(rows, nowMs).eligible;
+  return filterEligibleActiveDonatedNodesWithDiagnostics(rows, nowMs, options).eligible;
 }
 
 export const PUBLIC_NODES_MAX_CAP = 50;

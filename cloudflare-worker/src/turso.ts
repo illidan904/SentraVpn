@@ -709,6 +709,7 @@ export interface TursoNodesDiagnosticStats {
   active: number;
   pending: number;
   offline: number;
+  error?: string;
 }
 
 export async function getTursoNodesDiagnosticStats(
@@ -728,6 +729,7 @@ export async function getTursoNodesDiagnosticStats(
     // Non-fatal on read-only tokens
   }
 
+  let groupByError: string | undefined;
   try {
     const res = await client.execute({
       sql: `SELECT LOWER(COALESCE(NULLIF(TRIM(status), ''), 'active')) AS status, COUNT(*) AS cnt FROM harvested_nodes GROUP BY LOWER(COALESCE(NULLIF(TRIM(status), ''), 'active'))`,
@@ -738,17 +740,52 @@ export async function getTursoNodesDiagnosticStats(
     let offline = 0;
     for (const raw of res?.rows || []) {
       const r = raw as unknown as Record<string, unknown>;
-      const status = String(r.status || '').toLowerCase();
-      const cnt = Math.max(0, Number(r.cnt || 0));
+      const values = Object.values(r);
+      const status = String(r.status ?? values[0] ?? '').trim().toLowerCase();
+      const rawCnt = r.cnt ?? r['COUNT(*)'] ?? values[1] ?? 0;
+      const cnt = Math.max(0, Number(rawCnt) || 0);
       total += cnt;
-      if (status === 'active') active += cnt;
+      if (!status || status === 'active') active += cnt;
       else if (status === 'pending') pending += cnt;
       else offline += cnt;
     }
-    return { configured: true, total, active, pending, offline };
+    if (total > 0) {
+      return { configured: true, total, active, pending, offline };
+    }
   } catch (err) {
-    console.warn('[Sentra Turso Diagnostics Warning]', err instanceof Error ? err.message : err);
-    return { configured: true, total: 0, active: 0, pending: 0, offline: 0 };
+    groupByError = err instanceof Error ? err.message : String(err || '');
+    console.warn('[Sentra Turso Diagnostics Warning]', groupByError);
+  }
+
+  // Fallback query matching fetchAllTursoHarvestedRowsForDiagnostics so stats never diverge
+  try {
+    const fallbackRes = await client.execute({
+      sql: `SELECT status FROM harvested_nodes LIMIT 500`,
+    });
+    let total = 0;
+    let active = 0;
+    let pending = 0;
+    let offline = 0;
+    for (const raw of fallbackRes?.rows || []) {
+      const r = raw as unknown as Record<string, unknown>;
+      const status = String(r.status ?? Object.values(r)[0] ?? '').trim().toLowerCase();
+      total += 1;
+      if (!status || status === 'active') active += 1;
+      else if (status === 'pending') pending += 1;
+      else offline += 1;
+    }
+    return { configured: true, total, active, pending, offline };
+  } catch (fallbackErr) {
+    const errMsg = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr || '');
+    console.warn('[Sentra Turso Diagnostics Fallback Warning]', errMsg);
+    return {
+      configured: true,
+      total: 0,
+      active: 0,
+      pending: 0,
+      offline: 0,
+      error: groupByError || errMsg,
+    };
   }
 }
 

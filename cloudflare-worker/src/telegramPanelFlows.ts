@@ -336,8 +336,12 @@ async function sendAdminDebugNodes(
       }));
   }
 
-  const tursoSummary = diag.turso.configured
-    ? `کل: <b>${diag.turso.total}</b> | فعال: <b>${diag.turso.active}</b> | در انتظار: <b>${diag.turso.pending}</b> | آفلاین: <b>${diag.turso.offline}</b>`
+  const effectiveTurso =
+    funnel && funnel.turso_raw_nodes > diag.turso.total
+      ? funnel.turso_stats
+      : diag.turso;
+  const tursoSummary = diag.turso.configured || Boolean(funnel?.turso_configured)
+    ? `کل: <b>${effectiveTurso.total}</b> | فعال: <b>${effectiveTurso.active}</b> | در انتظار: <b>${effectiveTurso.pending}</b> | آفلاین: <b>${effectiveTurso.offline}</b>`
     : 'تنظیم‌نشده';
 
   const sampleLines =
@@ -389,6 +393,12 @@ async function sendAdminDebugNodes(
         : '') +
       (funnel.dropped_by_turso_override > 0
         ? `• <code>dropped_by_turso_override</code>: <b>${funnel.dropped_by_turso_override}</b>\n`
+        : '') +
+      (funnel.kept_d1_over_stale_turso > 0
+        ? `• <code>kept_d1_over_stale_turso</code>: <b>${funnel.kept_d1_over_stale_turso}</b>\n`
+        : '') +
+      (funnel.stale_fallback_kept > 0
+        ? `• <code>stale_fallback_kept</code>: <b>${funnel.stale_fallback_kept}</b> (fresh<=${funnel.fresh_window_minutes}m)\n`
         : '') +
       `• <code>dropped_by_dedup_or_country_cap</code>: <b>${funnel.dropped_by_dedup_or_country_cap}</b>\n` +
       `• <code>dropped_by_tier_or_category</code>: <b>${funnel.dropped_by_tier_or_category}</b>\n` +

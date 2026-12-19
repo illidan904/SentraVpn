@@ -42,6 +42,7 @@ export interface Env {
   BRIDGE_SIGNING_PRIVATE_KEY?: string;
   BRIDGE_SIGNING_PUBLIC_KEY?: string;
   BRIDGE_FALLBACK_DNS_HOST?: string;
+  NODE_STALE_MINUTES?: string;
 }
 
 export interface DomesticRelayRow {

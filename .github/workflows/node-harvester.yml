@@ -10,7 +10,6 @@ on:
       - main
     paths:
       - 'node-harvester-go/**'
-      - '.github/workflows/node-harvester.yml'
 
 concurrency:
   group: node-harvester

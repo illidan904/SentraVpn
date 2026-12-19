@@ -6,10 +6,7 @@ on:
       - main
     paths:
       - 'cloudflare-worker/**'
-      - 'shared/**'
       - '.github/workflows/deploy-cloudflare.yml'
-      - '.github/scripts/verify-env.ts'
-      - '.github/scripts/apply-d1-migrations.mjs'
   workflow_dispatch:
 
 concurrency:
@@ -193,3 +190,23 @@ jobs:
             sleep 3
             printf '%s' "$SECRETS_JSON" | npx wrangler secret bulk --config wrangler.toml
           fi
+
+      - name: Invalidate Upstash node & subscription caches (bump sub_v)
+        shell: bash
+        env:
+          UPSTASH_REDIS_REST_URL: ${{ secrets.UPSTASH_REDIS_REST_URL }}
+          UPSTASH_REDIS_REST_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
+        run: |
+          set -euo pipefail
+          URL="${UPSTASH_REDIS_REST_URL%/}"
+          TOKEN="${UPSTASH_REDIS_REST_TOKEN:-}"
+          if [ -z "$URL" ] || [ -z "$TOKEN" ]; then
+            echo "Upstash Redis secrets not configured; skipping post-deploy cache invalidation."
+            exit 0
+          fi
+          curl -fsSL -X POST "${URL}/pipeline" \
+            -H "Authorization: Bearer ${TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d '[["DEL","cache:nodes:active","cache:wg_nodes","cache:sub:nodes","cache:nodes:snapshot","cache:compiled:free","cache:compiled:pro","cache:compiled:flow_plus"],["INCR","cache:sub:version"]]' \
+            >/dev/null || echo "::warning::Post-deploy Upstash cache invalidation failed; /debug_nodes will self-heal."
+          echo "Invalidated Upstash active-node caches and bumped cache:sub:version (sub_v)."

@@ -35,7 +35,11 @@ import {
   compileClashYamlSubscription,
   isValidProxyUri,
 } from '../subscriptionFormatter.ts';
-import { selectDiverseLowestLatencyNodes } from '../nodeFilters.ts';
+import {
+  filterEligibleActiveDonatedNodesWithDiagnostics,
+  resolveNodeStaleWindowMs,
+  selectDiverseLowestLatencyNodes,
+} from '../nodeFilters.ts';
 import {
   compileClientSingboxConfig,
   compileIosTierExportConfig,
@@ -45,6 +49,7 @@ import {
   setTursoClientFactoryForTests,
 } from '../turso.ts';
 import type { DonatedOutboundRow, Env } from '../types.ts';
+import { computeNodePipelineFunnel } from '../unifiedNodes.ts';
 import {
   getCachedSubPayloadRedis,
   setCachedSubPayloadRedis,
@@ -52,6 +57,7 @@ import {
 } from '../upstash.ts';
 import {
   getCachedActiveNodesPool,
+  mergeD1AndTursoActiveNodes,
   resetAllWorkerCachesForTests,
   UPSTASH_CACHE_KEY_ACTIVE_NODES,
 } from '../workerCache.ts';
@@ -1641,6 +1647,290 @@ test('12 active D1 nodes across same/multiple countries are never collapsed to 2
       assert.equal(cachedAfter.donated?.length, 12, 'Upstash Redis must be refreshed with all 12 active nodes');
       assert.equal(redisStore.get(UPSTASH_SUB_CACHE_VERSION_KEY), '23', 'sub_v must bump when active cached count changes');
     });
+  } finally {
+    setTursoClientFactoryForTests(null);
+    resetTursoClientForTests();
+  }
+});
+
+test('38 active D1 nodes survive stale (>90m) Turso rows, fallback keeps last-known-active nodes, and /debug_nodes aligns Turso header count', async () => {
+  resetAllWorkerCachesForTests();
+  resetTelegramPanelFlowStateForTests();
+  resetEdgeProbeStateForTests();
+  resetTursoClientForTests();
+
+  const nowMs = Date.now();
+  const freshIso = new Date(nowMs - 20 * 60_000).toISOString();
+  const newerFreshIso = new Date(nowMs - 5 * 60_000).toISOString();
+  const stale6hIso = new Date(nowMs - 6 * 3600_000).toISOString();
+  const ancient96hIso = new Date(nowMs - 96 * 3600_000).toISOString();
+
+  const { db, sqlite } = createSqliteD1Adapter();
+
+  const insertStmt = sqlite.prepare(`
+    INSERT INTO donated_outbounds (
+      tag, label, display_name, protocol, server_address, server_port,
+      config_json, compiled_outbound_json, raw_link, fingerprint_sha256,
+      country_code, country_name, latency_ms, avg_latency_ms,
+      speed_mbps, speed_score, quality_score, health_score,
+      status, is_official, is_harvested,
+      allow_web, allow_download, allow_gaming, allow_static_ip,
+      last_verified_at, last_checked_at
+    ) VALUES (?, ?, ?, 'vless', ?, 443, ?, ?, ?, ?, ?, ?, ?, ?, 20, 80, 90, 95, 'active', 0, 1, 1, 1, 0, 0, ?, ?)
+  `);
+
+  const d1RowsForMerge: DonatedOutboundRow[] = [];
+  const staleTursoMatches: DonatedOutboundRow[] = [];
+
+  for (let i = 1; i <= 38; i += 1) {
+    const ip = `203.0.113.${i}`;
+    const uuid = `aaaaaaaa-bbbb-4ccc-8ddd-${String(i).padStart(12, '0')}`;
+    const fp = `fp-d1-38-${String(i).padStart(3, '0')}`;
+    const outboundObj = {
+      type: 'vless',
+      tag: `d1-node-${i}`,
+      server: ip,
+      server_port: 443,
+      uuid,
+      tls: {
+        enabled: true,
+        server_name: 'www.cloudflare.com',
+        utls: { enabled: true, fingerprint: 'chrome' },
+        reality: { enabled: true, public_key: VALID_REALITY_PBK, short_id: '01020304' },
+      },
+    };
+    const rawUri = `vless://${uuid}@${ip}:443?encryption=none&security=reality&sni=www.cloudflare.com&fp=chrome&pbk=${VALID_REALITY_PBK}&sid=01020304&type=tcp#D1-${i}`;
+    const cc = i % 3 === 0 ? 'DE' : i % 3 === 1 ? 'NL' : 'FI';
+    const cn = cc === 'DE' ? 'Germany' : cc === 'NL' ? 'Netherlands' : 'Finland';
+    const verifiedAt = i <= 36 ? freshIso : stale6hIso;
+    insertStmt.run(
+      `d1-node-${i}`,
+      `D1 Node ${i}`,
+      `${cn} ${i}`,
+      ip,
+      JSON.stringify(outboundObj),
+      JSON.stringify(outboundObj),
+      rawUri,
+      fp,
+      cc,
+      cn,
+      40 + i,
+      40 + i,
+      verifiedAt,
+      verifiedAt
+    );
+
+    const rowBase: DonatedOutboundRow = {
+      id: i,
+      donor_user_id: null,
+      tag: `d1-node-${i}`,
+      label: `D1 Node ${i}`,
+      display_name: `${cn} ${i}`,
+      protocol: 'vless',
+      server_address: ip,
+      server_port: 443,
+      config_json: JSON.stringify(outboundObj),
+      compiled_outbound_json: JSON.stringify(outboundObj),
+      validation_error: null,
+      latency_ms: 40 + i,
+      avg_latency_ms: 40 + i,
+      speed_mbps: 20,
+      speed_score: 80,
+      jitter_ms: 5,
+      assigned_tier: 'web_browsing',
+      quality_score: 90,
+      health_score: 95,
+      status: 'active',
+      fail_count: 0,
+      consecutive_failures: 0,
+      consecutive_passes: 2,
+      quarantine_until: null,
+      score_history_json: null,
+      client_fail_reports: 0,
+      raw_link: rawUri,
+      rejection_reason: null,
+      fingerprint_sha256: fp,
+      offline_since: null,
+      is_official: 0,
+      is_harvested: 1,
+      country_code: cc,
+      country_name: cn,
+      allow_web: 1,
+      allow_download: 1,
+      allow_gaming: 0,
+      allow_static_ip: 0,
+      gemini_ok: 0,
+      trading_safe: 0,
+      last_online_at: verifiedAt,
+      last_verified_at: verifiedAt,
+      last_checked_at: verifiedAt,
+      allocation_mode: 'all',
+      bypass_conditions: 0,
+    };
+    d1RowsForMerge.push(rowBase);
+
+    if (i <= 36) {
+      staleTursoMatches.push({
+        ...rowBase,
+        id: 1_000_000 + i,
+        tag: `turso-stale-${i}`,
+        last_verified_at: stale6hIso,
+        last_checked_at: stale6hIso,
+        last_online_at: stale6hIso,
+      });
+    }
+  }
+
+  // 1. Direct merge verification: 36 stale Turso rows MUST NOT drop or replace active D1 nodes
+  const mergeRes = mergeD1AndTursoActiveNodes(d1RowsForMerge, staleTursoMatches, {
+    harvesterEnabled: true,
+    nowMs,
+    staleWindowMs: resolveNodeStaleWindowMs(undefined),
+  });
+  assert.equal(mergeRes.merged.length, 38, 'All 38 active D1 nodes must survive stale Turso matches');
+  assert.equal(mergeRes.droppedByTursoOverride, 0, 'Stale Turso rows must never override active D1 nodes');
+  assert.equal(mergeRes.keptD1OverStaleTurso, 36, 'All 36 D1 nodes must be kept over stale Turso rows');
+
+  // When one Turso row IS fresh AND newer, only that one overrides its matching D1 node
+  const freshOverrideTurso: DonatedOutboundRow[] = [
+    ...staleTursoMatches.slice(1),
+    {
+      ...staleTursoMatches[0],
+      tag: 'turso-newer-1',
+      last_verified_at: newerFreshIso,
+      last_checked_at: newerFreshIso,
+      last_online_at: newerFreshIso,
+    },
+  ];
+  const mergeOverrideRes = mergeD1AndTursoActiveNodes(d1RowsForMerge, freshOverrideTurso, {
+    harvesterEnabled: true,
+    nowMs,
+    staleWindowMs: resolveNodeStaleWindowMs(undefined),
+  });
+  assert.equal(mergeOverrideRes.droppedByTursoOverride, 1, 'Only the strictly newer fresh Turso row may override D1');
+  assert.equal(mergeOverrideRes.keptD1OverStaleTurso, 35);
+  assert.ok(mergeOverrideRes.merged.some((r) => r.tag === 'turso-newer-1'));
+
+  // 2. Two-tier staleness fallback: when only 2 fresh nodes exist and 12 are 6h old (plus 1 ancient 96h),
+  // fallback rescues all 12 within 72h instead of collapsing to 2 nodes.
+  const mixedAgeRows: DonatedOutboundRow[] = [
+    { ...d1RowsForMerge[0], last_verified_at: freshIso, last_checked_at: freshIso, last_online_at: freshIso },
+    { ...d1RowsForMerge[1], last_verified_at: freshIso, last_checked_at: freshIso, last_online_at: freshIso },
+    ...d1RowsForMerge.slice(2, 14).map((r) => ({
+      ...r,
+      last_verified_at: stale6hIso,
+      last_checked_at: stale6hIso,
+      last_online_at: stale6hIso,
+    })),
+    {
+      ...d1RowsForMerge[14],
+      last_verified_at: ancient96hIso,
+      last_checked_at: ancient96hIso,
+      last_online_at: ancient96hIso,
+    },
+  ];
+  const fallbackFilter = filterEligibleActiveDonatedNodesWithDiagnostics(mixedAgeRows, nowMs, {
+    harvesterEnabled: true,
+    staleWindowMs: resolveNodeStaleWindowMs(undefined),
+    allowStaleFallback: true,
+    minFreshNodes: 10,
+  });
+  assert.equal(fallbackFilter.diagnostics.stale_fallback_used, true, 'Fallback must activate when < 10 fresh nodes exist');
+  assert.equal(fallbackFilter.diagnostics.stale_fallback_kept, 12, '12 nodes within 72h must be rescued');
+  assert.equal(fallbackFilter.diagnostics.dropped_beyond_fallback_window, 1, '96h-old node must remain dropped');
+  assert.equal(fallbackFilter.eligible.length, 14, '2 fresh + 12 last-known-active nodes must be served');
+
+  // NODE_STALE_MINUTES=1440 (24h) expands the primary window directly with zero fallback needed
+  assert.equal(resolveNodeStaleWindowMs({ NODE_STALE_MINUTES: '1440' }), 1440 * 60_000);
+  const envWindowFilter = filterEligibleActiveDonatedNodesWithDiagnostics(mixedAgeRows, nowMs, {
+    harvesterEnabled: true,
+    staleWindowMs: resolveNodeStaleWindowMs({ NODE_STALE_MINUTES: '1440' }),
+    allowStaleFallback: true,
+    minFreshNodes: 10,
+  });
+  assert.equal(envWindowFilter.diagnostics.stale_fallback_used, false, '24h window keeps all 14 nodes as fresh');
+  assert.equal(envWindowFilter.eligible.length, 14);
+
+  // 3. End-to-end funnel & /debug_nodes Turso count alignment when GROUP BY returns empty/fails
+  setTursoClientFactoryForTests(() => ({
+    async execute(stmt) {
+      const sql = typeof stmt === 'string' ? stmt : stmt.sql;
+      if (/CREATE |ALTER |INSERT /i.test(sql)) {
+        return { rows: [], columns: [], columnTypes: [], rowsAffected: 0, lastInsertRowid: 0n } as never;
+      }
+      if (/FROM app_settings/i.test(sql)) {
+        return { rows: [], columns: [], columnTypes: [], rowsAffected: 0, lastInsertRowid: 0n } as never;
+      }
+      if (/GROUP BY/i.test(sql)) {
+        throw new Error('simulated GROUP BY edge error');
+      }
+      return {
+        rows: staleTursoMatches.map((r) => ({ ...r })),
+        columns: [],
+        columnTypes: [],
+        rowsAffected: 0,
+        lastInsertRowid: 0n,
+      } as never;
+    },
+    close() {},
+  }));
+
+  const env = createTestEnv(db, {
+    TURSO_DATABASE_URL: 'https://mock-turso.example.turso.io',
+    TURSO_AUTH_TOKEN: 'turso-secret-token',
+    UPSTASH_REDIS_REST_URL: undefined,
+    UPSTASH_REDIS_REST_TOKEN: undefined,
+  });
+
+  const sentMessages: string[] = [];
+  try {
+    const funnel = await computeNodePipelineFunnel(env, { nowMs });
+    assert.equal(funnel.active_in_d1, 38);
+    assert.equal(funnel.dropped_by_turso_override, 0);
+    assert.equal(funnel.kept_d1_over_stale_turso, 36);
+    assert.equal(
+      funnel.written_to_upstash,
+      36,
+      'All 36 fresh D1 nodes must survive stale Turso rows (2 stale 6h nodes excluded while >= 10 fresh exist)'
+    );
+    assert.equal(funnel.turso_stats.total, 36);
+    assert.equal(funnel.turso_stats.active, 36);
+
+    const funnel24h = await computeNodePipelineFunnel(
+      { ...env, NODE_STALE_MINUTES: '1440' },
+      { nowMs }
+    );
+    assert.equal(funnel24h.written_to_upstash, 38, 'With NODE_STALE_MINUTES=1440, all 38 active D1 nodes must be written to Upstash cache');
+
+    await withMockedFetch(async (url, init) => {
+      if (url.startsWith('https://api.telegram.org/bot')) {
+        const payload = JSON.parse(String(init?.body || '{}')) as { text?: string };
+        sentMessages.push(String(payload.text || ''));
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 202 } }), { status: 200 });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    }, async () => {
+      await handleTelegramWebhook(
+        makeWebhookRequest({
+          update_id: 202,
+          message: {
+            message_id: 202,
+            chat: { id: 990001, type: 'private' },
+            from: { id: 990001, first_name: 'Admin' },
+            text: '/debug_nodes',
+          },
+        }),
+        env
+      );
+    });
+
+    assert.equal(sentMessages.length, 1);
+    const reply = sentMessages[0];
+    assert.ok(
+      reply.includes('Turso (harvested_nodes):</b> کل: <b>36</b> | فعال: <b>36</b>'),
+      'Header Turso count must align with funnel Turso count even when GROUP BY fails'
+    );
+    assert.ok(reply.includes('kept_d1_over_stale_turso'));
   } finally {
     setTursoClientFactoryForTests(null);
     resetTursoClientForTests();
