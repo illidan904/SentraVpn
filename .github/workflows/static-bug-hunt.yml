@@ -292,6 +292,7 @@ jobs:
           WORKFLOW_FILE: .github/workflows/static-bug-hunt.yml
           ERROR_NAME: AndroidLintFailure
           FAILURE_FILE_REF: sentra-client/src-tauri/gen/android/app/src/main/java/com/sentra/connect/
+          LINT_REPORT_DIR: sentra-client/src-tauri/gen/android/app/build/reports
           SENTRA_WORKER_URL: ${{ secrets.SENTRA_WORKER_URL || vars.SENTRA_API_BASE_URL || 'https://pol.cyberservice.sbs' }}
           QUALITY_ENGINE_SECRET: ${{ secrets.QUALITY_ENGINE_SECRET }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}

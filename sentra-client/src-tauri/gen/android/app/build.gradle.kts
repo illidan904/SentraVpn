@@ -118,6 +118,14 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
+
+    lint {
+        textReport = true
+        textOutput = file("stdout")
+        xmlReport = true
+        htmlReport = true
+        explainIssues = false
+    }
 }
 
 dependencies {

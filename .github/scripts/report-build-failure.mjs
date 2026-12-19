@@ -15,6 +15,7 @@
 
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import path from 'node:path';
 
 const BUILD_PLATFORM = (process.env.BUILD_PLATFORM || 'github-actions').trim();
 const WORKFLOW_FILE = (process.env.WORKFLOW_FILE || '.github/workflows/release-clients.yml').trim();
@@ -105,6 +106,86 @@ const GRADLE_NOISE_FRAME_RE = /^\s*at\s+(?:org\.gradle\.(?:launcher\.(?:daemon|c
 const COMPILER_ERROR_RE =
   /(?:^e:\s+(?:file:\/\/|\/|[A-Za-z]:\\|\S+:\d+)|^error(?:\[E\d+\]|\s+TS\d+)?:|\berror:\s+(?!\(.*ignored\))|FAILED\s*$)/;
 
+const ANDROID_LINT_ERROR_RE =
+  /(?::\s*(?:Error|Fatal):\s+.*\[[A-Za-z][A-Za-z0-9_]+\]|^\[[A-Za-z][A-Za-z0-9_]+\]$)/;
+
+function unescapeXmlEntities(str) {
+  return String(str || '')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&');
+}
+
+function parseXmlAttr(tag, name) {
+  const re = new RegExp(`\\b${name}="([^"]*)"`);
+  const match = tag.match(re);
+  return match ? unescapeXmlEntities(match[1]) : '';
+}
+
+function extractLintXmlErrors() {
+  const candidateDirs = [
+    (process.env.LINT_REPORT_DIR || '').trim(),
+    'sentra-client/src-tauri/gen/android/app/build/reports',
+    BUILD_LOG_FILE ? path.dirname(BUILD_LOG_FILE) : '',
+  ].filter(Boolean);
+
+  const xmlFiles = [];
+  for (const dir of candidateDirs) {
+    try {
+      if (!fs.existsSync(dir)) continue;
+      for (const entry of fs.readdirSync(dir)) {
+        if (/^lint-results-.*\.xml$/i.test(entry)) {
+          xmlFiles.push(path.join(dir, entry));
+        }
+      }
+    } catch {
+      // ignore directory errors
+    }
+  }
+
+  const issues = [];
+  const seen = new Set();
+  for (const xmlPath of xmlFiles) {
+    let xml = '';
+    try {
+      xml = fs.readFileSync(xmlPath, 'utf8');
+    } catch {
+      continue;
+    }
+    const issueBlocks = xml.matchAll(/<issue\b([^>]*)>([\s\S]*?)<\/issue>/g);
+    for (const match of issueBlocks) {
+      const attrs = match[1];
+      const body = match[2];
+      const severity = parseXmlAttr(attrs, 'severity');
+      if (severity !== 'Error' && severity !== 'Fatal') continue;
+
+      const id = parseXmlAttr(attrs, 'id') || 'UnknownLintIssue';
+      const message = parseXmlAttr(attrs, 'message');
+      const locMatch = body.match(/<location\b([^>]*)\/?>/);
+      let locStr = 'unknown';
+      if (locMatch) {
+        const file = parseXmlAttr(locMatch[1], 'file');
+        const line = parseXmlAttr(locMatch[1], 'line');
+        const col = parseXmlAttr(locMatch[1], 'column');
+        if (file) {
+          const shortFile = file.replace(/^.*?\/sentra-client\//, 'sentra-client/');
+          locStr = line ? `${shortFile}:${line}${col ? `:${col}` : ''}` : shortFile;
+        }
+      }
+
+      const formatted = `${locStr}: ${severity}: ${message} [${id}]`;
+      if (!seen.has(formatted)) {
+        seen.add(formatted);
+        issues.push(formatted);
+        if (issues.length >= 20) return issues;
+      }
+    }
+  }
+  return issues;
+}
+
 function isGradleNoiseFrame(line) {
   return GRADLE_NOISE_FRAME_RE.test(line);
 }
@@ -120,9 +201,6 @@ function extractFailureExcerpt(raw) {
     .split(/\r?\n/)
     .map((l) => l.trimEnd());
   const nonEmptyLines = allLines.filter((l) => l.trim().length > 0);
-  if (nonEmptyLines.length === 0) {
-    return { excerpt: 'Build log file is empty.', summary: '' };
-  }
 
   const picked = [];
   const seen = new Set();
@@ -135,6 +213,36 @@ function extractFailureExcerpt(raw) {
   };
 
   let summary = '';
+
+  // 1. Capture Android Lint Error lines directly from Gradle stdout
+  const stdoutLintErrors = [];
+  for (let i = 0; i < allLines.length; i += 1) {
+    const line = allLines[i];
+    const trimmed = line.trim();
+    if (!trimmed || isGradleNoiseFrame(line)) continue;
+    if (ANDROID_LINT_ERROR_RE.test(trimmed)) {
+      stdoutLintErrors.push(line);
+      // Include up to 2 compact source/caret lines if they follow the Lint error
+      for (let j = i + 1; j < Math.min(allLines.length, i + 3); j += 1) {
+        const next = allLines[j];
+        const nextTrimmed = next.trim();
+        if (!nextTrimmed || nextTrimmed.startsWith('* ') || nextTrimmed.startsWith('Explanation for issues')) break;
+        if (ANDROID_LINT_ERROR_RE.test(nextTrimmed)) break;
+        if (next.startsWith('    ') || /^~+$/.test(nextTrimmed) || /\^/.test(nextTrimmed)) {
+          stdoutLintErrors.push(next);
+        }
+      }
+      if (stdoutLintErrors.length >= 40) break;
+    }
+  }
+
+  // 2. Parse lint-results-*.xml when present (authoritative structured Error/Fatal list)
+  const xmlLintErrors = extractLintXmlErrors();
+
+  if (nonEmptyLines.length === 0 && xmlLintErrors.length === 0) {
+    return { excerpt: 'Build log file is empty.', summary: '' };
+  }
+
   const hasGradleFailure = nonEmptyLines.some(
     (l) =>
       l.includes('FAILURE: Build failed with an exception') ||
@@ -143,7 +251,7 @@ function extractFailureExcerpt(raw) {
       l.startsWith('Caused by:')
   );
 
-  // 1. Capture high-signal compiler / lint error lines (e.g. Kotlin `e: file://...`, Java `error:`, Rust `error[E...]`)
+  // 3. Capture high-signal compiler / lint error lines (e.g. Kotlin `e: file://...`, Java `error:`, Rust `error[E...]`)
   const compilerLines = [];
   for (const line of nonEmptyLines) {
     if (isGradleNoiseFrame(line)) continue;
@@ -153,7 +261,24 @@ function extractFailureExcerpt(raw) {
     }
   }
 
-  // 2. Extract Gradle exception blocks (* What went wrong:, Execution failed for task, Caused by:)
+  // Prioritize concrete Android Lint Error/Fatal issues at the top of the report
+  if (xmlLintErrors.length > 0) {
+    pushUnique('Android Lint Errors (from lint-results-*.xml):');
+    for (const lintErr of xmlLintErrors) {
+      if (!summary) summary = lintErr.slice(0, 220);
+      pushUnique(lintErr);
+    }
+  } else if (stdoutLintErrors.length > 0) {
+    pushUnique('Android Lint Errors:');
+    for (const lintErr of stdoutLintErrors) {
+      if (!summary && ANDROID_LINT_ERROR_RE.test(lintErr.trim())) {
+        summary = lintErr.trim().slice(0, 220);
+      }
+      pushUnique(lintErr);
+    }
+  }
+
+  // 4. Extract Gradle exception blocks (* What went wrong:, Execution failed for task, Caused by:)
   if (hasGradleFailure) {
     let inWhatWentWrong = false;
     let inCausedBy = false;
@@ -188,6 +313,10 @@ function extractFailureExcerpt(raw) {
       }
 
       if (inWhatWentWrong) {
+        if (isGradleNoiseFrame(line) || /^\s*at\s+/.test(line) || trimmed.startsWith('BUILD FAILED')) {
+          inWhatWentWrong = false;
+          continue;
+        }
         pushUnique(line);
         if (!summary && trimmed.startsWith('>')) {
           summary = trimmed.replace(/^>\s*/, '').slice(0, 220);
@@ -200,7 +329,6 @@ function extractFailureExcerpt(raw) {
       if (trimmed.startsWith('Execution failed for task')) {
         pushUnique(line);
         if (!summary) summary = trimmed.slice(0, 220);
-        // Also capture immediate `>` reason lines right below Execution failed for task
         for (let j = i + 1; j < Math.min(allLines.length, i + 6); j += 1) {
           const next = allLines[j];
           const nextTrimmed = next.trim();
@@ -237,7 +365,7 @@ function extractFailureExcerpt(raw) {
     }
   }
 
-  // 3. Append compiler / lint error lines right after (or before if no Gradle header)
+  // 5. Append compiler / lint error lines right after (or before if no Gradle header)
   for (const line of compilerLines) {
     if (!summary && (line.trim().startsWith('e:') || line.trim().startsWith('error'))) {
       summary = line.trim().slice(0, 220);
@@ -253,7 +381,7 @@ function extractFailureExcerpt(raw) {
     };
   }
 
-  // 4. Fallback: last 45 non-noise lines
+  // 6. Fallback: last 45 non-noise lines
   const filteredTail = nonEmptyLines.filter((l) => !isGradleNoiseFrame(l));
   const fallbackSource = (filteredTail.length > 0 ? filteredTail : nonEmptyLines).slice(-45);
   const cleaned = scrubSecrets(fallbackSource.join('\n'));
@@ -265,6 +393,16 @@ function extractFailureExcerpt(raw) {
 
 function readBuildLogTail() {
   if (!BUILD_LOG_FILE || !fs.existsSync(BUILD_LOG_FILE)) {
+    const xmlLintErrors = extractLintXmlErrors();
+    if (xmlLintErrors.length > 0) {
+      return {
+        excerpt: truncatePreservingStart(
+          scrubSecrets(`Android Lint Errors (from lint-results-*.xml):\n${xmlLintErrors.join('\n')}`),
+          MAX_EXCERPT_CHARS
+        ),
+        summary: scrubSecrets(xmlLintErrors[0].slice(0, 220)),
+      };
+    }
     return {
       excerpt: 'No captured build log file found; inspect GitHub Actions run logs via run_url.',
       summary: '',

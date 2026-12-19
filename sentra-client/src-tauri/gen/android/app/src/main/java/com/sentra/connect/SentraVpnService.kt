@@ -8,6 +8,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -24,6 +25,7 @@ import android.system.Os
 import android.system.OsConstants
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import java.io.BufferedReader
 import java.io.File
 import java.io.FileOutputStream
@@ -363,9 +365,11 @@ class SentraVpnService : VpnService() {
     }
 
     private fun queryFdFlags(fdObj: java.io.FileDescriptor, fdNum: Int, nativeLoaded: Boolean): Int {
-        try {
-            return Os.fcntlInt(fdObj, OsConstants.F_GETFD, 0)
-        } catch (_: Throwable) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                return Os.fcntlInt(fdObj, OsConstants.F_GETFD, 0)
+            } catch (_: Throwable) {
+            }
         }
         if (nativeLoaded && fdNum >= 0) {
             try {
@@ -424,11 +428,13 @@ class SentraVpnService : VpnService() {
                 Log.e(TAG, "VpnService.Builder.establish() returned null.")
                 -1
             } else {
-                try {
-                    // Clear FD_CLOEXEC so child libtun2socks.so can inherit the TUN FD cleanly
-                    Os.fcntlInt(established.fileDescriptor, OsConstants.F_SETFD, 0)
-                } catch (fdErr: Throwable) {
-                    Log.w(TAG, "Could not clear FD_CLOEXEC on TUN fd=${established.fd}: ${fdErr.message}")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    try {
+                        // Clear FD_CLOEXEC so child libtun2socks.so can inherit the TUN FD cleanly
+                        Os.fcntlInt(established.fileDescriptor, OsConstants.F_SETFD, 0)
+                    } catch (fdErr: Throwable) {
+                        Log.w(TAG, "Could not clear FD_CLOEXEC on TUN fd=${established.fd}: ${fdErr.message}")
+                    }
                 }
                 if (detachFd) {
                     val fd = established.detachFd()
@@ -700,10 +706,12 @@ class SentraVpnService : VpnService() {
         // Pre-launch FD verification & FD_CLOEXEC check
         val nativeLoaded = ensureNativeTunLibLoaded()
         val origFlagsBefore = queryFdFlags(tunPfd.fileDescriptor, tunFd, nativeLoaded)
-        try {
-            Os.fcntlInt(tunPfd.fileDescriptor, OsConstants.F_SETFD, 0)
-        } catch (fdErr: Throwable) {
-            Log.w(TAG, "Os.fcntlInt(F_SETFD, 0) on TUN fd=$tunFd failed: ${fdErr.message}")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                Os.fcntlInt(tunPfd.fileDescriptor, OsConstants.F_SETFD, 0)
+            } catch (fdErr: Throwable) {
+                Log.w(TAG, "Os.fcntlInt(F_SETFD, 0) on TUN fd=$tunFd failed: ${fdErr.message}")
+            }
         }
         val origFlagsAfter = queryFdFlags(tunPfd.fileDescriptor, tunFd, nativeLoaded)
         val origCloexecCleared = origFlagsAfter >= 0 && (origFlagsAfter and OsConstants.FD_CLOEXEC) == 0
@@ -809,10 +817,12 @@ class SentraVpnService : VpnService() {
         var fallbackDupFlags = origFlagsAfter
         try {
             val dupPfd = ParcelFileDescriptor.dup(tunPfd.fileDescriptor)
-            try {
-                Os.fcntlInt(dupPfd.fileDescriptor, OsConstants.F_SETFD, 0)
-            } catch (fdErr: Throwable) {
-                Log.w(TAG, "Could not clear FD_CLOEXEC on duplicated fallback TUN fd=${dupPfd.fd}: ${fdErr.message}")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                try {
+                    Os.fcntlInt(dupPfd.fileDescriptor, OsConstants.F_SETFD, 0)
+                } catch (fdErr: Throwable) {
+                    Log.w(TAG, "Could not clear FD_CLOEXEC on duplicated fallback TUN fd=${dupPfd.fd}: ${fdErr.message}")
+                }
             }
             fallbackDupFlags = queryFdFlags(dupPfd.fileDescriptor, dupPfd.fd, nativeLoaded)
             fallbackFd = dupPfd.detachFd()
@@ -1410,7 +1420,16 @@ class SentraVpnService : VpnService() {
         lastHeartbeatWallMs = System.currentTimeMillis()
 
         val notification = buildPersistentNotification(serverName, false)
-        startForeground(NOTIFICATION_ID, notification)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            ServiceCompat.startForeground(
+                this,
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
 
         try {
             isServiceRunning.set(true)
