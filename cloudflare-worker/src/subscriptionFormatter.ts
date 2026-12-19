@@ -120,9 +120,9 @@ export function buildProxyUriFromSingboxOutbound(
     if (reality?.enabled === true) {
       const pbk = String(reality.public_key || '').trim();
       const sid = String(reality.short_id || '').trim();
-      if (!pbk || !sni) return null;
+      if (!pbk) return null;
       params.set('security', 'reality');
-      params.set('sni', sni);
+      params.set('sni', sni || server);
       params.set('pbk', pbk);
       if (sid) params.set('sid', sid);
       params.set('fp', fp);
@@ -235,6 +235,22 @@ export function buildProxyUriFromSingboxOutbound(
  * Validates that a raw proxy URI has a real reachable host, valid port, valid credentials,
  * and mandatory Reality parameters (`pbk` + `sni`) when `security=reality`.
  */
+export interface ValidatedNodeResult {
+  node: ValidatedSubscriptionNode | null;
+  reason?: string;
+}
+
+export function decodeBase64Flexible(input: string): string | null {
+  try {
+    const clean = input.trim().replace(/-/g, '+').replace(/_/g, '/').replace(/\s+/g, '');
+    if (!clean) return null;
+    const pad = clean.length % 4 === 0 ? '' : '='.repeat(4 - (clean.length % 4));
+    return atob(clean + pad);
+  } catch {
+    return null;
+  }
+}
+
 export function isValidProxyUri(rawUri: string): boolean {
   const trimmed = String(rawUri || '').trim();
   if (!trimmed) return false;
@@ -243,9 +259,9 @@ export function isValidProxyUri(rawUri: string): boolean {
     try {
       const hashIdx = trimmed.indexOf('#');
       const rawBody = (hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed).slice('vmess://'.length);
-      const clean = rawBody.replace(/-/g, '+').replace(/_/g, '/');
-      const pad = clean.length % 4 === 0 ? '' : '='.repeat(4 - (clean.length % 4));
-      const parsed = JSON.parse(atob(clean + pad)) as Record<string, unknown>;
+      const decoded = decodeBase64Flexible(rawBody);
+      if (!decoded) return false;
+      const parsed = JSON.parse(decoded) as Record<string, unknown>;
       const add = String(parsed.add || '').trim();
       const port = Number(parsed.port || 0);
       const id = String(parsed.id || '').trim();
@@ -253,6 +269,22 @@ export function isValidProxyUri(rawUri: string): boolean {
     } catch {
       return false;
     }
+  }
+
+  // Handle legacy Shadowsocks format: ss://BASE64(method:password@host:port)#tag
+  if (/^ss:\/\//i.test(trimmed) && !trimmed.slice('ss://'.length).split('#')[0].includes('@')) {
+    const noHash = trimmed.slice('ss://'.length).split('#')[0].split('?')[0];
+    const decoded = decodeBase64Flexible(noHash);
+    if (!decoded) return false;
+    const atIdx = decoded.lastIndexOf('@');
+    if (atIdx <= 0) return false;
+    const userPart = decoded.slice(0, atIdx);
+    const hostPort = decoded.slice(atIdx + 1);
+    const colonIdx = hostPort.lastIndexOf(':');
+    if (colonIdx <= 0 || !userPart.includes(':')) return false;
+    const host = hostPort.slice(0, colonIdx).replace(/^\[|\]$/g, '');
+    const port = Number(hostPort.slice(colonIdx + 1));
+    return !isLoopbackOrInvalidHost(host) && isValidPort(port);
   }
 
   const schemeMatch = /^(vless|trojan|hy2|hysteria2|tuic|ss):\/\//i.exec(trimmed);
@@ -296,22 +328,42 @@ export function isValidProxyUri(rawUri: string): boolean {
 }
 
 /**
- * Resolves a validated, standard-compliant subscription node from a DonatedOutboundRow.
- * Rejects inactive/dead/malformed entries and falls back to reconstructing the URI
- * from `compiled_outbound_json` / `config_json` whenever `raw_link` is missing or broken.
+ * Resolves a validated, standard-compliant subscription node from a DonatedOutboundRow,
+ * returning the exact rejection reason whenever a row cannot be served.
  */
-export function buildValidatedSubscriptionNode(
+export function buildValidatedSubscriptionNodeDetailed(
   dob: DonatedOutboundRow,
   displayName: string
-): ValidatedSubscriptionNode | null {
-  if (dob.status && dob.status !== 'active') return null;
-  if (typeof dob.health_score === 'number' && dob.health_score <= 0) return null;
-  if (isLoopbackOrInvalidHost(dob.server_address || '') || !isValidPort(Number(dob.server_port || 0))) {
-    return null;
+): ValidatedNodeResult {
+  const normalizedStatus = String(dob.status || '').trim().toLowerCase();
+  if (normalizedStatus && normalizedStatus !== 'active') {
+    return { node: null, reason: `inactive_status:${normalizedStatus}` };
+  }
+  if (typeof dob.health_score === 'number' && Number.isFinite(dob.health_score) && dob.health_score <= 0) {
+    return { node: null, reason: 'zero_health_score' };
   }
 
-  const outbound =
-    parseOutboundJsonSafe(dob.compiled_outbound_json) || parseOutboundJsonSafe(dob.config_json);
+  const candidateCompiled = parseOutboundJsonSafe(dob.compiled_outbound_json);
+  const candidateConfig = parseOutboundJsonSafe(dob.config_json);
+  const hasOutboundFields = (ob: Record<string, unknown> | null): ob is Record<string, unknown> =>
+    Boolean(
+      ob &&
+        typeof ob.type === 'string' &&
+        ob.type.trim().length > 0 &&
+        typeof ob.server === 'string' &&
+        ob.server.trim().length > 0
+    );
+  const outbound = hasOutboundFields(candidateCompiled)
+    ? candidateCompiled
+    : hasOutboundFields(candidateConfig)
+    ? candidateConfig
+    : null;
+
+  const server = String(dob.server_address || outbound?.server || '').trim();
+  const port = Number(dob.server_port || outbound?.server_port || 0);
+  if (isLoopbackOrInvalidHost(server) || !isValidPort(port)) {
+    return { node: null, reason: 'invalid_host_or_port' };
+  }
 
   let finalUri: string | null = null;
   const rawCandidate = typeof dob.raw_link === 'string' ? dob.raw_link.trim() : '';
@@ -322,18 +374,265 @@ export function buildValidatedSubscriptionNode(
     finalUri = buildProxyUriFromSingboxOutbound(outbound, displayName);
   }
   if (!finalUri || !isValidProxyUri(finalUri)) {
-    return null;
+    if (!rawCandidate && !outbound) {
+      return { node: null, reason: 'missing_outbound_and_raw_link' };
+    }
+    if (outbound) {
+      const tls = outbound.tls && typeof outbound.tls === 'object' ? (outbound.tls as Record<string, unknown>) : null;
+      const reality = tls?.reality && typeof tls.reality === 'object' ? (tls.reality as Record<string, unknown>) : null;
+      if (reality?.enabled === true && !String(reality.public_key || '').trim()) {
+        return { node: null, reason: 'reality_missing_pbk' };
+      }
+      if (!String(outbound.uuid || outbound.password || '').trim()) {
+        return { node: null, reason: 'missing_credentials' };
+      }
+      return { node: null, reason: 'invalid_singbox_outbound' };
+    }
+    return { node: null, reason: 'invalid_uri' };
   }
 
+  const resolvedOutbound = outbound || parseProxyUriToSingboxOutbound(finalUri, 0);
+  const rawProto = String(dob.protocol || resolvedOutbound?.type || 'vless').trim().toLowerCase();
+  const normalizedProto = rawProto === 'ss' ? 'shadowsocks' : rawProto === 'hy2' ? 'hysteria2' : rawProto;
+
   return {
-    tag: displayName,
-    protocol: String(dob.protocol || outbound?.type || 'vless').toLowerCase(),
-    server: dob.server_address.trim(),
-    port: Number(dob.server_port),
-    uri: finalUri,
-    outbound,
-    countryCode: (dob.country_code || 'XX').toUpperCase(),
+    node: {
+      tag: displayName,
+      protocol: normalizedProto,
+      server,
+      port,
+      uri: finalUri,
+      outbound: resolvedOutbound,
+      countryCode: (dob.country_code || 'XX').toUpperCase(),
+    },
   };
+}
+
+/**
+ * Parses a single proxy URI (`vless://`, `trojan://`, `vmess://`, `hysteria2://`, `tuic://`, `ss://`)
+ * into a clean sing-box 1.12+/1.14+ outbound object.
+ */
+export function parseProxyUriToSingboxOutbound(
+  rawUri: string,
+  index: number
+): Record<string, unknown> | null {
+  const trimmed = String(rawUri || '').trim();
+  if (!isValidProxyUri(trimmed)) return null;
+
+  if (/^vmess:\/\//i.test(trimmed)) {
+    try {
+      const hashIdx = trimmed.indexOf('#');
+      const body = (hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed).slice('vmess://'.length);
+      const decoded = decodeBase64Flexible(body);
+      if (!decoded) return null;
+      const v = JSON.parse(decoded) as Record<string, unknown>;
+      const tag = String(v.ps || `Sentra Node #${index + 1}`).trim() || `Sentra Node #${index + 1}`;
+      const outbound: Record<string, unknown> = {
+        type: 'vmess',
+        tag,
+        server: String(v.add),
+        server_port: Number(v.port),
+        uuid: String(v.id),
+        security: String(v.scy || 'auto'),
+        alter_id: Number(v.aid || 0),
+      };
+      if (String(v.tls || '').toLowerCase() === 'tls') {
+        outbound.tls = {
+          enabled: true,
+          server_name: String(v.sni || v.host || v.add),
+          utls: { enabled: true, fingerprint: String(v.fp || 'chrome') },
+        };
+      }
+      const net = String(v.net || '').toLowerCase();
+      if (net === 'ws' || net === 'httpupgrade') {
+        outbound.transport = {
+          type: net,
+          path: String(v.path || '/'),
+          ...(v.host ? { headers: { Host: String(v.host) } } : {}),
+        };
+      }
+      return outbound;
+    } catch {
+      return null;
+    }
+  }
+
+  // Handle legacy Shadowsocks format: ss://BASE64(method:password@host:port)#tag
+  if (/^ss:\/\//i.test(trimmed) && !trimmed.slice('ss://'.length).split('#')[0].includes('@')) {
+    const hashIdx = trimmed.indexOf('#');
+    const rawTag = hashIdx >= 0 ? decodeURIComponent(trimmed.slice(hashIdx + 1)).trim() : '';
+    const body = (hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed)
+      .slice('ss://'.length)
+      .split('?')[0];
+    const decoded = decodeBase64Flexible(body);
+    if (!decoded) return null;
+    const atIdx = decoded.lastIndexOf('@');
+    if (atIdx <= 0) return null;
+    const credPart = decoded.slice(0, atIdx);
+    const hostPort = decoded.slice(atIdx + 1);
+    const credColon = credPart.indexOf(':');
+    const hostColon = hostPort.lastIndexOf(':');
+    if (credColon <= 0 || hostColon <= 0) return null;
+    return {
+      type: 'shadowsocks',
+      tag: rawTag || `Sentra Node #${index + 1}`,
+      server: hostPort.slice(0, hostColon).replace(/^\[|\]$/g, ''),
+      server_port: Number(hostPort.slice(hostColon + 1)),
+      method: credPart.slice(0, credColon),
+      password: credPart.slice(credColon + 1),
+    };
+  }
+
+  const schemeMatch = /^(vless|trojan|hy2|hysteria2|tuic|ss):\/\//i.exec(trimmed);
+  if (!schemeMatch) return null;
+  const scheme = schemeMatch[1].toLowerCase();
+
+  try {
+    const parsed = new URL(trimmed.replace(/^(vless|trojan|hy2|hysteria2|tuic|ss):\/\//i, 'http://'));
+    const rawTag = parsed.hash ? decodeURIComponent(parsed.hash.slice(1)).trim() : '';
+    const tag = rawTag || `Sentra Node #${index + 1}`;
+    const server = parsed.hostname.replace(/^\[|\]$/g, '');
+    const port = Number(parsed.port);
+    const params = parsed.searchParams;
+    const sni = (params.get('sni') || params.get('peer') || '').trim();
+    const fp = (params.get('fp') || 'chrome').trim();
+    const security = (params.get('security') || '').trim().toLowerCase();
+    const netType = (params.get('type') || 'tcp').trim().toLowerCase();
+
+    const transport: Record<string, unknown> | undefined =
+      netType === 'ws' || netType === 'httpupgrade'
+        ? {
+            type: netType,
+            path: params.get('path') || '/',
+            ...(params.get('host') ? { headers: { Host: params.get('host') } } : {}),
+          }
+        : netType === 'grpc'
+        ? {
+            type: 'grpc',
+            service_name: params.get('serviceName') || '',
+          }
+        : undefined;
+
+    if (scheme === 'vless') {
+      const outbound: Record<string, unknown> = {
+        type: 'vless',
+        tag,
+        server,
+        server_port: port,
+        uuid: decodeURIComponent(parsed.username),
+      };
+      const flow = (params.get('flow') || '').trim();
+      if (flow) outbound.flow = flow;
+      if (security === 'reality') {
+        outbound.tls = {
+          enabled: true,
+          server_name: sni || server,
+          utls: { enabled: true, fingerprint: fp },
+          reality: {
+            enabled: true,
+            public_key: (params.get('pbk') || '').trim(),
+            short_id: (params.get('sid') || '').trim(),
+          },
+        };
+      } else if (security === 'tls') {
+        outbound.tls = {
+          enabled: true,
+          server_name: sni || server,
+          utls: { enabled: true, fingerprint: fp },
+        };
+      }
+      if (transport) outbound.transport = transport;
+      return outbound;
+    }
+
+    if (scheme === 'trojan') {
+      const outbound: Record<string, unknown> = {
+        type: 'trojan',
+        tag,
+        server,
+        server_port: port,
+        password: decodeURIComponent(parsed.username),
+        tls: {
+          enabled: security !== 'none',
+          server_name: sni || server,
+          utls: { enabled: true, fingerprint: fp },
+        },
+      };
+      if (transport) outbound.transport = transport;
+      return outbound;
+    }
+
+    if (scheme === 'hy2' || scheme === 'hysteria2') {
+      const outbound: Record<string, unknown> = {
+        type: 'hysteria2',
+        tag,
+        server,
+        server_port: port,
+        password: decodeURIComponent(parsed.username),
+        tls: {
+          enabled: true,
+          server_name: sni || server,
+          ...(params.get('insecure') === '1' ? { insecure: true } : {}),
+        },
+      };
+      const obfs = (params.get('obfs') || '').trim();
+      if (obfs) {
+        outbound.obfs = {
+          type: obfs,
+          password: params.get('obfs-password') || '',
+        };
+      }
+      return outbound;
+    }
+
+    if (scheme === 'tuic') {
+      return {
+        type: 'tuic',
+        tag,
+        server,
+        server_port: port,
+        uuid: decodeURIComponent(parsed.username),
+        password: decodeURIComponent(parsed.password),
+        congestion_control: params.get('congestion_control') || 'bbr',
+        udp_relay_mode: params.get('udp_relay_mode') || 'native',
+        tls: {
+          enabled: true,
+          server_name: sni || server,
+        },
+      };
+    }
+
+    if (scheme === 'ss') {
+      const rawUser = decodeURIComponent(parsed.username);
+      const rawPass = parsed.password ? decodeURIComponent(parsed.password) : '';
+      const decoded = rawPass ? `${rawUser}:${rawPass}` : decodeBase64Flexible(rawUser) || rawUser;
+      const colonIdx = decoded.indexOf(':');
+      if (colonIdx <= 0) return null;
+      return {
+        type: 'shadowsocks',
+        tag,
+        server,
+        server_port: port,
+        method: decoded.slice(0, colonIdx),
+        password: decoded.slice(colonIdx + 1),
+      };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+/**
+ * Resolves a validated, standard-compliant subscription node from a DonatedOutboundRow.
+ * Rejects inactive/dead/malformed entries and falls back to reconstructing the URI
+ * from `compiled_outbound_json` / `config_json` whenever `raw_link` is missing or broken.
+ */
+export function buildValidatedSubscriptionNode(
+  dob: DonatedOutboundRow,
+  displayName: string
+): ValidatedSubscriptionNode | null {
+  return buildValidatedSubscriptionNodeDetailed(dob, displayName).node;
 }
 
 export function buildValidatedCoreNode(

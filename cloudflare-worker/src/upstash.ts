@@ -489,6 +489,44 @@ export async function bumpSubCacheEpochRedis(env: UpstashEnv): Promise<boolean> 
   return Boolean(res && res.length > 0 && !res[0]?.error);
 }
 
+const UPSTASH_META_OUTBOUND_TYPES = new Set(['selector', 'urltest', 'direct', 'block', 'dns']);
+
+export function isEmptySubPayload(
+  payload: Pick<RedisCachedSubPayload, 'body' | 'contentType' | 'headers'>
+): boolean {
+  const trimmed = String(payload.body || '').trim();
+  if (!trimmed || trimmed === '[]' || trimmed === '{}') return true;
+  const countHdr =
+    payload.headers?.['X-Sentra-Nodes-Count'] ??
+    payload.headers?.['x-sentra-nodes-count'] ??
+    payload.headers?.['X-V2Box-Nodes-Count'] ??
+    payload.headers?.['x-v2box-nodes-count'];
+  if (countHdr !== undefined && String(countHdr).trim() === '0') {
+    return true;
+  }
+  const ct = String(payload.contentType || '').toLowerCase();
+  if (ct.includes('json') || trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (Array.isArray(parsed)) return parsed.length === 0;
+      if (parsed && typeof parsed === 'object') {
+        const obj = parsed as Record<string, unknown>;
+        if (Array.isArray(obj.outbounds)) {
+          const hasReal = obj.outbounds.some((ob) => {
+            if (!ob || typeof ob !== 'object') return false;
+            const t = String((ob as Record<string, unknown>).type || '').trim().toLowerCase();
+            return Boolean(t) && !UPSTASH_META_OUTBOUND_TYPES.has(t);
+          });
+          if (!hasReal) return true;
+        }
+      }
+    } catch {
+      // ignore non-JSON
+    }
+  }
+  return false;
+}
+
 export async function getCachedSubPayloadRedis(
   env: UpstashEnv,
   cacheKeySuffix: string
@@ -498,6 +536,9 @@ export async function getCachedSubPayloadRedis(
   const fullKey = `cache:sub:${epoch}:${cacheKeySuffix}`;
   const cached = await upstashGetJson<RedisCachedSubPayload>(env, fullKey);
   if (!cached || typeof cached.body !== 'string' || typeof cached.contentType !== 'string') {
+    return null;
+  }
+  if (isEmptySubPayload(cached)) {
     return null;
   }
   return cached;
@@ -510,6 +551,9 @@ export async function setCachedSubPayloadRedis(
   ttlSeconds: number = UPSTASH_SUB_PAYLOAD_TTL_SEC
 ): Promise<boolean> {
   if (!getUpstashCredentials(env)) return false;
+  if (isEmptySubPayload(payload)) {
+    return false;
+  }
   const epoch = await getSubCacheEpochRedis(env);
   const fullKey = `cache:sub:${epoch}:${cacheKeySuffix}`;
   return upstashSetJson(

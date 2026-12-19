@@ -164,12 +164,74 @@ export function buildProtocolAwareCachePath(
   return `${basePath}${sep}proto=${encodeURIComponent(cleanKey)}`;
 }
 
+const META_OUTBOUND_TYPES = new Set(['selector', 'urltest', 'direct', 'block', 'dns']);
+
+export function isEmptyCacheableResponseBody(
+  headers: Headers,
+  bodyText: string
+): boolean {
+  if (headers.get('X-Sentra-Cache') === 'BYPASS-EMPTY') {
+    return true;
+  }
+  if (headers.get('X-Sentra-Cache-Skip') === '1') {
+    return true;
+  }
+  const nodesCountHeader = headers.get('X-Sentra-Nodes-Count');
+  if (nodesCountHeader !== null && nodesCountHeader.trim() === '0') {
+    return true;
+  }
+
+  const trimmed = bodyText.trim();
+  if (!trimmed) {
+    return true;
+  }
+
+  const ct = (headers.get('Content-Type') || '').toLowerCase();
+  if (ct.includes('json') || trimmed.startsWith('[') || trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (Array.isArray(parsed)) {
+        return parsed.length === 0;
+      }
+      if (parsed && typeof parsed === 'object') {
+        const obj = parsed as Record<string, unknown>;
+        const keys = Object.keys(obj);
+        if (keys.length === 0) return true;
+        if (typeof obj.count === 'number' && obj.count === 0) return true;
+        if (typeof obj.total === 'number' && obj.total === 0) return true;
+        if (Array.isArray(obj.nodes) && obj.nodes.length === 0) {
+          if (!Array.isArray(obj.outbounds) || obj.outbounds.length === 0) {
+            return true;
+          }
+        }
+        // Detect sing-box profiles that only contain meta/fallback direct outbounds
+        if (!('nodes' in obj) && Array.isArray(obj.outbounds) && !('count' in obj) && !('total' in obj)) {
+          const hasRealOutbound = (obj.outbounds as unknown[]).some((ob) => {
+            if (!ob || typeof ob !== 'object') return false;
+            const rec = ob as Record<string, unknown>;
+            const t = String(rec.type || '').trim().toLowerCase();
+            if (!t || META_OUTBOUND_TYPES.has(t)) return false;
+            return true;
+          });
+          if (!hasRealOutbound) return true;
+        }
+      }
+    } catch {
+      // Non-JSON body; fall through
+    }
+  }
+
+  return false;
+}
+
 /**
  * Wraps a GET response producer with Cloudflare Edge Cache (`caches.default`)
  * and optional revision-based `ETag` / `If-None-Match` (`304 Not Modified`).
+ * - Never caches empty responses (`[]`, empty node pools, fallback-only profiles, `X-Sentra-Nodes-Count: 0`,
+ *   or `Cache-Control: no-store`) and purges any previously poisoned empty cache entry on read.
  * - On `If-None-Match` match: returns `304 Not Modified` with `X-Sentra-Cache: HIT-304`.
  * - On HIT: returns cached response immediately with `X-Sentra-Cache: HIT`.
- * - On MISS: runs `producer()`, stores HTTP 200 responses with
+ * - On MISS: runs `producer()`, stores non-empty HTTP 200 responses with
  *   `Cache-Control: public, max-age=<ttlSeconds>`, and returns with `X-Sentra-Cache: MISS`.
  */
 export async function withEdgeCache(params: {
@@ -180,6 +242,7 @@ export async function withEdgeCache(params: {
   request?: Request;
   etag?: string;
   ctx?: ExecutionContext;
+  shouldCache?: (response: Response, bodyText: string) => boolean;
   producer: () => Promise<Response>;
 }): Promise<Response> {
   const cache = getDefaultEdgeCache();
@@ -206,23 +269,34 @@ export async function withEdgeCache(params: {
     try {
       const cached = await cache.match(cacheKey);
       if (cached) {
-        const cachedEtag = params.etag || cached.headers.get('ETag') || '';
-        if (cachedEtag && matchesWeakEtag(incomingIfNoneMatch, cachedEtag)) {
-          return buildNotModifiedResponse(cachedEtag, cacheControl);
+        const cachedText = await cached.clone().text().catch(() => '');
+        const poisonedEmpty = isEmptyCacheableResponseBody(cached.headers, cachedText);
+        if (poisonedEmpty) {
+          const delPromise = Promise.resolve(cache.delete(cacheKey)).catch(() => false);
+          if (params.ctx && typeof params.ctx.waitUntil === 'function') {
+            params.ctx.waitUntil(delPromise);
+          } else {
+            await delPromise;
+          }
+        } else {
+          const cachedEtag = params.etag || cached.headers.get('ETag') || '';
+          if (cachedEtag && matchesWeakEtag(incomingIfNoneMatch, cachedEtag)) {
+            return buildNotModifiedResponse(cachedEtag, cacheControl);
+          }
+          const headers = new Headers(cached.headers);
+          headers.set('X-Sentra-Cache', 'HIT');
+          if (!headers.get('Cache-Control')) {
+            headers.set('Cache-Control', cacheControl);
+          }
+          if (cachedEtag && !headers.get('ETag')) {
+            headers.set('ETag', cachedEtag);
+          }
+          return new Response(cached.body, {
+            status: cached.status,
+            statusText: cached.statusText,
+            headers,
+          });
         }
-        const headers = new Headers(cached.headers);
-        headers.set('X-Sentra-Cache', 'HIT');
-        if (!headers.get('Cache-Control')) {
-          headers.set('Cache-Control', cacheControl);
-        }
-        if (cachedEtag && !headers.get('ETag')) {
-          headers.set('ETag', cachedEtag);
-        }
-        return new Response(cached.body, {
-          status: cached.status,
-          statusText: cached.statusText,
-          headers,
-        });
       }
     } catch (err) {
       console.warn('[Sentra EdgeCache Match Error]', params.cachePath, err);
@@ -234,15 +308,28 @@ export async function withEdgeCache(params: {
     return fresh;
   }
 
+  const bodyBuf = await fresh.arrayBuffer();
+  const bodyText = new TextDecoder().decode(bodyBuf);
+  const skipCache =
+    isEmptyCacheableResponseBody(fresh.headers, bodyText) ||
+    (typeof params.shouldCache === 'function' && !params.shouldCache(fresh, bodyText));
+
   const clientHeaders = new Headers(fresh.headers);
+  if (skipCache) {
+    clientHeaders.set('Cache-Control', 'no-store, no-cache, must-revalidate');
+    clientHeaders.set('X-Sentra-Cache', 'BYPASS-EMPTY');
+    return new Response(bodyBuf, {
+      status: 200,
+      headers: clientHeaders,
+    });
+  }
+
   clientHeaders.set('Cache-Control', cacheControl);
   clientHeaders.set('X-Sentra-Cache', 'MISS');
   const effectiveEtag = params.etag || clientHeaders.get('ETag') || '';
   if (effectiveEtag) {
     clientHeaders.set('ETag', effectiveEtag);
   }
-
-  const bodyBuf = await fresh.arrayBuffer();
 
   if (cache) {
     const storeHeaders = new Headers(clientHeaders);

@@ -21,9 +21,37 @@ import {
   resetTelegramPanelFlowStateForTests,
 } from '../telegramPanelFlows.ts';
 import { handleTelegramWebhook } from '../telegramWebhook.ts';
-import type { Env } from '../types.ts';
-import { UPSTASH_SUB_CACHE_VERSION_KEY } from '../upstash.ts';
 import {
+  getOrLoadActiveNodesCache,
+  getOrLoadCompiledPlanConfigCache,
+  resetKvL1CachesForTests,
+} from '../kvCache.ts';
+import {
+  setEdgeCacheOverrideForTests,
+  withEdgeCache,
+} from '../edgeCache.ts';
+import {
+  buildValidatedSubscriptionNodeDetailed,
+  compileClashYamlSubscription,
+  isValidProxyUri,
+} from '../subscriptionFormatter.ts';
+import { selectDiverseLowestLatencyNodes } from '../nodeFilters.ts';
+import {
+  compileClientSingboxConfig,
+  compileIosTierExportConfig,
+} from '../singboxCompiler.ts';
+import {
+  resetTursoClientForTests,
+  setTursoClientFactoryForTests,
+} from '../turso.ts';
+import type { DonatedOutboundRow, Env } from '../types.ts';
+import {
+  getCachedSubPayloadRedis,
+  setCachedSubPayloadRedis,
+  UPSTASH_SUB_CACHE_VERSION_KEY,
+} from '../upstash.ts';
+import {
+  getCachedActiveNodesPool,
   resetAllWorkerCachesForTests,
   UPSTASH_CACHE_KEY_ACTIVE_NODES,
 } from '../workerCache.ts';
@@ -723,3 +751,900 @@ test('/debug_nodes is strictly admin-only (0 Redis calls for non-admins) and lea
     }
   });
 });
+
+function createMemoryKv(): { kv: KVNamespace; map: Map<string, string> } {
+  const map = new Map<string, string>();
+  const kv = {
+    async get(key: string, type?: string) {
+      const val = map.get(key) ?? null;
+      if (val === null) return null;
+      return type === 'json' ? JSON.parse(val) : val;
+    },
+    async put(key: string, value: string) {
+      map.set(key, String(value));
+    },
+    async delete(key: string) {
+      map.delete(key);
+    },
+  } as unknown as KVNamespace;
+  return { kv, map };
+}
+
+function createMemoryEdgeCache(): {
+  cache: Cache;
+  entries: Map<string, Response>;
+  deletedKeys: string[];
+} {
+  const entries = new Map<string, Response>();
+  const deletedKeys: string[] = [];
+  const cache = {
+    async match(req: Request | string) {
+      const k = typeof req === 'string' ? req : req.url;
+      const found = entries.get(k);
+      return found ? found.clone() : undefined;
+    },
+    async put(req: Request | string, resp: Response) {
+      const k = typeof req === 'string' ? req : req.url;
+      entries.set(k, resp.clone());
+    },
+    async delete(req: Request | string) {
+      const k = typeof req === 'string' ? req : req.url;
+      deletedKeys.push(k);
+      return entries.delete(k);
+    },
+  } as unknown as Cache;
+  return { cache, entries, deletedKeys };
+}
+
+test('End-to-end funnel delivers connectable nodes from Turso (missing optional fields + legacy columns), D1 (empty quarantine_until), and donated panel', async () => {
+  resetAllWorkerCachesForTests();
+  resetKvL1CachesForTests();
+  resetTursoClientForTests();
+  resetEdgeProbeStateForTests();
+
+  const { db, sqlite } = createSqliteD1Adapter();
+  seedActiveSubscriber(sqlite, '33445566');
+
+  // Seed D1 donated outbound with empty string quarantine_until (previously dropped by SQLite datetime('')!)
+  const d1RealityOutbound = JSON.stringify({
+    type: 'vless',
+    tag: 'DE D1 Node',
+    server: '198.51.100.10',
+    server_port: 443,
+    uuid: '11111111-aaaa-bbbb-cccc-000000000001',
+    tls: {
+      enabled: true,
+      server_name: 'www.cloudflare.com',
+      utls: { enabled: true, fingerprint: 'chrome' },
+      reality: { enabled: true, public_key: VALID_REALITY_PBK, short_id: 'ab12' },
+    },
+  });
+  sqlite
+    .prepare(
+      `INSERT INTO donated_outbounds (
+         tag, protocol, server_address, server_port, config_json, compiled_outbound_json,
+         status, quarantine_until, health_score, latency_ms, country_code, country_name,
+         allow_web, allow_download, allow_gaming, allow_static_ip
+       ) VALUES ('DE D1 Node', 'vless', '198.51.100.10', 443, ?, ?, 'active', '', 92, 65, 'DE', 'Germany 🇩🇪', 1, 1, 1, 0)`
+    )
+    .run(d1RealityOutbound, d1RealityOutbound);
+
+  // Seed active donated panel node returning a valid VLESS Reality URI
+  const encryptedCreds = await encryptPanelCredentials({ api_key: 'panel-key-123' }, TEST_VAULT_KEY);
+  const panel = await createDonatedPanel(createTestEnv(db), {
+    panel_type: 'hiddify',
+    base_url: 'https://panel-funnel.example.org/admin/secret',
+    encrypted_credentials: encryptedCreds,
+    donor_tg_id: 990001,
+    detected_inbounds_json: JSON.stringify([{ tag: 'vless-in', protocol: 'vless' }]),
+  });
+  await createProvisionedAccount(createTestEnv(db), {
+    panel_id: panel.id,
+    sentra_user_id: 'tg_funnel_1',
+    tier_slug: 'browsing',
+    sub_token: 'sp_funnel_panel_token_0001',
+    remote_username_or_uuid: 'sentra_funnel_1',
+    remote_sub_url: 'https://panel-funnel.example.org/sub/funnel-ok',
+    quota_bytes: 50 * GIB_BYTES,
+    expire_at: new Date(Date.now() + 30 * 86400_000).toISOString(),
+  });
+
+  // Mock Turso returning:
+  // (a) valid VLESS Reality row missing display_name, assigned_tier, last_verified_at, last_checked_at
+  // (b) legacy column-alias row with legacy ss://BASE64(method:pass@host:port)#Tag & uppercase status='ACTIVE'
+  // (c) invalid row missing credentials (must be skipped cleanly, never emitted as uri: null)
+  const legacySsUri = `ss://${Buffer.from('aes-256-gcm:secretpass@203.0.113.77:8388').toString('base64')}#LegacySS`;
+  const tursoMissingOptionalOutbound = JSON.stringify({
+    type: 'vless',
+    server: '203.0.113.44',
+    server_port: 443,
+    uuid: '22222222-aaaa-bbbb-cccc-000000000002',
+    tls: {
+      enabled: true,
+      server_name: 'cdn.cloudflare.com',
+      reality: { enabled: true, public_key: VALID_REALITY_PBK, short_id: 'cd34' },
+    },
+  });
+
+  const tursoRows = [
+    {
+      id: 1,
+      protocol: 'vless',
+      server_address: '203.0.113.44',
+      server_port: 443,
+      config_json: tursoMissingOptionalOutbound,
+      compiled_outbound_json: tursoMissingOptionalOutbound,
+      status: 'active',
+      health_score: 88,
+      latency_ms: 82,
+      country_code: 'NL',
+      country_name: 'Netherlands 🇳🇱',
+    },
+    {
+      id: 2,
+      name: 'Legacy Sweden SS',
+      uri: legacySsUri,
+      status: 'ACTIVE',
+      ping: 110,
+      country: 'SE',
+    },
+    {
+      id: 3,
+      tag: 'Broken No Creds',
+      protocol: 'vless',
+      server_address: '203.0.113.99',
+      server_port: 443,
+      config_json: JSON.stringify({ type: 'vless', server: '203.0.113.99', server_port: 443 }),
+      status: 'active',
+    },
+  ];
+
+  setTursoClientFactoryForTests(() => ({
+    async execute(stmt) {
+      const sql = typeof stmt === 'string' ? stmt : stmt.sql;
+      if (/CREATE |ALTER |INSERT INTO telegram_sources|INSERT INTO usage_tiers/i.test(sql)) {
+        return { rows: [], columns: [], columnTypes: [], rowsAffected: 0, lastInsertRowid: 0n } as never;
+      }
+      if (/FROM app_settings/i.test(sql)) {
+        return { rows: [], columns: [], columnTypes: [], rowsAffected: 0, lastInsertRowid: 0n } as never;
+      }
+      if (/donated_panels|provisioned_accounts/i.test(sql)) {
+        const args = (typeof stmt === 'string' ? [] : (stmt.args || [])) as never[];
+        const prepared = sqlite.prepare(sql);
+        if (/^\s*SELECT/i.test(sql)) {
+          const rows = prepared.all(...args) as Record<string, unknown>[];
+          return { rows, columns: [], columnTypes: [], rowsAffected: 0, lastInsertRowid: 0n } as never;
+        }
+        const info = prepared.run(...args);
+        return {
+          rows: [],
+          columns: [],
+          columnTypes: [],
+          rowsAffected: Number(info.changes || 0),
+          lastInsertRowid: BigInt(info.lastInsertRowid || 0),
+        } as never;
+      }
+      if (!/harvested_nodes/i.test(sql)) {
+        return { rows: [], columns: [], columnTypes: [], rowsAffected: 0, lastInsertRowid: 0n } as never;
+      }
+      if (/GROUP BY/i.test(sql)) {
+        return {
+          rows: [{ status: 'active', cnt: 3 }],
+          columns: ['status', 'cnt'],
+          columnTypes: [],
+          rowsAffected: 0,
+          lastInsertRowid: 0n,
+        } as never;
+      }
+      return {
+        rows: tursoRows,
+        columns: [],
+        columnTypes: [],
+        rowsAffected: 0,
+        lastInsertRowid: 0n,
+      } as never;
+    },
+    close() {},
+  }));
+
+  const panelVlessUri = `vless://33333333-aaaa-bbbb-cccc-000000000003@192.0.2.55:443?encryption=none&security=reality&sni=www.cloudflare.com&pbk=${VALID_REALITY_PBK}&type=tcp#PanelNode`;
+  const env = createTestEnv(db, {
+    TURSO_DATABASE_URL: 'https://mock-turso.example.turso.io',
+    TURSO_AUTH_TOKEN: 'turso-test-token',
+    UPSTASH_REDIS_REST_URL: undefined,
+    UPSTASH_REDIS_REST_TOKEN: undefined,
+  });
+
+  try {
+    await withMockedFetch(async (url) => {
+      if (url === 'https://panel-funnel.example.org/sub/funnel-ok') {
+        return new Response(panelVlessUri, { status: 200 });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    }, async () => {
+      // 1. Windows / Android app JSON (`/v1/nodes`)
+      const v1Resp = await routeRequest(
+        new Request('https://api.sentravpn.ir/v1/nodes', {
+          headers: { Authorization: 'Bearer 33445566' },
+        }),
+        env
+      );
+      assert.equal(v1Resp.status, 200);
+      const v1Body = (await v1Resp.json()) as {
+        nodes: Array<{ server_address: string; uri: string | null }>;
+      };
+      const servers = v1Body.nodes.map((n) => n.server_address);
+      assert.ok(servers.includes('198.51.100.10'), 'D1 row with empty quarantine_until must be served');
+      assert.ok(servers.includes('203.0.113.44'), 'Turso row missing optional fields must be served');
+      assert.ok(servers.includes('203.0.113.77'), 'Turso legacy-column SS row must be served');
+      assert.ok(servers.includes('192.0.2.55'), 'Donated panel node must be served');
+      assert.equal(servers.includes('203.0.113.99'), false, 'Broken row missing creds must be skipped');
+      for (const n of v1Body.nodes) {
+        assert.ok(n.uri && isValidProxyUri(n.uri), `Every app node must have a valid connectable URI (got ${n.uri})`);
+      }
+
+      // 2. Hiddify / sing-box subscription (`/sub/:code`)
+      const hiddifyResp = await routeRequest(
+        new Request('https://api.sentravpn.ir/sub/33445566', {
+          headers: { 'User-Agent': 'HiddifyNext/2.5.7' },
+        }),
+        env
+      );
+      assert.equal(hiddifyResp.status, 200);
+      const hiddifyJson = (await hiddifyResp.json()) as {
+        outbounds: Array<{ type: string; server?: string }>;
+      };
+      const concrete = hiddifyJson.outbounds.filter(
+        (o) => !['selector', 'urltest', 'direct', 'block', 'dns'].includes(String(o.type))
+      );
+      assert.ok(concrete.length >= 3, 'Hiddify sing-box profile must contain real proxy outbounds');
+      assert.ok(concrete.some((o) => o.server === '198.51.100.10'));
+      assert.ok(concrete.some((o) => o.server === '203.0.113.44'));
+      assert.ok(concrete.some((o) => o.server === '192.0.2.55'));
+
+      // 3. Raw URI subscription (`/sub/:code?format=raw`)
+      const rawResp = await routeRequest(
+        new Request('https://api.sentravpn.ir/sub/33445566?format=raw', {
+          headers: { 'User-Agent': 'V2Box/3.10' },
+        }),
+        env
+      );
+      assert.equal(rawResp.status, 200);
+      const rawLines = (await rawResp.text()).split(/\r?\n/).filter(Boolean);
+      assert.ok(rawLines.length >= 3);
+      for (const line of rawLines) {
+        assert.ok(isValidProxyUri(line), `Every raw sub URI must be valid: ${line}`);
+      }
+    });
+  } finally {
+    setTursoClientFactoryForTests(null);
+    resetTursoClientForTests();
+  }
+});
+
+test('Empty responses are NEVER cached in edgeCache, kvCache, workerCache, or upstash', async () => {
+  resetAllWorkerCachesForTests();
+  resetKvL1CachesForTests();
+  resetEdgeProbeStateForTests();
+
+  const { cache, entries, deletedKeys } = createMemoryEdgeCache();
+  setEdgeCacheOverrideForTests(cache);
+
+  try {
+    // 1. edgeCache refuses to cache [], { nodes: [], count: 0 }, and fallback-only sing-box profiles
+    const emptyArrResp = await withEdgeCache({
+      cachePath: '/test/empty-arr',
+      ttlSeconds: 60,
+      origin: 'https://api.sentravpn.ir',
+      producer: async () =>
+        new Response('[]', { status: 200, headers: { 'Content-Type': 'application/json' } }),
+    });
+    assert.equal(emptyArrResp.headers.get('X-Sentra-Cache'), 'BYPASS-EMPTY');
+    assert.ok((emptyArrResp.headers.get('Cache-Control') || '').includes('no-store'));
+    assert.equal(entries.size, 0);
+
+    const fallbackSingbox = JSON.stringify({
+      outbounds: [
+        { type: 'selector', tag: 'select', outbounds: ['auto', 'direct'] },
+        { type: 'urltest', tag: 'auto', outbounds: ['direct'] },
+        { type: 'direct', tag: 'direct' },
+      ],
+    });
+    const fallbackResp = await withEdgeCache({
+      cachePath: '/test/fallback-only',
+      ttlSeconds: 60,
+      origin: 'https://api.sentravpn.ir',
+      producer: async () =>
+        new Response(fallbackSingbox, {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+    });
+    assert.equal(fallbackResp.headers.get('X-Sentra-Cache'), 'BYPASS-EMPTY');
+    assert.equal(entries.size, 0);
+
+    // Poisoned empty cache entry gets purged on read and replaced with fresh producer response
+    const poisonedKey = 'https://api.sentravpn.ir/test/poisoned';
+    entries.set(
+      poisonedKey,
+      new Response(JSON.stringify({ nodes: [], count: 0 }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    );
+    const healed = await withEdgeCache({
+      cachePath: '/test/poisoned',
+      ttlSeconds: 60,
+      origin: 'https://api.sentravpn.ir',
+      producer: async () =>
+        new Response(JSON.stringify({ nodes: [{ id: 'ok' }], count: 1 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+    });
+    assert.ok(deletedKeys.includes(poisonedKey), 'Poisoned empty cache entry must be deleted');
+    const healedJson = (await healed.json()) as { count: number };
+    assert.equal(healedJson.count, 1);
+
+    // 2. upstash refuses to cache or serve empty subscription payloads
+    const { db } = createSqliteD1Adapter();
+    const redis = createMemoryRedisStore();
+    const env = createTestEnv(db);
+
+    await withMockedFetch(async (url, init) => {
+      const r = redis.handleUpstashUrl(url, init);
+      if (r) return r;
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    }, async () => {
+      const storedEmpty = await setCachedSubPayloadRedis(env, '11223344:singbox:default', {
+        body: fallbackSingbox,
+        contentType: 'application/json',
+        headers: { 'X-Sentra-Nodes-Count': '0' },
+      });
+      assert.equal(storedEmpty, false);
+
+      // Poison Redis directly and verify getter rejects it
+      const epoch = redis.getSubVersion();
+      redis.store.set(
+        `cache:sub:11223344:raw:default:v${epoch}`,
+        JSON.stringify({ body: '[]', contentType: 'application/json', headers: {} })
+      );
+      const gotPoisoned = await getCachedSubPayloadRedis(env, '11223344:raw:default');
+      assert.equal(gotPoisoned, null);
+
+      // 3. workerCache bypasses empty Redis snapshot
+      redis.store.set(
+        UPSTASH_CACHE_KEY_ACTIVE_NODES,
+        JSON.stringify({ donated: [], core: [], cachedAt: Date.now() })
+      );
+      const { kv, map } = createMemoryKv();
+      const loadedPool = await getCachedActiveNodesPool(db, kv, Date.now(), env);
+      assert.equal(loadedPool.donated.length, 0);
+
+      // 4. kvCache never caches empty active pool or 0-node plan configs
+      map.clear();
+      resetKvL1CachesForTests();
+      await getOrLoadActiveNodesCache(
+        db,
+        kv,
+        async () => ({
+          version: 'v-empty',
+          donated: [],
+          core: [],
+          hasActiveGaming: false,
+          locations: [],
+        }),
+        Date.now()
+      );
+      assert.equal(map.has('cache:active_nodes_v1'), false, 'kvCache must not store empty active nodes');
+
+      const compiledRes = await getOrLoadCompiledPlanConfigCache(
+        db,
+        kv,
+        'free',
+        async () => ({
+          poolVersion: 'v1',
+          configJson: JSON.stringify({ outbounds: [{ type: 'direct', tag: 'direct' }] }),
+          nodeCount: 0,
+        }),
+        Date.now()
+      );
+      assert.equal(compiledRes.snapshot.nodeCount, 0);
+      assert.equal(map.size, 0, 'kvCache must not store 0-node compiled plan config');
+    });
+  } finally {
+    setEdgeCacheOverrideForTests(undefined);
+  }
+});
+
+test('/debug_nodes exposes all 7 funnel counters and exact rejection reasons when active pool is 0 while raw DB has rows', async () => {
+  resetAllWorkerCachesForTests();
+  resetTelegramPanelFlowStateForTests();
+  resetEdgeProbeStateForTests();
+  resetTursoClientForTests();
+
+  const { db } = createSqliteD1Adapter();
+  const staleIso = new Date(Date.now() - 120 * 60_000).toISOString();
+  const oldCreatedIso = new Date(Date.now() - 5 * 3600_000).toISOString();
+
+  setTursoClientFactoryForTests(() => ({
+    async execute(stmt) {
+      const sql = typeof stmt === 'string' ? stmt : stmt.sql;
+      if (/CREATE |ALTER |INSERT /i.test(sql)) {
+        return { rows: [], columns: [], columnTypes: [], rowsAffected: 0, lastInsertRowid: 0n } as never;
+      }
+      if (/FROM app_settings/i.test(sql)) {
+        return { rows: [], columns: [], columnTypes: [], rowsAffected: 0, lastInsertRowid: 0n } as never;
+      }
+      if (/GROUP BY/i.test(sql)) {
+        return {
+          rows: [
+            { status: 'active', cnt: 1 },
+            { status: 'pending', cnt: 1 },
+          ],
+          columns: ['status', 'cnt'],
+          columnTypes: [],
+          rowsAffected: 0,
+          lastInsertRowid: 0n,
+        } as never;
+      }
+      if (/LOWER\(COALESCE\(NULLIF\(TRIM\(status\)/i.test(sql)) {
+        return {
+          rows: [
+            {
+              id: 2,
+              tag: 'Stale Active Node',
+              protocol: 'vless',
+              server_address: '203.0.113.88',
+              server_port: 443,
+              config_json: JSON.stringify({ type: 'vless', server: '203.0.113.88', server_port: 443 }),
+              status: 'active',
+              last_verified_at: staleIso,
+            },
+          ],
+          columns: [],
+          columnTypes: [],
+          rowsAffected: 0,
+          lastInsertRowid: 0n,
+        } as never;
+      }
+      return {
+        rows: [
+          {
+            id: 1,
+            tag: 'Old Pending Node',
+            protocol: 'vless',
+            server_address: '203.0.113.77',
+            server_port: 443,
+            config_json: JSON.stringify({ type: 'vless', server: '203.0.113.77', server_port: 443 }),
+            status: 'pending',
+            created_at: oldCreatedIso,
+          },
+          {
+            id: 2,
+            tag: 'Stale Active Node',
+            protocol: 'vless',
+            server_address: '203.0.113.88',
+            server_port: 443,
+            config_json: JSON.stringify({ type: 'vless', server: '203.0.113.88', server_port: 443 }),
+            status: 'active',
+            last_verified_at: staleIso,
+          },
+        ],
+        columns: [],
+        columnTypes: [],
+        rowsAffected: 0,
+        lastInsertRowid: 0n,
+      } as never;
+    },
+    close() {},
+  }));
+
+  setEdgeNodeProbeOverrideForTests(async () => ({
+    reachable: false,
+    latencyMs: 0,
+    reason: 'TLS_PROBE_FAILED',
+  }));
+
+  const env = createTestEnv(db, {
+    TURSO_DATABASE_URL: 'https://mock-turso.example.turso.io',
+    TURSO_AUTH_TOKEN: 'turso-secret-diagnostic-token',
+    UPSTASH_REDIS_REST_URL: undefined,
+    UPSTASH_REDIS_REST_TOKEN: undefined,
+  });
+
+  const sentMessages: string[] = [];
+  try {
+    await withMockedFetch(async (url, init) => {
+      if (url.startsWith('https://api.telegram.org/bot')) {
+        const payload = JSON.parse(String(init?.body || '{}')) as { text?: string };
+        sentMessages.push(String(payload.text || ''));
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 99 } }), { status: 200 });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    }, async () => {
+      await handleTelegramWebhook(
+        makeWebhookRequest({
+          update_id: 50,
+          message: {
+            message_id: 99,
+            chat: { id: 990001, type: 'private' },
+            from: { id: 990001, first_name: 'Admin' },
+            text: '/debug_nodes',
+          },
+        }),
+        env
+      );
+    });
+
+    assert.equal(sentMessages.length, 1);
+    const reply = sentMessages[0];
+    for (const key of [
+      'raw_db_nodes',
+      'after_harvester_toggle',
+      'after_status_and_staleness_filter',
+      'after_tier_and_category_filter',
+      'after_formatter_validation',
+      'final_served_to_app',
+      'final_served_to_hiddify',
+    ]) {
+      assert.ok(reply.includes(key), `/debug_nodes must include funnel counter ${key}`);
+    }
+    assert.ok(reply.includes('status=pending(1)'), 'Must surface pending rejection reason');
+    assert.ok(reply.includes('stale_timestamp&gt;90m(1)') || reply.includes('stale_timestamp>90m(1)'), 'Must surface stale timestamp rejection reason');
+    assert.equal(reply.includes('turso-secret-diagnostic-token'), false, 'Must not leak Turso secret');
+  } finally {
+    setEdgeNodeProbeOverrideForTests(null);
+    setTursoClientFactoryForTests(null);
+    resetTursoClientForTests();
+  }
+});
+
+test('URI-only rows (empty config_json) and uppercase ACTIVE status flow into sing-box, Hiddify, Clash, and selector', () => {
+  const rawUri = `vless://11111111-2222-3333-4444-555555555555@198.51.100.42:443?encryption=none&security=reality&sni=www.cloudflare.com&fp=chrome&pbk=${VALID_REALITY_PBK}&sid=01020304&type=tcp#URI-Only-DE`;
+  const row: DonatedOutboundRow = {
+    id: 701,
+    donor_user_id: null,
+    tag: 'uri-only-de',
+    label: 'URI Only DE',
+    display_name: 'Germany URI',
+    protocol: 'vless',
+    server_address: '198.51.100.42',
+    server_port: 443,
+    config_json: '{}',
+    compiled_outbound_json: '',
+    validation_error: null,
+    latency_ms: 48,
+    speed_mbps: 20,
+    speed_score: 80,
+    jitter_ms: 2,
+    assigned_tier: 'web_browsing',
+    health_score: 95,
+    status: 'ACTIVE' as DonatedOutboundRow['status'],
+    fail_count: 0,
+    raw_link: rawUri,
+    rejection_reason: null,
+    fingerprint_sha256: null,
+    offline_since: null,
+    is_official: 0,
+    is_harvested: 1,
+    country_code: 'DE',
+    country_name: 'Germany',
+    allow_web: 1,
+    allow_download: 1,
+    allow_gaming: 0,
+    allow_static_ip: 0,
+    gemini_ok: 0,
+    trading_safe: 0,
+    last_online_at: new Date().toISOString(),
+    last_checked_at: new Date().toISOString(),
+    allocation_mode: 'auto',
+    bypass_conditions: 0,
+  };
+
+  // 1. selectDiverseLowestLatencyNodes preserves uppercase ACTIVE
+  const diverse = selectDiverseLowestLatencyNodes([row], 10);
+  assert.equal(diverse.length, 1);
+
+  // 2. compileClientSingboxConfig falls back to raw_link & keeps uppercase ACTIVE
+  const clientCfg = compileClientSingboxConfig([], [row], { platform: 'windows', mode: 'web_browsing' });
+  const clientOutbounds = (clientCfg.outbounds || []) as Array<Record<string, unknown>>;
+  const clientReal = clientOutbounds.filter((o) => o.type === 'vless' && o.server === '198.51.100.42');
+  assert.equal(clientReal.length, 1, 'Client sing-box config must include URI-only uppercase ACTIVE node');
+
+  // 3. compileIosTierExportConfig (Hiddify / sing-box /sub/:code) falls back to raw_link
+  const iosExport = compileIosTierExportConfig([], [row], { tier: 'lite' });
+  const iosOutbounds = (iosExport.config.outbounds || []) as Array<Record<string, unknown>>;
+  const iosReal = iosOutbounds.filter((o) => o.type === 'vless' && o.server === '198.51.100.42');
+  assert.equal(iosReal.length, 1, 'Hiddify/sing-box export must include URI-only node via raw_link fallback');
+  assert.equal(iosExport.nodeCount, 1);
+
+  // 4. buildValidatedSubscriptionNodeDetailed populates outbound so Clash YAML emits proxy entry
+  const detailed = buildValidatedSubscriptionNodeDetailed(row, 'Germany URI');
+  assert.ok(detailed.node, 'Validated node must be created');
+  assert.ok(detailed.node?.outbound, 'Outbound must be parsed from raw_link when JSON is empty');
+  const clashYaml = compileClashYamlSubscription([detailed.node!]);
+  assert.ok(clashYaml.includes('198.51.100.42'), 'Clash YAML must include URI-only node');
+});
+
+test('Provisioned /v1/nodes returns BYPASS-EMPTY headers when 0 nodes are available', async () => {
+  resetAllWorkerCachesForTests();
+  resetKvL1CachesForTests();
+  resetEdgeProbeStateForTests();
+  setTursoClientFactoryForTests(null);
+  resetTursoClientForTests();
+
+  const { db, sqlite } = createSqliteD1Adapter();
+  const env = createTestEnv(db, {
+    UPSTASH_REDIS_REST_URL: undefined,
+    UPSTASH_REDIS_REST_TOKEN: undefined,
+    TURSO_DATABASE_URL: undefined,
+    TURSO_AUTH_TOKEN: undefined,
+  });
+
+  // Remove any default rows so pool is genuinely empty
+  sqlite.exec('DELETE FROM donated_outbounds; DELETE FROM outbounds;');
+
+  const panel = await createDonatedPanel(env, {
+    donor_tg_id: 990001,
+    panel_type: 'hiddify',
+    base_url: 'https://empty-panel.example.com/admin/empty',
+    encrypted_credentials: await encryptPanelCredentials({ api_token: 'tok' }, TEST_VAULT_KEY),
+    detected_inbounds_json: '[]',
+  });
+  const acc = await createProvisionedAccount(env, {
+    panel_id: panel.id,
+    sentra_user_id: 'u-empty-1',
+    tier_slug: 'browsing',
+    sub_token: 'sp_empty_test_token_1234',
+    remote_username_or_uuid: 'rem-empty-1',
+    remote_sub_url: 'https://empty-panel.example.com/sub/rem-empty-1',
+    max_devices: 3,
+    quota_bytes: 10 * GIB_BYTES,
+    expire_at: new Date(Date.now() + 7 * 86_400_000).toISOString(),
+  });
+
+  setEdgeNodeProbeOverrideForTests(async () => ({
+    reachable: false,
+    latencyMs: 0,
+    reason: 'OFFLINE',
+  }));
+
+  try {
+    await withMockedFetch(async () => new Response('', { status: 200 }), async () => {
+      const resp = await routeRequest(
+        new Request(`https://api.sentravpn.ir/v1/nodes?token=${acc.sub_token}`),
+        env
+      );
+      assert.equal(resp.status, 200);
+      assert.equal(resp.headers.get('X-Sentra-Nodes-Count'), '0');
+      assert.equal(resp.headers.get('X-Sentra-Cache'), 'BYPASS-EMPTY');
+      assert.ok((resp.headers.get('Cache-Control') || '').includes('no-store'));
+      const data = (await resp.json()) as { total: number; nodes: unknown[] };
+      assert.equal(data.total, 0);
+      assert.equal(data.nodes.length, 0);
+    });
+  } finally {
+    setEdgeNodeProbeOverrideForTests(null);
+  }
+});
+
+test('12 active D1 nodes across same/multiple countries are never collapsed to 2 by empty Turso or stale Upstash cache, and /debug_nodes self-heals & bumps sub_v', async () => {
+  resetAllWorkerCachesForTests();
+  resetKvL1CachesForTests();
+  resetEdgeProbeStateForTests();
+  setTursoClientFactoryForTests(null);
+  resetTursoClientForTests();
+
+  const { db, sqlite } = createSqliteD1Adapter();
+  sqlite.exec('DELETE FROM donated_outbounds; DELETE FROM outbounds;');
+
+  const nowIso = new Date().toISOString();
+  const nodesSpec = [
+    { id: 1, cc: 'NL', cname: 'Netherlands', ip: '198.51.100.1', port: 443, harvested: 0, uuid: '10000000-0000-4000-8000-000000000001' },
+    { id: 2, cc: 'DE', cname: 'Germany', ip: '198.51.100.2', port: 443, harvested: 0, uuid: '10000000-0000-4000-8000-000000000002' },
+    { id: 3, cc: 'NL', cname: 'Netherlands', ip: '198.51.100.3', port: 443, harvested: 1, uuid: '10000000-0000-4000-8000-000000000003' },
+    { id: 4, cc: 'NL', cname: 'Netherlands', ip: '198.51.100.4', port: 443, harvested: 1, uuid: '10000000-0000-4000-8000-000000000004' },
+    { id: 5, cc: 'NL', cname: 'Netherlands', ip: '198.51.100.5', port: 443, harvested: 1, uuid: '10000000-0000-4000-8000-000000000005' },
+    { id: 6, cc: 'DE', cname: 'Germany', ip: '198.51.100.6', port: 443, harvested: 1, uuid: '10000000-0000-4000-8000-000000000006' },
+    { id: 7, cc: 'DE', cname: 'Germany', ip: '198.51.100.7', port: 443, harvested: 1, uuid: '10000000-0000-4000-8000-000000000007' },
+    { id: 8, cc: 'DE', cname: 'Germany', ip: '198.51.100.8', port: 443, harvested: 1, uuid: '10000000-0000-4000-8000-000000000008' },
+    // Two distinct nodes behind the same CDN IP:port with different UUIDs
+    { id: 9, cc: 'FI', cname: 'Finland', ip: '198.51.100.9', port: 443, harvested: 1, uuid: '10000000-0000-4000-8000-000000000009' },
+    { id: 10, cc: 'FI', cname: 'Finland', ip: '198.51.100.9', port: 443, harvested: 1, uuid: '10000000-0000-4000-8000-000000000010' },
+    { id: 11, cc: 'FI', cname: 'Finland', ip: '198.51.100.11', port: 443, harvested: 1, uuid: '10000000-0000-4000-8000-000000000011' },
+    { id: 12, cc: 'FI', cname: 'Finland', ip: '198.51.100.12', port: 443, harvested: 1, uuid: '10000000-0000-4000-8000-000000000012' },
+  ];
+
+  const insertStmt = sqlite.prepare(
+    `INSERT INTO donated_outbounds (
+      id, tag, protocol, server_address, server_port, config_json, compiled_outbound_json,
+      raw_link, latency_ms, health_score, status, is_official, is_harvested,
+      country_code, country_name, assigned_tier, allow_web, allow_download, allow_gaming,
+      allow_static_ip, last_verified_at, last_online_at, last_checked_at
+    ) VALUES (?, ?, 'vless', ?, ?, ?, ?, ?, 40, 95, 'active', 0, ?, ?, ?, 'web_browsing', 1, 1, 0, 0, ?, ?, ?)`
+  );
+  for (const n of nodesSpec) {
+    const obJson = JSON.stringify({
+      type: 'vless',
+      tag: `node-${n.id}`,
+      server: n.ip,
+      server_port: n.port,
+      uuid: n.uuid,
+      tls: {
+        enabled: true,
+        server_name: 'www.cloudflare.com',
+        utls: { enabled: true, fingerprint: 'chrome' },
+        reality: { enabled: true, public_key: VALID_REALITY_PBK, short_id: '01020304' },
+      },
+    });
+    const rawLink = `vless://${n.uuid}@${n.ip}:${n.port}?encryption=none&security=reality&sni=www.cloudflare.com&fp=chrome&pbk=${VALID_REALITY_PBK}&sid=01020304&type=tcp#node-${n.id}`;
+    insertStmt.run(
+      n.id,
+      `node-${n.id}`,
+      n.ip,
+      n.port,
+      obJson,
+      obJson,
+      rawLink,
+      n.harvested,
+      n.cc,
+      n.cname,
+      nowIso,
+      nowIso,
+      nowIso
+    );
+  }
+
+  // Mock Turso returning 0 rows (`[]`) just like the live incident
+  setTursoClientFactoryForTests(() => ({
+    execute: async () => ({
+      rows: [],
+      columns: [],
+      columnTypes: [],
+      rowsAffected: 0,
+      lastInsertRowid: 0n,
+    }) as never,
+    close() {},
+  }));
+
+  // Mock Upstash Redis starting with a stale 2-node cache and sub_v=22
+  const redisStore = new Map<string, string>();
+  redisStore.set(
+    UPSTASH_CACHE_KEY_ACTIVE_NODES,
+    JSON.stringify({
+      version: 'stale-v2',
+      donated: [
+        { id: 1, tag: 'nl-1', protocol: 'vless', server_address: '198.51.100.1', server_port: 443, status: 'active', config_json: '{}' },
+        { id: 2, tag: 'de-1', protocol: 'vless', server_address: '198.51.100.2', server_port: 443, status: 'active', config_json: '{}' },
+      ],
+      core: [],
+      hasActiveGaming: false,
+      locations: [],
+    })
+  );
+  redisStore.set(UPSTASH_SUB_CACHE_VERSION_KEY, '22');
+
+  const env = createTestEnv(db, {
+    TURSO_DATABASE_URL: 'https://mock-turso.example.turso.io',
+    TURSO_AUTH_TOKEN: 'turso-tok',
+    UPSTASH_REDIS_REST_URL: 'https://mock-upstash.example.upstash.io',
+    UPSTASH_REDIS_REST_TOKEN: 'upstash-tok',
+  });
+
+  const sentMessages: string[] = [];
+  try {
+    await withMockedFetch(async (url, init) => {
+      if (url.startsWith('https://mock-upstash.example.upstash.io')) {
+        const parsedPath = new URL(url).pathname;
+        if (parsedPath.startsWith('/get/')) {
+          const key = decodeURIComponent(parsedPath.slice('/get/'.length));
+          return new Response(JSON.stringify({ result: redisStore.get(key) ?? null }), { status: 200 });
+        }
+        const rawBody = init?.body ? JSON.parse(String(init.body)) : [];
+        const commands: unknown[][] = Array.isArray(rawBody) && Array.isArray(rawBody[0])
+          ? (rawBody as unknown[][])
+          : [rawBody as unknown[]];
+        const results = commands.map((cmdArr) => {
+          const cmd = String(cmdArr[0] || '').toUpperCase();
+          if (cmd === 'GET') {
+            return { result: redisStore.get(String(cmdArr[1])) ?? null };
+          }
+          if (cmd === 'SET') {
+            redisStore.set(String(cmdArr[1]), String(cmdArr[2]));
+            return { result: 'OK' };
+          }
+          if (cmd === 'INCR') {
+            const key = String(cmdArr[1]);
+            const next = Number(redisStore.get(key) || '0') + 1;
+            redisStore.set(key, String(next));
+            return { result: next };
+          }
+          if (cmd === 'DEL') {
+            for (let i = 1; i < cmdArr.length; i += 1) redisStore.delete(String(cmdArr[i]));
+            return { result: 1 };
+          }
+          return { result: null };
+        });
+        return new Response(
+          JSON.stringify(parsedPath.includes('pipeline') ? results : results[0] ?? { result: null }),
+          { status: 200 }
+        );
+      }
+      if (url.startsWith('https://api.telegram.org/bot')) {
+        const payload = JSON.parse(String(init?.body || '{}')) as { text?: string };
+        sentMessages.push(String(payload.text || ''));
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 101 } }), { status: 200 });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    }, async () => {
+      // 1. Force refresh via pool loader must keep ALL 12 D1 nodes even though Turso returned []
+      const pool = await getCachedActiveNodesPool(env.DB, env.SENTRA_KV, Date.now(), env, {
+        forceRefresh: true,
+      });
+      assert.equal(pool.donated.length, 12, 'Empty Turso must NOT wipe out active D1 harvested nodes');
+
+      // 2. Verify Hiddify/sing-box export includes ALL 12 nodes with #1, #2, #3, #4 per country
+      const hiddify = compileIosTierExportConfig(pool.core, pool.donated, { tier: 'lite' });
+      assert.equal(hiddify.nodeCount, 12, 'Hiddify/sing-box export must serve all 12 active nodes');
+      const tags = ((hiddify.config.outbounds || []) as Array<Record<string, unknown>>).map((o) =>
+        String(o.tag || '')
+      );
+      assert.ok(tags.some((t) => t.includes('Netherlands #4')), 'Same-country NL nodes must be numbered up to #4');
+      assert.ok(tags.some((t) => t.includes('Germany #4')), 'Same-country DE nodes must be numbered up to #4');
+      assert.ok(tags.some((t) => t.includes('Finland #4')), 'Same-country FI nodes (including shared CDN host) must be numbered up to #4');
+
+      // 3. Re-seed stale 2-node cache in Upstash Redis and verify /debug_nodes self-heals & prints all exact drop fields
+      redisStore.set(
+        UPSTASH_CACHE_KEY_ACTIVE_NODES,
+        JSON.stringify({
+          version: 'stale-v2',
+          donated: [
+            { id: 1, tag: 'nl-1', protocol: 'vless', server_address: '198.51.100.1', server_port: 443, status: 'active', config_json: '{}' },
+            { id: 2, tag: 'de-1', protocol: 'vless', server_address: '198.51.100.2', server_port: 443, status: 'active', config_json: '{}' },
+          ],
+          core: [],
+          hasActiveGaming: false,
+          locations: [],
+        })
+      );
+      redisStore.set(UPSTASH_SUB_CACHE_VERSION_KEY, '22');
+
+      await handleTelegramWebhook(
+        makeWebhookRequest({
+          update_id: 101,
+          message: {
+            message_id: 101,
+            chat: { id: 990001, type: 'private' },
+            from: { id: 990001, first_name: 'Admin' },
+            text: '/debug_nodes',
+          },
+        }),
+        env
+      );
+
+      assert.equal(sentMessages.length, 1);
+      const reply = sentMessages[0];
+      for (const field of [
+        'active_in_d1',
+        'dropped_by_dedup_or_country_cap',
+        'dropped_by_tier_or_category',
+        'dropped_by_core_or_health_score',
+        'dropped_by_singbox_parse_or_validation',
+        'written_to_upstash',
+      ]) {
+        assert.ok(reply.includes(field), `/debug_nodes must print ${field}`);
+      }
+      const cachedAfter = JSON.parse(redisStore.get(UPSTASH_CACHE_KEY_ACTIVE_NODES) || '{}') as {
+        donated?: unknown[];
+      };
+      assert.equal(cachedAfter.donated?.length, 12, 'Upstash Redis must be refreshed with all 12 active nodes');
+      assert.equal(redisStore.get(UPSTASH_SUB_CACHE_VERSION_KEY), '23', 'sub_v must bump when active cached count changes');
+    });
+  } finally {
+    setTursoClientFactoryForTests(null);
+    resetTursoClientForTests();
+  }
+});
+
+

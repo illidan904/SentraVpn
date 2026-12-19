@@ -307,7 +307,11 @@ test('Cloudflare Edge Cache serves /api/v1/nodes/active, /client/locations, /cli
       }),
       env
     );
-    assert.equal(nodesAfterPurge.headers.get('X-Sentra-Cache'), 'MISS');
+    const afterPurgeBody = (await nodesAfterPurge.json()) as { count: number };
+    assert.equal(
+      nodesAfterPurge.headers.get('X-Sentra-Cache'),
+      afterPurgeBody.count === 0 ? 'BYPASS-EMPTY' : 'MISS'
+    );
 
     // 6. GET /api/v1/client/version -> MISS (600s), HIT (0 reads), then purged by POST /api/v1/releases/sync
     const verMiss = await routeRequest(
@@ -593,13 +597,25 @@ test('GET /nodes & /api/v1/nodes/snapshot hit Cloudflare Edge Cache with 0 D1 re
       const country = countries[i % countries.length];
       const proto = protocols[i % protocols.length];
       const tag = `${country.code}-${proto}-${i + 1}`;
-      const server = `10.20.${Math.floor(i / 250)}.${(i % 200) + 1}`;
-      const cfg = JSON.stringify({
+      const server = `198.51.100.${(i % 200) + 10}`;
+      const baseCfg: Record<string, unknown> = {
         type: proto,
         tag,
         server,
         server_port: 443,
-      });
+      };
+      if (proto === 'vless') {
+        baseCfg.uuid = `11111111-2222-3333-4444-${String(i).padStart(12, '0')}`;
+      } else if (proto === 'shadowsocks') {
+        baseCfg.method = 'aes-256-gcm';
+        baseCfg.password = `ss-pass-${i}`;
+      } else if (proto === 'tuic') {
+        baseCfg.uuid = `11111111-2222-3333-4444-${String(i).padStart(12, '0')}`;
+        baseCfg.password = `tuic-pass-${i}`;
+      } else {
+        baseCfg.password = `pw-${i}`;
+      }
+      const cfg = JSON.stringify(baseCfg);
       insertStmt.run(
         tag,
         proto,

@@ -38,7 +38,11 @@ import {
   upsertDomesticRelayInTurso,
 } from './turso.ts';
 import type { Env } from './types.ts';
-import { collectActivePanelExtraNodes, mergePanelOutboundsIntoSingboxConfig } from './unifiedNodes.ts';
+import {
+  collectActivePanelExtraNodes,
+  computeNodePipelineFunnel,
+  mergePanelOutboundsIntoSingboxConfig,
+} from './unifiedNodes.ts';
 import {
   flushNodeAndSubCachesUpstash,
   getSubCacheEpochRedis,
@@ -264,15 +268,17 @@ async function sendAdminDebugNodes(
   chatId: number,
   deps: TelegramPanelFlowDeps
 ): Promise<void> {
-  const [diag, pool, panelExtra] = await Promise.all([
+  const [diag, panelExtra, funnel] = await Promise.all([
     collectNodeRepositoryDiagnostics(env),
-    getCachedActiveNodesPool(env.DB, env.SENTRA_KV, Date.now(), env).catch(() => null),
     collectActivePanelExtraNodes(env).catch(() => ({ uris: [], outbounds: [] })),
+    computeNodePipelineFunnel(env).catch(() => null),
   ]);
 
   let redisStatus = 'غیرفعال';
   let redisNodesCount = 0;
   let subEpoch = '0';
+  let pool = await getCachedActiveNodesPool(env.DB, env.SENTRA_KV, Date.now(), env).catch(() => null);
+
   if (getUpstashCredentials(env)) {
     try {
       const [cachedPool, epoch] = await Promise.all([
@@ -287,6 +293,18 @@ async function sendAdminDebugNodes(
         redisNodesCount =
           (Array.isArray(cachedPool.donated) ? cachedPool.donated.length : 0) +
           (Array.isArray(cachedPool.core) ? cachedPool.core.length : 0);
+      }
+
+      // Self-heal stale under-populated Redis cache when fresh DB pool has different count
+      if (funnel && cachedPool && redisNodesCount !== funnel.written_to_upstash && funnel.written_to_upstash > 0) {
+        pool = await getCachedActiveNodesPool(env.DB, env.SENTRA_KV, Date.now(), env, {
+          forceRefresh: true,
+        }).catch(() => pool);
+        const refreshedEpoch = await getSubCacheEpochRedis(env).catch(() => subEpoch);
+        subEpoch = refreshedEpoch || subEpoch;
+        const freshCount = pool ? pool.donated.length + pool.core.length : funnel.written_to_upstash;
+        redisStatus = `متصل (به‌روزرسانی شد: ${redisNodesCount}→${freshCount} نود در کش)`;
+      } else if (cachedPool) {
         redisStatus = `متصل (${redisNodesCount} نود در کش)`;
       } else {
         redisStatus = 'متصل (کش خالی / تازه‌سازی خودکار)';
@@ -330,6 +348,63 @@ async function sendAdminDebugNodes(
           .join('\n')
       : '  • هیچ اوتباند فعالی برای خروجی وجود ندارد.';
 
+  let funnelSection = '';
+  if (funnel) {
+    const skipEntries = Object.entries(funnel.formatter_skip_reasons);
+    const skipSummary =
+      skipEntries.length > 0
+        ? skipEntries.map(([k, v]) => `${k}=${v}`).join(', ')
+        : 'none';
+
+    const singboxDropEntries = Object.entries(funnel.dropped_by_singbox_parse_or_validation);
+    const singboxDropSummary =
+      singboxDropEntries.length > 0
+        ? singboxDropEntries.map(([k, v]) => `${k}=${v}`).join('; ')
+        : 'none';
+
+    const rejectionBlock: string[] = [];
+    if (funnel.after_status_and_staleness_filter === 0 && funnel.raw_db_nodes > 0) {
+      const reasons = [
+        ...funnel.status_staleness_rejection_reasons,
+        ...(funnel.edge_probe_summary?.failureReasons || []),
+      ];
+      rejectionBlock.push(
+        `⚠️ <b>علت ریزش کامل نودها:</b> <code>${escapeTelegramHtml(
+          reasons.length > 0 ? reasons.join(', ') : 'unknown_filter_drop'
+        )}</code>`
+      );
+    } else if (funnel.status_staleness_rejection_reasons.length > 0) {
+      rejectionBlock.push(
+        `ℹ️ <b>فیلتر وضعیت/تاریخ:</b> <code>${escapeTelegramHtml(
+          funnel.status_staleness_rejection_reasons.join(', ')
+        )}</code>`
+      );
+    }
+
+    funnelSection =
+      `\n\n🔬 <b>قیف مرحله‌به‌مرحله نودها (Pipeline Funnel):</b>\n` +
+      `• <code>active_in_d1</code>: <b>${funnel.active_in_d1}</b>\n` +
+      (funnel.dropped_by_quarantine > 0
+        ? `• <code>dropped_by_quarantine</code>: <b>${funnel.dropped_by_quarantine}</b>\n`
+        : '') +
+      (funnel.dropped_by_turso_override > 0
+        ? `• <code>dropped_by_turso_override</code>: <b>${funnel.dropped_by_turso_override}</b>\n`
+        : '') +
+      `• <code>dropped_by_dedup_or_country_cap</code>: <b>${funnel.dropped_by_dedup_or_country_cap}</b>\n` +
+      `• <code>dropped_by_tier_or_category</code>: <b>${funnel.dropped_by_tier_or_category}</b>\n` +
+      `• <code>dropped_by_core_or_health_score</code>: <b>${funnel.dropped_by_core_or_health_score}</b>\n` +
+      `• <code>dropped_by_singbox_parse_or_validation</code>: <code>${escapeTelegramHtml(singboxDropSummary)}</code>\n` +
+      `• <code>written_to_upstash</code>: <b>${funnel.written_to_upstash}</b>\n` +
+      `• <code>raw_db_nodes</code>: <b>${funnel.raw_db_nodes}</b> (D1: ${funnel.d1_raw_nodes}, Turso: ${funnel.turso_raw_nodes}, Core: ${funnel.core_active_nodes})\n` +
+      `• <code>after_harvester_toggle</code>: <b>${funnel.after_harvester_toggle}</b> (harvester=${funnel.harvester_enabled ? 'on' : 'off'})\n` +
+      `• <code>after_status_and_staleness_filter</code>: <b>${funnel.after_status_and_staleness_filter}</b>\n` +
+      `• <code>after_tier_and_category_filter</code>: <b>${funnel.after_tier_and_category_filter}</b>\n` +
+      `• <code>after_formatter_validation</code>: <b>${funnel.after_formatter_validation}</b> (skips: <code>${escapeTelegramHtml(skipSummary)}</code>)\n` +
+      `• <code>final_served_to_app</code>: <b>${funnel.final_served_to_app}</b>\n` +
+      `• <code>final_served_to_hiddify</code>: <b>${funnel.final_served_to_hiddify}</b>` +
+      (rejectionBlock.length > 0 ? `\n${rejectionBlock.join('\n')}` : '');
+  }
+
   await deps.sendMessage(
     chatId,
     `🧪 <b>وضعیت تشخیصی مخزن نودها و سابسکریپشن (/debug_nodes)</b>\n\n` +
@@ -337,7 +412,8 @@ async function sendAdminDebugNodes(
       `🛰 <b>Turso (harvested_nodes):</b> ${tursoSummary}\n` +
       `🖥 <b>پنل‌های اهدایی (donated_panels):</b> <b>${diag.panelsActive}</b> فعال از <b>${diag.panelsTotal}</b> (نودهای پنل: <b>${panelExtra.outbounds.length}</b>)\n` +
       `⚡ <b>Upstash Redis:</b> ${escapeTelegramHtml(redisStatus)} | <code>sub_v=${escapeTelegramHtml(subEpoch)}</code>\n` +
-      `📦 <b>نمونه خروجی Hiddify / sing-box (${sampleOutbounds.length} اوتباند):</b>\n${sampleLines}`
+      `📦 <b>نمونه خروجی Hiddify / sing-box (${sampleOutbounds.length} اوتباند):</b>\n${sampleLines}` +
+      funnelSection
   );
 }
 

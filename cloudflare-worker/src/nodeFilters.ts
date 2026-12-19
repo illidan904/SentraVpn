@@ -12,36 +12,112 @@ export function parseUtcTimestampMs(raw: string | null | undefined): number {
   return Date.parse(normalized);
 }
 
+export interface HarvestedFilterDiagnostics {
+  input_total: number;
+  non_harvested_kept: number;
+  harvested_input: number;
+  harvested_kept: number;
+  dropped_harvester_disabled: number;
+  dropped_status_not_active: number;
+  dropped_status_pending: number;
+  dropped_status_offline: number;
+  dropped_stale_timestamp: number;
+  dropped_invalid_timestamp: number;
+  missing_timestamp_kept: number;
+  rejection_reasons: string[];
+}
+
 /**
- * Serves all active admin/donated nodes alongside freshly verified harvested nodes:
- * - Non-harvested (`is_harvested != 1`) nodes are always kept as-is.
- * - Harvested (`is_harvested == 1`) nodes are immediately eligible as soon as they
- *   are active and verified within the last 90 minutes (no `consecutive_passes >= 2` quarantine gate).
+ * Serves all active admin/donated nodes alongside freshly verified harvested nodes,
+ * returning exact rejection counts for funnel diagnostics:
+ * - Status comparison is case-insensitive (`'ACTIVE'` / `'active'` / omitted -> active).
+ * - Non-harvested (`is_harvested != 1`) nodes are kept when active (or status omitted).
+ * - Harvested (`is_harvested == 1`) nodes are kept when `harvesterEnabled !== false`,
+ *   status is active (or omitted), and either:
+ *   - at least one timestamp (`last_verified_at` | `last_checked_at` | `last_online_at` | `updated_at` | `created_at`)
+ *     is valid and within `HARVESTED_FRESH_WINDOW_MS` (90 min), OR
+ *   - all optional timestamp fields are missing/blank (prevents silent drop of legacy rows).
  */
-export function filterEligibleActiveDonatedNodes(
+export function filterEligibleActiveDonatedNodesWithDiagnostics(
   rows: DonatedOutboundRow[],
-  nowMs: number = Date.now()
-): DonatedOutboundRow[] {
+  nowMs: number = Date.now(),
+  options: { harvesterEnabled?: boolean } = {}
+): { eligible: DonatedOutboundRow[]; diagnostics: HarvestedFilterDiagnostics } {
+  const harvesterEnabled = options.harvesterEnabled !== false;
   const nonHarvested: DonatedOutboundRow[] = [];
   const activeHarvested: DonatedOutboundRow[] = [];
+  const diag: HarvestedFilterDiagnostics = {
+    input_total: rows.length,
+    non_harvested_kept: 0,
+    harvested_input: 0,
+    harvested_kept: 0,
+    dropped_harvester_disabled: 0,
+    dropped_status_not_active: 0,
+    dropped_status_pending: 0,
+    dropped_status_offline: 0,
+    dropped_stale_timestamp: 0,
+    dropped_invalid_timestamp: 0,
+    missing_timestamp_kept: 0,
+    rejection_reasons: [],
+  };
 
   for (const row of rows) {
-    if (Number(row.is_harvested || 0) !== 1) {
+    const isHarvested = Number(row.is_harvested || 0) === 1;
+    const normalizedStatus = String(row.status || '').trim().toLowerCase();
+
+    if (normalizedStatus && normalizedStatus !== 'active') {
+      if (isHarvested) diag.harvested_input += 1;
+      diag.dropped_status_not_active += 1;
+      if (normalizedStatus === 'pending') diag.dropped_status_pending += 1;
+      else diag.dropped_status_offline += 1;
+      continue;
+    }
+
+    if (!isHarvested) {
       nonHarvested.push(row);
+      diag.non_harvested_kept += 1;
       continue;
     }
 
-    if (row.status && row.status !== 'active') {
+    diag.harvested_input += 1;
+
+    if (!harvesterEnabled) {
+      diag.dropped_harvester_disabled += 1;
       continue;
     }
 
-    const verifiedIso = row.last_verified_at || row.last_checked_at || row.updated_at || '';
+    const rowAny = row as unknown as Record<string, unknown>;
+    const createdAtRaw =
+      typeof rowAny.created_at === 'string' ? rowAny.created_at : '';
+    const verifiedIso = String(
+      row.last_verified_at ||
+        row.last_checked_at ||
+        row.last_online_at ||
+        row.updated_at ||
+        createdAtRaw ||
+        ''
+    ).trim();
+
+    if (!verifiedIso) {
+      // Missing optional timestamp fields must not silently drop an otherwise valid active node
+      diag.missing_timestamp_kept += 1;
+      activeHarvested.push(row);
+      diag.harvested_kept += 1;
+      continue;
+    }
+
     const verifiedMs = parseUtcTimestampMs(verifiedIso);
-    if (!Number.isFinite(verifiedMs) || nowMs - verifiedMs > HARVESTED_FRESH_WINDOW_MS) {
+    if (!Number.isFinite(verifiedMs)) {
+      diag.dropped_invalid_timestamp += 1;
+      continue;
+    }
+    if (nowMs - verifiedMs > HARVESTED_FRESH_WINDOW_MS) {
+      diag.dropped_stale_timestamp += 1;
       continue;
     }
 
     activeHarvested.push(row);
+    diag.harvested_kept += 1;
   }
 
   activeHarvested.sort((a, b) => {
@@ -51,7 +127,30 @@ export function filterEligibleActiveDonatedNodes(
     return (b.quality_score ?? b.health_score ?? 0) - (a.quality_score ?? a.health_score ?? 0);
   });
 
-  return [...nonHarvested, ...activeHarvested];
+  if (diag.dropped_harvester_disabled > 0) {
+    diag.rejection_reasons.push(`harvester_disabled=${diag.dropped_harvester_disabled}`);
+  }
+  if (diag.dropped_status_pending > 0) {
+    diag.rejection_reasons.push(`status=pending(${diag.dropped_status_pending})`);
+  }
+  if (diag.dropped_status_offline > 0) {
+    diag.rejection_reasons.push(`status=offline/inactive(${diag.dropped_status_offline})`);
+  }
+  if (diag.dropped_stale_timestamp > 0) {
+    diag.rejection_reasons.push(`stale_timestamp>${Math.round(HARVESTED_FRESH_WINDOW_MS / 60000)}m(${diag.dropped_stale_timestamp})`);
+  }
+  if (diag.dropped_invalid_timestamp > 0) {
+    diag.rejection_reasons.push(`invalid_timestamp(${diag.dropped_invalid_timestamp})`);
+  }
+
+  return { eligible: [...nonHarvested, ...activeHarvested], diagnostics: diag };
+}
+
+export function filterEligibleActiveDonatedNodes(
+  rows: DonatedOutboundRow[],
+  nowMs: number = Date.now()
+): DonatedOutboundRow[] {
+  return filterEligibleActiveDonatedNodesWithDiagnostics(rows, nowMs).eligible;
 }
 
 export const PUBLIC_NODES_MAX_CAP = 50;
@@ -74,7 +173,10 @@ export function selectDiverseLowestLatencyNodes(
   maxCount: number = PUBLIC_NODES_MAX_CAP
 ): DonatedOutboundRow[] {
   const cap = Math.max(1, Math.min(PUBLIC_NODES_MAX_CAP, Math.floor(maxCount)));
-  const healthy = rows.filter((r) => !r.status || r.status === 'active');
+  const healthy = rows.filter((r) => {
+    const st = String(r.status || '').trim().toLowerCase();
+    return !st || st === 'active';
+  });
 
   const sorted = [...healthy].sort((a, b) => {
     const latA = effectiveNodeLatencyMs(a);

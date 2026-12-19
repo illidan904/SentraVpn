@@ -58,6 +58,7 @@ import { handleGetIntelligence, handlePostIntelligenceUpdate } from './intellige
 import {
   buildValidatedCoreNode,
   buildValidatedSubscriptionNode,
+  buildValidatedSubscriptionNodeDetailed,
   compileClashYamlSubscription,
   negotiateSubscriptionFormat,
   type ValidatedSubscriptionNode,
@@ -208,6 +209,7 @@ import {
 } from './internalQualitySync.ts';
 import {
   buildUnifiedClientNodesList,
+  buildUnifiedClientNodesListWithFunnel,
   buildValidatedPanelNodesList,
   collectActivePanelExtraNodes,
   mergePanelOutboundsIntoSingboxConfig,
@@ -1069,10 +1071,34 @@ export async function routeRequest(
       ctx,
       producer: async () => {
         const pool = await getCachedActiveNodesPool(env.DB, env.SENTRA_KV, undefined, env);
-        const publicNodes = await buildUnifiedClientNodesList(env, pool, caps, {
+        const funnelRes = await buildUnifiedClientNodesListWithFunnel(env, pool, caps, {
           maxCap: PUBLIC_NODES_MAX_CAP,
           diversePublicSelect: true,
         });
+        const publicNodes = funnelRes.nodes;
+
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json; charset=utf-8',
+          'X-Sentra-Nodes-Count': String(publicNodes.length),
+        };
+
+        if (publicNodes.length === 0) {
+          headers['Cache-Control'] = 'no-store, no-cache, must-revalidate';
+          headers['X-Sentra-Cache'] = 'BYPASS-EMPTY';
+          console.warn(
+            '[Sentra Node Funnel Drop]',
+            JSON.stringify({
+              route: path,
+              pool_donated: pool.donated.length,
+              pool_core: pool.core.length,
+              source_count: funnelRes.sourceCount,
+              compatible_count: funnelRes.compatibleCount,
+              selected_count: funnelRes.selectedCount,
+              formatter_skip_reasons: funnelRes.formatterSkipReasons,
+              final_served_to_app: 0,
+            })
+          );
+        }
 
         const bodyJson = JSON.stringify({
           success: true,
@@ -1085,14 +1111,13 @@ export async function routeRequest(
           nodes: publicNodes,
           outbounds: publicNodes,
         });
-        const etag = computeDeterministicPayloadEtag(bodyJson);
+        if (publicNodes.length > 0) {
+          headers.ETag = computeDeterministicPayloadEtag(bodyJson);
+        }
 
         return new Response(bodyJson, {
           status: 200,
-          headers: {
-            'Content-Type': 'application/json; charset=utf-8',
-            ETag: etag,
-          },
+          headers,
         });
       },
     });
@@ -1686,7 +1711,7 @@ export async function routeRequest(
                     assigned_tier, allow_web, allow_download, allow_gaming, allow_static_ip,
                     bypass_conditions, fingerprint_sha256
              FROM donated_outbounds
-             WHERE status IN ('active', 'inactive')
+             WHERE LOWER(COALESCE(NULLIF(TRIM(status), ''), 'active')) IN ('active', 'inactive')
              ORDER BY is_official DESC, id ASC
              LIMIT 200`
           ),
@@ -1726,7 +1751,7 @@ export async function routeRequest(
                     assigned_tier, allow_web, allow_download, allow_gaming, allow_static_ip,
                     fingerprint_sha256
              FROM donated_outbounds
-             WHERE status IN ('active', 'inactive')
+             WHERE LOWER(COALESCE(NULLIF(TRIM(status), ''), 'active')) IN ('active', 'inactive')
              ORDER BY is_official DESC, id ASC
              LIMIT 200`
           ).all<Record<string, unknown>>();
@@ -1738,7 +1763,7 @@ export async function routeRequest(
           const minimalNodes = await env.DB.prepare(
             `SELECT id, tag, protocol, server_address, server_port, config_json, status, fail_count
              FROM donated_outbounds
-             WHERE status IN ('active', 'inactive')
+             WHERE LOWER(COALESCE(NULLIF(TRIM(status), ''), 'active')) IN ('active', 'inactive')
              ORDER BY id ASC
              LIMIT 200`
           ).all<Record<string, unknown>>();
@@ -2829,7 +2854,7 @@ export async function routeRequest(
         'profile-update-interval': '2',
         'Content-Type': 'application/json; charset=utf-8',
         'X-Sentra-Sub-Format': 'singbox',
-        'X-Sentra-Nodes-Count': String(withPanels.totalNodeCount),
+        'X-Sentra-Nodes-Count': String(withPanels.totalNodeCount + firefoxOutbounds.length),
         'X-Firefox-Edge-Count': String(firefoxOutbounds.length),
       };
 
@@ -2839,6 +2864,20 @@ export async function routeRequest(
           contentType: headers['Content-Type'],
           headers,
         });
+      } else {
+        headers['Cache-Control'] = 'no-store, no-cache, must-revalidate';
+        headers['X-Sentra-Cache'] = 'BYPASS-EMPTY';
+        console.warn(
+          '[Sentra Node Funnel Drop]',
+          JSON.stringify({
+            route: '/sub/:code',
+            format: 'singbox',
+            pool_donated: pool.donated.length,
+            pool_core: pool.core.length,
+            panel_nodes: panelExtra.outbounds.length,
+            final_served_to_hiddify: 0,
+          })
+        );
       }
 
       return new Response(method === 'HEAD' ? null : bodyJson, {
@@ -2850,6 +2889,7 @@ export async function routeRequest(
     // Validate & filter out malformed/dead nodes before emitting Base64/raw URIs or Clash YAML
     const tagAllocator = createUniqueTagAllocator();
     const validatedNodes: ValidatedSubscriptionNode[] = [];
+    const subFormatterSkips: Record<string, number> = {};
     const seenValidatedEndpoints = new Set<string>();
     for (const row of sortedDonated.slice(0, 100)) {
       const label = tagAllocator.reserveForNode({
@@ -2857,12 +2897,15 @@ export async function routeRequest(
         countryCode: row.country_code,
         countryName: row.country_name,
       })!;
-      const validNode = buildValidatedSubscriptionNode(row, label);
-      if (validNode) {
-        validatedNodes.push(validNode);
+      const detailed = buildValidatedSubscriptionNodeDetailed(row, label);
+      if (detailed.node) {
+        validatedNodes.push(detailed.node);
         seenValidatedEndpoints.add(
-          `${validNode.protocol.toLowerCase()}|${validNode.server.toLowerCase()}|${validNode.port}`
+          `${detailed.node.protocol.toLowerCase()}|${detailed.node.server.toLowerCase()}|${detailed.node.port}`
         );
+      } else {
+        const reason = detailed.reason || 'invalid_uri';
+        subFormatterSkips[reason] = (subFormatterSkips[reason] || 0) + 1;
       }
     }
     for (const ob of pool.core) {
@@ -2908,6 +2951,21 @@ export async function routeRequest(
           contentType: headers['Content-Type'],
           headers,
         });
+      } else {
+        headers['Cache-Control'] = 'no-store, no-cache, must-revalidate';
+        headers['X-Sentra-Cache'] = 'BYPASS-EMPTY';
+        console.warn(
+          '[Sentra Node Funnel Drop]',
+          JSON.stringify({
+            route: '/sub/:code',
+            format: 'clash',
+            pool_donated: pool.donated.length,
+            pool_core: pool.core.length,
+            panel_nodes: panelExtra.outbounds.length,
+            formatter_skip_reasons: subFormatterSkips,
+            final_served_to_hiddify: 0,
+          })
+        );
       }
 
       return new Response(method === 'HEAD' ? null : yamlBody, {
@@ -2950,6 +3008,21 @@ export async function routeRequest(
         contentType: headers['Content-Type'],
         headers,
       });
+    } else {
+      headers['Cache-Control'] = 'no-store, no-cache, must-revalidate';
+      headers['X-Sentra-Cache'] = 'BYPASS-EMPTY';
+      console.warn(
+        '[Sentra Node Funnel Drop]',
+        JSON.stringify({
+          route: '/sub/:code',
+          format: negotiatedFormat,
+          pool_donated: pool.donated.length,
+          pool_core: pool.core.length,
+          panel_nodes: panelExtra.outbounds.length,
+          formatter_skip_reasons: subFormatterSkips,
+          final_served_to_hiddify: 0,
+        })
+      );
     }
 
     return new Response(method === 'HEAD' ? null : bodyText, {
@@ -3049,29 +3122,54 @@ export async function routeRequest(
 
     const caps = parseClientProtocolCapabilities(request);
     const pool = await getCachedActiveNodesPool(env.DB, env.SENTRA_KV, undefined, env);
-    const sharedNodes = await buildUnifiedClientNodesList(env, pool, caps, {
+    const funnelRes = await buildUnifiedClientNodesListWithFunnel(env, pool, caps, {
       maxCap: PUBLIC_NODES_MAX_CAP,
       diversePublicSelect: false,
     });
+    const sharedNodes = funnelRes.nodes;
 
     const personalCoreSubUrl = found.sub.core_sub_url || found.user.core_sub_url || null;
     const personalCoreUsername = found.sub.core_username || found.user.core_username || null;
     const personalPanelId = found.sub.panel_id ?? found.user.panel_id ?? null;
 
     if (path === '/v1/nodes' || path === '/api/nodes' || path === '/api/v1/nodes') {
-      return jsonResponse({
-        success: true,
-        nodes: sharedNodes,
-        outbounds: sharedNodes,
-        total: sharedNodes.length,
-        core_panel: personalCoreSubUrl
-          ? {
-              panel_id: personalPanelId,
-              core_username: personalCoreUsername,
-              core_sub_url: personalCoreSubUrl,
-            }
-          : null,
-      });
+      const nodeHeaders: Record<string, string> = {
+        'X-Sentra-Nodes-Count': String(sharedNodes.length),
+      };
+      if (sharedNodes.length === 0) {
+        nodeHeaders['Cache-Control'] = 'no-store, no-cache, must-revalidate';
+        nodeHeaders['X-Sentra-Cache'] = 'BYPASS-EMPTY';
+        console.warn(
+          '[Sentra Node Funnel Drop]',
+          JSON.stringify({
+            route: path,
+            pool_donated: pool.donated.length,
+            pool_core: pool.core.length,
+            source_count: funnelRes.sourceCount,
+            compatible_count: funnelRes.compatibleCount,
+            selected_count: funnelRes.selectedCount,
+            formatter_skip_reasons: funnelRes.formatterSkipReasons,
+            final_served_to_app: 0,
+          })
+        );
+      }
+      return jsonResponse(
+        {
+          success: true,
+          nodes: sharedNodes,
+          outbounds: sharedNodes,
+          total: sharedNodes.length,
+          core_panel: personalCoreSubUrl
+            ? {
+                panel_id: personalPanelId,
+                core_username: personalCoreUsername,
+                core_sub_url: personalCoreSubUrl,
+              }
+            : null,
+        },
+        200,
+        nodeHeaders
+      );
     }
 
     const listedDevices = await listSubscriptionDevices(env.DB, found.sub.id);

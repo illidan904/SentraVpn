@@ -19,18 +19,21 @@ import {
   type CompiledPlanConfigSnapshot,
 } from './kvCache.ts';
 import { invalidateEdgeNodesCache } from './edgeCache.ts';
-import { filterEligibleActiveDonatedNodes } from './nodeFilters.ts';
+import { filterEligibleActiveDonatedNodesWithDiagnostics } from './nodeFilters.ts';
 import { IRAN_ISP_PROFILES } from '../../shared/iranIsps.js';
 import {
   bumpSubCacheEpochRedis,
   resetUpstashFallbackForTests,
   upstashDel,
+  upstashGet,
   upstashGetJson,
   upstashSetJson,
 } from './upstash.ts';
 import {
   fetchActiveHarvestedNodesFromTurso,
+  getAppSettingFromTurso,
   isTursoConfigured,
+  TURSO_SETTING_HARVESTER_NODES_ENABLED,
 } from './turso.ts';
 import {
   inspectAndPromoteWhenZeroActiveNodes,
@@ -48,6 +51,7 @@ import type {
 
 export const UPSTASH_CACHE_KEY_ACTIVE_NODES = 'cache:nodes:active';
 export const UPSTASH_CACHE_KEY_WG_NODES = 'cache:wg_nodes';
+export const UPSTASH_KEY_HARVESTER_NODES_ENABLED = 'settings:harvester_nodes_enabled';
 export const UPSTASH_SUB_CACHE_KEYS = [
   'cache:sub:nodes',
   'cache:nodes:snapshot',
@@ -246,6 +250,77 @@ export async function invalidateAllUpstashIspCaches(upstashEnv?: UpstashEnvLike 
   await upstashDel(upstashEnv, ...keys).catch(() => false);
 }
 
+export async function isHarvesterNodesEnabled(
+  env?: (UpstashEnvLike & { DB?: D1Database }) | null
+): Promise<boolean> {
+  if (!env) return true;
+  if (env.UPSTASH_REDIS_REST_URL && env.UPSTASH_REDIS_REST_TOKEN) {
+    const raw = await upstashGet(env, UPSTASH_KEY_HARVESTER_NODES_ENABLED).catch(() => null);
+    if (raw !== null) {
+      const clean = raw.trim().replace(/^"|"$/g, '').toLowerCase();
+      if (clean === '0' || clean === 'false' || clean === 'off') return false;
+      if (clean === '1' || clean === 'true' || clean === 'on') return true;
+    }
+  }
+  if (isTursoConfigured(env)) {
+    const fromTurso = await getAppSettingFromTurso(env, TURSO_SETTING_HARVESTER_NODES_ENABLED).catch(() => null);
+    if (fromTurso !== null) {
+      const clean = fromTurso.trim().toLowerCase();
+      if (clean === '0' || clean === 'false' || clean === 'off') return false;
+      if (clean === '1' || clean === 'true' || clean === 'on') return true;
+    }
+  }
+  if (env.DB) {
+    try {
+      const row = await env.DB.prepare(
+        `SELECT value FROM system_settings WHERE key = ? LIMIT 1`
+      )
+        .bind(TURSO_SETTING_HARVESTER_NODES_ENABLED)
+        .first<{ value: string }>();
+      if (row && typeof row.value === 'string') {
+        const clean = row.value.trim().toLowerCase();
+        if (clean === '0' || clean === 'false' || clean === 'off') return false;
+        if (clean === '1' || clean === 'true' || clean === 'on') return true;
+      }
+    } catch {
+      // Ignore missing system_settings table in minimal DBs
+    }
+  }
+  return true;
+}
+
+/**
+ * Computes a collision-safe deduplication key for a donated/harvested node:
+ * uses `fingerprint_sha256` when present, otherwise includes a credential/raw_link
+ * discriminator so distinct nodes behind a shared CDN host:port are not collapsed.
+ */
+export function computeNodeDedupKey(row: Pick<DonatedOutboundRow, 'fingerprint_sha256' | 'protocol' | 'server_address' | 'server_port' | 'raw_link' | 'config_json' | 'compiled_outbound_json'>): string {
+  const fp = String(row.fingerprint_sha256 || '').trim().toLowerCase();
+  if (fp) return `fp:${fp}`;
+  const proto = String(row.protocol || '').trim().toLowerCase();
+  const host = String(row.server_address || '').trim().toLowerCase();
+  const port = Number(row.server_port || 0);
+  const rawLink = String(row.raw_link || '').trim().split('#')[0];
+  let credHint = '';
+  if (rawLink) {
+    const schemeSep = rawLink.indexOf('://');
+    const atIdx = rawLink.indexOf('@', schemeSep >= 0 ? schemeSep + 3 : 0);
+    if (schemeSep >= 0 && atIdx > schemeSep) {
+      credHint = rawLink.slice(schemeSep + 3, atIdx);
+    } else if (/^vmess:\/\//i.test(rawLink)) {
+      credHint = rawLink.slice(8, 72);
+    } else {
+      credHint = rawLink.slice(0, 64);
+    }
+  } else {
+    const cfgRaw = String(row.compiled_outbound_json || row.config_json || '');
+    const uuidMatch = /"uuid"\s*:\s*"([^"]+)"/.exec(cfgRaw);
+    const passMatch = /"password"\s*:\s*"([^"]+)"/.exec(cfgRaw);
+    credHint = (uuidMatch?.[1] || passMatch?.[1] || '').trim();
+  }
+  return `ep:${proto}|${host}|${port}|${credHint}`;
+}
+
 async function queryAndMergeActivePoolFromL3(
   db: D1Database,
   nowMs: number,
@@ -262,8 +337,8 @@ async function queryAndMergeActivePoolFromL3(
             is_harvested, consecutive_passes, avg_latency_ms, quality_score, last_verified_at,
             last_checked_at, updated_at
      FROM donated_outbounds
-     WHERE status = 'active'
-       AND (quarantine_until IS NULL OR datetime(quarantine_until) <= datetime('now'))
+     WHERE LOWER(COALESCE(NULLIF(TRIM(status), ''), 'active')) = 'active'
+       AND (quarantine_until IS NULL OR quarantine_until = '' OR datetime(quarantine_until) <= datetime('now'))
      ORDER BY is_official DESC, health_score DESC, speed_score DESC, latency_ms ASC
      LIMIT 200`
   );
@@ -297,7 +372,7 @@ async function queryAndMergeActivePoolFromL3(
               allow_web, allow_download, allow_gaming, allow_static_ip,
               gemini_ok, trading_safe, speed_score, jitter_ms, allocation_mode
        FROM donated_outbounds
-       WHERE status = 'active'
+       WHERE LOWER(COALESCE(NULLIF(TRIM(status), ''), 'active')) = 'active'
        ORDER BY is_official DESC, health_score DESC, speed_score DESC, latency_ms ASC
        LIMIT 200`
     );
@@ -308,31 +383,64 @@ async function queryAndMergeActivePoolFromL3(
   }
 
   const donatedRaw = ((donatedRes?.results || []) as unknown) as DonatedOutboundRow[];
+  const hasD1Harvested = donatedRaw.some((row) => Number(row.is_harvested || 0) === 1);
+  const shouldCheckToggle =
+    hasD1Harvested ||
+    isTursoConfigured(upstashEnv) ||
+    Boolean(upstashEnv?.UPSTASH_REDIS_REST_URL && upstashEnv?.UPSTASH_REDIS_REST_TOKEN);
+  const harvesterEnabled = shouldCheckToggle
+    ? await isHarvesterNodesEnabled(upstashEnv ? { ...upstashEnv, DB: db } : { DB: db })
+    : true;
 
-  // Merge Turso offloaded harvested_nodes with D1 admin/donated outbounds when Turso is configured
+  // Merge Turso offloaded harvested_nodes with D1 admin/donated outbounds ONLY when Turso
+  // actually has active rows. Never let an empty Turso `[]` wipe out active D1 harvested nodes!
   let mergedDonatedRaw: DonatedOutboundRow[] = donatedRaw;
-  if (isTursoConfigured(upstashEnv)) {
+  if (harvesterEnabled && isTursoConfigured(upstashEnv)) {
     const tursoHarvested = await fetchActiveHarvestedNodesFromTurso(upstashEnv);
-    if (tursoHarvested !== null) {
+    if (tursoHarvested !== null && tursoHarvested.length > 0) {
       const d1AdminAndCommunity = donatedRaw.filter((row) => Number(row.is_harvested || 0) !== 1);
-      const seenFp = new Set<string>();
-      const seenHost = new Set<string>();
+      const seenKeys = new Set<string>();
       const combined: DonatedOutboundRow[] = [];
 
       for (const row of [...d1AdminAndCommunity, ...tursoHarvested]) {
-        const fp = (row.fingerprint_sha256 || '').trim().toLowerCase();
-        const hostKey = `${String(row.protocol || '').toLowerCase()}|${String(row.server_address || '').toLowerCase()}|${Number(row.server_port || 0)}`;
-        if (fp && seenFp.has(fp)) continue;
-        if (seenHost.has(hostKey)) continue;
-        if (fp) seenFp.add(fp);
-        seenHost.add(hostKey);
+        const dedupKey = computeNodeDedupKey(row);
+        if (seenKeys.has(dedupKey)) continue;
+        seenKeys.add(dedupKey);
+        combined.push(row);
+      }
+      mergedDonatedRaw = combined;
+    } else if (tursoHarvested !== null && tursoHarvested.length === 0) {
+      // Preserve active D1 rows (including is_harvested=1) when Turso is empty
+      const seenKeys = new Set<string>();
+      const combined: DonatedOutboundRow[] = [];
+      for (const row of donatedRaw) {
+        const dedupKey = computeNodeDedupKey(row);
+        if (seenKeys.has(dedupKey)) continue;
+        seenKeys.add(dedupKey);
         combined.push(row);
       }
       mergedDonatedRaw = combined;
     }
+  } else if (!harvesterEnabled) {
+    mergedDonatedRaw = donatedRaw.filter((row) => Number(row.is_harvested || 0) !== 1);
   }
 
-  const donated = filterEligibleActiveDonatedNodes(mergedDonatedRaw, nowMs);
+  const { eligible: donated, diagnostics: filterDiag } =
+    filterEligibleActiveDonatedNodesWithDiagnostics(mergedDonatedRaw, nowMs, {
+      harvesterEnabled,
+    });
+  if (mergedDonatedRaw.length > 0 && donated.length === 0) {
+    console.warn(
+      '[Sentra Node Funnel Drop]',
+      JSON.stringify({
+        stage: 'after_status_and_staleness_filter',
+        raw_db_nodes: mergedDonatedRaw.length,
+        harvester_enabled: harvesterEnabled,
+        after_status_and_staleness_filter: 0,
+        rejection_reasons: filterDiag.rejection_reasons,
+      })
+    );
+  }
   const core = ((coreRes?.results || []) as unknown) as OutboundRow[];
   return { donated, core };
 }
@@ -341,25 +449,50 @@ export async function getCachedActiveNodesPool(
   db: D1Database,
   kv?: KVNamespace,
   nowMs: number = Date.now(),
-  upstashEnv?: UpstashEnvLike | null
+  upstashEnv?: UpstashEnvLike | null,
+  options: { forceRefresh?: boolean } = {}
 ): Promise<ActiveNodesPoolSnapshot> {
   const store = getStore(db);
+  const forceRefresh = Boolean(options.forceRefresh);
   const hasRedis = Boolean(
     upstashEnv?.UPSTASH_REDIS_REST_URL && upstashEnv?.UPSTASH_REDIS_REST_TOKEN
   );
 
+  let previousRedisSnap: ActiveNodesPoolSnapshot | null = null;
   if (hasRedis) {
-    const redisSnap = await upstashGetJson<ActiveNodesPoolSnapshot>(
+    previousRedisSnap = await upstashGetJson<ActiveNodesPoolSnapshot>(
       upstashEnv,
       UPSTASH_CACHE_KEY_ACTIVE_NODES
     );
+    // Never trust or serve a poisoned empty snapshot from Upstash Redis
     if (
-      redisSnap &&
-      typeof redisSnap.version === 'string' &&
-      Array.isArray(redisSnap.donated) &&
-      Array.isArray(redisSnap.core)
+      !forceRefresh &&
+      previousRedisSnap &&
+      typeof previousRedisSnap.version === 'string' &&
+      Array.isArray(previousRedisSnap.donated) &&
+      Array.isArray(previousRedisSnap.core) &&
+      hasAnyRealActiveNode(previousRedisSnap.donated, previousRedisSnap.core)
     ) {
-      if (!hasAnyRealActiveNode(redisSnap.donated, redisSnap.core)) {
+      if (store.lastPoolVersion !== previousRedisSnap.version) {
+        store.lastPoolVersion = previousRedisSnap.version;
+        store.compiledSingbox.clear();
+        store.compiledV2Ray.clear();
+      }
+      return previousRedisSnap;
+    }
+  }
+
+  if (forceRefresh) {
+    await invalidateActiveNodesKvCache(db, kv).catch(() => undefined);
+  }
+
+  const { snapshot, source } = await getOrLoadActiveNodesCache(
+    db,
+    kv,
+    async () => {
+      let { donated, core } = await queryAndMergeActivePoolFromL3(db, nowMs, upstashEnv);
+
+      if (!hasAnyRealActiveNode(donated, core)) {
         const lastCheck = getLastZeroNodeCheckMs(db);
         if (nowMs - lastCheck >= ZERO_NODE_RECHECK_COOLDOWN_MS) {
           setLastZeroNodeCheckMs(db, nowMs);
@@ -373,43 +506,8 @@ export async function getCachedActiveNodesPool(
             { nowMs }
           );
           if (probeOutcome.promotedD1 + probeOutcome.promotedTurso > 0) {
-            await invalidateNodesCache(db, kv, null, upstashEnv);
-          } else {
-            return redisSnap;
+            ({ donated, core } = await queryAndMergeActivePoolFromL3(db, nowMs, upstashEnv));
           }
-        } else {
-          return redisSnap;
-        }
-      } else {
-        if (store.lastPoolVersion !== redisSnap.version) {
-          store.lastPoolVersion = redisSnap.version;
-          store.compiledSingbox.clear();
-          store.compiledV2Ray.clear();
-        }
-        return redisSnap;
-      }
-    }
-  }
-
-  const { snapshot, source } = await getOrLoadActiveNodesCache(
-    db,
-    kv,
-    async () => {
-      let { donated, core } = await queryAndMergeActivePoolFromL3(db, nowMs, upstashEnv);
-
-      if (!hasAnyRealActiveNode(donated, core)) {
-        setLastZeroNodeCheckMs(db, nowMs);
-        const probeOutcome = await inspectAndPromoteWhenZeroActiveNodes(
-          {
-            DB: db,
-            TURSO_DATABASE_URL: upstashEnv?.TURSO_DATABASE_URL,
-            TURSO_AUTH_TOKEN: upstashEnv?.TURSO_AUTH_TOKEN,
-            GITHUB_TOKEN: upstashEnv?.GITHUB_TOKEN,
-          },
-          { nowMs }
-        );
-        if (probeOutcome.promotedD1 + probeOutcome.promotedTurso > 0) {
-          ({ donated, core } = await queryAndMergeActivePoolFromL3(db, nowMs, upstashEnv));
         }
       }
 
@@ -430,13 +528,32 @@ export async function getCachedActiveNodesPool(
     store.compiledV2Ray.clear();
   }
 
-  if (hasRedis && (source === 'l3' || source === 'l2' || source === 'l1')) {
+  // Never cache empty pools in Upstash Redis; when active node count/version changed from a
+  // previously cached snapshot, refresh Redis AND bump `sub_v` so subscription caches update.
+  if (
+    hasRedis &&
+    (forceRefresh || source === 'l3' || source === 'l2') &&
+    hasAnyRealActiveNode(snapshot.donated, snapshot.core)
+  ) {
+    const prevCount = previousRedisSnap
+      ? (Array.isArray(previousRedisSnap.donated) ? previousRedisSnap.donated.length : 0) +
+        (Array.isArray(previousRedisSnap.core) ? previousRedisSnap.core.length : 0)
+      : -1;
+    const nextCount = snapshot.donated.length + snapshot.core.length;
+    const versionChanged =
+      previousRedisSnap !== null &&
+      (previousRedisSnap.version !== snapshot.version || prevCount !== nextCount);
+
     await upstashSetJson(
       upstashEnv,
       UPSTASH_CACHE_KEY_ACTIVE_NODES,
       snapshot,
       UPSTASH_ACTIVE_NODES_TTL_SEC
     ).catch(() => false);
+
+    if (versionChanged) {
+      await bumpSubCacheEpochRedis(upstashEnv).catch(() => false);
+    }
   }
 
   return snapshot;
@@ -502,16 +619,23 @@ export function filterPoolForMode(
   const loc = (locationCode || '').trim().toUpperCase();
 
   const matchesMode = (row: DonatedOutboundRow): boolean => {
+    const tierStr = String(row.assigned_tier || '').trim().toLowerCase();
+    const hasNoExplicitFlags =
+      !tierStr &&
+      row.allow_web === undefined &&
+      row.allow_download === undefined &&
+      row.allow_gaming === undefined &&
+      row.allow_static_ip === undefined;
     if (mode === 'static_ip') {
-      return row.allow_static_ip === 1 || row.assigned_tier === 'static_ip';
+      return row.allow_static_ip === 1 || tierStr === 'static_ip' || tierStr === 'all';
     }
     if (mode === 'gaming') {
-      return row.allow_gaming === 1 || row.assigned_tier === 'gaming';
+      return row.allow_gaming === 1 || tierStr === 'gaming' || tierStr === 'all';
     }
     if (mode === 'download') {
-      return row.allow_download === 1 || row.assigned_tier === 'download';
+      return hasNoExplicitFlags || row.allow_download === 1 || tierStr === 'download' || tierStr === 'all';
     }
-    return row.allow_web === 1 || row.assigned_tier === 'web_browsing';
+    return hasNoExplicitFlags || row.allow_web === 1 || tierStr === 'web_browsing' || tierStr === 'all';
   };
 
   let donated = pool.donated.filter((row) => {
@@ -622,8 +746,16 @@ export async function getCachedCompiledSingbox(
     onError: options.onError,
   });
   const json = JSON.stringify(config);
-
-  setBoundedMap(store.compiledSingbox, cacheKey, { config, json }, MAX_COMPILED_VARIANTS);
+  const rawOutbounds = Array.isArray(config.outbounds)
+    ? (config.outbounds as Array<Record<string, unknown>>)
+    : [];
+  const hasRealProxyOutbound = rawOutbounds.some((ob) => {
+    const t = String(ob.type || '').trim().toLowerCase();
+    return Boolean(t) && t !== 'selector' && t !== 'urltest' && t !== 'direct' && t !== 'block' && t !== 'dns';
+  });
+  if (hasRealProxyOutbound) {
+    setBoundedMap(store.compiledSingbox, cacheKey, { config, json }, MAX_COMPILED_VARIANTS);
+  }
   return { config, json, poolVersion: pool.version };
 }
 
@@ -696,7 +828,9 @@ export async function getCachedV2RayBase64(
 
   const { donated, core } = filterPoolForMode(pool, mode, locationCode);
   const base64 = compileV2RaySubscriptionBase64(donated, core);
-  setBoundedMap(store.compiledV2Ray, cacheKey, base64, MAX_COMPILED_VARIANTS);
+  if (base64.trim().length > 0) {
+    setBoundedMap(store.compiledV2Ray, cacheKey, base64, MAX_COMPILED_VARIANTS);
+  }
   return { base64, poolVersion: pool.version };
 }
 

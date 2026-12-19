@@ -191,7 +191,7 @@ function seedBaseData(sqlite: DatabaseSync) {
          gemini_ok, trading_safe, allocation_mode
        ) VALUES (
          10, 'DE-KV-1', 'vless', '198.51.100.42', 443,
-         '{"type":"vless","tag":"DE-KV-1","server":"198.51.100.42","server_port":443,"uuid":"11111111-1111-1111-1111-111111111111"}',
+         '{"type":"vless","tag":"DE-KV-1","server":"198.51.100.42","server_port":443,"uuid":"11111111-1111-1111-1111-111111111111","tls":{"enabled":true,"server_name":"cdn.example.com"}}',
          45, 50.0, 90, 'web_browsing', 95,
          'active', 0, 'vless://11111111-1111-1111-1111-111111111111@198.51.100.42:443?security=tls#DE-KV-1',
          'fp-kv-10', 1, 'Germany KV', 'DE', 'Germany 🇩🇪', 1, 1, 0, 1, 1, 1, 'auto'

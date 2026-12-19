@@ -24,6 +24,7 @@ import {
 import {
   buildValidatedCoreNode,
   buildValidatedSubscriptionNode,
+  parseProxyUriToSingboxOutbound,
 } from './subscriptionFormatter.ts';
 import type {
   ClientPlatform,
@@ -366,10 +367,65 @@ export interface CompileClientOptions {
   onError?: (source: string, errorDetails: string) => void;
 }
 
+function resolveValidatedOutboundFromRow(
+  dob: DonatedOutboundRow,
+  sourceLabel: string,
+  onError?: (source: string, errorDetails: string) => void
+): Record<string, unknown> | null {
+  const bypassConditions = Number(dob.bypass_conditions || 0) === 1;
+  const rawJson =
+    dob.compiled_outbound_json && dob.compiled_outbound_json.trim().length > 0
+      ? dob.compiled_outbound_json
+      : dob.config_json;
+
+  let jsonError: string | null = null;
+  if (typeof rawJson === 'string' && rawJson.trim().length > 0) {
+    try {
+      const parsed = JSON.parse(rawJson) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Object.keys(parsed).length > 0) {
+        const validated = validateSingboxOutbound(parsed, { bypassConditions });
+        if (validated.ok) {
+          return parsed;
+        }
+        jsonError = validated.error;
+      } else {
+        jsonError = 'empty_outbound_json';
+      }
+    } catch (err) {
+      jsonError = err instanceof Error ? err.message : String(err);
+    }
+  } else {
+    jsonError = 'missing_outbound_json';
+  }
+
+  // Fallback: parse valid raw_link so URI-only rows with empty/broken JSON are never silently dropped
+  const rawLink = typeof dob.raw_link === 'string' ? dob.raw_link.trim() : '';
+  if (rawLink) {
+    const parsedFromUri = parseProxyUriToSingboxOutbound(rawLink, 0);
+    if (parsedFromUri) {
+      const validatedUri = validateSingboxOutbound(parsedFromUri, { bypassConditions });
+      if (validatedUri.ok) {
+        return parsedFromUri;
+      }
+      onError?.(
+        sourceLabel,
+        `Skipped non-compliant outbound (id=${dob.id}, tag=${dob.tag}): json=${jsonError}; raw_link=${validatedUri.error}`
+      );
+      return null;
+    }
+  }
+
+  onError?.(
+    sourceLabel,
+    `Skipped non-compliant outbound (id=${dob.id}, tag=${dob.tag}): ${jsonError}`
+  );
+  return null;
+}
+
 /**
  * Compiles a strict sing-box 1.12+ / 1.14+ compliant client configuration JSON:
- * - Reads ONLY precompiled `compiled_outbound_json` (legacy fallback: `config_json`)
- *   and never re-parses raw proxy links at request time
+ * - Reads precompiled `compiled_outbound_json` (legacy fallback: `config_json`) and falls
+ *   back to parsing valid `raw_link` when JSON is empty/malformed/non-compliant
  * - Validates every outbound against the strict sing-box 1.14+ protocol/transport whitelist
  * - Uses typed `dns.servers` with `{ type: "fakeip", tag: "dns-fakeip", ... }`
  * - Uses modern `route.rules` actions (`{ action: "sniff" }`, `{ protocol: "dns", action: "hijack-dns" }`)
@@ -417,44 +473,25 @@ export function compileClientSingboxConfig(
   const concreteOutbounds: Record<string, unknown>[] = [];
   const tagAllocator = createUniqueTagAllocator(['Sentra Select', 'Sentra Auto', 'direct']);
 
-  // 1. Healthy precompiled official & community donated outbounds (never re-parses raw_link;
-  //    clones raw outbound non-destructively and overwrites ONLY `tag`)
+  // 1. Healthy precompiled official & community donated outbounds (falls back to parsing
+  //    raw_link when JSON is empty/malformed/non-compliant so URI-only rows are never dropped)
   for (const dob of donatedOutbounds) {
-    if (dob.status && dob.status !== 'active') continue;
-    const rawJson =
-      dob.compiled_outbound_json && dob.compiled_outbound_json.trim().length > 0
-        ? dob.compiled_outbound_json
-        : dob.config_json;
-    try {
-      const parsed = JSON.parse(rawJson) as Record<string, unknown>;
-      const bypassConditions = Number(dob.bypass_conditions || 0) === 1;
-      const validated = validateSingboxOutbound(parsed, { bypassConditions });
-      if (!validated.ok) {
-        options.onError?.(
-          'singboxCompiler.ts',
-          `Skipped non-compliant outbound (id=${dob.id}, tag=${dob.tag}): ${validated.error}`
-        );
-        continue;
-      }
-      const tag =
-        typeof dob.display_name === 'string' && dob.display_name.trim().length > 0
-          ? tagAllocator.reserveExact(dob.display_name.trim())
-          : dob.label && dob.label.trim().length > 0
-          ? tagAllocator.reserveExact(`${dob.is_official === 1 ? '👑 ' : '🤝 '}${dob.label.trim()}`)
-          : tagAllocator.reserveForNode({
-              countryCode: dob.country_code,
-              countryName: dob.country_name,
-            })!;
-      const renamedOutbound = renameOutboundNonDestructively(parsed, tag);
-      outboundTags.push(tag);
-      concreteOutbounds.push(sanitizeOutboundTlsFields(renamedOutbound));
-    } catch (err) {
-      const detail = err instanceof Error ? err.message : String(err);
-      options.onError?.(
-        'singboxCompiler.ts',
-        `Malformed precompiled outbound JSON (id=${dob.id}, tag=${dob.tag}): ${detail}`
-      );
-    }
+    const normalizedStatus = String(dob.status || '').trim().toLowerCase();
+    if (normalizedStatus && normalizedStatus !== 'active') continue;
+    const parsed = resolveValidatedOutboundFromRow(dob, 'singboxCompiler.ts', options.onError);
+    if (!parsed) continue;
+    const tag =
+      typeof dob.display_name === 'string' && dob.display_name.trim().length > 0
+        ? tagAllocator.reserveExact(dob.display_name.trim())
+        : dob.label && dob.label.trim().length > 0
+        ? tagAllocator.reserveExact(`${dob.is_official === 1 ? '👑 ' : '🤝 '}${dob.label.trim()}`)
+        : tagAllocator.reserveForNode({
+            countryCode: dob.country_code,
+            countryName: dob.country_name,
+          })!;
+    const renamedOutbound = renameOutboundNonDestructively(parsed, tag);
+    outboundTags.push(tag);
+    concreteOutbounds.push(sanitizeOutboundTlsFields(renamedOutbound));
   }
 
   // 2. Active non-loopback core outbounds (strictly whitelisted protocols)
@@ -968,30 +1005,54 @@ export function filterDonatedForPlanTier(
   donated: DonatedOutboundRow[],
   planTier: PlanTier
 ): DonatedOutboundRow[] {
-  const active = donated.filter((row) => !row.status || row.status === 'active');
+  const active = donated.filter((row) => {
+    const st = String(row.status || '').trim().toLowerCase();
+    return !st || st === 'active';
+  });
   if (planTier === 'flow_plus') {
     return active;
   }
+  const hasExplicitTierOrAllowFlags = (row: DonatedOutboundRow): boolean => {
+    const tierStr = String(row.assigned_tier || '').trim().toLowerCase();
+    if (tierStr) return true;
+    return (
+      row.allow_web !== undefined ||
+      row.allow_download !== undefined ||
+      row.allow_gaming !== undefined ||
+      row.allow_static_ip !== undefined
+    );
+  };
   if (planTier === 'pro') {
-    return active.filter(
-      (row) =>
+    return active.filter((row) => {
+      if (!hasExplicitTierOrAllowFlags(row)) return true;
+      const tierStr = String(row.assigned_tier || '').trim().toLowerCase();
+      return (
         row.allow_web === 1 ||
         row.allow_download === 1 ||
         row.allow_static_ip === 1 ||
-        row.assigned_tier === 'all' ||
-        row.assigned_tier === 'web_browsing' ||
-        row.assigned_tier === 'download' ||
-        row.assigned_tier === 'static_ip'
-    );
+        tierStr === 'all' ||
+        tierStr === 'web_browsing' ||
+        tierStr === 'download' ||
+        tierStr === 'static_ip' ||
+        (!tierStr &&
+          row.allow_web !== 0 &&
+          row.allow_download !== 0 &&
+          row.allow_static_ip !== 0)
+      );
+    });
   }
-  return active.filter(
-    (row) =>
+  return active.filter((row) => {
+    if (!hasExplicitTierOrAllowFlags(row)) return true;
+    const tierStr = String(row.assigned_tier || '').trim().toLowerCase();
+    return (
       row.allow_web === 1 ||
       row.allow_download === 1 ||
-      row.assigned_tier === 'all' ||
-      row.assigned_tier === 'web_browsing' ||
-      row.assigned_tier === 'download'
-  );
+      tierStr === 'all' ||
+      tierStr === 'web_browsing' ||
+      tierStr === 'download' ||
+      (!tierStr && row.allow_web !== 0 && row.allow_download !== 0)
+    );
+  });
 }
 
 /**
@@ -1086,7 +1147,7 @@ export function compileIosSingboxProfile(
   options: CompileIosProfileOptions = {}
 ): { config: Record<string, unknown>; nodeCount: number } {
   const planTier: PlanTier = options.planTier || 'free';
-  const maxPerCountry = Math.max(1, Math.min(20, Math.floor(options.maxPerCountry ?? 5)));
+  const maxPerCountry = Math.max(1, Math.min(200, Math.floor(options.maxPerCountry ?? 50)));
 
   const tierDonated = filterDonatedForPlanTier(donatedOutbounds, planTier).sort((a, b) => {
     const scoreA = computeEffectiveNodeScore(a.health_score, a.client_fail_reports);
@@ -1112,39 +1173,19 @@ export function compileIosSingboxProfile(
   const concreteOutbounds: Record<string, unknown>[] = [];
 
   for (const dob of tierDonated) {
-    const rawJson =
-      dob.compiled_outbound_json && dob.compiled_outbound_json.trim().length > 0
-        ? dob.compiled_outbound_json
-        : dob.config_json;
-    try {
-      const parsed = JSON.parse(rawJson) as Record<string, unknown>;
-      const bypassConditions = Number(dob.bypass_conditions || 0) === 1;
-      const validated = validateSingboxOutbound(parsed, { bypassConditions });
-      if (!validated.ok) {
-        options.onError?.(
-          'singboxCompiler.ts (iOS)',
-          `Skipped non-compliant outbound (id=${dob.id}): ${validated.error}`
-        );
-        continue;
-      }
-      const cleanTag = tagAllocator.reserveForNode({
-        displayName: dob.display_name,
-        countryCode: dob.country_code,
-        countryName: dob.country_name,
-        maxPerCountry,
-      });
-      if (!cleanTag) continue;
+    const parsed = resolveValidatedOutboundFromRow(dob, 'singboxCompiler.ts (iOS)', options.onError);
+    if (!parsed) continue;
+    const cleanTag = tagAllocator.reserveForNode({
+      displayName: dob.display_name,
+      countryCode: dob.country_code,
+      countryName: dob.country_name,
+      maxPerCountry,
+    });
+    if (!cleanTag) continue;
 
-      const renamedOutbound = renameOutboundNonDestructively(parsed, cleanTag);
-      outboundTags.push(cleanTag);
-      concreteOutbounds.push(sanitizeOutboundTlsFields(renamedOutbound));
-    } catch (err) {
-      const detail = err instanceof Error ? err.message : String(err);
-      options.onError?.(
-        'singboxCompiler.ts (iOS)',
-        `Malformed outbound JSON (id=${dob.id}): ${detail}`
-      );
-    }
+    const renamedOutbound = renameOutboundNonDestructively(parsed, cleanTag);
+    outboundTags.push(cleanTag);
+    concreteOutbounds.push(sanitizeOutboundTlsFields(renamedOutbound));
   }
 
   const hasRealNodes =
@@ -1380,8 +1421,11 @@ export function compileIosTierExportConfig(
   const sortHealthyDonated = (rows: DonatedOutboundRow[]): DonatedOutboundRow[] =>
     rows
       .filter((row) => {
-        if (row.status && row.status !== 'active') return false;
-        const baseHealth = row.health_score ?? 100;
+        const st = String(row.status || '').trim().toLowerCase();
+        if (st && st !== 'active') return false;
+        const baseHealth = typeof row.health_score === 'number' && Number.isFinite(row.health_score)
+          ? row.health_score
+          : 100;
         if (baseHealth <= 0) return false;
         return computeEffectiveNodeScore(baseHealth, row.client_fail_reports) > 0;
       })
@@ -1427,36 +1471,20 @@ export function compileIosTierExportConfig(
   const concreteOutbounds: Record<string, unknown>[] = [];
 
   for (const dob of healthyTierDonated) {
-    const rawJson =
-      dob.compiled_outbound_json && dob.compiled_outbound_json.trim().length > 0
-        ? dob.compiled_outbound_json
-        : dob.config_json;
-    try {
-      const parsed = JSON.parse(rawJson) as Record<string, unknown>;
-      const bypassConditions = Number(dob.bypass_conditions || 0) === 1;
-      const validated = validateSingboxOutbound(parsed, { bypassConditions });
-      if (!validated.ok) {
-        options.onError?.(
-          'singboxCompiler.ts (iOS Export)',
-          `Skipped non-compliant outbound (id=${dob.id}): ${validated.error}`
-        );
-        continue;
-      }
-      const cleanTag = tagAllocator.reserveForNode({
-        displayName: dob.display_name,
-        countryCode: dob.country_code,
-        countryName: dob.country_name,
-      })!;
-      const renamedOutbound = renameOutboundNonDestructively(parsed, cleanTag);
-      outboundTags.push(cleanTag);
-      concreteOutbounds.push(sanitizeOutboundTlsFields(renamedOutbound));
-    } catch (err) {
-      const detail = err instanceof Error ? err.message : String(err);
-      options.onError?.(
-        'singboxCompiler.ts (iOS Export)',
-        `Malformed outbound JSON (id=${dob.id}): ${detail}`
-      );
-    }
+    const parsed = resolveValidatedOutboundFromRow(
+      dob,
+      'singboxCompiler.ts (iOS Export)',
+      options.onError
+    );
+    if (!parsed) continue;
+    const cleanTag = tagAllocator.reserveForNode({
+      displayName: dob.display_name,
+      countryCode: dob.country_code,
+      countryName: dob.country_name,
+    })!;
+    const renamedOutbound = renameOutboundNonDestructively(parsed, cleanTag);
+    outboundTags.push(cleanTag);
+    concreteOutbounds.push(sanitizeOutboundTlsFields(renamedOutbound));
   }
 
   const hasRealNodes =

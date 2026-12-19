@@ -270,6 +270,11 @@ const TURSO_DDL_STATEMENTS: readonly string[] = [
     UNIQUE(protocol, server_address, server_port)
   )`,
   `CREATE INDEX IF NOT EXISTS idx_domestic_relays_active ON domestic_relays(is_active, is_transit_only, updated_at DESC)`,
+  `CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  )`,
 ];
 
 type TursoClientFactory = (config: { url: string; authToken: string }) => TursoClientLike;
@@ -383,7 +388,98 @@ export async function ensureTursoClientReady(
 }
 
 function rowField(row: Record<string, unknown>, key: string): unknown {
-  return row[key];
+  if (key in row) return row[key];
+  const lower = key.toLowerCase();
+  for (const k of Object.keys(row)) {
+    if (k.toLowerCase() === lower) return row[k];
+  }
+  return undefined;
+}
+
+function pickRowField(row: Record<string, unknown>, keys: readonly string[]): unknown {
+  for (const key of keys) {
+    const val = rowField(row, key);
+    if (val !== undefined && val !== null && !(typeof val === 'string' && val.trim() === '')) {
+      return val;
+    }
+  }
+  return undefined;
+}
+
+function extractEndpointFromJsonOrUri(
+  jsonRaw: string | null,
+  uriRaw: string | null
+): { protocol?: string; server?: string; port?: number } {
+  if (jsonRaw) {
+    try {
+      const parsed = JSON.parse(jsonRaw) as Record<string, unknown>;
+      const proto = typeof parsed.type === 'string'
+        ? parsed.type
+        : typeof parsed.protocol === 'string'
+        ? parsed.protocol
+        : undefined;
+      const server = typeof parsed.server === 'string' ? parsed.server.trim() : undefined;
+      const portNum = Number(parsed.server_port ?? parsed.port ?? 0);
+      return {
+        protocol: proto ? proto.trim().toLowerCase() : undefined,
+        server: server || undefined,
+        port: Number.isInteger(portNum) && portNum > 0 && portNum <= 65535 ? portNum : undefined,
+      };
+    } catch {
+      // fall through to URI extraction
+    }
+  }
+  if (uriRaw) {
+    const trimmedUri = uriRaw.trim();
+    const m = /^(vless|vmess|trojan|hy2|hysteria2|tuic|ss):\/\//i.exec(trimmedUri);
+    if (m) {
+      const scheme = m[1].toLowerCase();
+      const protocol = scheme === 'ss' ? 'shadowsocks' : scheme === 'hy2' ? 'hysteria2' : scheme;
+      if (scheme === 'ss' && !trimmedUri.slice('ss://'.length).split('#')[0].includes('@')) {
+        try {
+          const rawB64 = trimmedUri
+            .slice('ss://'.length)
+            .split('#')[0]
+            .split('?')[0]
+            .replace(/-/g, '+')
+            .replace(/_/g, '/');
+          const pad = rawB64.length % 4 === 0 ? '' : '='.repeat(4 - (rawB64.length % 4));
+          const decoded = atob(rawB64 + pad);
+          const atIdx = decoded.lastIndexOf('@');
+          if (atIdx > 0) {
+            const hostPort = decoded.slice(atIdx + 1);
+            const colonIdx = hostPort.lastIndexOf(':');
+            if (colonIdx > 0) {
+              const server = hostPort.slice(0, colonIdx).replace(/^\[|\]$/g, '').trim();
+              const portNum = Number(hostPort.slice(colonIdx + 1));
+              return {
+                protocol,
+                server: server || undefined,
+                port: Number.isInteger(portNum) && portNum > 0 && portNum <= 65535 ? portNum : undefined,
+              };
+            }
+          }
+        } catch {
+          return { protocol };
+        }
+      }
+      if (protocol !== 'vmess') {
+        try {
+          const parsed = new URL(trimmedUri.replace(/^(vless|trojan|hy2|hysteria2|tuic|ss):\/\//i, 'http://'));
+          const portNum = Number(parsed.port || 0);
+          return {
+            protocol,
+            server: parsed.hostname.replace(/^\[|\]$/g, '') || undefined,
+            port: Number.isInteger(portNum) && portNum > 0 && portNum <= 65535 ? portNum : undefined,
+          };
+        } catch {
+          return { protocol };
+        }
+      }
+      return { protocol };
+    }
+  }
+  return {};
 }
 
 function mapTursoRowToDonatedOutbound(row: Record<string, unknown>, index: number): DonatedOutboundRow {
@@ -392,44 +488,97 @@ function mapTursoRowToDonatedOutbound(row: Record<string, unknown>, index: numbe
     Number.isSafeInteger(rawId) && rawId > 0
       ? TURSO_HARVESTED_ID_OFFSET + rawId
       : TURSO_HARVESTED_ID_OFFSET + index + 1;
-  const latency = Number(rowField(row, 'latency_ms') ?? rowField(row, 'avg_latency_ms') ?? 0);
-  const avgLatency = Number(rowField(row, 'avg_latency_ms') ?? latency);
-  const quality = Number(rowField(row, 'quality_score') ?? rowField(row, 'health_score') ?? 80);
-  const health = Number(rowField(row, 'health_score') ?? quality);
+
+  const rawConfigVal = pickRowField(row, ['config_json', 'config', 'outbound_json', 'outbound']);
+  const rawCompiledVal = pickRowField(row, ['compiled_outbound_json', 'outbound_json', 'outbound', 'config_json', 'config']);
+  const rawLinkVal = pickRowField(row, ['raw_link', 'uri', 'link', 'url']);
+  const configJson = typeof rawConfigVal === 'string' ? rawConfigVal : '{}';
+  const compiledJson = typeof rawCompiledVal === 'string' ? rawCompiledVal : configJson;
+  const rawLink = typeof rawLinkVal === 'string' ? rawLinkVal.trim() || null : null;
+
+  const inferred = extractEndpointFromJsonOrUri(
+    compiledJson !== '{}' ? compiledJson : configJson !== '{}' ? configJson : null,
+    rawLink
+  );
+
+  const rawProto = String(
+    pickRowField(row, ['protocol', 'type']) || inferred.protocol || 'vless'
+  )
+    .trim()
+    .toLowerCase();
+  const protocol = rawProto === 'ss' ? 'shadowsocks' : rawProto === 'hy2' ? 'hysteria2' : rawProto;
+
+  const serverAddress = String(
+    pickRowField(row, ['server_address', 'server', 'host', 'address']) || inferred.server || ''
+  ).trim();
+  const portVal = Number(pickRowField(row, ['server_port', 'port']) ?? inferred.port ?? 0);
+  const serverPort = Number.isInteger(portVal) && portVal >= 1 && portVal <= 65535 ? portVal : 443;
+
+  const latency = Number(
+    pickRowField(row, ['latency_ms', 'avg_latency_ms', 'ping_ms', 'ping']) ?? 0
+  );
+  const avgLatency = Number(pickRowField(row, ['avg_latency_ms']) ?? latency);
+  const rawQuality = pickRowField(row, ['quality_score', 'score']);
+  const rawHealth = pickRowField(row, ['health_score']);
+  const quality = rawQuality !== undefined ? Number(rawQuality) : rawHealth !== undefined ? Number(rawHealth) : 80;
+  const healthNum = rawHealth !== undefined ? Number(rawHealth) : quality;
+  const healthScore = Number.isFinite(healthNum) ? Math.max(0, Math.min(100, healthNum)) : 80;
+
+  const rawStatus = pickRowField(row, ['status']);
+  const normalizedStatus = typeof rawStatus === 'string' ? rawStatus.trim().toLowerCase() : 'active';
+  const status = (normalizedStatus || 'active') as DonatedOutboundRow['status'];
+
+  const rawTag = String(
+    pickRowField(row, ['tag', 'display_name', 'label', 'name']) || 'Harvested Node'
+  ).trim();
+  const rawLabel = String(
+    pickRowField(row, ['label', 'display_name', 'name', 'tag']) || rawTag
+  ).trim();
+  const rawDisplayName = String(
+    pickRowField(row, ['display_name', 'name', 'label', 'tag']) || rawTag
+  ).trim();
+  const rawTier = pickRowField(row, ['assigned_tier', 'tier', 'category']);
+  const assignedTier = typeof rawTier === 'string' ? rawTier.trim().toLowerCase() || 'web_browsing' : 'web_browsing';
+
+  const rawVerifiedAt = pickRowField(row, ['last_verified_at', 'verified_at']);
+  const rawCheckedAt = pickRowField(row, ['last_checked_at', 'checked_at']);
+  const rawOnlineAt = pickRowField(row, ['last_online_at', 'online_at']);
+  const rawUpdatedAt = pickRowField(row, ['updated_at']);
+  const rawCreatedAt = pickRowField(row, ['created_at']);
+
+  const allowWebRaw = rowField(row, 'allow_web');
+  const allowDownloadRaw = rowField(row, 'allow_download');
+  const allowGamingRaw = rowField(row, 'allow_gaming');
+  const allowStaticRaw = rowField(row, 'allow_static_ip');
 
   return {
     id: safeId,
     donor_user_id: null,
-    tag: String(rowField(row, 'tag') || 'Harvested Node'),
-    label: String(rowField(row, 'label') || rowField(row, 'tag') || 'Harvested Node'),
-    display_name: String(
-      rowField(row, 'display_name') || rowField(row, 'tag') || 'Harvested Node'
-    ),
-    protocol: String(rowField(row, 'protocol') || 'vless'),
-    server_address: String(rowField(row, 'server_address') || ''),
-    server_port: Number(rowField(row, 'server_port') || 443),
-    config_json: String(rowField(row, 'config_json') || '{}'),
-    compiled_outbound_json:
-      typeof rowField(row, 'compiled_outbound_json') === 'string'
-        ? String(rowField(row, 'compiled_outbound_json'))
-        : String(rowField(row, 'config_json') || '{}'),
+    tag: rawTag,
+    label: rawLabel,
+    display_name: rawDisplayName,
+    protocol,
+    server_address: serverAddress,
+    server_port: serverPort,
+    config_json: configJson,
+    compiled_outbound_json: compiledJson,
     validation_error: null,
-    latency_ms: latency,
-    avg_latency_ms: avgLatency,
+    latency_ms: Number.isFinite(latency) ? latency : 0,
+    avg_latency_ms: Number.isFinite(avgLatency) ? avgLatency : 0,
     speed_mbps: Number(rowField(row, 'speed_mbps') || 0),
-    speed_score: Number(rowField(row, 'speed_score') || 50),
+    speed_score: Number(rowField(row, 'speed_score') ?? 50),
     jitter_ms: Number(rowField(row, 'jitter_ms') || 0),
-    assigned_tier: 'web_browsing',
-    quality_score: quality,
-    health_score: Math.max(1, Math.min(100, health)),
-    status: 'active',
+    assigned_tier: assignedTier,
+    quality_score: Number.isFinite(quality) ? quality : 80,
+    health_score: healthScore,
+    status,
     fail_count: Number(rowField(row, 'consecutive_failures') || 0),
     consecutive_failures: Number(rowField(row, 'consecutive_failures') || 0),
     consecutive_passes: Math.max(1, Number(rowField(row, 'consecutive_passes') || 1)),
     quarantine_until: null,
     score_history_json: null,
     client_fail_reports: 0,
-    raw_link: typeof rowField(row, 'raw_link') === 'string' ? String(rowField(row, 'raw_link')) : null,
+    raw_link: rawLink,
     rejection_reason: null,
     fingerprint_sha256:
       typeof rowField(row, 'fingerprint_sha256') === 'string'
@@ -438,27 +587,19 @@ function mapTursoRowToDonatedOutbound(row: Record<string, unknown>, index: numbe
     offline_since: null,
     is_official: 0,
     is_harvested: 1,
-    country_code: String(rowField(row, 'country_code') || 'XX'),
-    country_name: String(rowField(row, 'country_name') || 'Global 🌐'),
-    allow_web: Number(rowField(row, 'allow_web') ?? 1),
-    allow_download: Number(rowField(row, 'allow_download') ?? 1),
-    allow_gaming: Number(rowField(row, 'allow_gaming') ?? 0),
-    allow_static_ip: Number(rowField(row, 'allow_static_ip') ?? 0),
+    country_code: String(pickRowField(row, ['country_code', 'country']) || 'XX').toUpperCase(),
+    country_name: String(pickRowField(row, ['country_name']) || 'Global 🌐'),
+    allow_web: allowWebRaw !== undefined && allowWebRaw !== null ? Number(allowWebRaw) : 1,
+    allow_download: allowDownloadRaw !== undefined && allowDownloadRaw !== null ? Number(allowDownloadRaw) : 1,
+    allow_gaming: allowGamingRaw !== undefined && allowGamingRaw !== null ? Number(allowGamingRaw) : 0,
+    allow_static_ip: allowStaticRaw !== undefined && allowStaticRaw !== null ? Number(allowStaticRaw) : 0,
     gemini_ok: 0,
     trading_safe: 0,
-    last_online_at:
-      typeof rowField(row, 'last_online_at') === 'string'
-        ? String(rowField(row, 'last_online_at'))
-        : null,
-    last_verified_at:
-      typeof rowField(row, 'last_verified_at') === 'string'
-        ? String(rowField(row, 'last_verified_at'))
-        : null,
-    last_checked_at: String(rowField(row, 'last_checked_at') || new Date().toISOString()),
-    updated_at:
-      typeof rowField(row, 'updated_at') === 'string'
-        ? String(rowField(row, 'updated_at'))
-        : undefined,
+    last_online_at: typeof rawOnlineAt === 'string' ? rawOnlineAt : null,
+    last_verified_at: typeof rawVerifiedAt === 'string' ? rawVerifiedAt : null,
+    last_checked_at: typeof rawCheckedAt === 'string' ? rawCheckedAt : '',
+    updated_at: typeof rawUpdatedAt === 'string' ? rawUpdatedAt : undefined,
+    ...(typeof rawCreatedAt === 'string' ? { created_at: rawCreatedAt } : {}),
     allocation_mode: 'auto',
     bypass_conditions: 0,
   };
@@ -466,6 +607,8 @@ function mapTursoRowToDonatedOutbound(row: Record<string, unknown>, index: numbe
 
 /**
  * Fetches active harvested nodes from Turso.
+ * Tolerates read-only tokens (DDL failure does not block SELECT) and falls back to `SELECT *`
+ * if legacy tables are missing optional columns.
  * Returns `null` if Turso is unconfigured or unreachable so callers seamlessly fall back to D1.
  */
 export async function fetchActiveHarvestedNodesFromTurso(
@@ -475,8 +618,14 @@ export async function fetchActiveHarvestedNodesFromTurso(
   const client = getTursoClient(env);
   if (!client) return null;
 
+  const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
   try {
     await ensureTursoSchema(client, cachedSingletonKey);
+  } catch (err) {
+    console.warn('[Sentra Turso Schema Ensure Skipped]', err instanceof Error ? err.message : err);
+  }
+
+  try {
     const res = await client.execute({
       sql: `SELECT id, fingerprint_sha256, tag, label, display_name, protocol,
                    server_address, server_port, config_json, compiled_outbound_json,
@@ -484,19 +633,72 @@ export async function fetchActiveHarvestedNodesFromTurso(
                    jitter_ms, speed_mbps, speed_score, quality_score, health_score,
                    status, consecutive_passes, consecutive_failures,
                    allow_web, allow_download, allow_gaming, allow_static_ip,
-                   last_verified_at, last_online_at, last_checked_at, updated_at
+                   last_verified_at, last_online_at, last_checked_at, updated_at, created_at
             FROM harvested_nodes
-            WHERE status = 'active'
+            WHERE LOWER(COALESCE(NULLIF(TRIM(status), ''), 'active')) = 'active'
             ORDER BY quality_score DESC, health_score DESC, avg_latency_ms ASC
             LIMIT ?`,
-      args: [Math.max(1, Math.min(200, Math.floor(limit)))],
+      args: [safeLimit],
     });
     const rows = Array.isArray(res?.rows) ? res.rows : [];
     return rows.map((row: Row, idx: number) =>
       mapTursoRowToDonatedOutbound(row as unknown as Record<string, unknown>, idx)
     );
   } catch (err) {
-    console.warn('[Sentra Turso Harvested Read Fallback]', err instanceof Error ? err.message : err);
+    const msg = err instanceof Error ? err.message : String(err || '');
+    if (/no such column|has no column/i.test(msg)) {
+      try {
+        const legacyRes = await client.execute({
+          sql: `SELECT * FROM harvested_nodes LIMIT ?`,
+          args: [safeLimit],
+        });
+        const rows = Array.isArray(legacyRes?.rows) ? legacyRes.rows : [];
+        return rows
+          .map((row: Row, idx: number) =>
+            mapTursoRowToDonatedOutbound(row as unknown as Record<string, unknown>, idx)
+          )
+          .filter((r) => !r.status || r.status.toLowerCase() === 'active');
+      } catch (legacyErr) {
+        console.warn(
+          '[Sentra Turso Legacy Harvested Read Fallback]',
+          legacyErr instanceof Error ? legacyErr.message : legacyErr
+        );
+        return null;
+      }
+    }
+    console.warn('[Sentra Turso Harvested Read Fallback]', msg);
+    return null;
+  }
+}
+
+/**
+ * Fetches ALL rows (active, pending, offline) from Turso `harvested_nodes` for admin funnel
+ * diagnostics so `/debug_nodes` can compute exact stage-by-stage drop reasons.
+ */
+export async function fetchAllTursoHarvestedRowsForDiagnostics(
+  env?: TursoEnvLike | null,
+  limit: number = 250
+): Promise<DonatedOutboundRow[] | null> {
+  const client = getTursoClient(env);
+  if (!client) return null;
+
+  const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)));
+  try {
+    await ensureTursoSchema(client, cachedSingletonKey);
+  } catch {
+    // Non-fatal on read-only tokens
+  }
+  try {
+    const res = await client.execute({
+      sql: `SELECT * FROM harvested_nodes ORDER BY id DESC LIMIT ?`,
+      args: [safeLimit],
+    });
+    const rows = Array.isArray(res?.rows) ? res.rows : [];
+    return rows.map((row: Row, idx: number) =>
+      mapTursoRowToDonatedOutbound(row as unknown as Record<string, unknown>, idx)
+    );
+  } catch (err) {
+    console.warn('[Sentra Turso Diagnostic Rows Warning]', err instanceof Error ? err.message : err);
     return null;
   }
 }
@@ -522,8 +724,13 @@ export async function getTursoNodesDiagnosticStats(
 
   try {
     await ensureTursoSchema(client, cachedSingletonKey);
+  } catch {
+    // Non-fatal on read-only tokens
+  }
+
+  try {
     const res = await client.execute({
-      sql: `SELECT status, COUNT(*) AS cnt FROM harvested_nodes GROUP BY status`,
+      sql: `SELECT LOWER(COALESCE(NULLIF(TRIM(status), ''), 'active')) AS status, COUNT(*) AS cnt FROM harvested_nodes GROUP BY LOWER(COALESCE(NULLIF(TRIM(status), ''), 'active'))`,
     });
     let total = 0;
     let active = 0;
@@ -1496,6 +1703,33 @@ export async function deleteDomesticRelayInTurso(
     return false;
   }
 }
+
+export const TURSO_SETTING_HARVESTER_NODES_ENABLED = 'harvester_nodes_enabled';
+
+export async function getAppSettingFromTurso(
+  env: TursoEnvLike | undefined | null,
+  key: string
+): Promise<string | null> {
+  const client = getTursoClient(env);
+  if (!client || !key.trim()) return null;
+  try {
+    await ensureTursoSchema(client, cachedSingletonKey);
+  } catch {
+    // Non-fatal on read-only tokens
+  }
+  try {
+    const res = await client.execute({
+      sql: `SELECT value FROM app_settings WHERE key = ? LIMIT 1`,
+      args: [key.trim()],
+    });
+    const row = res?.rows?.[0] as unknown as Record<string, unknown> | undefined;
+    const val = row?.value;
+    return typeof val === 'string' ? val : null;
+  } catch {
+    return null;
+  }
+}
+
 
 
 

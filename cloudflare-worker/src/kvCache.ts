@@ -308,6 +308,20 @@ function isValidSystemSettingsKvPayload(val: unknown): val is SystemSettingsKvPa
  * Writes to KV ONLY on a genuine L2 cache miss so KV daily write quota (1,000/day)
  * is strictly protected.
  */
+function hasRealNodesInSnapshot(
+  donated: DonatedOutboundRow[],
+  core: OutboundRow[]
+): boolean {
+  if (donated.length > 0) return true;
+  return core.some(
+    (ob) =>
+      ob.is_active !== 0 &&
+      typeof ob.server_address === 'string' &&
+      ob.server_address.trim() !== '' &&
+      ob.server_address !== '127.0.0.1'
+  );
+}
+
 export async function getOrLoadActiveNodesCache(
   db: D1Database,
   kv: KVNamespace | undefined,
@@ -316,14 +330,21 @@ export async function getOrLoadActiveNodesCache(
 ): Promise<{ snapshot: ActiveNodesPoolSnapshot; source: 'l1' | 'l2' | 'l3' }> {
   const l1 = getL1Store(db);
 
-  // 1. L1 Isolate RAM check (0 KV reads, 0 D1 reads)
-  if (l1.activeNodes && nowMs - l1.activeNodes.fetchedAtMs < L1_ACTIVE_NODES_TTL_MS) {
+  // 1. L1 Isolate RAM check (0 KV reads, 0 D1 reads) — never return a poisoned empty snapshot
+  if (
+    l1.activeNodes &&
+    nowMs - l1.activeNodes.fetchedAtMs < L1_ACTIVE_NODES_TTL_MS &&
+    hasRealNodesInSnapshot(l1.activeNodes.donated, l1.activeNodes.core)
+  ) {
     return { snapshot: l1.activeNodes, source: 'l1' };
   }
 
-  // 2. L2 Cloudflare KV check (0 D1 reads, 0 KV writes)
+  // 2. L2 Cloudflare KV check (0 D1 reads, 0 KV writes) — ignore poisoned empty snapshots
   const kvPayload = await safeKvGetJson<ActiveNodesKvPayload>(kv, KV_KEY_ACTIVE_NODES);
-  if (isValidActiveNodesKvPayload(kvPayload)) {
+  if (
+    isValidActiveNodesKvPayload(kvPayload) &&
+    hasRealNodesInSnapshot(kvPayload.donated, kvPayload.core)
+  ) {
     const snapshot: ActiveNodesPoolSnapshot = {
       version: kvPayload.version,
       fetchedAtMs: nowMs,
@@ -336,24 +357,28 @@ export async function getOrLoadActiveNodesCache(
     return { snapshot, source: 'l2' };
   }
 
-  // 3. L3 D1 fallback -> populate L1 RAM + L2 KV (TTL 1 hour)
+  // 3. L3 D1 fallback -> populate L1 RAM + L2 KV ONLY when real active nodes exist
   const loaded = await loader();
   const snapshot: ActiveNodesPoolSnapshot = {
     ...loaded,
     fetchedAtMs: nowMs,
   };
-  l1.activeNodes = snapshot;
 
-  const toStore: ActiveNodesKvPayload = {
-    v: 1,
-    version: snapshot.version,
-    cachedAt: nowMs,
-    donated: snapshot.donated,
-    core: snapshot.core,
-    hasActiveGaming: snapshot.hasActiveGaming,
-    locations: snapshot.locations,
-  };
-  await safeKvPutJson(kv, KV_KEY_ACTIVE_NODES, toStore, L2_ACTIVE_NODES_TTL_SEC);
+  if (hasRealNodesInSnapshot(snapshot.donated, snapshot.core)) {
+    l1.activeNodes = snapshot;
+    const toStore: ActiveNodesKvPayload = {
+      v: 1,
+      version: snapshot.version,
+      cachedAt: nowMs,
+      donated: snapshot.donated,
+      core: snapshot.core,
+      hasActiveGaming: snapshot.hasActiveGaming,
+      locations: snapshot.locations,
+    };
+    await safeKvPutJson(kv, KV_KEY_ACTIVE_NODES, toStore, L2_ACTIVE_NODES_TTL_SEC);
+  } else {
+    l1.activeNodes = null;
+  }
 
   return { snapshot, source: 'l3' };
 }
@@ -376,15 +401,19 @@ export async function getOrLoadCompiledPlanConfigCache(
   const l1 = getL1Store(db);
   const existingL1 = l1.compiledPlanConfigs[planTier];
 
-  // 1. L1 Isolate RAM hit (0 KV reads, 0 D1 reads, <0.1ms CPU)
-  if (existingL1 && nowMs - existingL1.fetchedAtMs < L1_COMPILED_CFG_TTL_MS) {
+  // 1. L1 Isolate RAM hit (0 KV reads, 0 D1 reads, <0.1ms CPU) — skip 0-node poisoned entries
+  if (
+    existingL1 &&
+    existingL1.nodeCount > 0 &&
+    nowMs - existingL1.fetchedAtMs < L1_COMPILED_CFG_TTL_MS
+  ) {
     return { snapshot: existingL1, source: 'l1' };
   }
 
-  // 2. L2 Cloudflare KV hit (0 D1 reads, 0 KV writes, <1ms CPU)
+  // 2. L2 Cloudflare KV hit (0 D1 reads, 0 KV writes, <1ms CPU) — skip 0-node poisoned entries
   const kvKey = getCompiledPlanKvKey(planTier);
   const kvPayload = await safeKvGetJson<CompiledPlanConfigKvPayload>(kv, kvKey);
-  if (isValidCompiledPlanConfigKvPayload(kvPayload, planTier)) {
+  if (isValidCompiledPlanConfigKvPayload(kvPayload, planTier) && kvPayload.nodeCount > 0) {
     const snapshot: CompiledPlanConfigSnapshot = {
       planTier,
       poolVersion: kvPayload.poolVersion,
@@ -396,7 +425,7 @@ export async function getOrLoadCompiledPlanConfigCache(
     return { snapshot, source: 'l2' };
   }
 
-  // 3. L3 builder fallback -> populate L1 RAM + L2 KV
+  // 3. L3 builder fallback -> populate L1 RAM + L2 KV ONLY when nodeCount > 0
   const built = await loader();
   const snapshot: CompiledPlanConfigSnapshot = {
     planTier,
@@ -405,17 +434,20 @@ export async function getOrLoadCompiledPlanConfigCache(
     nodeCount: built.nodeCount,
     fetchedAtMs: nowMs,
   };
-  l1.compiledPlanConfigs[planTier] = snapshot;
-
-  const toStore: CompiledPlanConfigKvPayload = {
-    v: 1,
-    planTier,
-    poolVersion: snapshot.poolVersion,
-    cachedAt: nowMs,
-    nodeCount: snapshot.nodeCount,
-    configJson: snapshot.configJson,
-  };
-  await safeKvPutJson(kv, kvKey, toStore, L2_COMPILED_CFG_TTL_SEC);
+  if (snapshot.nodeCount > 0) {
+    l1.compiledPlanConfigs[planTier] = snapshot;
+    const toStore: CompiledPlanConfigKvPayload = {
+      v: 1,
+      planTier,
+      poolVersion: snapshot.poolVersion,
+      cachedAt: nowMs,
+      nodeCount: snapshot.nodeCount,
+      configJson: snapshot.configJson,
+    };
+    await safeKvPutJson(kv, kvKey, toStore, L2_COMPILED_CFG_TTL_SEC);
+  } else {
+    l1.compiledPlanConfigs[planTier] = null;
+  }
 
   return { snapshot, source: 'l3' };
 }

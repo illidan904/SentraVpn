@@ -35,6 +35,14 @@ export interface NodeRepositoryDiagnostics {
   panelsTotal: number;
 }
 
+export interface LastEdgeProbeSummary {
+  probed: number;
+  promotedD1: number;
+  promotedTurso: number;
+  failureReasons: string[];
+  timestampIso: string;
+}
+
 const DEFAULT_PENDING_WINDOW_MINUTES = 30;
 const MAX_PENDING_PROBE_BATCH = 8;
 const PROBE_TIMEOUT_MS = 2500;
@@ -43,6 +51,11 @@ const GITHUB_HARVESTER_COOLDOWN_MS = 5 * 60_000;
 
 let probeOverrideForTests: EdgeProbeOverrideFn | null = null;
 let lastGithubDispatchMs = 0;
+let lastProbeSummary: LastEdgeProbeSummary | null = null;
+
+export function getLastEdgeProbeSummary(): LastEdgeProbeSummary | null {
+  return lastProbeSummary;
+}
 
 export function setEdgeNodeProbeOverrideForTests(fn: EdgeProbeOverrideFn | null): void {
   probeOverrideForTests = fn;
@@ -51,6 +64,7 @@ export function setEdgeNodeProbeOverrideForTests(fn: EdgeProbeOverrideFn | null)
 export function resetEdgeProbeStateForTests(): void {
   probeOverrideForTests = null;
   lastGithubDispatchMs = 0;
+  lastProbeSummary = null;
 }
 
 function isValidExternalEndpoint(host: string, port: number): { ok: true; host: string; port: number } | { ok: false; reason: string } {
@@ -337,6 +351,16 @@ export async function inspectAndPromoteWhenZeroActiveNodes(
   ].slice(0, MAX_PENDING_PROBE_BATCH);
 
   if (candidates.length === 0) {
+    lastProbeSummary = {
+      probed: 0,
+      promotedD1: 0,
+      promotedTurso: 0,
+      failureReasons:
+        diagnostics.d1.pending + diagnostics.turso.pending > 0
+          ? [`pending_older_than_${withinMinutes}m`]
+          : ['no_pending_candidates'],
+      timestampIso: new Date(nowMs).toISOString(),
+    };
     await triggerOptionalHarvesterDispatch(env, nowMs);
     return { diagnostics, probed: 0, promotedD1: 0, promotedTurso: 0 };
   }
@@ -350,9 +374,14 @@ export async function inspectAndPromoteWhenZeroActiveNodes(
 
   const d1Updates: Array<{ id: number; latencyMs: number }> = [];
   const tursoUpdates: Array<{ tursoId: number; latencyMs: number }> = [];
+  const failureReasonCounts = new Map<string, number>();
 
   for (const { cand, res } of probeResults) {
-    if (!res.reachable) continue;
+    if (!res.reachable) {
+      const reasonKey = String(res.reason || 'UNREACHABLE').trim().slice(0, 64);
+      failureReasonCounts.set(reasonKey, (failureReasonCounts.get(reasonKey) || 0) + 1);
+      continue;
+    }
     if (cand.target === 'd1') {
       d1Updates.push({ id: cand.id, latencyMs: res.latencyMs });
     } else {
@@ -396,6 +425,15 @@ export async function inspectAndPromoteWhenZeroActiveNodes(
   }
 
   const promotedTurso = await promoteTursoHarvestedNodesActive(env, tursoUpdates, nowMs);
+  lastProbeSummary = {
+    probed: candidates.length,
+    promotedD1,
+    promotedTurso,
+    failureReasons: Array.from(failureReasonCounts.entries()).map(
+      ([reason, count]) => `${reason}(${count})`
+    ),
+    timestampIso: new Date(nowMs).toISOString(),
+  };
 
   if (promotedD1 + promotedTurso === 0) {
     await triggerOptionalHarvesterDispatch(env, nowMs);

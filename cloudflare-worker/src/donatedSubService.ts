@@ -46,15 +46,19 @@ import {
 import {
   buildValidatedCoreNode,
   buildValidatedSubscriptionNode,
+  decodeBase64Flexible,
   isValidProxyUri,
+  parseProxyUriToSingboxOutbound,
 } from './subscriptionFormatter.ts';
+
+export { parseProxyUriToSingboxOutbound };
 import {
   createUniqueTagAllocator,
   renameOutboundNonDestructively,
 } from './nodeRenamer.ts';
 import { PUBLIC_NODES_MAX_CAP } from './nodeFilters.ts';
 import { computeEffectiveNodeScore } from './circuitBreaker.ts';
-import { getCachedActiveNodesPool, invalidateNodesCache } from './workerCache.ts';
+import { computeNodeDedupKey, getCachedActiveNodesPool, invalidateNodesCache } from './workerCache.ts';
 import { rebuildNodesSnapshot } from './snapshot.ts';
 import type { Env } from './types.ts';
 import { flushNodeAndSubCachesUpstash, upstashGetJson, upstashSetJson } from './upstash.ts';
@@ -252,191 +256,7 @@ export async function enforceProvisionedDeviceLimit(
   return { allowed: true, boundDevices: updated };
 }
 
-/**
- * Parses a single proxy URI (`vless://`, `trojan://`, `vmess://`, `hysteria2://`, `ss://`)
- * into a clean sing-box 1.12+/1.14+ outbound object.
- */
-export function parseProxyUriToSingboxOutbound(
-  rawUri: string,
-  index: number
-): Record<string, unknown> | null {
-  const trimmed = String(rawUri || '').trim();
-  if (!isValidProxyUri(trimmed)) return null;
 
-  if (/^vmess:\/\//i.test(trimmed)) {
-    try {
-      const hashIdx = trimmed.indexOf('#');
-      const body = (hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed).slice('vmess://'.length);
-      const clean = body.replace(/-/g, '+').replace(/_/g, '/');
-      const pad = clean.length % 4 === 0 ? '' : '='.repeat(4 - (clean.length % 4));
-      const v = JSON.parse(atob(clean + pad)) as Record<string, unknown>;
-      const tag = String(v.ps || `Sentra Node #${index + 1}`).trim() || `Sentra Node #${index + 1}`;
-      const outbound: Record<string, unknown> = {
-        type: 'vmess',
-        tag,
-        server: String(v.add),
-        server_port: Number(v.port),
-        uuid: String(v.id),
-        security: String(v.scy || 'auto'),
-        alter_id: Number(v.aid || 0),
-      };
-      if (String(v.tls || '').toLowerCase() === 'tls') {
-        outbound.tls = {
-          enabled: true,
-          server_name: String(v.sni || v.host || v.add),
-          utls: { enabled: true, fingerprint: String(v.fp || 'chrome') },
-        };
-      }
-      if (String(v.net || '').toLowerCase() === 'ws') {
-        outbound.transport = {
-          type: 'ws',
-          path: String(v.path || '/'),
-          ...(v.host ? { headers: { Host: String(v.host) } } : {}),
-        };
-      }
-      return outbound;
-    } catch {
-      return null;
-    }
-  }
-
-  const schemeMatch = /^(vless|trojan|hy2|hysteria2|tuic|ss):\/\//i.exec(trimmed);
-  if (!schemeMatch) return null;
-  const scheme = schemeMatch[1].toLowerCase();
-
-  try {
-    const parsed = new URL(trimmed.replace(/^(vless|trojan|hy2|hysteria2|tuic|ss):\/\//i, 'http://'));
-    const rawTag = parsed.hash ? decodeURIComponent(parsed.hash.slice(1)).trim() : '';
-    const tag = rawTag || `Sentra Node #${index + 1}`;
-    const server = parsed.hostname.replace(/^\[|\]$/g, '');
-    const port = Number(parsed.port);
-    const params = parsed.searchParams;
-    const sni = (params.get('sni') || params.get('peer') || '').trim();
-    const fp = (params.get('fp') || 'chrome').trim();
-    const security = (params.get('security') || '').trim().toLowerCase();
-    const netType = (params.get('type') || 'tcp').trim().toLowerCase();
-
-    const transport: Record<string, unknown> | undefined =
-      netType === 'ws'
-        ? {
-            type: 'ws',
-            path: params.get('path') || '/',
-            ...(params.get('host') ? { headers: { Host: params.get('host') } } : {}),
-          }
-        : netType === 'grpc'
-        ? {
-            type: 'grpc',
-            service_name: params.get('serviceName') || '',
-          }
-        : undefined;
-
-    if (scheme === 'vless') {
-      const outbound: Record<string, unknown> = {
-        type: 'vless',
-        tag,
-        server,
-        server_port: port,
-        uuid: decodeURIComponent(parsed.username),
-      };
-      const flow = (params.get('flow') || '').trim();
-      if (flow) outbound.flow = flow;
-      if (security === 'reality') {
-        outbound.tls = {
-          enabled: true,
-          server_name: sni || server,
-          utls: { enabled: true, fingerprint: fp },
-          reality: {
-            enabled: true,
-            public_key: (params.get('pbk') || '').trim(),
-            short_id: (params.get('sid') || '').trim(),
-          },
-        };
-      } else if (security === 'tls') {
-        outbound.tls = {
-          enabled: true,
-          server_name: sni || server,
-          utls: { enabled: true, fingerprint: fp },
-        };
-      }
-      if (transport) outbound.transport = transport;
-      return outbound;
-    }
-
-    if (scheme === 'trojan') {
-      const outbound: Record<string, unknown> = {
-        type: 'trojan',
-        tag,
-        server,
-        server_port: port,
-        password: decodeURIComponent(parsed.username),
-        tls: {
-          enabled: security !== 'none',
-          server_name: sni || server,
-          utls: { enabled: true, fingerprint: fp },
-        },
-      };
-      if (transport) outbound.transport = transport;
-      return outbound;
-    }
-
-    if (scheme === 'hy2' || scheme === 'hysteria2') {
-      const outbound: Record<string, unknown> = {
-        type: 'hysteria2',
-        tag,
-        server,
-        server_port: port,
-        password: decodeURIComponent(parsed.username),
-        tls: {
-          enabled: true,
-          server_name: sni || server,
-          ...(params.get('insecure') === '1' ? { insecure: true } : {}),
-        },
-      };
-      const obfs = (params.get('obfs') || '').trim();
-      if (obfs) {
-        outbound.obfs = {
-          type: obfs,
-          password: params.get('obfs-password') || '',
-        };
-      }
-      return outbound;
-    }
-
-    if (scheme === 'tuic') {
-      return {
-        type: 'tuic',
-        tag,
-        server,
-        server_port: port,
-        uuid: decodeURIComponent(parsed.username),
-        password: decodeURIComponent(parsed.password),
-        congestion_control: params.get('congestion_control') || 'bbr',
-        udp_relay_mode: params.get('udp_relay_mode') || 'native',
-        tls: {
-          enabled: true,
-          server_name: sni || server,
-        },
-      };
-    }
-
-    if (scheme === 'ss') {
-      const decoded = atob(decodeURIComponent(parsed.username));
-      const colonIdx = decoded.indexOf(':');
-      if (colonIdx <= 0) return null;
-      return {
-        type: 'shadowsocks',
-        tag,
-        server,
-        server_port: port,
-        method: decoded.slice(0, colonIdx),
-        password: decoded.slice(colonIdx + 1),
-      };
-    }
-  } catch {
-    return null;
-  }
-  return null;
-}
 
 function decodeUpstreamSubscriptionPayload(rawBody: string): {
   uris: string[];
@@ -467,17 +287,12 @@ function decodeUpstreamSubscriptionPayload(rawBody: string): {
     }
   }
 
-  // 2. Decode Base64 if payload doesn't contain raw scheme prefixes
+  // 2. Decode Base64 (standard or URL-safe/unpadded) if payload doesn't contain raw scheme prefixes
   let text = trimmed;
   if (!/^(?:vless|vmess|trojan|hy2|hysteria2|tuic|ss):\/\//im.test(trimmed)) {
-    try {
-      const compact = trimmed.replace(/\s+/g, '');
-      const decoded = atob(compact);
-      if (/(?:vless|vmess|trojan|hy2|hysteria2|tuic|ss):\/\//i.test(decoded)) {
-        text = decoded;
-      }
-    } catch {
-      // treat as plain text
+    const decoded = decodeBase64Flexible(trimmed);
+    if (decoded && /(?:vless|vmess|trojan|hy2|hysteria2|tuic|ss):\/\//i.test(decoded)) {
+      text = decoded;
     }
   }
 
@@ -588,7 +403,7 @@ export async function mergePanelAndRepositoryNodes(
   let added = 0;
   for (const row of sortedDonated) {
     if (added >= maxRepoNodes) break;
-    const epKey = `${String(row.protocol || '').toLowerCase()}|${String(row.server_address || '').toLowerCase()}|${Number(row.server_port || 0)}`;
+    const epKey = computeNodeDedupKey(row);
     if (seenEndpoints.has(epKey)) continue;
     const label = tagAllocator.reserveForNode({
       displayName: row.display_name,
@@ -599,8 +414,15 @@ export async function mergePanelAndRepositoryNodes(
     if (!valid) continue;
     seenEndpoints.add(epKey);
     uris.push(valid.uri);
-    if (valid.outbound) {
-      outbounds.push(renameOutboundNonDestructively(valid.outbound, label));
+    const hasConcreteOutbound =
+      valid.outbound &&
+      typeof valid.outbound.type === 'string' &&
+      valid.outbound.type.trim().length > 0 &&
+      typeof valid.outbound.server === 'string' &&
+      valid.outbound.server.trim().length > 0 &&
+      Number(valid.outbound.server_port || 0) > 0;
+    if (hasConcreteOutbound) {
+      outbounds.push(renameOutboundNonDestructively(valid.outbound!, label));
     } else {
       const parsedOb = parseProxyUriToSingboxOutbound(valid.uri, outbounds.length);
       if (parsedOb) {
@@ -897,7 +719,12 @@ export async function tryHandleProvisionedSubRequest(
   const fetchedPanel = await fetchProvisionedAccountNodes(env, account);
   const mergedNodes = await mergePanelAndRepositoryNodes(env, fetchedPanel);
   const isSingbox = shouldReturnSingboxForProvisionedSub(request, url);
-  const headers = buildProvisionedSubscriptionHeaders({ account, tier, isSingbox });
+  const realNodesCount = isSingbox ? mergedNodes.outbounds.length : mergedNodes.uris.length;
+  const headers = {
+    ...buildProvisionedSubscriptionHeaders({ account, tier, isSingbox }),
+    'X-Sentra-Nodes-Count': String(realNodesCount),
+    ...(realNodesCount === 0 ? { 'X-Sentra-Cache': 'BYPASS-EMPTY' } : {}),
+  };
 
   if (isSingbox) {
     const profile = buildTieredSingboxProfile(
@@ -1086,6 +913,22 @@ export async function handleProvisionedUsageEndpoint(
       protocol: String(ob.type || ''),
       uri: mergedNodes.uris[idx] || null,
     }));
+    const nodeHeaders: Record<string, string> = {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store, no-cache, must-revalidate',
+      'X-Sentra-Nodes-Count': String(mergedNodes.outbounds.length),
+    };
+    if (mergedNodes.outbounds.length === 0) {
+      nodeHeaders['X-Sentra-Cache'] = 'BYPASS-EMPTY';
+      console.warn(
+        '[Sentra Node Funnel Drop]',
+        JSON.stringify({
+          route: '/v1/nodes (provisioned)',
+          panel_nodes: fetchedPanel.outbounds.length + fetchedPanel.uris.length,
+          final_served_to_app: 0,
+        })
+      );
+    }
     return new Response(
       JSON.stringify({
         success: true,
@@ -1101,10 +944,7 @@ export async function handleProvisionedUsageEndpoint(
       }),
       {
         status: 200,
-        headers: {
-          'Content-Type': 'application/json; charset=utf-8',
-          'Cache-Control': 'no-store',
-        },
+        headers: nodeHeaders,
       }
     );
   }
