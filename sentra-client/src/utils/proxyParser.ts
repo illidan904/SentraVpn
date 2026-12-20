@@ -3,6 +3,14 @@ import type {
   ConnectionModeItem,
   PersonalConfigItem,
 } from '../types/sentra';
+import { SENTRA_CLIENT_VERSION } from '../constants';
+import {
+  compareSemver,
+  isNewerVersion,
+  normalizeVersion,
+} from './appVersion';
+
+export { compareSemver, isNewerVersion, normalizeVersion };
 
 export interface ParsedProxyInput {
   protocol: string;
@@ -327,7 +335,7 @@ export function formatDuration(totalSeconds: number): string {
   return [hrs, mins, secs].map((v) => String(v).padStart(2, '0')).join(':');
 }
 
-export const APP_VERSION = '1.0.15';
+export const APP_VERSION = SENTRA_CLIENT_VERSION;
 
 export type LatencyTier = 'good' | 'fair' | 'poor' | 'timeout' | 'idle';
 
@@ -669,31 +677,7 @@ export function selectFastestHealthyServer<
   return best;
 }
 
-function parseSemverParts(tag: string): [number, number, number] | null {
-  const cleaned = tag.trim().replace(/^v/i, '').split('-')[0];
-  const parts = cleaned.split('.');
-  if (parts.length === 0 || parts.length > 3) return null;
-  const nums = [0, 0, 0];
-  for (let i = 0; i < parts.length; i += 1) {
-    if (!/^\d+$/.test(parts[i])) return null;
-    nums[i] = Number.parseInt(parts[i], 10);
-  }
-  return [nums[0], nums[1], nums[2]];
-}
 
-export function compareSemver(a: string, b: string): number {
-  const pa = parseSemverParts(a);
-  const pb = parseSemverParts(b);
-  if (!pa || !pb) return 0;
-  for (let i = 0; i < 3; i += 1) {
-    if (pa[i] !== pb[i]) return pa[i] > pb[i] ? 1 : -1;
-  }
-  return 0;
-}
-
-export function isNewerVersion(currentVersion: string, latestTag: string): boolean {
-  return compareSemver(latestTag, currentVersion) > 0;
-}
 
 export function isSafeReleaseUrl(rawUrl: string): boolean {
   try {

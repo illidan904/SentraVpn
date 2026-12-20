@@ -210,13 +210,21 @@ export function buildFallbackGithubRelease(): LatestGithubRelease {
   };
 }
 
+/**
+ * Normalizes a GitHub Release tag (e.g. `"v1.0.39"`, `" V1.0.39 "`, `"1.0.39"`)
+ * into a clean semver string (`"1.0.39"`) consistent with Tauri `latest.json`.
+ */
+export function normalizeReleaseVersion(rawVersion: string | null | undefined): string {
+  if (!rawVersion || typeof rawVersion !== 'string') return '';
+  return rawVersion.trim().replace(/^v+/i, '').trim();
+}
+
 export function parseGithubReleasePayload(
   payload: GithubReleaseApiPayload | null | undefined
 ): LatestGithubRelease | null {
   if (!payload || typeof payload !== 'object') return null;
-  const tagName =
-    typeof payload.tag_name === 'string' ? payload.tag_name.trim() : '';
-  if (!tagName) return null;
+  const normalizedVersion = normalizeReleaseVersion(payload.tag_name);
+  if (!normalizedVersion) return null;
 
   const publishedAt =
     typeof payload.published_at === 'string' && payload.published_at.trim()
@@ -235,7 +243,7 @@ export function parseGithubReleasePayload(
       : '';
 
   return {
-    version: tagName,
+    version: normalizedVersion,
     publishedAt,
     androidUrl: android ? android.url : GITHUB_LATEST_RELEASE_PAGE_URL,
     androidSizeMb: android ? android.sizeMb : null,
@@ -287,7 +295,12 @@ export async function getLatestGithubRelease(
       if (hit) {
         const parsed = (await hit.json()) as unknown;
         if (isValidCachedRelease(parsed)) {
-          return parsed;
+          const normalized = parsed.isFallback
+            ? parsed.version
+            : normalizeReleaseVersion(parsed.version) || parsed.version;
+          return normalized === parsed.version
+            ? parsed
+            : { ...parsed, version: normalized };
         }
       }
     } catch {

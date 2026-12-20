@@ -4,7 +4,17 @@
 
 export const DEFAULT_TELEGRAM_BOT_USERNAME = '@sentraconnect_bot';
 
-export const SENTRA_CLIENT_VERSION = '1.0.15';
+const RAW_ENV_APP_VERSION =
+  typeof import.meta !== 'undefined' && import.meta.env
+    ? (import.meta.env.VITE_APP_VERSION as string | undefined)
+    : undefined;
+
+const NORMALIZED_ENV_APP_VERSION = (RAW_ENV_APP_VERSION || '')
+  .trim()
+  .replace(/^v+/i, '')
+  .trim();
+
+export const SENTRA_CLIENT_VERSION = NORMALIZED_ENV_APP_VERSION || '1.0.38';
 export const SENTRA_CLIENT_HEADER_VALUE = `SentraVPN/${SENTRA_CLIENT_VERSION}`;
 export const SENTRA_SUPPORTED_PROTOCOLS = [
   'vless',

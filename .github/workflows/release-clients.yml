@@ -255,12 +255,19 @@ jobs:
         shell: bash
         env:
           APP_VER: ${{ needs.health-checks.outputs.app_version }}
+          RELEASE_TAG: ${{ needs.health-checks.outputs.release_tag }}
         run: |
           set -euo pipefail
           echo "Sync version into client configs" > "$STEP_TRACKER_FILE"
-          node -e '
+          CLEAN_VER="$(printf '%s' "$APP_VER" | tr -d '[:space:]' | sed 's/^[vV]*//')"
+          if ! printf '%s' "$CLEAN_VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+'; then
+            echo "::error::Invalid normalized release version: '${CLEAN_VER}' (from '${APP_VER}')" | tee -a "$BUILD_LOG_FILE"
+            exit 1
+          fi
+          echo "VITE_APP_VERSION=${CLEAN_VER}" >> "$GITHUB_ENV"
+          CLEAN_VER="$CLEAN_VER" node -e '
             const fs = require("fs");
-            const ver = process.env.APP_VER;
+            const ver = process.env.CLEAN_VER;
             const pkgPath = "sentra-client/package.json";
             const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
             pkg.version = ver;
@@ -272,6 +279,7 @@ jobs:
             const cargoPath = "sentra-client/src-tauri/Cargo.toml";
             const cargo = fs.readFileSync(cargoPath, "utf8").replace(/^version = ".*"$/m, `version = "${ver}"`);
             fs.writeFileSync(cargoPath, cargo);
+            console.log(`Synced Android build version to ${ver} across package.json, tauri.conf.json, Cargo.toml, and VITE_APP_VERSION.`);
           ' 2>&1 | tee -a "$BUILD_LOG_FILE"
 
       - name: Bundle sing-box native Android binaries (arm64-v8a, armeabi-v7a)
@@ -1045,12 +1053,19 @@ jobs:
         shell: pwsh
         env:
           APP_VER: ${{ needs.health-checks.outputs.app_version }}
+          RELEASE_TAG: ${{ needs.health-checks.outputs.release_tag }}
         run: |
           $ErrorActionPreference = "Stop"
           "Sync version into client configs" | Set-Content -Path $env:STEP_TRACKER_FILE -Encoding utf8
+          $cleanVer = ($env:APP_VER -replace '^[vV]+', '').Trim()
+          if ($cleanVer -notmatch '^\d+\.\d+\.\d+') {
+            throw "Invalid normalized release version: '$cleanVer' (from '$env:APP_VER')"
+          }
+          "VITE_APP_VERSION=$cleanVer" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $env:CLEAN_VER = $cleanVer
           node -e '
             const fs = require("fs");
-            const ver = process.env.APP_VER;
+            const ver = process.env.CLEAN_VER;
             const pkgPath = "sentra-client/package.json";
             const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
             pkg.version = ver;
@@ -1062,6 +1077,7 @@ jobs:
             const cargoPath = "sentra-client/src-tauri/Cargo.toml";
             const cargo = fs.readFileSync(cargoPath, "utf8").replace(/^version = ".*"$/m, `version = "${ver}"`);
             fs.writeFileSync(cargoPath, cargo);
+            console.log(`Synced Windows build version to ${ver} across package.json, tauri.conf.json, Cargo.toml, and VITE_APP_VERSION.`);
           ' 2>&1 | Tee-Object -FilePath $env:BUILD_LOG_FILE -Append
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -1217,7 +1233,13 @@ jobs:
             Copy-Item -Path $sigFile.FullName -Destination $sigOut -Force
             $sigText = (Get-Content -Path $sigFile.FullName -Raw).Trim()
             $releaseTag = "${{ needs.health-checks.outputs.release_tag }}"
-            $appVer = "${{ needs.health-checks.outputs.app_version }}"
+            $appVer = ("${{ needs.health-checks.outputs.app_version }}" -replace '^[vV]+', '').Trim()
+            $tagVer = ($releaseTag -replace '^[vV]+', '').Trim()
+            $tauriVer = (Get-Content -Path "sentra-client/src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json).version
+            $pkgVer = (Get-Content -Path "sentra-client/package.json" -Raw | ConvertFrom-Json).version
+            if ($appVer -ne $tagVer -or $appVer -ne $tauriVer -or $appVer -ne $pkgVer) {
+              throw "Release version mismatch: appVer='$appVer', tagVer='$tagVer', tauri.conf.json='$tauriVer', package.json='$pkgVer'"
+            }
             $pubDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
             $latestManifest = @{
               version = $appVer
@@ -1232,7 +1254,7 @@ jobs:
             } | ConvertTo-Json -Depth 5
             $latestOut = Join-Path $outDir "latest.json"
             $latestManifest | Set-Content -Path $latestOut -Encoding UTF8
-            Write-Host "Prepared Tauri updater manifest latest.json and signature SentraVPN-Windows-Setup-x64.exe.sig"
+            Write-Host "Prepared Tauri updater manifest latest.json (version=$appVer, tag=$releaseTag) and signature SentraVPN-Windows-Setup-x64.exe.sig"
           }
 
           Get-ChildItem -Path $outDir

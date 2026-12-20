@@ -8,6 +8,7 @@ import {
   GITHUB_LATEST_RELEASE_PAGE_URL,
   getLatestGithubRelease,
   isAllowedGithubDownloadUrl,
+  normalizeReleaseVersion,
   parseGithubReleasePayload,
   resetGithubReleaseCacheForTests,
   sanitizeDownloadFilename,
@@ -154,7 +155,7 @@ test('parseGithubReleasePayload prioritizes arm64/universal .apk and .exe/.msi a
   });
 
   assert.ok(parsedArm64);
-  assert.equal(parsedArm64.version, 'v1.0.14');
+  assert.equal(parsedArm64.version, '1.0.14');
   assert.equal(parsedArm64.publishedAt, '2026-12-01T09:15:00Z');
   assert.equal(parsedArm64.androidFilename, 'SentraVPN-Android-arm64-v8a.apk');
   assert.equal(parsedArm64.androidSizeMb, 41.5);
@@ -196,6 +197,9 @@ test('parseGithubReleasePayload prioritizes arm64/universal .apk and .exe/.msi a
   assert.equal(isAllowedGithubDownloadUrl('http://github.com/illidan904/SentraVpn/releases/latest'), false);
   assert.equal(isAllowedGithubDownloadUrl('https://github.com/otheruser/otherrepo/releases/download/v1/a.apk'), false);
   assert.equal(isAllowedGithubDownloadUrl('https://127.0.0.1/a.apk'), false);
+  assert.equal(normalizeReleaseVersion('v1.0.39'), '1.0.39');
+  assert.equal(normalizeReleaseVersion('  V1.0.39  '), '1.0.39');
+  assert.equal(normalizeReleaseVersion('1.0.39'), '1.0.39');
   assert.equal(
     sanitizeDownloadFilename('../../bad\r\nname"x.apk', 'fallback.apk'),
     'bad-name-x.apk'
@@ -253,7 +257,7 @@ test('getLatestGithubRelease sends User-Agent + optional GITHUB_TOKEN, caches 60
 
   try {
     const first = await getLatestGithubRelease(env);
-    assert.equal(first.version, 'v1.0.14');
+    assert.equal(first.version, '1.0.14');
     assert.equal(first.androidSizeMb, 40);
     assert.equal(first.windowsSizeMb, 20);
     assert.equal(seenUserAgent, 'SentraVPN-Worker');
@@ -267,7 +271,7 @@ test('getLatestGithubRelease sends User-Agent + optional GITHUB_TOKEN, caches 60
 
     // Second call must hit caches.default without calling GitHub API again
     const second = await getLatestGithubRelease(env);
-    assert.equal(second.version, 'v1.0.14');
+    assert.equal(second.version, '1.0.14');
     assert.equal(fetchCount, 1);
 
     // Simulate GitHub temporary failure with empty cache -> returns fallback URL
@@ -370,7 +374,7 @@ test('GET /api/v1/download/:platform streams APK & EXE with Content-Disposition,
       'attachment; filename="SentraVPN-Android-arm64-v8a.apk"'
     );
     assert.equal(apkResp.headers.get('X-Content-Type-Options'), 'nosniff');
-    assert.equal(apkResp.headers.get('X-Sentra-Release-Version'), 'v1.0.14');
+    assert.equal(apkResp.headers.get('X-Sentra-Release-Version'), '1.0.14');
     assert.equal(apkResp.headers.get('Content-Length'), String(fakeApkBytes.byteLength));
     const apkOut = new Uint8Array(await apkResp.arrayBuffer());
     assert.deepEqual(apkOut, fakeApkBytes);
@@ -525,7 +529,7 @@ test('Telegram bot Download menu, /api/v1/bootstrap latest_release, and miniapp/
       };
     };
     assert.ok(bootJson.latest_release);
-    assert.equal(bootJson.latest_release.version, 'v1.0.14');
+    assert.equal(bootJson.latest_release.version, '1.0.14');
     assert.equal(bootJson.latest_release.published_at, '2026-12-01T14:30:00Z');
     assert.equal(bootJson.latest_release.android_url, 'https://pol.cyberservice.sbs/api/v1/download/android');
     assert.equal(bootJson.latest_release.android_size_mb, 42.5);

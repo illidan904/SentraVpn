@@ -157,13 +157,13 @@ test('selectFastestHealthyServer picks lowest positive latency and skips offline
 });
 
 test('compares semver versions and validates GitHub Release URLs safely', () => {
-  assert.equal(APP_VERSION, '1.0.15');
+  assert.match(APP_VERSION, /^\d+\.\d+\.\d+$/);
   assert.equal(compareSemver('v1.2.0', '1.0.15'), 1);
   assert.equal(compareSemver('1.0.15', 'v1.0.15'), 0);
   assert.equal(compareSemver('0.9.9', '1.0.15'), -1);
-  assert.equal(isNewerVersion('1.0.15', 'v1.0.16'), true);
-  assert.equal(isNewerVersion('1.0.15', 'v1.0.15'), false);
-  assert.equal(isNewerVersion('1.2.0', 'v1.1.9'), false);
+  assert.equal(isNewerVersion('v1.0.16', '1.0.15'), true);
+  assert.equal(isNewerVersion('v1.0.15', '1.0.15'), false);
+  assert.equal(isNewerVersion('v1.1.9', '1.2.0'), false);
 
   assert.equal(
     isSafeReleaseUrl('https://github.com/illidan904/SentraVpn/releases/tag/v1.2.0'),

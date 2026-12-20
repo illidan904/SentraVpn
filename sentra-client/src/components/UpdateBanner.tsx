@@ -1,8 +1,14 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { ArrowUpRight, Download, Loader2, Sparkles, X } from 'lucide-react';
 import type { LatestAppInfo } from '../types/sentra';
 import { type Language, t } from '../i18n/translations';
-import { APP_VERSION, isNewerVersion, isSafeReleaseUrl } from '../utils/proxyParser';
+import { isSafeReleaseUrl } from '../utils/proxyParser';
+import {
+  getCachedRuntimeAppVersion,
+  isNewerVersion,
+  normalizeVersion,
+  resolveRuntimeAppVersion,
+} from '../utils/appVersion';
 import {
   type AppUpdateProgress,
   detectClientPlatform,
@@ -70,19 +76,24 @@ function isSafeHttpsUrl(raw: string | undefined | null): raw is string {
 
 export function resolveBannerUpdate(
   update: ReleaseUpdateInfo | null,
-  latestApp?: LatestAppInfo | null
+  latestApp?: LatestAppInfo | null,
+  currentVersion: string = getCachedRuntimeAppVersion()
 ): { version: string; url: string; changelogFa?: string; forceUpdate: boolean } | null {
+  const installedVersion = normalizeVersion(currentVersion);
+  if (!installedVersion) return null;
+
   const platform = detectClientPlatform();
-  const latestVersion = (latestApp?.version || '').trim();
+  const latestVersion = normalizeVersion(latestApp?.version);
   const hasNewerLatestApp = Boolean(
-    latestVersion && isNewerVersion(APP_VERSION, latestVersion)
+    latestVersion && isNewerVersion(latestVersion, installedVersion)
   );
 
   let version = '';
-  if (update?.version && isNewerVersion(APP_VERSION, update.version)) {
-    version = update.version.trim();
+  const updateVersion = normalizeVersion(update?.version);
+  if (updateVersion && isNewerVersion(updateVersion, installedVersion)) {
+    version = updateVersion;
   }
-  if (hasNewerLatestApp && (!version || isNewerVersion(version, latestVersion))) {
+  if (hasNewerLatestApp && (!version || isNewerVersion(latestVersion, version))) {
     version = latestVersion;
   }
   if (!version) return null;
@@ -117,6 +128,7 @@ interface UpdateBannerProps {
   lang: Language;
   update: ReleaseUpdateInfo | null;
   latestApp?: LatestAppInfo | null;
+  currentVersion?: string;
   progress?: AppUpdateProgress | null;
   isUpdating?: boolean;
   onDismiss: (version: string) => void;
@@ -127,12 +139,32 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({
   lang,
   update,
   latestApp,
+  currentVersion,
   progress,
   isUpdating = false,
   onDismiss,
   onDownload,
 }) => {
-  const resolved = resolveBannerUpdate(update, latestApp);
+  const [runtimeVersion, setRuntimeVersion] = useState<string>(
+    () => normalizeVersion(currentVersion) || getCachedRuntimeAppVersion()
+  );
+
+  useEffect(() => {
+    const explicit = normalizeVersion(currentVersion);
+    if (explicit) {
+      setRuntimeVersion(explicit);
+      return;
+    }
+    let active = true;
+    void resolveRuntimeAppVersion().then((ver) => {
+      if (active && ver) setRuntimeVersion(ver);
+    });
+    return () => {
+      active = false;
+    };
+  }, [currentVersion]);
+
+  const resolved = resolveBannerUpdate(update, latestApp, runtimeVersion);
   if (!resolved) return null;
 
   const triggerDownload = () => {

@@ -190,6 +190,6 @@ test('resolveBannerUpdate never force-blocks older clients', () => {
     changelogFa: 'نسخه جدید منتشر شد',
   });
   assert.ok(resolved);
-  assert.equal(resolved.version, 'v9.9.9');
+  assert.equal(resolved.version, '9.9.9');
   assert.equal(resolved.forceUpdate, false);
 });

@@ -131,6 +131,7 @@ import { AuthView } from './components/AuthView';
 import { Sidebar } from './components/Sidebar';
 import { TopSubscriptionBar } from './components/TopSubscriptionBar';
 import { UpdateBanner, resolveBannerUpdate } from './components/UpdateBanner';
+import { resolveRuntimeAppVersion } from './utils/appVersion';
 import { BatteryOptimizationBanner } from './components/BatteryOptimizationBanner';
 import { HomeView } from './components/HomeView';
 import { ProfilesView } from './components/ProfilesView';
@@ -275,6 +276,7 @@ export const App: React.FC = () => {
   const [syncing, setSyncing] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
 
+  const [runtimeAppVersion, setRuntimeAppVersion] = useState<string>(APP_VERSION);
   const [releaseUpdate, setReleaseUpdate] = useState<GithubReleaseUpdate | null>(null);
   const [guestLatestApp, setGuestLatestApp] = useState<LatestAppInfo | null>(null);
   const [updateProgress, setUpdateProgress] = useState<AppUpdateProgress | null>(null);
@@ -486,22 +488,32 @@ export const App: React.FC = () => {
   // Non-blocking background refresh of anti-censorship endpoints.json + silent desktop updater check
   useEffect(() => {
     let cancelled = false;
-    void refreshDynamicEndpoints(false).finally(() => {
-      if (cancelled) return;
-      void Promise.allSettled([
-        checkDesktopUpdaterManifest(),
-        checkGithubLatestRelease(APP_VERSION),
-      ]).then(([manifestRes, releaseRes]) => {
-        if (cancelled) return;
-        const manifestUpdate = manifestRes.status === 'fulfilled' ? manifestRes.value : null;
-        const releaseFallback = releaseRes.status === 'fulfilled' ? releaseRes.value : null;
-        const resolved = manifestUpdate || releaseFallback;
-        if (resolved) {
-          setReleaseUpdate(resolved);
-          pushLog('INFO', `Update available: ${resolved.version} (${resolved.url})`);
+    void resolveRuntimeAppVersion()
+      .then((installedVersion) => {
+        if (cancelled) return installedVersion;
+        if (installedVersion) {
+          setRuntimeAppVersion(installedVersion);
         }
-      });
-    });
+        return installedVersion || APP_VERSION;
+      })
+      .then((installedVersion) =>
+        refreshDynamicEndpoints(false).finally(() => {
+          if (cancelled) return;
+          void Promise.allSettled([
+            checkDesktopUpdaterManifest(installedVersion),
+            checkGithubLatestRelease(installedVersion),
+          ]).then(([manifestRes, releaseRes]) => {
+            if (cancelled) return;
+            const manifestUpdate = manifestRes.status === 'fulfilled' ? manifestRes.value : null;
+            const releaseFallback = releaseRes.status === 'fulfilled' ? releaseRes.value : null;
+            const resolved = manifestUpdate || releaseFallback;
+            if (resolved) {
+              setReleaseUpdate(resolved);
+              pushLog('INFO', `Update available: ${resolved.version} (${resolved.url})`);
+            }
+          });
+        })
+      );
     return () => {
       cancelled = true;
     };
@@ -2384,7 +2396,11 @@ export const App: React.FC = () => {
 
         {(() => {
           const activeLatestApp = bootstrap?.latest_app || guestLatestApp;
-          const resolvedBanner = resolveBannerUpdate(releaseUpdate, activeLatestApp);
+          const resolvedBanner = resolveBannerUpdate(
+            releaseUpdate,
+            activeLatestApp,
+            runtimeAppVersion
+          );
           if (!resolvedBanner || dismissedUpdateVersion === resolvedBanner.version) {
             return null;
           }
@@ -2393,6 +2409,7 @@ export const App: React.FC = () => {
               lang={lang}
               update={releaseUpdate}
               latestApp={activeLatestApp}
+              currentVersion={runtimeAppVersion}
               progress={updateProgress}
               isUpdating={isUpdatingApp}
               onDownload={(url) => {

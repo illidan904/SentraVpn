@@ -3811,7 +3811,13 @@ async function buildUserDownloadAppView(
 ): Promise<{ text: string; replyMarkup: Record<string, unknown> }> {
   const release = await getLatestGithubRelease(env);
   const publicBaseUrl = resolveIosPublicOrigin(env);
-  const versionLabel = release.version || 'latest';
+  const rawVersion = (release.version || '').trim();
+  const versionLabel =
+    !rawVersion || rawVersion === 'latest'
+      ? 'latest'
+      : rawVersion.startsWith('v')
+      ? rawVersion
+      : `v${rawVersion}`;
   const publishedDate = formatReleasePublishedDate(release.publishedAt);
   const androidSizeText =
     release.androidSizeMb !== null ? `${release.androidSizeMb} MB` : null;

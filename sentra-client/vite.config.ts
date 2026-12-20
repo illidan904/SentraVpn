@@ -1,7 +1,23 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 import { VitePWA } from 'vite-plugin-pwa';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const pkgJson = JSON.parse(
+  fs.readFileSync(path.resolve(__dirname, 'package.json'), 'utf8')
+) as { version?: string };
+const resolvedAppVersion = (
+  process.env.VITE_APP_VERSION ||
+  pkgJson.version ||
+  '1.0.38'
+)
+  .trim()
+  .replace(/^v+/i, '')
+  .trim();
 
 const rawBasePath = process.env.VITE_BASE_PATH?.trim();
 const base = rawBasePath
@@ -13,6 +29,9 @@ const pwaScope = base === './' ? '/' : base;
 
 export default defineConfig({
   base,
+  define: {
+    'import.meta.env.VITE_APP_VERSION': JSON.stringify(resolvedAppVersion),
+  },
   plugins: [
     react(),
     tailwindcss(),

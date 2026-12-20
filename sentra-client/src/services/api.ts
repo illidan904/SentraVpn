@@ -14,13 +14,17 @@ import type {
   UserDeviceItem,
 } from '../types/sentra';
 import {
-  isNewerVersion,
   isSafeReleaseUrl,
   isValidSubscriptionCode,
   normalizeSubscriptionCode,
   parseAuthSessionResponse,
   type RawAuthApiResponse,
 } from '../utils/proxyParser';
+import {
+  isNewerVersion,
+  normalizeVersion,
+  resolveRuntimeAppVersion,
+} from '../utils/appVersion';
 
 export { isValidSubscriptionCode, normalizeSubscriptionCode };
 
@@ -2640,9 +2644,9 @@ export async function checkGithubLatestRelease(
               windows?: string;
             };
           };
-          const latestVer = (data.version || data.tag || '').trim().replace(/^v/i, '');
-          const minReq = (data.min_required_version || '').trim().replace(/^v/i, '');
-          if (latestVer && isNewerVersion(currentVersion, latestVer)) {
+          const latestVer = normalizeVersion(data.version || data.tag || '');
+          const minReq = normalizeVersion(data.min_required_version || '');
+          if (latestVer && isNewerVersion(latestVer, currentVersion)) {
             const platform = detectClientPlatform();
             const androidUrl =
               data.downloads?.android || `${baseUrl}/api/v1/download/android`;
@@ -2657,7 +2661,7 @@ export async function checkGithubLatestRelease(
             return {
               reached: true,
               update: {
-                version: `v${latestVer}`,
+                version: latestVer,
                 url: preferredUrl,
                 name: `SentraVPN v${latestVer}`,
                 changelogFa: data.changelog_fa?.trim() || undefined,
@@ -2705,10 +2709,10 @@ export async function checkGithubLatestRelease(
       html_url?: string;
       name?: string;
     };
-    const tag = (data.tag_name || '').trim();
+    const tag = normalizeVersion(data.tag_name || '');
     const url = (data.html_url || '').trim();
     if (!tag || !url || !isSafeReleaseUrl(url)) return null;
-    if (!isNewerVersion(currentVersion, tag)) return null;
+    if (!isNewerVersion(tag, currentVersion)) return null;
     return {
       version: tag,
       url,
@@ -3421,7 +3425,7 @@ export async function fetchWireguardGamingNodes(
 }
 
 export const DESKTOP_UPDATER_MANIFEST_URL =
-  'https://github.com/illidan904/SentraVPN/releases/latest/download/latest.json';
+  'https://github.com/illidan904/SentraVpn/releases/latest/download/latest.json';
 
 /**
  * Runs the One-Click Connection Troubleshooter (`run_connection_diagnostics` Tauri command)
@@ -3449,15 +3453,21 @@ export async function runConnectionDiagnostics(): Promise<
 
 /**
  * Silently checks the signed GitHub Releases `latest.json` updater manifest on Desktop startup.
+ * Strictly compares against the installed app version and returns `null` when already up to date.
  * Strictly a safe no-op in Web runtime (`!isTauriRuntime()`).
  */
-export async function checkDesktopUpdaterManifest(): Promise<{
+export async function checkDesktopUpdaterManifest(
+  currentVersion?: string
+): Promise<{
   version: string;
   url: string;
   notes?: string;
 } | null> {
   if (!isTauriRuntime()) return null;
   try {
+    const installedVersion = normalizeVersion(
+      currentVersion || (await resolveRuntimeAppVersion())
+    );
     const resp = await fetch(DESKTOP_UPDATER_MANIFEST_URL, {
       method: 'GET',
       cache: 'no-store',
@@ -3468,15 +3478,15 @@ export async function checkDesktopUpdaterManifest(): Promise<{
       notes?: string;
       platforms?: Record<string, { url?: string }>;
     } | null;
-    const version = String(data?.version || '').trim();
-    if (!version) return null;
+    const version = normalizeVersion(data?.version || '');
+    if (!version || !isNewerVersion(version, installedVersion)) return null;
     const firstPlatformUrl = data?.platforms
       ? Object.values(data.platforms).find((p) => typeof p?.url === 'string' && p.url.startsWith('https://'))
           ?.url
       : undefined;
     return {
       version,
-      url: firstPlatformUrl || 'https://github.com/illidan904/SentraVPN/releases/latest',
+      url: firstPlatformUrl || 'https://github.com/illidan904/SentraVpn/releases/latest',
       notes: typeof data?.notes === 'string' ? data.notes : undefined,
     };
   } catch {
