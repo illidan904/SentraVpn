@@ -1173,6 +1173,34 @@ jobs:
             '
           }
 
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const conf = JSON.parse(fs.readFileSync("src-tauri/tauri.conf.json", "utf8"));
+            if (conf.productName !== "Sentra Connect") {
+              throw new Error(`Unexpected productName: ${conf.productName}`);
+            }
+            if (conf.identifier !== "com.sentra.connect") {
+              throw new Error(`Unexpected identifier: ${conf.identifier}`);
+            }
+            const targets = conf.bundle?.targets;
+            if (!Array.isArray(targets) || targets.length !== 1 || targets[0] !== "nsis") {
+              throw new Error(`bundle.targets must be strictly ["nsis"], got: ${JSON.stringify(targets)}`);
+            }
+            const nsis = conf.bundle?.windows?.nsis || {};
+            if (nsis.installMode !== "currentUser") {
+              throw new Error(`bundle.windows.nsis.installMode must be "currentUser", got: ${nsis.installMode}`);
+            }
+            if (nsis.installerHooks !== "windows/hooks.nsh" || !fs.existsSync(path.join("src-tauri", nsis.installerHooks))) {
+              throw new Error(`Missing or invalid installerHooks: ${nsis.installerHooks}`);
+            }
+            if (conf.plugins?.updater?.windows?.installMode !== "passive") {
+              throw new Error(`plugins.updater.windows.installMode must be "passive"`);
+            }
+            console.log("Verified Windows NSIS identity & in-place upgrade config cleanly.");
+          '
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
           npx tauri build --bundles nsis --target x86_64-pc-windows-msvc 2>&1 | Tee-Object -FilePath $env:BUILD_LOG_FILE -Append
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
