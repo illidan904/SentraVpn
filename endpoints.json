@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-19T09:00:24Z",
-  "primary_api": "https://assets-ee7505.cyberservice.sbs",
+  "updated_at": "2026-12-22T09:59:22Z",
+  "primary_api": "https://edge-e7d62c.cyberservice.sbs",
   "fallback_apis": [
-    "https://cdn-6f0eb4.cyberservice.sbs",
-    "https://cloud-0da5ec.cyberservice.sbs"
+    "https://assets-ee7505.cyberservice.sbs",
+    "https://cdn-6f0eb4.cyberservice.sbs"
   ],
   "min_supported_version": "1.0.15"
 }
