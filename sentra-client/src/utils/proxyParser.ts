@@ -768,3 +768,115 @@ export function parseAuthSessionResponse(
     expires_at: expiresAt,
   };
 }
+
+/**
+ * Splits `?ed=<N>` or `&ed=<N>` from a WebSocket path into `{ path, maxEarlyData, earlyDataHeaderName }`
+ * matching Hiddify / sing-box early-data transport semantics.
+ */
+export function splitWsEarlyDataPath(rawPath: string): {
+  path: string;
+  maxEarlyData: number | null;
+  earlyDataHeaderName: string | null;
+} {
+  const trimmed = String(rawPath || '').trim();
+  if (!trimmed) {
+    return { path: '/', maxEarlyData: null, earlyDataHeaderName: null };
+  }
+  const qIdx = trimmed.indexOf('?');
+  if (qIdx === -1) {
+    return { path: trimmed, maxEarlyData: null, earlyDataHeaderName: null };
+  }
+
+  const base = trimmed.slice(0, qIdx);
+  const query = trimmed.slice(qIdx + 1);
+  const kept: string[] = [];
+  let maxEarlyData: number | null = null;
+
+  for (const part of query.split('&')) {
+    if (!part) continue;
+    const eqIdx = part.indexOf('=');
+    const key = eqIdx >= 0 ? part.slice(0, eqIdx) : part;
+    const val = eqIdx >= 0 ? part.slice(eqIdx + 1) : '';
+    if (key.toLowerCase() === 'ed') {
+      const parsed = Number.parseInt(val.trim(), 10);
+      if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 65536) {
+        maxEarlyData = parsed;
+        continue;
+      }
+    }
+    kept.push(part);
+  }
+
+  if (maxEarlyData === null) {
+    return { path: trimmed, maxEarlyData: null, earlyDataHeaderName: null };
+  }
+
+  const normalizedBase = base || '/';
+  return {
+    path: kept.length > 0 ? `${normalizedBase}?${kept.join('&')}` : normalizedBase,
+    maxEarlyData,
+    earlyDataHeaderName: 'Sec-WebSocket-Protocol',
+  };
+}
+
+/**
+ * Normalizes a sing-box outbound object for Hiddify parity:
+ * - WS `?ed=...` splitting into `max_early_data` + `early_data_header_name`
+ * - VLESS `packet_encoding: "xudp"` & preserved `flow`
+ * - TLS/Reality `utls: { enabled: true, fingerprint: "chrome" }` when missing or `randomized`
+ */
+export function normalizeHiddifyOutboundForSingbox<T extends Record<string, unknown>>(
+  outbound: T
+): T {
+  const copy: Record<string, unknown> = JSON.parse(JSON.stringify(outbound));
+  const obType = String(copy.type || '').trim().toLowerCase();
+
+  if (copy.transport && typeof copy.transport === 'object' && !Array.isArray(copy.transport)) {
+    const tr = copy.transport as Record<string, unknown>;
+    if (String(tr.type || '').trim().toLowerCase() === 'ws' && typeof tr.path === 'string') {
+      const split = splitWsEarlyDataPath(tr.path);
+      if (split.maxEarlyData !== null) {
+        tr.path = split.path;
+        tr.max_early_data = split.maxEarlyData;
+        if (!tr.early_data_header_name) {
+          tr.early_data_header_name = split.earlyDataHeaderName;
+        }
+      }
+    }
+  }
+
+  if (obType === 'vless') {
+    if (!copy.packet_encoding || !String(copy.packet_encoding).trim()) {
+      copy.packet_encoding = 'xudp';
+    }
+    if (typeof copy.flow === 'string' && !copy.flow.trim()) {
+      delete copy.flow;
+    }
+  }
+
+  if (copy.tls && typeof copy.tls === 'object' && !Array.isArray(copy.tls)) {
+    const tls = copy.tls as Record<string, unknown>;
+    if (typeof tls.alpn === 'string') {
+      const alpnList = tls.alpn
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (alpnList.length > 0) tls.alpn = alpnList;
+      else delete tls.alpn;
+    }
+    const tlsEnabled = tls.enabled === true;
+    const realityEnabled =
+      Boolean(tls.reality && typeof tls.reality === 'object' && (tls.reality as Record<string, unknown>).enabled === true);
+
+    if ((tlsEnabled || realityEnabled) && (obType === 'vless' || obType === 'vmess' || obType === 'trojan')) {
+      const utls = tls.utls && typeof tls.utls === 'object' ? (tls.utls as Record<string, unknown>) : null;
+      const fp = utls && typeof utls.fingerprint === 'string' ? utls.fingerprint.trim().toLowerCase() : '';
+      if (!utls || utls.enabled !== true || !fp || fp === 'randomized' || fp === 'random') {
+        tls.utls = { enabled: true, fingerprint: 'chrome' };
+      }
+    }
+  }
+
+  return copy as T;
+}
+

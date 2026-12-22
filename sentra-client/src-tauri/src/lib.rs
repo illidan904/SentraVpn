@@ -11,6 +11,7 @@ pub mod error;
 pub mod error_reporter;
 pub mod game_scanner;
 pub mod gaming_dns;
+pub mod hiddify_parity;
 pub mod local_proxy;
 pub mod process_util;
 pub mod sandbox;

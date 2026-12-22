@@ -168,7 +168,11 @@ impl Default for ClientState {
             selected_location: "auto".to_string(),
             selected_outbound_id: None,
             selected_personal_uri: None,
-            routing_mode: "tunnel".to_string(),
+            routing_mode: if cfg!(target_os = "windows") {
+                "system_proxy".to_string()
+            } else {
+                "tunnel".to_string()
+            },
             local_socks5_port: 10808,
             local_http_port: 10809,
             active_proxy_port: default_active_proxy_port(),

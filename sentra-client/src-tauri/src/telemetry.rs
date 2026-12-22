@@ -42,9 +42,31 @@ impl TelemetryService {
         is_running: Arc<AtomicBool>,
         tun_error_flag: Option<Arc<AtomicBool>>,
     ) {
+        Self::spawn_process_log_streamer_with_diagnostics(
+            child,
+            app_handle,
+            is_running,
+            tun_error_flag,
+            None,
+            None,
+        );
+    }
+
+    /// Stream child process stdout/stderr to Tauri UI events, persist recent lines into
+    /// `app_state.logs` (surfaced by `LogsView`), and capture recent stderr lines for
+    /// immediate failure diagnosis if `sing-box` exits early or fails proxy verification.
+    pub fn spawn_process_log_streamer_with_diagnostics(
+        child: &mut Child,
+        app_handle: AppHandle,
+        is_running: Arc<AtomicBool>,
+        tun_error_flag: Option<Arc<AtomicBool>>,
+        app_state: Option<crate::state::AppState>,
+        recent_stderr: Option<Arc<tokio::sync::Mutex<Vec<String>>>>,
+    ) {
         if let Some(stdout) = child.stdout.take() {
             let handle_clone = app_handle.clone();
             let is_running_clone = Arc::clone(&is_running);
+            let state_clone = app_state.clone();
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stdout).lines();
                 while is_running_clone.load(Ordering::SeqCst) {
@@ -56,6 +78,14 @@ impl TelemetryService {
                                 message: line.clone(),
                             };
                             let _ = handle_clone.emit("telemetry-log", &payload);
+                            if let Some(ref st) = state_clone {
+                                let mut guard = st.lock().await;
+                                guard.logs.push(format!("[CORE] {}", line));
+                                if guard.logs.len() > 500 {
+                                    let drain_count = guard.logs.len() - 500;
+                                    guard.logs.drain(0..drain_count);
+                                }
+                            }
                             info!("[Sing-box stdout] {}", line);
                         }
                         Ok(None) => break,
@@ -71,6 +101,8 @@ impl TelemetryService {
         if let Some(stderr) = child.stderr.take() {
             let handle_clone = app_handle;
             let is_running_clone = is_running;
+            let state_clone = app_state;
+            let stderr_buf = recent_stderr;
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stderr).lines();
                 while is_running_clone.load(Ordering::SeqCst) {
@@ -84,6 +116,22 @@ impl TelemetryService {
                                     || (lower.contains("tun-in") && lower.contains("wintun"))
                                 {
                                     flag.store(true, Ordering::SeqCst);
+                                }
+                            }
+                            if let Some(ref buf) = stderr_buf {
+                                let mut guard = buf.lock().await;
+                                guard.push(line.clone());
+                                if guard.len() > 25 {
+                                    let drain_count = guard.len() - 25;
+                                    guard.drain(0..drain_count);
+                                }
+                            }
+                            if let Some(ref st) = state_clone {
+                                let mut guard = st.lock().await;
+                                guard.logs.push(format!("[CORE/ERR] {}", line));
+                                if guard.logs.len() > 500 {
+                                    let drain_count = guard.logs.len() - 500;
+                                    guard.logs.drain(0..drain_count);
                                 }
                             }
                             let payload = LogEventPayload {

@@ -64,6 +64,13 @@ import {
   type ValidatedSubscriptionNode,
 } from './subscriptionFormatter.ts';
 import {
+  IOS_SUBSCRIPTION_NODE_CAP,
+  balanceNodesDeterministicallyForUser,
+  detectIosSubscriptionClient,
+  hashSubscriptionSeedShort,
+  optimizeSingboxConfigForIos,
+} from './subscriptionOptimizer.ts';
+import {
   hasAdminPermission,
   redeemLicenseKeyAtomic,
   resolveAdminAccess,
@@ -2810,7 +2817,13 @@ export async function routeRequest(
       raw: wantRaw,
       userAgent,
     });
-    const cacheKeySuffix = `${rawCode}:${negotiatedFormat}:${subMode || 'default'}`;
+    const isIosClient = detectIosSubscriptionClient({
+      userAgent,
+      platform: subPlatform,
+      client: subClient,
+    });
+    const clientVariant = isIosClient ? 'ios' : 'std';
+    const cacheKeySuffix = `${rawCode}:${negotiatedFormat}:${subMode || 'default'}:${clientVariant}`;
     const subEpoch = await getSubCacheEpochRedis(env).catch(() => 'v1');
 
     const cachedSub = await getCachedSubPayloadRedis(env, cacheKeySuffix);
@@ -2830,17 +2843,12 @@ export async function routeRequest(
 
     const pool = await getCachedActiveNodesPool(env.DB, env.SENTRA_KV, undefined, env);
     const effectiveSubEpoch = pool.subEpoch || subEpoch;
-    const sortedDonated = [...pool.donated].sort((a, b) => {
-      const scoreA = computeEffectiveNodeScore(a.health_score, a.client_fail_reports);
-      const scoreB = computeEffectiveNodeScore(b.health_score, b.client_fail_reports);
-      if (scoreB !== scoreA) return scoreB - scoreA;
-      if ((b.is_official || 0) !== (a.is_official || 0)) {
-        return (b.is_official || 0) - (a.is_official || 0);
-      }
-      const pingA = Number(a.latency_ms) > 0 ? Number(a.latency_ms) : 9999;
-      const pingB = Number(b.latency_ms) > 0 ? Number(b.latency_ms) : 9999;
-      return pingA - pingB;
-    });
+    const userBalanceSeed = String(found.sub.token || rawCode);
+    const userEtagHash = hashSubscriptionSeedShort(userBalanceSeed);
+    const sortedDonated = balanceNodesDeterministicallyForUser(
+      pool.donated,
+      userBalanceSeed
+    );
 
     const panelExtra = await collectActivePanelExtraNodes(env, 4);
 
@@ -2853,6 +2861,7 @@ export async function routeRequest(
           : 'lite';
       const compiled = compileIosTierExportConfig(pool.core, sortedDonated, {
         tier: exportTier,
+        preserveOrder: true,
       });
       const withPanels = mergePanelOutboundsIntoSingboxConfig(
         compiled.config,
@@ -2866,14 +2875,23 @@ export async function routeRequest(
         withPanels.config,
         firefoxOutbounds
       );
-      const bodyJson = JSON.stringify(mergedConfig, null, 2);
+      let finalSingboxConfig = mergedConfig;
+      let totalSingboxNodes = withPanels.totalNodeCount + firefoxOutbounds.length;
+      if (isIosClient) {
+        const optimized = optimizeSingboxConfigForIos(mergedConfig, {
+          maxNodes: IOS_SUBSCRIPTION_NODE_CAP,
+          isGaming: subMode === 'gaming',
+        });
+        finalSingboxConfig = optimized.config;
+        totalSingboxNodes = optimized.concreteNodeCount;
+      }
+      const bodyJson = JSON.stringify(finalSingboxConfig, null, 2);
       const baseHeaders = buildIosSubscriptionHeaders({
         titleLabel: `SentraVPN - ${tierLabel}`,
         usedBytes: quotaSnap.usedBytes,
         quotaBytes: quotaSnap.quotaBytes,
         expiresAt: found.sub.expires_at,
       });
-      const totalSingboxNodes = withPanels.totalNodeCount + firefoxOutbounds.length;
       const headers: Record<string, string> = {
         ...baseHeaders,
         'Cache-Control': 'no-store, no-cache, must-revalidate',
@@ -2881,15 +2899,24 @@ export async function routeRequest(
         'profile-update-interval': '2',
         'Content-Type': 'application/json; charset=utf-8',
         'X-Sentra-Sub-Format': 'singbox',
+        'X-Sentra-Client-Profile': isIosClient ? 'ios-lean' : 'standard',
         'X-Sentra-Nodes-Count': String(totalSingboxNodes),
-        'X-Firefox-Edge-Count': String(firefoxOutbounds.length),
+        'X-Firefox-Edge-Count': String(isIosClient ? 0 : firefoxOutbounds.length),
         'X-Sentra-Sub-Version': effectiveSubEpoch,
         'X-Sentra-Cache': totalSingboxNodes > 0 ? 'MISS' : 'BYPASS-EMPTY',
         'X-Sentra-Sub-Cache': totalSingboxNodes > 0 ? 'MISS' : 'BYPASS-EMPTY',
-        ETag: buildRevisionEtag(['sub', effectiveSubEpoch, 'singbox', totalSingboxNodes, pool.version]),
+        ETag: buildRevisionEtag([
+          'sub',
+          effectiveSubEpoch,
+          userEtagHash,
+          'singbox',
+          clientVariant,
+          totalSingboxNodes,
+          pool.version,
+        ]),
       };
 
-      if (withPanels.totalNodeCount > 0 || firefoxOutbounds.length > 0) {
+      if (totalSingboxNodes > 0) {
         await setCachedSubPayloadRedis(env, cacheKeySuffix, {
           body: bodyJson,
           contentType: headers['Content-Type'],
@@ -2922,7 +2949,9 @@ export async function routeRequest(
     const validatedNodes: ValidatedSubscriptionNode[] = [];
     const subFormatterSkips: Record<string, number> = {};
     const seenValidatedEndpoints = new Set<string>();
-    for (const row of sortedDonated.slice(0, 200)) {
+    const maxDonatedScan = isIosClient ? Math.min(sortedDonated.length, 60) : 200;
+    for (const row of sortedDonated.slice(0, maxDonatedScan)) {
+      if (isIosClient && validatedNodes.length >= IOS_SUBSCRIPTION_NODE_CAP) break;
       const label = tagAllocator.reserveForNode({
         displayName: row.display_name,
         countryCode: row.country_code,
@@ -2962,8 +2991,12 @@ export async function routeRequest(
       }
     }
 
+    const effectiveValidatedNodes = isIosClient
+      ? validatedNodes.slice(0, IOS_SUBSCRIPTION_NODE_CAP)
+      : validatedNodes;
+
     if (negotiatedFormat === 'clash') {
-      const yamlBody = compileClashYamlSubscription(validatedNodes);
+      const yamlBody = compileClashYamlSubscription(effectiveValidatedNodes);
       const headers: Record<string, string> = {
         ...buildIosSubscriptionHeaders({
           titleLabel: `SentraVPN - ${tierLabel}`,
@@ -2975,14 +3008,23 @@ export async function routeRequest(
         'Cache-Control': 'no-store, no-cache, must-revalidate',
         Pragma: 'no-cache',
         'X-Sentra-Sub-Format': 'clash',
-        'X-Sentra-Nodes-Count': String(validatedNodes.length),
+        'X-Sentra-Client-Profile': isIosClient ? 'ios-lean' : 'standard',
+        'X-Sentra-Nodes-Count': String(effectiveValidatedNodes.length),
         'X-Sentra-Sub-Version': effectiveSubEpoch,
-        'X-Sentra-Cache': validatedNodes.length > 0 ? 'MISS' : 'BYPASS-EMPTY',
-        'X-Sentra-Sub-Cache': validatedNodes.length > 0 ? 'MISS' : 'BYPASS-EMPTY',
-        ETag: buildRevisionEtag(['sub', effectiveSubEpoch, 'clash', validatedNodes.length, pool.version]),
+        'X-Sentra-Cache': effectiveValidatedNodes.length > 0 ? 'MISS' : 'BYPASS-EMPTY',
+        'X-Sentra-Sub-Cache': effectiveValidatedNodes.length > 0 ? 'MISS' : 'BYPASS-EMPTY',
+        ETag: buildRevisionEtag([
+          'sub',
+          effectiveSubEpoch,
+          userEtagHash,
+          'clash',
+          clientVariant,
+          effectiveValidatedNodes.length,
+          pool.version,
+        ]),
       };
 
-      if (validatedNodes.length > 0) {
+      if (effectiveValidatedNodes.length > 0) {
         await setCachedSubPayloadRedis(env, cacheKeySuffix, {
           body: yamlBody,
           contentType: headers['Content-Type'],
@@ -3013,16 +3055,16 @@ export async function routeRequest(
 
     // Standard Base64 or Raw URI subscription (V2Box iOS / V2Ray / v2rayN / Shadowrocket)
     const v2boxBundle = buildIosV2BoxSubscription(
-      validatedNodes.map((n) => ({
+      effectiveValidatedNodes.map((n) => ({
         uri: n.uri,
         countryCode: n.countryCode,
         fallbackName: n.tag,
       }))
     );
 
-    const rawText = v2boxBundle.rawText || validatedNodes.map((n) => n.uri).join('\n');
+    const rawText = v2boxBundle.rawText || effectiveValidatedNodes.map((n) => n.uri).join('\n');
     const base64Text = v2boxBundle.base64Text || (rawText ? encodeBase64Utf8(rawText) : '');
-    const count = v2boxBundle.entries.length || validatedNodes.length;
+    const count = v2boxBundle.entries.length || effectiveValidatedNodes.length;
 
     const headers: Record<string, string> = {
       ...buildIosSubscriptionHeaders({
@@ -3035,13 +3077,22 @@ export async function routeRequest(
       'Cache-Control': 'no-store, no-cache, must-revalidate',
       Pragma: 'no-cache',
       'X-Sentra-Sub-Format': negotiatedFormat,
+      'X-Sentra-Client-Profile': isIosClient ? 'ios-lean' : 'standard',
       'X-Sentra-Nodes-Count': String(count),
       'X-V2Box-Nodes-Count': String(count),
       'X-Firefox-Edge-Count': '0',
       'X-Sentra-Sub-Version': effectiveSubEpoch,
       'X-Sentra-Cache': count > 0 ? 'MISS' : 'BYPASS-EMPTY',
       'X-Sentra-Sub-Cache': count > 0 ? 'MISS' : 'BYPASS-EMPTY',
-      ETag: buildRevisionEtag(['sub', effectiveSubEpoch, negotiatedFormat, count, pool.version]),
+      ETag: buildRevisionEtag([
+        'sub',
+        effectiveSubEpoch,
+        userEtagHash,
+        negotiatedFormat,
+        clientVariant,
+        count,
+        pool.version,
+      ]),
     };
 
     const bodyText = negotiatedFormat === 'raw' ? rawText : base64Text;
@@ -3757,11 +3808,24 @@ export async function routeRequest(
     }
 
     const pool = await getCachedActiveNodesPool(env.DB, env.SENTRA_KV, undefined, env);
-    const { config, meta } = compileIosTierExportConfig(pool.core, pool.donated, {
-      tier: exportTier,
-      onError: (source, details) => {
-        void dispatchErrorAlert(env, ctx, source, details);
-      },
+    const balancedExportDonated = balanceNodesDeterministicallyForUser(
+      pool.donated,
+      String(found.sub.token || rawCode)
+    );
+    const { config: rawExportConfig, meta } = compileIosTierExportConfig(
+      pool.core,
+      balancedExportDonated,
+      {
+        tier: exportTier,
+        preserveOrder: true,
+        onError: (source, details) => {
+          void dispatchErrorAlert(env, ctx, source, details);
+        },
+      }
+    );
+    const { config } = optimizeSingboxConfigForIos(rawExportConfig, {
+      maxNodes: IOS_SUBSCRIPTION_NODE_CAP,
+      isGaming: exportTier === 'flow_plus',
     });
 
     const isDownload = url.searchParams.get('download') === '1';

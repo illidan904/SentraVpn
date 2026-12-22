@@ -326,13 +326,16 @@ impl ConfigManager {
         };
 
         if mode_norm == "system_proxy" || mode_norm == "system proxy" {
+            // Keep `set_system_proxy: false` so Rust's `sysproxy.rs` is the single source of truth
+            // for HKCU Internet Settings (`ProxyEnable`, `ProxyServer`, `ProxyOverride`) + WinINet
+            // refresh, preventing conflicting double writes and stale registry state on exit.
             config["inbounds"] = json!([
                 {
                     "type": "mixed",
                     "tag": "mixed-in",
                     "listen": "127.0.0.1",
                     "listen_port": port,
-                    "set_system_proxy": !is_android
+                    "set_system_proxy": false
                 }
             ]);
             return;
@@ -463,7 +466,7 @@ impl ConfigManager {
         }
 
         // 2. Prefer well-known active selector/urltest tags
-        for preferred in ["proxy-auto", "Sentra Select", "Sentra Auto"] {
+        for preferred in ["proxy-auto", "Sentra Select", "auto", "Sentra Auto"] {
             if existing_tags.contains(preferred) && is_proxy_outbound(preferred) {
                 return preferred.to_string();
             }
@@ -1379,6 +1382,7 @@ impl ConfigManager {
         };
 
         for ob in outbounds {
+            crate::hiddify_parity::normalize_hiddify_outbound(ob);
             let Some(tls) = ob.get_mut("tls").and_then(|t| t.as_object_mut()) else {
                 continue;
             };
@@ -2057,13 +2061,38 @@ impl ConfigManager {
                 "security": "auto"
             });
             if v.get("tls").and_then(|x| x.as_str()) == Some("tls") {
-                let sni = v.get("sni").and_then(|x| x.as_str()).unwrap_or(server);
-                ob["tls"] = json!({ "enabled": true, "server_name": sni });
+                let sni = v
+                    .get("sni")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| v.get("host").and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty()))
+                    .unwrap_or(server);
+                let mut tls = json!({
+                    "enabled": true,
+                    "server_name": sni,
+                    "utls": { "enabled": true, "fingerprint": "chrome" }
+                });
+                if let Some(alpn_str) = v.get("alpn").and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty()) {
+                    let alpn: Vec<String> = alpn_str
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if !alpn.is_empty() {
+                        tls["alpn"] = json!(alpn);
+                    }
+                }
+                ob["tls"] = tls;
             }
             if v.get("net").and_then(|x| x.as_str()) == Some("ws") {
                 let path = v.get("path").and_then(|x| x.as_str()).unwrap_or("/");
-                ob["transport"] = json!({ "type": "ws", "path": path });
+                let mut tr = json!({ "type": "ws", "path": path });
+                if let Some(ws_host) = v.get("host").and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty()) {
+                    tr["headers"] = json!({ "Host": ws_host });
+                }
+                ob["transport"] = tr;
             }
+            crate::hiddify_parity::normalize_hiddify_outbound(&mut ob);
             return Some(ob);
         }
 
@@ -2092,26 +2121,33 @@ impl ConfigManager {
                 if uuid.is_empty() {
                     return None;
                 }
+                let packet_encoding = query
+                    .get("packetEncoding")
+                    .or_else(|| query.get("packet_encoding"))
+                    .filter(|s| !s.trim().is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| "xudp".to_string());
                 let mut ob = json!({
                     "type": "vless",
                     "tag": tag,
                     "server": host,
                     "server_port": port,
-                    "uuid": uuid
+                    "uuid": uuid,
+                    "packet_encoding": packet_encoding
                 });
-                if let Some(flow) = query.get("flow").filter(|s| !s.is_empty()) {
-                    ob["flow"] = json!(flow);
+                if let Some(flow) = query.get("flow").filter(|s| !s.trim().is_empty()) {
+                    ob["flow"] = json!(flow.trim());
                 }
                 let sec = query.get("security").map(|s| s.as_str()).unwrap_or("");
                 if sec == "tls" || sec == "reality" {
                     let sni = query
                         .get("sni")
-                        .filter(|s| !s.is_empty())
+                        .filter(|s| !s.trim().is_empty())
                         .cloned()
                         .unwrap_or_else(|| host.clone());
                     let fp = query
                         .get("fp")
-                        .filter(|s| !s.is_empty())
+                        .filter(|s| !s.trim().is_empty())
                         .cloned()
                         .unwrap_or_else(|| "chrome".to_string());
                     let mut tls = json!({
@@ -2119,6 +2155,16 @@ impl ConfigManager {
                         "server_name": sni,
                         "utls": { "enabled": true, "fingerprint": fp }
                     });
+                    if let Some(alpn_raw) = query.get("alpn").filter(|s| !s.trim().is_empty()) {
+                        let alpn: Vec<String> = alpn_raw
+                            .split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        if !alpn.is_empty() {
+                            tls["alpn"] = json!(alpn);
+                        }
+                    }
                     if sec == "reality" {
                         let pbk = query.get("pbk").cloned().unwrap_or_default();
                         let sid = query.get("sid").cloned().unwrap_or_default();
@@ -2134,7 +2180,7 @@ impl ConfigManager {
                     if net == "ws" || net == "httpupgrade" {
                         let path = query.get("path").map(|s| s.as_str()).unwrap_or("/");
                         let mut tr = json!({ "type": net, "path": path });
-                        if let Some(ws_host) = query.get("host").filter(|s| !s.is_empty()) {
+                        if let Some(ws_host) = query.get("host").filter(|s| !s.trim().is_empty()) {
                             tr["headers"] = json!({ "Host": ws_host });
                         }
                         ob["transport"] = tr;
@@ -2143,6 +2189,7 @@ impl ConfigManager {
                         ob["transport"] = json!({ "type": "grpc", "service_name": svc });
                     }
                 }
+                crate::hiddify_parity::normalize_hiddify_outbound(&mut ob);
                 Some(ob)
             }
             "trojan" => {
@@ -2152,21 +2199,46 @@ impl ConfigManager {
                 }
                 let sni = query
                     .get("sni")
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| !s.trim().is_empty())
                     .cloned()
                     .unwrap_or_else(|| host.clone());
+                let fp = query
+                    .get("fp")
+                    .filter(|s| !s.trim().is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| "chrome".to_string());
+                let mut tls = json!({
+                    "enabled": true,
+                    "server_name": sni,
+                    "utls": { "enabled": true, "fingerprint": fp }
+                });
+                if let Some(alpn_raw) = query.get("alpn").filter(|s| !s.trim().is_empty()) {
+                    let alpn: Vec<String> = alpn_raw
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if !alpn.is_empty() {
+                        tls["alpn"] = json!(alpn);
+                    }
+                }
                 let mut ob = json!({
                     "type": "trojan",
                     "tag": tag,
                     "server": host,
                     "server_port": port,
                     "password": password,
-                    "tls": { "enabled": true, "server_name": sni }
+                    "tls": tls
                 });
                 if query.get("type").map(|s| s.as_str()) == Some("ws") {
                     let path = query.get("path").map(|s| s.as_str()).unwrap_or("/");
-                    ob["transport"] = json!({ "type": "ws", "path": path });
+                    let mut tr = json!({ "type": "ws", "path": path });
+                    if let Some(ws_host) = query.get("host").filter(|s| !s.trim().is_empty()) {
+                        tr["headers"] = json!({ "Host": ws_host });
+                    }
+                    ob["transport"] = tr;
                 }
+                crate::hiddify_parity::normalize_hiddify_outbound(&mut ob);
                 Some(ob)
             }
             "hy2" | "hysteria2" => {
@@ -2630,7 +2702,7 @@ mod tests {
         assert_eq!(inbounds[0]["tag"], json!("mixed-in"));
         assert_eq!(inbounds[0]["listen"], json!("127.0.0.1"));
         assert_eq!(inbounds[0]["listen_port"], json!(2088));
-        assert_eq!(inbounds[0]["set_system_proxy"], json!(true));
+        assert_eq!(inbounds[0]["set_system_proxy"], json!(false));
         assert_eq!(
             fallback["experimental"]["clash_api"]["external_controller"],
             json!("127.0.0.1:9095")
@@ -3090,5 +3162,71 @@ mod tests {
         assert_eq!(lan_ib["users"][0]["username"], json!("sentra-test"));
         assert_eq!(lan_ib["users"][0]["password"], json!("PassWord123"));
     }
+
+    #[test]
+    fn parse_proxy_uri_hiddify_parity_splits_ws_ed_and_preserves_vless_reality_utls() {
+        let ws_uri = "vless://11111111-2222-4333-8444-555555555555@cdn.example.org:443?security=tls&sni=cdn.example.org&alpn=h2,http/1.1&fp=randomized&type=ws&host=cdn.example.org&path=%2Fws%3Fed%3D2048#DE-WS";
+        let ws_ob = ConfigManager::parse_proxy_uri_to_outbound(ws_uri).expect("valid vless ws uri");
+        assert_eq!(ws_ob["type"], json!("vless"));
+        assert_eq!(ws_ob["packet_encoding"], json!("xudp"));
+        assert_eq!(ws_ob["transport"]["path"], json!("/ws"));
+        assert_eq!(ws_ob["transport"]["max_early_data"], json!(2048));
+        assert_eq!(
+            ws_ob["transport"]["early_data_header_name"],
+            json!("Sec-WebSocket-Protocol")
+        );
+        assert_eq!(ws_ob["tls"]["alpn"], json!(["h2", "http/1.1"]));
+        assert_eq!(ws_ob["tls"]["utls"]["enabled"], json!(true));
+        assert_eq!(ws_ob["tls"]["utls"]["fingerprint"], json!("chrome"));
+
+        let reality_uri = "vless://11111111-2222-4333-8444-555555555555@198.51.100.20:443?security=reality&flow=xtls-rprx-vision&sni=www.microsoft.com&pbk=MyRealityPubKey&sid=ab12&type=tcp#DE-Reality";
+        let reality_ob =
+            ConfigManager::parse_proxy_uri_to_outbound(reality_uri).expect("valid vless reality uri");
+        assert_eq!(reality_ob["flow"], json!("xtls-rprx-vision"));
+        assert_eq!(reality_ob["packet_encoding"], json!("xudp"));
+        assert_eq!(reality_ob["tls"]["server_name"], json!("www.microsoft.com"));
+        assert_eq!(
+            reality_ob["tls"]["reality"]["public_key"],
+            json!("MyRealityPubKey")
+        );
+        assert_eq!(reality_ob["tls"]["reality"]["short_id"], json!("ab12"));
+        assert_eq!(reality_ob["tls"]["utls"]["enabled"], json!(true));
+        assert_eq!(reality_ob["tls"]["utls"]["fingerprint"], json!("chrome"));
+
+        // Verify full config containing both outbounds passes sing-box structural & pre-connection validation
+        let mut cfg = json!({
+            "inbounds": [{
+                "type": "mixed",
+                "tag": "mixed-in",
+                "listen": "127.0.0.1",
+                "listen_port": 2080,
+                "set_system_proxy": false
+            }],
+            "outbounds": [
+                { "type": "selector", "tag": "Sentra Select", "outbounds": ["auto", "DE-WS", "DE-Reality", "direct"], "default": "auto" },
+                ws_ob,
+                reality_ob,
+                { "type": "direct", "tag": "direct" }
+            ],
+            "dns": {
+                "servers": [
+                    { "type": "https", "tag": "dns-doh", "server": "1.1.1.1", "server_port": 443, "path": "/dns-query", "detour": "Sentra Select" },
+                    { "type": "udp", "tag": "dns-direct", "server": "1.1.1.1", "server_port": 53 }
+                ],
+                "rules": [],
+                "final": "dns-doh"
+            },
+            "route": {
+                "auto_detect_interface": true,
+                "rules": [{ "protocol": "dns", "action": "hijack-dns" }],
+                "final": "Sentra Select"
+            }
+        });
+        crate::hiddify_parity::ensure_hiddify_auto_urltest_failover(&mut cfg, "web_browsing", None, None);
+        ConfigManager::sanitize_singbox_config(&mut cfg);
+        assert!(ConfigManager::validate_singbox_structure(&cfg).is_ok());
+        assert!(ConfigManager::validate_pre_connection_config(&cfg, false).is_ok());
+    }
 }
+
 

@@ -28,37 +28,42 @@ fn is_loopback_proxy_server_output(reg_query_stdout: &str) -> bool {
     reg_query_stdout.contains(SENTRA_LOOPBACK_PROXY_PREFIX)
 }
 
+/// Normalizes a Windows HKCU `ProxyServer` address by stripping accidental URL schemes
+/// (`http://`, `https://`, `socks5://`) and trailing slashes, ensuring WinINet receives a
+/// clean `host:port` string (e.g. `127.0.0.1:2080`).
+pub fn normalize_windows_proxy_server_addr(proxy_addr: &str) -> Result<String, String> {
+    let mut cleaned = proxy_addr.trim();
+    for prefix in ["http://", "https://", "socks5://", "socks://"] {
+        if cleaned.len() >= prefix.len() && cleaned[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            cleaned = &cleaned[prefix.len()..];
+            break;
+        }
+    }
+    cleaned = cleaned.trim_end_matches('/').trim();
+    let Some((host, port_str)) = cleaned.rsplit_once(':') else {
+        return Err(format!("invalid Windows proxy address (missing port): {}", proxy_addr));
+    };
+    let host = host.trim();
+    let port: u16 = port_str
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid Windows proxy port in: {}", proxy_addr))?;
+    if host.is_empty() || port == 0 {
+        return Err(format!("invalid Windows proxy host/port in: {}", proxy_addr));
+    }
+    Ok(format!("{}:{}", host, port))
+}
+
 #[cfg(target_os = "windows")]
 pub fn enable_system_proxy(proxy_addr: &str) -> Result<(), String> {
     use crate::process_util::NoWindowCommandExt;
     use std::process::{Command, Stdio};
 
-    tracing::info!("Configuring Windows System Proxy to: {}", proxy_addr);
+    let normalized_addr = normalize_windows_proxy_server_addr(proxy_addr)?;
+    tracing::info!("Configuring Windows System Proxy to: {}", normalized_addr);
 
-    // 1. Set ProxyEnable = 1 (DWORD)
-    let out1 = Command::new("reg.exe")
-        .args([
-            "add",
-            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
-            "/v",
-            "ProxyEnable",
-            "/t",
-            "REG_DWORD",
-            "/d",
-            "1",
-            "/f",
-        ])
-        .hide_console_window()
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .output();
-
-    if let Err(e) = out1 {
-        tracing::error!("Failed to execute reg.exe for ProxyEnable: {}", e);
-    }
-
-    // 2. Set ProxyServer = 127.0.0.1:{active_proxy_port} (REG_SZ)
-    let out2 = Command::new("reg.exe")
+    // 1. Set ProxyServer = 127.0.0.1:{active_proxy_port} (REG_SZ) BEFORE enabling ProxyEnable
+    let out_server = Command::new("reg.exe")
         .args([
             "add",
             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
@@ -67,19 +72,26 @@ pub fn enable_system_proxy(proxy_addr: &str) -> Result<(), String> {
             "/t",
             "REG_SZ",
             "/d",
-            proxy_addr,
+            &normalized_addr,
             "/f",
         ])
         .hide_console_window()
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .output();
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("Failed to execute reg.exe for ProxyServer: {}", e))?;
 
-    if let Err(e) = out2 {
-        tracing::error!("Failed to execute reg.exe for ProxyServer: {}", e);
+    if !out_server.status.success() {
+        let stderr = String::from_utf8_lossy(&out_server.stderr).trim().to_string();
+        return Err(format!(
+            "reg.exe failed setting ProxyServer={} (exit {:?}): {}",
+            normalized_addr,
+            out_server.status.code(),
+            stderr
+        ));
     }
 
-    // 3. Set ProxyOverride for localhost, private RFC1918 ranges, and <local>
+    // 2. Set ProxyOverride for localhost, private RFC1918 ranges, and <local>
     let _ = Command::new("reg.exe")
         .args([
             "add",
@@ -96,6 +108,34 @@ pub fn enable_system_proxy(proxy_addr: &str) -> Result<(), String> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .output();
+
+    // 3. Set ProxyEnable = 1 (DWORD)
+    let out_enable = Command::new("reg.exe")
+        .args([
+            "add",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+            "/v",
+            "ProxyEnable",
+            "/t",
+            "REG_DWORD",
+            "/d",
+            "1",
+            "/f",
+        ])
+        .hide_console_window()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("Failed to execute reg.exe for ProxyEnable: {}", e))?;
+
+    if !out_enable.status.success() {
+        let stderr = String::from_utf8_lossy(&out_enable.stderr).trim().to_string();
+        return Err(format!(
+            "reg.exe failed setting ProxyEnable=1 (exit {:?}): {}",
+            out_enable.status.code(),
+            stderr
+        ));
+    }
 
     // 4. Notify WinINet system subsystem immediately so Chrome/Edge/OS pick up changes right away
     notify_wininet();
@@ -251,3 +291,28 @@ pub fn disable_system_proxy() -> Result<(), String> {
 
 #[cfg(not(target_os = "windows"))]
 pub fn cleanup_stale_sentra_proxy_on_startup() {}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_windows_proxy_server_addr;
+
+    #[test]
+    fn normalize_windows_proxy_server_addr_strips_schemes_and_validates_port() {
+        assert_eq!(
+            normalize_windows_proxy_server_addr("127.0.0.1:2080").unwrap(),
+            "127.0.0.1:2080"
+        );
+        assert_eq!(
+            normalize_windows_proxy_server_addr("http://127.0.0.1:2080/").unwrap(),
+            "127.0.0.1:2080"
+        );
+        assert_eq!(
+            normalize_windows_proxy_server_addr("socks5://127.0.0.1:10808").unwrap(),
+            "127.0.0.1:10808"
+        );
+        assert!(normalize_windows_proxy_server_addr("127.0.0.1").is_err());
+        assert!(normalize_windows_proxy_server_addr("127.0.0.1:0").is_err());
+        assert!(normalize_windows_proxy_server_addr(":2080").is_err());
+    }
+}
+

@@ -506,11 +506,14 @@ impl VpnManager {
                 self.is_running.store(false, Ordering::SeqCst);
                 format!("خطا در اجرای sing-box: {}", e)
             })?;
-            TelemetryService::spawn_process_log_streamer_with_tun_watcher(
+            let recent_stderr = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+            TelemetryService::spawn_process_log_streamer_with_diagnostics(
                 &mut child,
                 app_handle.clone(),
                 Arc::clone(&self.is_running),
                 Some(Arc::clone(&tun_error_flag)),
+                Some(app_state.clone()),
+                Some(Arc::clone(&recent_stderr)),
             );
 
             let mut early_tun_failed = false;
@@ -535,6 +538,7 @@ impl VpnManager {
                     active_proxy_port,
                     active_clash_port,
                     &app_handle,
+                    &app_state,
                     &self.is_running,
                 )
                 .await?;
@@ -543,16 +547,44 @@ impl VpnManager {
                 let mut s = app_state.lock().await;
                 s.routing_mode = "system_proxy".to_string();
             } else {
+                if let Err(verify_err) = Self::verify_desktop_singbox_proxy_ready(
+                    &mut child,
+                    active_proxy_port,
+                    &recent_stderr,
+                    &app_state,
+                    &app_handle,
+                )
+                .await
+                {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    self.is_running.store(false, Ordering::SeqCst);
+                    let _ = sysproxy::disable_system_proxy();
+                    {
+                        let mut s = app_state.lock().await;
+                        s.status = ConnectionStatus::Disconnected;
+                        s.logs.push(format!("[ERROR] [Verify] {}", verify_err));
+                    }
+                    TelemetryService::emit_status_change(
+                        &app_handle,
+                        "Disconnected",
+                        mode_label,
+                        Some(&verify_err),
+                    );
+                    return Err(verify_err);
+                }
                 *self.child_process.lock().await = Some(child);
             }
 
             let mode_norm = routing_mode.trim().to_ascii_lowercase();
             let wants_sysproxy = switched_sysproxy || mode_norm == "system_proxy" || mode_norm == "system proxy";
             let proxy_addr = format!("127.0.0.1:{}", active_proxy_port);
-            if wants_sysproxy {
-                let _ = wait_for_local_port_ready(active_proxy_port, 2500).await;
-                let _ = sysproxy::enable_system_proxy(&proxy_addr);
-            } else {
+            if wants_sysproxy && !switched_sysproxy {
+                if let Err(e) = sysproxy::enable_system_proxy(&proxy_addr) {
+                    let mut s = app_state.lock().await;
+                    s.logs.push(format!("[WARN] [SystemProxy] {}", e));
+                }
+            } else if !wants_sysproxy {
                 let _ = sysproxy::disable_system_proxy();
             }
 
@@ -632,6 +664,119 @@ impl VpnManager {
     }
 
     #[cfg(not(target_os = "android"))]
+    async fn verify_desktop_singbox_proxy_ready(
+        child: &mut Child,
+        active_proxy_port: u16,
+        recent_stderr: &Arc<tokio::sync::Mutex<Vec<String>>>,
+        app_state: &AppState,
+        app_handle: &AppHandle,
+    ) -> Result<u64, String> {
+        let format_stderr_suffix = |lines: &[String]| -> String {
+            let tail: Vec<&str> = lines
+                .iter()
+                .rev()
+                .take(5)
+                .rev()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if tail.is_empty() {
+                String::new()
+            } else {
+                format!(" | sing-box stderr: {}", tail.join(" ; "))
+            }
+        };
+
+        // 1. Wait up to 3s for local mixed inbound port while ensuring sing-box stays alive
+        let mut port_open = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(3000);
+        let addr = format!("127.0.0.1:{}", active_proxy_port);
+        while std::time::Instant::now() < deadline {
+            if let Ok(Some(status)) = child.try_wait() {
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                let lines = recent_stderr.lock().await.clone();
+                return Err(format!(
+                    "sing-box exited with code {}{}",
+                    status,
+                    format_stderr_suffix(&lines)
+                ));
+            }
+            if tokio::net::TcpStream::connect(&addr).await.is_ok() {
+                port_open = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+
+        if !port_open {
+            if let Ok(Some(status)) = child.try_wait() {
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                let lines = recent_stderr.lock().await.clone();
+                return Err(format!(
+                    "sing-box exited with code {}{}",
+                    status,
+                    format_stderr_suffix(&lines)
+                ));
+            }
+            let lines = recent_stderr.lock().await.clone();
+            return Err(format!(
+                "proxy port 127.0.0.1:{} refused / failed to bind within 3s{}",
+                active_proxy_port,
+                format_stderr_suffix(&lines)
+            ));
+        }
+
+        // 2. Real end-to-end HTTP check THROUGH http://127.0.0.1:<port> (up to 2 attempts so
+        // initial urltest racing across top-15 nodes has time to pick a live node).
+        let mut last_err = String::new();
+        for attempt in 1..=2u8 {
+            if let Ok(Some(status)) = child.try_wait() {
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                let lines = recent_stderr.lock().await.clone();
+                return Err(format!(
+                    "sing-box exited with code {} before proxy check{}",
+                    status,
+                    format_stderr_suffix(&lines)
+                ));
+            }
+
+            match crate::hiddify_parity::verify_http_proxy_connectivity(active_proxy_port, 6).await {
+                Ok(latency_ms) => {
+                    let ok_msg = format!(
+                        "[INFO] [Verify] Real proxy connectivity verified via 127.0.0.1:{} (gstatic generate_204 -> 204 in {}ms, attempt {}).",
+                        active_proxy_port, latency_ms, attempt
+                    );
+                    {
+                        let mut s = app_state.lock().await;
+                        s.logs.push(ok_msg.clone());
+                    }
+                    TelemetryService::emit_log(app_handle, "INFO", &ok_msg);
+                    return Ok(latency_ms);
+                }
+                Err(e) => {
+                    last_err = e;
+                    if attempt == 1 {
+                        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                    }
+                }
+            }
+        }
+
+        if let Ok(Some(status)) = child.try_wait() {
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            let lines = recent_stderr.lock().await.clone();
+            return Err(format!(
+                "sing-box exited with code {} during proxy verification{}",
+                status,
+                format_stderr_suffix(&lines)
+            ));
+        }
+
+        let lines = recent_stderr.lock().await.clone();
+        Err(format!("{}{}", last_err, format_stderr_suffix(&lines)))
+    }
+
+    #[cfg(not(target_os = "android"))]
     async fn try_spawn_sysproxy_fallback(
         bin_path: &std::path::Path,
         app_dir: &std::path::Path,
@@ -639,6 +784,7 @@ impl VpnManager {
         active_proxy_port: u16,
         active_clash_port: u16,
         app_handle: &AppHandle,
+        app_state: &AppState,
         running_arc: &Arc<AtomicBool>,
     ) -> Result<Child, String> {
         let fallback_cfg =
@@ -650,18 +796,41 @@ impl VpnManager {
         let fallback_path = crate::config_manager::ConfigManager::fallback_sysproxy_path(app_dir);
         crate::config_manager::ConfigManager::save_config(&fallback_cfg, &fallback_path)
             .map_err(|e| format!("خطا در ذخیره کانفیگ پشتیبان System Proxy: {}", e))?;
-        crate::config_manager::ConfigManager::run_singbox_check(bin_path, &fallback_path)?;
+        if let Err(check_err) =
+            crate::config_manager::ConfigManager::run_singbox_check(bin_path, &fallback_path)
+        {
+            let mut s = app_state.lock().await;
+            s.logs.push(format!("[ERROR] [PreFlight] {}", check_err));
+            return Err(check_err);
+        }
 
         let mut child = Self::spawn_singbox_process(bin_path, &fallback_path)
             .map_err(|e| format!("خطا در اجرای sing-box در حالت System Proxy: {}", e))?;
-        TelemetryService::spawn_process_log_streamer(
+        let recent_stderr = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        TelemetryService::spawn_process_log_streamer_with_diagnostics(
             &mut child,
             app_handle.clone(),
             Arc::clone(running_arc),
+            None,
+            Some(app_state.clone()),
+            Some(Arc::clone(&recent_stderr)),
         );
-        let _ = wait_for_local_port_ready(active_proxy_port, 2500).await;
+        if let Err(verify_err) = Self::verify_desktop_singbox_proxy_ready(
+            &mut child,
+            active_proxy_port,
+            &recent_stderr,
+            app_state,
+            app_handle,
+        )
+        .await
+        {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let _ = sysproxy::disable_system_proxy();
+            return Err(verify_err);
+        }
         let proxy_addr = format!("127.0.0.1:{}", active_proxy_port);
-        let _ = sysproxy::enable_system_proxy(&proxy_addr);
+        sysproxy::enable_system_proxy(&proxy_addr)?;
         Ok(child)
     }
 
@@ -1177,11 +1346,12 @@ impl VpnManager {
                 target_sb,
                 split_tunneling,
             );
-            // Ensure Top-5 country/pool urltest automatic failover outbound
-            crate::config_manager::ConfigManager::ensure_top5_urltest_failover(
+            // Ensure Hiddify-parity top-15 `urltest` (`tag: "auto"`, 3m, tolerance 150) alongside selected node
+            crate::hiddify_parity::ensure_hiddify_auto_urltest_failover(
                 target_sb,
                 selected_mode,
                 selected_location,
+                selected_outbound_id,
             );
 
             // Strict Leak Protection for Static IP (sing-box 1.14+ typed DNS & reject rule action)
@@ -1745,10 +1915,28 @@ impl VpnManager {
         let last_good_singbox_path = crate::config_manager::ConfigManager::last_known_good_path(&app_dir);
         let auth_path = app_dir.join("auth.txt");
 
-        let effective_routing_mode = {
+        let requested_routing_mode = {
             let s = app_state.lock().await;
             s.routing_mode.clone()
         };
+        let is_windows_elevated = crate::hiddify_parity::is_windows_elevated();
+        let effective_routing_mode =
+            crate::hiddify_parity::resolve_effective_desktop_routing_mode(
+                &requested_routing_mode,
+                cfg!(target_os = "windows"),
+                is_windows_elevated,
+            );
+        if cfg!(target_os = "windows")
+            && requested_routing_mode.trim().eq_ignore_ascii_case("tunnel")
+            && effective_routing_mode == "system_proxy"
+        {
+            let mut s = app_state.lock().await;
+            s.routing_mode = "system_proxy".to_string();
+            s.logs.push(
+                "[INFO] [Windows] Non-elevated session detected; defaulting to System Proxy mode (mixed inbound on 127.0.0.1) instead of TUN."
+                    .to_string(),
+            );
+        }
 
         let mut staged_sb_cfg = config_json
             .get("singbox_config")
@@ -1961,10 +2149,14 @@ impl VpnManager {
 
                 let (active_config_path, using_candidate) = if let Some(ref err_detail) = precheck_err {
                     warn!("Candidate sing-box pre-check failed ({}); attempting Auto-Rollback to last_known_good_config.json", err_detail);
+                    {
+                        let mut state = app_state.lock().await;
+                        state.logs.push(format!("[ERROR] [PreFlight] {}", err_detail));
+                    }
                     TelemetryService::emit_log(
                         &app_handle,
-                        "WARN",
-                        &format!("[Auto-Rollback] Candidate config failed pre-check: {}. Rolling back to last_known_good_config.json...", err_detail),
+                        "ERROR",
+                        &format!("[PreFlight] sing-box check failed: {}", err_detail),
                     );
                     if last_good_singbox_path.exists() {
                         crate::error_reporter::report_rollback_error(err_detail, &mode, true);
@@ -1984,6 +2176,7 @@ impl VpnManager {
                             "stage": "precheck"
                         }));
                         self.is_running.store(false, Ordering::SeqCst);
+                        let _ = sysproxy::disable_system_proxy();
                         {
                             let mut state = app_state.lock().await;
                             state.status = ConnectionStatus::Disconnected;
@@ -2008,14 +2201,18 @@ impl VpnManager {
 
                 let has_tun = crate::config_manager::ConfigManager::has_tun_inbound(sb_cfg);
                 let tun_error_flag = Arc::new(AtomicBool::new(false));
+                let recent_stderr: Arc<tokio::sync::Mutex<Vec<String>>> =
+                    Arc::new(tokio::sync::Mutex::new(Vec::new()));
 
                 match Self::spawn_singbox_process(&bin_path, &active_config_path) {
                     Ok(mut child) => {
-                        TelemetryService::spawn_process_log_streamer_with_tun_watcher(
+                        TelemetryService::spawn_process_log_streamer_with_diagnostics(
                             &mut child,
                             app_handle.clone(),
                             Arc::clone(&self.is_running),
                             Some(Arc::clone(&tun_error_flag)),
+                            Some(app_state.clone()),
+                            Some(Arc::clone(&recent_stderr)),
                         );
 
                         // Fast startup probe (up to 900ms): immediately catch Wintun `configure tun interface`
@@ -2055,6 +2252,7 @@ impl VpnManager {
                                 active_proxy_port,
                                 active_clash_port,
                                 &app_handle,
+                                &app_state,
                                 &self.is_running,
                             )
                             .await
@@ -2091,6 +2289,36 @@ impl VpnManager {
                                 }
                             }
                         } else {
+                            // Verify child stays alive, local mixed port binds, and real HTTP 204
+                            // probe succeeds through http://127.0.0.1:<port> BEFORE reporting Connected.
+                            if let Err(verify_err) = Self::verify_desktop_singbox_proxy_ready(
+                                &mut child,
+                                active_proxy_port,
+                                &recent_stderr,
+                                &app_state,
+                                &app_handle,
+                            )
+                            .await
+                            {
+                                let _ = child.kill().await;
+                                let _ = child.wait().await;
+                                self.is_running.store(false, Ordering::SeqCst);
+                                let _ = sysproxy::disable_system_proxy();
+                                {
+                                    let mut state = app_state.lock().await;
+                                    state.status = ConnectionStatus::Disconnected;
+                                    state.logs.push(format!("[ERROR] [Verify] {}", verify_err));
+                                }
+                                TelemetryService::emit_log(&app_handle, "ERROR", &verify_err);
+                                TelemetryService::emit_status_change(
+                                    &app_handle,
+                                    "Disconnected",
+                                    &mode,
+                                    Some(&verify_err),
+                                );
+                                return Err(verify_err);
+                            }
+
                             singbox_active = true;
                             {
                                 let mut child_lock = self.child_process.lock().await;
@@ -2101,9 +2329,9 @@ impl VpnManager {
                                 state.status = ConnectionStatus::Connected;
                                 state.connected_since = Some(Utc::now());
                                 state.logs.push(if using_candidate {
-                                    "[INFO] [Core] Native sing-box started with candidate_config.json (5s stability verification active).".to_string()
+                                    "[INFO] [Core] Native sing-box verified & connected with candidate_config.json (5s stability verification active).".to_string()
                                 } else {
-                                    "[WARN] [Auto-Rollback] Native sing-box connected via last_known_good_config.json.".to_string()
+                                    "[WARN] [Auto-Rollback] Native sing-box verified & connected via last_known_good_config.json.".to_string()
                                 });
                             }
                             TelemetryService::emit_status_change(&app_handle, "Connected", &mode, None);
@@ -2154,6 +2382,7 @@ impl VpnManager {
                                                     active_proxy_port,
                                                     active_clash_port,
                                                     &handle_clone,
+                                                    &state_arc,
                                                     &running_arc,
                                                 )
                                                 .await
@@ -2369,16 +2598,16 @@ impl VpnManager {
                 || mode_norm == "system_proxy"
                 || mode_norm == "system proxy";
 
-            if wants_system_proxy && singbox_active {
-                let port_ready = wait_for_local_port_ready(active_proxy_port, 3000).await;
-                if !port_ready {
-                    warn!(
-                        "Timed out waiting for sing-box mixed inbound on {} before enabling Windows System Proxy; enabling anyway.",
-                        proxy_addr
-                    );
-                }
+            if wants_system_proxy && singbox_active && !switched_to_sysproxy_fallback {
                 if let Err(e) = sysproxy::enable_system_proxy(&proxy_addr) {
                     warn!("Failed to set Windows system proxy to {}: {}", proxy_addr, e);
+                    {
+                        let mut s = app_state.lock().await;
+                        s.logs.push(format!(
+                            "[ERROR] [SystemProxy] Failed to enable Windows system proxy on {}: {}",
+                            proxy_addr, e
+                        ));
+                    }
                     let mut ctx = serde_json::Map::new();
                     ctx.insert("routing_mode".to_string(), json!(effective_routing_mode));
                     ctx.insert("proxy_addr".to_string(), json!(proxy_addr));
@@ -2397,6 +2626,12 @@ impl VpnManager {
                         proxy_addr
                     ));
                 }
+            } else if switched_to_sysproxy_fallback && singbox_active {
+                let mut s = app_state.lock().await;
+                s.logs.push(format!(
+                    "[INFO] [SystemProxy] Windows system proxy active on {} via TUN fallback (WinINet notified).",
+                    proxy_addr
+                ));
             } else if singbox_active && mode_norm == "proxy" {
                 let _ = wait_for_local_port_ready(active_proxy_port, 2500).await;
                 let _ = sysproxy::disable_system_proxy();

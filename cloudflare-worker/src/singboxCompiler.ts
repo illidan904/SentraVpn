@@ -1129,6 +1129,7 @@ export const IOS_IR_DIRECT_DOMAINS = [
 export interface CompileIosProfileOptions {
   planTier?: PlanTier;
   maxPerCountry?: number;
+  preserveOrder?: boolean;
   onError?: (source: string, errorDetails: string) => void;
 }
 
@@ -1149,17 +1150,20 @@ export function compileIosSingboxProfile(
   const planTier: PlanTier = options.planTier || 'free';
   const maxPerCountry = Math.max(1, Math.min(200, Math.floor(options.maxPerCountry ?? 50)));
 
-  const tierDonated = filterDonatedForPlanTier(donatedOutbounds, planTier).sort((a, b) => {
-    const scoreA = computeEffectiveNodeScore(a.health_score, a.client_fail_reports);
-    const scoreB = computeEffectiveNodeScore(b.health_score, b.client_fail_reports);
-    if (scoreB !== scoreA) return scoreB - scoreA;
-    if ((b.is_official || 0) !== (a.is_official || 0)) {
-      return (b.is_official || 0) - (a.is_official || 0);
-    }
-    const pingA = Number(a.latency_ms) > 0 ? Number(a.latency_ms) : 9999;
-    const pingB = Number(b.latency_ms) > 0 ? Number(b.latency_ms) : 9999;
-    return pingA - pingB;
-  });
+  const filteredTierDonated = filterDonatedForPlanTier(donatedOutbounds, planTier);
+  const tierDonated = options.preserveOrder
+    ? filteredTierDonated
+    : filteredTierDonated.sort((a, b) => {
+        const scoreA = computeEffectiveNodeScore(a.health_score, a.client_fail_reports);
+        const scoreB = computeEffectiveNodeScore(b.health_score, b.client_fail_reports);
+        if (scoreB !== scoreA) return scoreB - scoreA;
+        if ((b.is_official || 0) !== (a.is_official || 0)) {
+          return (b.is_official || 0) - (a.is_official || 0);
+        }
+        const pingA = Number(a.latency_ms) > 0 ? Number(a.latency_ms) : 9999;
+        const pingB = Number(b.latency_ms) > 0 ? Number(b.latency_ms) : 9999;
+        return pingA - pingB;
+      });
 
   const tierCore = coreOutbounds.filter((ob) => {
     if (ob.is_active === 0) return false;
@@ -1398,6 +1402,7 @@ export function canPlanAccessIosExportTier(
 
 export interface CompileIosTierExportOptions {
   tier: IosExportTier;
+  preserveOrder?: boolean;
   onError?: (source: string, errorDetails: string) => void;
 }
 
@@ -1418,28 +1423,32 @@ export function compileIosTierExportConfig(
   const meta = getIosExportTierMeta(options.tier);
   const planTier = meta.planTier;
 
-  const sortHealthyDonated = (rows: DonatedOutboundRow[]): DonatedOutboundRow[] =>
-    rows
-      .filter((row) => {
-        const st = String(row.status || '').trim().toLowerCase();
-        if (st && st !== 'active') return false;
-        const baseHealth = typeof row.health_score === 'number' && Number.isFinite(row.health_score)
+  const sortHealthyDonated = (rows: DonatedOutboundRow[]): DonatedOutboundRow[] => {
+    const healthy = rows.filter((row) => {
+      const st = String(row.status || '').trim().toLowerCase();
+      if (st && st !== 'active') return false;
+      const baseHealth =
+        typeof row.health_score === 'number' && Number.isFinite(row.health_score)
           ? row.health_score
           : 100;
-        if (baseHealth <= 0) return false;
-        return computeEffectiveNodeScore(baseHealth, row.client_fail_reports) > 0;
-      })
-      .sort((a, b) => {
-        const scoreA = computeEffectiveNodeScore(a.health_score ?? 100, a.client_fail_reports);
-        const scoreB = computeEffectiveNodeScore(b.health_score ?? 100, b.client_fail_reports);
-        if (scoreB !== scoreA) return scoreB - scoreA;
-        if ((b.is_official || 0) !== (a.is_official || 0)) {
-          return (b.is_official || 0) - (a.is_official || 0);
-        }
-        const pingA = Number(a.latency_ms) > 0 ? Number(a.latency_ms) : 9999;
-        const pingB = Number(b.latency_ms) > 0 ? Number(b.latency_ms) : 9999;
-        return pingA - pingB;
-      });
+      if (baseHealth <= 0) return false;
+      return computeEffectiveNodeScore(baseHealth, row.client_fail_reports) > 0;
+    });
+    if (options.preserveOrder) {
+      return healthy;
+    }
+    return healthy.sort((a, b) => {
+      const scoreA = computeEffectiveNodeScore(a.health_score ?? 100, a.client_fail_reports);
+      const scoreB = computeEffectiveNodeScore(b.health_score ?? 100, b.client_fail_reports);
+      if (scoreB !== scoreA) return scoreB - scoreA;
+      if ((b.is_official || 0) !== (a.is_official || 0)) {
+        return (b.is_official || 0) - (a.is_official || 0);
+      }
+      const pingA = Number(a.latency_ms) > 0 ? Number(a.latency_ms) : 9999;
+      const pingB = Number(b.latency_ms) > 0 ? Number(b.latency_ms) : 9999;
+      return pingA - pingB;
+    });
+  };
 
   let healthyTierDonated = sortHealthyDonated(
     filterDonatedForPlanTier(donatedOutbounds, planTier)
