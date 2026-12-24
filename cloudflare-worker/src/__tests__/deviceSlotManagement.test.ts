@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import worker from '../index.ts';
 import {
   cleanupStaleLegacyDevices,
+  isLegacyAppVersion,
   isLegacyVersionOrDeviceId,
   isPersistentHardwareDeviceId,
   listSubscriptionDevices,
@@ -229,6 +230,21 @@ test('hardware ID classification & legacy detection helpers', () => {
   assert.equal(isLegacyVersionOrDeviceId('1.0.15', 'sentra-pc-deadbeef'), true);
   assert.equal(isLegacyVersionOrDeviceId('1.0.16', 'sentra-pc-deadbeef'), true);
   assert.equal(isLegacyVersionOrDeviceId('1.0.16', 'win-0123456789abcdef0123456789abcdef'), false);
+
+  // Pre-1.0 clean reset versions (0.0.40+) must NOT be misclassified as legacy clients
+  assert.equal(isLegacyAppVersion('0.0.40'), false);
+  assert.equal(isLegacyAppVersion('0.0.41'), false);
+  assert.equal(isLegacyAppVersion('0.1.0'), false);
+  assert.equal(isLegacyAppVersion('1.0.15'), true);
+  assert.equal(isLegacyAppVersion('1.0.0'), true);
+  assert.equal(isLegacyAppVersion('1.0.16'), false);
+
+  assert.equal(isLegacyVersionOrDeviceId('0.0.40', 'web-session-abc'), false);
+  assert.equal(isLegacyVersionOrDeviceId('0.0.40', 'client-session-xyz'), false);
+  assert.equal(isLegacyVersionOrDeviceId('0.0.40', 'win-0123456789abcdef0123456789abcdef'), false);
+  assert.equal(isLegacyVersionOrDeviceId('0.0.41', 'web-session-abc'), false);
+  assert.equal(isLegacyVersionOrDeviceId('1.0.15', 'web-session-abc'), true);
+  assert.equal(isLegacyVersionOrDeviceId('0.0.40', 'sentra-pc-deadbeef'), true);
 });
 
 test('same-machine hardware device_id deduplicates in-place and updates device_name & app_version', async () => {

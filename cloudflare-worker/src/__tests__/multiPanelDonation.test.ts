@@ -11,6 +11,8 @@ import {
   GIB_BYTES,
   listDonatedPanels,
 } from '../donatedPanelStore.ts';
+import { provisionUserOnBestDonatedPanel } from '../donatedSubService.ts';
+import { collectNodeRepositoryDiagnostics } from '../edgeNodeProbe.ts';
 import {
   detectPanelType,
   HiddifyAdapter,
@@ -31,6 +33,7 @@ import {
   resetTelegramPanelFlowStateForTests,
 } from '../telegramPanelFlows.ts';
 import { handleTelegramWebhook } from '../telegramWebhook.ts';
+import { resetTursoClientForTests, setTursoClientFactoryForTests } from '../turso.ts';
 import { resetAllWorkerCachesForTests } from '../workerCache.ts';
 import type { Env } from '../types.ts';
 
@@ -1106,3 +1109,196 @@ test('HTTP panel management & usage endpoints enforce constant-time ADMIN_SECRET
     sqlite.close();
   }
 });
+
+test('provisioned /sub/sp_* caps iOS clients to <=20 nodes with 5m/150ms urltest and defaults fallback origin to pol.cyberservice.sbs', async () => {
+  resetAllWorkerCachesForTests();
+  const { db, sqlite } = createSqliteD1Adapter();
+  const env = createTestEnv(db, { PUBLIC_BASE_URL: undefined });
+
+  try {
+    // Seed 26 active repository nodes so non-iOS gets >20 while iOS must be capped at 18
+    for (let i = 1; i <= 26; i += 1) {
+      const server = `198.51.100.${i}`;
+      const uuid = `11111111-2222-4333-8444-5555555555${String(i).padStart(2, '0')}`;
+      const ob = JSON.stringify({
+        type: 'vless',
+        tag: `DE-Node-${i}`,
+        server,
+        server_port: 443,
+        uuid,
+        tls: { enabled: true, server_name: 'cdn.example.com' },
+      });
+      const uri = `vless://${uuid}@${server}:443?security=tls&sni=cdn.example.com#DE-Node-${i}`;
+      sqlite
+        .prepare(
+          `INSERT INTO donated_outbounds (
+             tag, display_name, protocol, server_address, server_port,
+             config_json, compiled_outbound_json, raw_link,
+             latency_ms, speed_mbps, health_score, status,
+             country_code, country_name, allow_web, allow_download, allocation_mode
+           ) VALUES (?, ?, 'vless', ?, 443, ?, ?, ?, ?, 45.0, ?, 'active', 'DE', 'Germany', 1, 1, 'all')`
+        )
+        .run(`DE-Node-${i}`, `DE-Node-${i}`, server, ob, ob, uri, 30 + i, 99 - i);
+    }
+
+    const encrypted = await encryptPanelCredentials(
+      { username: 'admin', password: 'secret' },
+      TEST_VAULT_KEY
+    );
+    const panel = await createDonatedPanel(env, {
+      panel_type: 'pasarguard',
+      base_url: 'https://ios-panel.example.com',
+      encrypted_credentials: encrypted,
+      donor_tg_id: 999999,
+      detected_inbounds_json: JSON.stringify([{ tag: 'VLESS', protocol: 'vless', port: 443 }]),
+    });
+
+    await withMockedFetch(
+      async (url) => {
+        if (url.includes('/api/admin/token')) {
+          return new Response(JSON.stringify({ access_token: 'tok-ios' }), { status: 200 });
+        }
+        if (url.includes('/api/inbounds')) {
+          return new Response(
+            JSON.stringify({ vless: [{ tag: 'VLESS-TCP', protocol: 'vless', port: 443 }] }),
+            { status: 200 }
+          );
+        }
+        if (url.includes('/api/user')) {
+          return new Response(
+            JSON.stringify({
+              username: 'sentra_ios_u1',
+              subscription_url: 'https://ios-panel.example.com/sub/ios-remote-1',
+              used_traffic: 0,
+              data_limit: 15 * GIB_BYTES,
+              status: 'active',
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.includes('/sub/ios-remote-1')) {
+          const panelUri =
+            'vless://aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee@203.0.113.10:443?security=tls&sni=panel.example.com#Panel-Primary';
+          return new Response(Buffer.from(panelUri, 'utf8').toString('base64'), { status: 200 });
+        }
+        return new Response('Not Found', { status: 404 });
+      },
+      async () => {
+        // 1. Default fallback origin must be https://pol.cyberservice.sbs when PUBLIC_BASE_URL is unset
+        const provisioned = await provisionUserOnBestDonatedPanel(env, {
+          sentraUserId: 'tg-ios-audit-user',
+          tierSlug: 'browsing',
+        });
+        assert.ok(
+          provisioned.subUrl.startsWith('https://pol.cyberservice.sbs/sub/sp_'),
+          `Expected fallback origin https://pol.cyberservice.sbs, got ${provisioned.subUrl}`
+        );
+
+        // 2. iOS Hiddify/sing-box request must cap concrete nodes to 18 (<=20) and tune urltest to 5m / 150ms
+        const iosRes = await routeRequest(
+          new Request(`https://pol.cyberservice.sbs/sub/${provisioned.account.sub_token}`, {
+            headers: { 'User-Agent': 'HiddifyNext/2.5.7 (iOS; iPhone15,2)' },
+          }),
+          env
+        );
+        assert.equal(iosRes.status, 200);
+        const iosProfile = (await iosRes.json()) as {
+          outbounds: Array<Record<string, unknown>>;
+        };
+        const iosConcrete = iosProfile.outbounds.filter(
+          (o) => !['selector', 'urltest', 'direct', 'block', 'dns'].includes(String(o.type))
+        );
+        assert.equal(iosConcrete.length, 18, `Expected iOS concrete cap of 18, got ${iosConcrete.length}`);
+        const iosAuto = iosProfile.outbounds.find((o) => o.tag === 'Sentra Auto');
+        assert.ok(iosAuto);
+        assert.equal(iosAuto.interval, '5m');
+        assert.equal(iosAuto.tolerance, 150);
+
+        // 3. Android Hiddify request keeps the full pool (>20 nodes) and standard 2m interval
+        const androidRes = await routeRequest(
+          new Request(`https://pol.cyberservice.sbs/sub/${provisioned.account.sub_token}`, {
+            headers: { 'User-Agent': 'HiddifyNext/2.5.7 (Android)' },
+          }),
+          env
+        );
+        assert.equal(androidRes.status, 200);
+        const androidProfile = (await androidRes.json()) as {
+          outbounds: Array<Record<string, unknown>>;
+        };
+        const androidConcrete = androidProfile.outbounds.filter(
+          (o) => !['selector', 'urltest', 'direct', 'block', 'dns'].includes(String(o.type))
+        );
+        assert.ok(
+          androidConcrete.length > 20,
+          `Expected Android concrete outbounds > 20, got ${androidConcrete.length}`
+        );
+        const androidAuto = androidProfile.outbounds.find((o) => o.tag === 'Sentra Auto');
+        assert.ok(androidAuto);
+        assert.equal(androidAuto.interval, '2m');
+      }
+    );
+
+    assert.ok(panel.id > 0);
+  } finally {
+    sqlite.close();
+  }
+});
+
+test('collectNodeRepositoryDiagnostics reads donated_panels from Turso via listDonatedPanels when configured', async () => {
+  resetAllWorkerCachesForTests();
+  resetTursoClientForTests();
+  const { db, sqlite } = createSqliteD1Adapter();
+  const tursoSqlite = new DatabaseSync(':memory:');
+
+  try {
+    tursoSqlite.exec(SCHEMA_SQL);
+    // Keep D1 donated_panels completely empty, while Turso holds 2 panels (1 active, 1 offline)
+    tursoSqlite
+      .prepare(
+        `INSERT INTO donated_panels (panel_type, base_url, encrypted_credentials, donor_tg_id, status)
+         VALUES ('pasarguard', 'https://turso-panel-1.example.com', 'enc1', 1001, 'active'),
+                ('marzban', 'https://turso-panel-2.example.com', 'enc2', 1002, 'offline')`
+      )
+      .run();
+
+    setTursoClientFactoryForTests(() => ({
+      async execute(stmt) {
+        const sql = typeof stmt === 'string' ? stmt : stmt.sql;
+        const args = typeof stmt === 'string' ? [] : stmt.args || [];
+        const trimmed = sql.trim().toUpperCase();
+        if (trimmed.startsWith('SELECT') || trimmed.startsWith('PRAGMA')) {
+          const rows = tursoSqlite.prepare(sql).all(...(args as never[])) as Record<string, unknown>[];
+          return { rows, rowsAffected: 0 };
+        }
+        const res = tursoSqlite.prepare(sql).run(...(args as never[]));
+        return {
+          rows: [],
+          rowsAffected: Number(res.changes ?? 0),
+          lastInsertRowid: res.lastInsertRowid,
+        };
+      },
+      async batch(stmts) {
+        return stmts.map((s) => {
+          const sql = typeof s === 'string' ? s : s.sql;
+          const args = typeof s === 'string' ? [] : s.args || [];
+          const res = tursoSqlite.prepare(sql).run(...(args as never[]));
+          return { rows: [], rowsAffected: Number(res.changes ?? 0) };
+        });
+      },
+    }));
+
+    const tursoEnv = createTestEnv(db, {
+      TURSO_DATABASE_URL: 'libsql://unit-test-panels.turso.io',
+      TURSO_AUTH_TOKEN: 'unit-test-turso-token',
+    });
+
+    const diag = await collectNodeRepositoryDiagnostics(tursoEnv);
+    assert.equal(diag.panelsTotal, 2, 'Must count donated_panels from Turso rather than empty D1');
+    assert.equal(diag.panelsActive, 1, 'Must count active donated_panels from Turso');
+  } finally {
+    resetTursoClientForTests();
+    tursoSqlite.close();
+    sqlite.close();
+  }
+});
+

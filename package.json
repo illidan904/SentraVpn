@@ -1,6 +1,6 @@
 {
   "name": "sentra-platform",
-  "version": "1.0.0",
+  "version": "0.0.40",
   "description": "Sentra Connect - Anti-Censorship Network Platform",
   "private": true,
   "workspaces": [

@@ -1,6 +1,6 @@
 [package]
 name = "sentra-core"
-version = "1.0.0"
+version = "0.0.40"
 edition = "2021"
 description = "SentraVPN native Rust core: Iranian ISP intelligence, sing-box 1.14+ config builder, and SIMD/AEAD fast-path primitives"
 authors = ["Sentra Systems Engineering"]

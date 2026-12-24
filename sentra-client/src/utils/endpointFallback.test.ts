@@ -35,7 +35,7 @@ test('root endpoints.json exists and parses as a valid anti-censorship manifest'
     raw.fallback_apis.map((u) => u.replace(/\/+$/, ''))
   );
   assert.ok(parsed.fallback_apis.every((u) => validateSafeApiOrigin(u) === u));
-  assert.equal(parsed.min_supported_version, '1.0.15');
+  assert.equal(parsed.min_supported_version, '0.0.40');
 });
 
 test('validateSafeApiOrigin enforces HTTPS-only public hosts and blocks SSRF/credentials/downgrade', () => {

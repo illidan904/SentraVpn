@@ -6,7 +6,7 @@ export const DEVICE_RESET_COOLDOWN_SECONDS = DEVICE_RESET_COOLDOWN_HOURS * 3600;
 export const LEGACY_APP_VERSION_MAX = '1.0.15';
 
 const PERSISTENT_HARDWARE_ID_RE = /^(win|and|mac|lin)-[a-f0-9]{16,64}$/i;
-const LEGACY_DEVICE_PREFIX_RE = /^(sentra-pc-|sentra-win-|sentra-android-|sentra-web-|web-|dev-)/i;
+const LEGACY_DEVICE_PREFIX_RE = /^(sentra-pc-|sentra-win-|sentra-android-|sentra-web-|dev-)/i;
 
 export interface IncomingDeviceMetadata {
   deviceId: string;
@@ -115,6 +115,14 @@ export function compareSemver(a: string | null | undefined, b: string | null | u
   return 0;
 }
 
+export function isLegacyAppVersion(appVersion: string | null | undefined): boolean {
+  const tuple = parseSemverTuple(appVersion);
+  if (!tuple) return false;
+  const [major, minor, patch] = tuple;
+  // Only explicitly old 1.0.0..1.0.15 clients are legacy; pre-1.0 reset versions (0.0.40+) are current.
+  return major === 1 && minor === 0 && patch <= 15;
+}
+
 export function isLegacyVersionOrDeviceId(
   appVersion: string | null | undefined,
   deviceIdentifier: string | null | undefined
@@ -126,11 +134,19 @@ export function isLegacyVersionOrDeviceId(
   if (isPersistentHardwareDeviceId(id)) {
     return false;
   }
-  const cmp = compareSemver(appVersion, LEGACY_APP_VERSION_MAX);
-  if (cmp !== null && cmp <= 0) {
+  if (isLegacyAppVersion(appVersion)) {
     return true;
   }
-  // Any non-hardware random UUID/token ID from pre-hardware-ID clients
+  const tuple = parseSemverTuple(appVersion);
+  if (tuple) {
+    const [major, minor, patch] = tuple;
+    const isModernPre1Reset = major === 0 && (minor > 0 || patch >= 40);
+    const isModernV1Plus = major > 1 || (major === 1 && (minor > 0 || patch > 15));
+    if (isModernPre1Reset || isModernV1Plus) {
+      return false;
+    }
+  }
+  // Any non-hardware random UUID/token ID from unknown/pre-reset legacy clients
   return id.length > 0 && !isPersistentHardwareDeviceId(id);
 }
 

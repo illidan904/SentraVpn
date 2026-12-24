@@ -1,6 +1,6 @@
 {
   "name": "sentra-cloudflare-worker",
-  "version": "1.0.0",
+  "version": "0.0.40",
   "description": "Sentra Platform Serverless Core, Sing-box 1.14+ Compiler & Telegram Webhook on Cloudflare Workers + D1",
   "private": true,
   "type": "module",

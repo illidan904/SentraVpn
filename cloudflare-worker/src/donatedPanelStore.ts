@@ -135,7 +135,9 @@ interface SqlExecutor {
   run(sql: string, args?: unknown[]): Promise<{ lastRowId: number; changes: number }>;
 }
 
-async function resolveStoreExecutor(env: Env): Promise<SqlExecutor> {
+async function resolveStoreExecutor(
+  env: Pick<Env, 'DB' | 'TURSO_DATABASE_URL' | 'TURSO_AUTH_TOKEN'>
+): Promise<SqlExecutor> {
   const turso: TursoClientLike | null = await ensureTursoClientReady(env);
   if (turso) {
     return {
@@ -292,7 +294,7 @@ export async function deleteDonatedPanel(env: Env, panelId: number): Promise<boo
 }
 
 export async function listDonatedPanels(
-  env: Env,
+  env: Pick<Env, 'DB' | 'TURSO_DATABASE_URL' | 'TURSO_AUTH_TOKEN'>,
   opts?: { donorTgId?: number; onlyActive?: boolean }
 ): Promise<DonatedPanelRow[]> {
   const exec = await resolveStoreExecutor(env);

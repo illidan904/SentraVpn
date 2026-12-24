@@ -106,9 +106,9 @@ object SentraDeviceIdentity {
                 @Suppress("DEPRECATION")
                 pm.getPackageInfo(context.applicationContext.packageName, 0)
             }
-            pkgInfo.versionName?.trim()?.take(32).orEmpty().ifEmpty { "1.0.15" }
+            pkgInfo.versionName?.trim()?.take(32).orEmpty().ifEmpty { "0.0.40" }
         } catch (_: Exception) {
-            "1.0.15"
+            "0.0.40"
         }
     }
 

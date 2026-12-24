@@ -1,3 +1,4 @@
+import { listDonatedPanels } from './donatedPanelStore.ts';
 import { parseUtcTimestampMs } from './nodeFilters.ts';
 import { isBlockedHost } from './security.ts';
 import {
@@ -205,16 +206,11 @@ export async function collectNodeRepositoryDiagnostics(
   let panelsActive = 0;
   let panelsTotal = 0;
   try {
-    const panelRes = await env.DB.prepare(
-      `SELECT LOWER(COALESCE(status, 'offline')) AS status, COUNT(*) AS cnt
-       FROM donated_panels
-       GROUP BY LOWER(COALESCE(status, 'offline'))`
-    ).all<{ status: string; cnt: number }>();
-    for (const row of panelRes.results || []) {
-      const cnt = Math.max(0, Number(row.cnt || 0));
-      panelsTotal += cnt;
-      if (String(row.status || '').toLowerCase() === 'active') {
-        panelsActive += cnt;
+    const panels = await listDonatedPanels(env);
+    panelsTotal = panels.length;
+    for (const panel of panels) {
+      if (String(panel.status || '').toLowerCase() === 'active') {
+        panelsActive += 1;
       }
     }
   } catch {

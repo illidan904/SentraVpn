@@ -1012,8 +1012,8 @@ export async function getCachedAppReleaseVersions(
 
   let androidUrl = `${baseDownloadUrl}/SentraVPN-Android-Universal.apk`;
   let windowsUrl = `${baseDownloadUrl}/SentraVPN-Windows-Setup-x64.exe`;
-  let androidVersion = '1.0.0';
-  let windowsVersion = '1.0.0';
+  let androidVersion = '0.0.40';
+  let windowsVersion = '0.0.40';
 
   try {
     const relRows = await db

@@ -35,8 +35,18 @@ if (isCiReleaseBuild && !hasReleaseSigning) {
     )
 }
 
-val resolvedVersionName = (findProperty("versionName") as? String)?.trim()?.removePrefix("v")?.ifEmpty { null } ?: "1.0.15"
-val resolvedVersionCode = (findProperty("versionCode") as? String)?.trim()?.toIntOrNull() ?: 10015
+val resolvedVersionName = (findProperty("versionName") as? String)?.trim()?.removePrefix("v")?.ifEmpty { null } ?: "0.0.40"
+val computedVersionCode = resolvedVersionName
+    .substringBefore("-")
+    .split(".")
+    .mapNotNull { it.toIntOrNull() }
+    .let { parts ->
+        val major = parts.getOrElse(0) { 0 }
+        val minor = parts.getOrElse(1) { 0 }
+        val patch = parts.getOrElse(2) { 0 }
+        (major * 10000 + minor * 100 + patch).coerceAtLeast(1)
+    }
+val resolvedVersionCode = (findProperty("versionCode") as? String)?.trim()?.toIntOrNull() ?: computedVersionCode
 val includeX86_64 = (findProperty("includeX86_64") as? String)?.trim().equals("true", ignoreCase = true)
 
 plugins {

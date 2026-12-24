@@ -57,6 +57,12 @@ import {
   renameOutboundNonDestructively,
 } from './nodeRenamer.ts';
 import { PUBLIC_NODES_MAX_CAP } from './nodeFilters.ts';
+import {
+  detectIosSubscriptionClient,
+  IOS_SUBSCRIPTION_NODE_CAP,
+  IOS_URLTEST_INTERVAL,
+  IOS_URLTEST_TOLERANCE_MS,
+} from './subscriptionOptimizer.ts';
 import { computeEffectiveNodeScore } from './circuitBreaker.ts';
 import { computeNodeDedupKey, getCachedActiveNodesPool, invalidateNodesCache } from './workerCache.ts';
 import { rebuildNodesSnapshot } from './snapshot.ts';
@@ -463,8 +469,10 @@ export async function mergePanelAndRepositoryNodes(
 export function buildTieredSingboxProfile(
   concreteOutbounds: Record<string, unknown>[],
   tier: UsageTierRow,
-  ispId?: string | null
+  ispId?: string | null,
+  options?: { isIos?: boolean }
 ): Record<string, unknown> {
+  const isIos = options?.isIos === true;
   const tags = concreteOutbounds
     .map((o) => String(o.tag || '').trim())
     .filter(Boolean);
@@ -476,6 +484,12 @@ export function buildTieredSingboxProfile(
 
   const isGaming = tier.routing_profile === 'low_jitter_game' || tier.slug === 'gaming';
   const domesticDns = resolvePreferredDomesticDnsForIsp(ispId || undefined);
+  const autoInterval = isIos
+    ? IOS_URLTEST_INTERVAL
+    : tier.routing_profile === 'high_throughput'
+    ? '3m'
+    : '2m';
+  const autoTolerance = isIos ? IOS_URLTEST_TOLERANCE_MS : isGaming ? 15 : 60;
 
   const outbounds: Record<string, unknown>[] = [
     {
@@ -491,8 +505,8 @@ export function buildTieredSingboxProfile(
       tag: 'Sentra Auto',
       outbounds: effectiveTags,
       url: 'https://www.gstatic.com/generate_204',
-      interval: tier.routing_profile === 'high_throughput' ? '3m' : '2m',
-      tolerance: isGaming ? 15 : 60,
+      interval: autoInterval,
+      tolerance: autoTolerance,
       interrupt_exist_connections: false,
     },
   ];
@@ -503,8 +517,8 @@ export function buildTieredSingboxProfile(
       tag: 'Sentra Game',
       outbounds: effectiveTags,
       url: 'https://www.gstatic.com/generate_204',
-      interval: '1m',
-      tolerance: 15,
+      interval: isIos ? IOS_URLTEST_INTERVAL : '1m',
+      tolerance: isIos ? IOS_URLTEST_TOLERANCE_MS : 15,
       interrupt_exist_connections: false,
     });
   }
@@ -722,8 +736,23 @@ export async function tryHandleProvisionedSubRequest(
     );
   }
 
+  const isIos = detectIosSubscriptionClient({
+    userAgent: request.headers.get('User-Agent'),
+    platform: url.searchParams.get('platform'),
+    client: url.searchParams.get('client'),
+  });
   const fetchedPanel = await fetchProvisionedAccountNodes(env, account);
-  const mergedNodes = await mergePanelAndRepositoryNodes(env, fetchedPanel);
+  const rawMergedNodes = await mergePanelAndRepositoryNodes(
+    env,
+    fetchedPanel,
+    isIos ? IOS_SUBSCRIPTION_NODE_CAP : PUBLIC_NODES_MAX_CAP
+  );
+  const mergedNodes = isIos
+    ? {
+        uris: rawMergedNodes.uris.slice(0, IOS_SUBSCRIPTION_NODE_CAP),
+        outbounds: rawMergedNodes.outbounds.slice(0, IOS_SUBSCRIPTION_NODE_CAP),
+      }
+    : rawMergedNodes;
   const isSingbox = shouldReturnSingboxForProvisionedSub(request, url);
   const subEpoch = await getSubCacheEpochRedis(env).catch(() => 'v1');
   const realNodesCount = isSingbox ? mergedNodes.outbounds.length : mergedNodes.uris.length;
@@ -738,7 +767,8 @@ export async function tryHandleProvisionedSubRequest(
     const profile = buildTieredSingboxProfile(
       mergedNodes.outbounds,
       tier,
-      url.searchParams.get('isp')
+      url.searchParams.get('isp'),
+      { isIos }
     );
     const body = JSON.stringify(profile, null, 2);
     return new Response(request.method === 'HEAD' ? null : body, { status: 200, headers });
@@ -770,7 +800,7 @@ export async function provisionUserOnBestDonatedPanel(
     throw new Error(`Unknown usage tier: ${params.tierSlug}`);
   }
 
-  const baseOrigin = (params.publicBaseUrl || env.PUBLIC_BASE_URL || 'https://api.sentravpn.ir')
+  const baseOrigin = (params.publicBaseUrl || env.PUBLIC_BASE_URL || 'https://pol.cyberservice.sbs')
     .trim()
     .replace(/\/+$/, '');
 
