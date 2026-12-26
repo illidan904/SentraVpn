@@ -6,69 +6,6 @@ use tauri::{AppHandle, State};
 use tracing::info;
 
 #[tauri::command]
-pub async fn login_with_code(
-    code: String,
-    state: State<'_, AppState>,
-) -> Result<ClientState, String> {
-    let session = AuthManager::login_with_code(&code).await?;
-
-    let mut app_state = state.lock().await;
-    app_state.is_authenticated = true;
-    app_state.auth_token = Some(session.auth_token);
-    app_state.subscription_token = Some(session.subscription_token);
-    app_state.connect_code = session.connect_code.clone();
-    app_state.plan_tier = session.plan_tier.clone();
-    app_state.tier = session.tier.clone();
-    app_state.username = session.username.clone();
-    app_state.remaining_bytes = session.remaining_bytes;
-    app_state.expires_at = session.expires_at.clone();
-
-    let log_msg = format!(
-        "[INFO] [Auth] Authenticated as {} (Tier: {})",
-        app_state.username, app_state.tier
-    );
-    app_state.logs.push(log_msg);
-
-    Ok(app_state.clone())
-}
-
-#[tauri::command]
-pub async fn register_with_credentials(
-    username: String,
-    password: String,
-    confirm_password: Option<String>,
-    email: Option<String>,
-    state: State<'_, AppState>,
-) -> Result<ClientState, String> {
-    let session = AuthManager::register_with_credentials(
-        &username,
-        &password,
-        confirm_password.as_deref(),
-        email.as_deref(),
-    )
-    .await?;
-
-    let mut app_state = state.lock().await;
-    app_state.is_authenticated = true;
-    app_state.auth_token = Some(session.auth_token);
-    app_state.subscription_token = Some(session.subscription_token);
-    app_state.connect_code = session.connect_code.clone();
-    app_state.plan_tier = session.plan_tier.clone();
-    app_state.tier = session.tier.clone();
-    app_state.username = session.username.clone();
-    app_state.remaining_bytes = session.remaining_bytes;
-    app_state.expires_at = session.expires_at.clone();
-
-    let log_msg = format!(
-        "[INFO] [Auth] Registered and logged in as {} (Tier: {})",
-        app_state.username, app_state.tier
-    );
-    app_state.logs.push(log_msg);
-
-    Ok(app_state.clone())
-}
-
-#[tauri::command]
 pub async fn login_with_credentials(
     username: String,
     password: String,

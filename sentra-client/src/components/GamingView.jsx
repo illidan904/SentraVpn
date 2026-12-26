@@ -561,10 +561,6 @@ export const GamingView = ({
   }, []);
 
   const verifyGamingSessionEntitlement = useCallback(async () => {
-    if (entitlement.isTrialExpired) {
-      onShowToast?.('error', t(lang, 'gamingTrialExpiredTitle'));
-      return false;
-    }
     if (!session?.token) {
       return true;
     }
@@ -575,17 +571,13 @@ export const GamingView = ({
       setNowSec(Math.floor(Date.now() / 1000));
     }
     if (!res.ok) {
-      if (res.error === 'GAMING_TRIAL_EXPIRED') {
-        onShowToast?.('error', t(lang, 'gamingTrialExpiredTitle'));
-        return false;
-      }
       if (res.message) {
         onShowToast?.('error', res.message);
       }
       return false;
     }
     return true;
-  }, [entitlement.isTrialExpired, session, lang, onGamingAccessUpdated, onShowToast]);
+  }, [session, onGamingAccessUpdated, onShowToast]);
 
   /**
    * One-Click Game Optimization:
@@ -595,11 +587,6 @@ export const GamingView = ({
    */
   const handleOptimizeGame = useCallback(
     async (game) => {
-      if (entitlement.isTrialExpired) {
-        onShowToast?.('error', t(lang, 'gamingTrialExpiredTitle'));
-        return;
-      }
-
       if (optimizeAbortRef.current) {
         optimizeAbortRef.current.abort();
       }
@@ -854,10 +841,6 @@ export const GamingView = ({
   const handleConnectWireguardNode = useCallback(
     async (node) => {
       if (wgLockedByServer) return;
-      if (entitlement.isTrialExpired) {
-        onShowToast?.('error', t(lang, 'gamingTrialExpiredTitle'));
-        return;
-      }
       setWgApplyingNodeId(node.id);
       try {
         const permitted = await verifyGamingSessionEntitlement();
@@ -1036,22 +1019,11 @@ export const GamingView = ({
   );
 
   const accessStatusText = useMemo(() => {
-    if (entitlement.isProOrFlow) return t(lang, 'gamingPlanProBadge');
-    if (entitlement.isPaidGamingDns) {
-      const daysLeft = Math.max(1, Math.ceil(entitlement.gamingDnsRemainingSeconds / 86400));
-      return t(lang, 'gamingPlanDnsBadge', { days: daysLeft });
-    }
-    if (entitlement.isTrialActive) {
-      return t(lang, 'gamingTrialBadge', {
-        time: formatTrialCountdown(entitlement.trialRemainingSeconds, lang),
-      });
-    }
-    if (entitlement.isTrialExpired) return t(lang, 'gamingTrialExpiredTitle');
-    return t(lang, 'gamingTrialReadyBadge');
-  }, [entitlement, lang]);
+    return t(lang, 'gamingPlanProBadge');
+  }, [lang]);
 
   const installedCount = Object.keys(installedGamesMap).length;
-  const trialExpired = entitlement.isTrialExpired;
+  const trialExpired = false;
 
   return (
     <div
@@ -1076,21 +1048,9 @@ export const GamingView = ({
 
             <div
               data-testid="gaming-access-badge"
-              className={`inline-flex items-center gap-1.5 text-xs font-medium tabular-nums ${
-                entitlement.isProOrFlow || entitlement.isPaidGamingDns
-                  ? 'text-emerald-400'
-                  : entitlement.isTrialExpired
-                  ? 'text-rose-400'
-                  : 'text-amber-400'
-              }`}
+              className="inline-flex items-center gap-1.5 text-xs font-medium tabular-nums text-emerald-400"
             >
-              {entitlement.isTrialExpired ? (
-                <Lock size={14} strokeWidth={1.5} className="shrink-0" />
-              ) : entitlement.isProOrFlow || entitlement.isPaidGamingDns ? (
-                <ShieldCheck size={14} strokeWidth={1.5} className="shrink-0" />
-              ) : (
-                <Clock size={14} strokeWidth={1.5} className="shrink-0" />
-              )}
+              <ShieldCheck size={14} strokeWidth={1.5} className="shrink-0" />
               <span>{accessStatusText}</span>
             </div>
           </div>
@@ -1133,38 +1093,6 @@ export const GamingView = ({
             )}
           </div>
         </header>
-
-        {/* 24h Trial Expired Upgrade Notice */}
-        {trialExpired && (
-          <div
-            data-testid="gaming-trial-expired-card"
-            className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-amber-500/40 bg-[#14161B] px-4 py-3.5"
-          >
-            <div className="min-w-0 flex-1 space-y-1">
-              <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-amber-400">
-                <Lock size={15} strokeWidth={1.5} className="shrink-0" />
-                <span>{t(lang, 'gamingTrialExpiredTitle')}</span>
-                <span aria-hidden="true" className="text-slate-600">·</span>
-                <span className="font-mono text-[11px] tabular-nums text-slate-300">
-                  {t(lang, 'gamingUpgradePriceLabel')}
-                </span>
-              </div>
-              <p className="text-xs leading-relaxed text-slate-400">
-                {t(lang, 'gamingTrialExpiredDesc')}
-              </p>
-            </div>
-            <a
-              href={telegramBuyGamingDnsUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              data-testid="gaming-upgrade-telegram-link"
-              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-500 transition-colors duration-100"
-            >
-              <span>{t(lang, 'gamingUpgradeCta')}</span>
-              <ExternalLink size={13} strokeWidth={1.5} />
-            </a>
-          </div>
-        )}
 
         {/* Active Optimized Game Session Bar + Compact Live Sparkline */}
         {hasActiveGamingSession && (

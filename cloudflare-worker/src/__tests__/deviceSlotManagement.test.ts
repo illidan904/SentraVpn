@@ -968,7 +968,7 @@ test('Auth routes emit structured error codes alongside localized messages', asy
   const { db } = createSqliteD1();
   const env = createEnv(db);
 
-  const badFormatRes = await worker.fetch(
+  const disabledCodeRes = await worker.fetch(
     new Request('https://pol.cyberservice.sbs/api/v1/auth/code-login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -977,13 +977,13 @@ test('Auth routes emit structured error codes alongside localized messages', asy
     env,
     dummyCtx
   );
-  assert.equal(badFormatRes.status, 400);
-  const badFormatJson = (await badFormatRes.json()) as { success: boolean; code: string };
-  assert.equal(badFormatJson.success, false);
-  assert.equal(badFormatJson.code, 'INVALID_CONNECT_CODE');
+  assert.equal(disabledCodeRes.status, 410);
+  const disabledJson = (await disabledCodeRes.json()) as { success: boolean; code: string };
+  assert.equal(disabledJson.success, false);
+  assert.equal(disabledJson.code, 'CODE_LOGIN_DISABLED');
 
-  const expiredCodeRes = await worker.fetch(
-    new Request('https://pol.cyberservice.sbs/api/v1/auth/code-login', {
+  const exchangeDisabledRes = await worker.fetch(
+    new Request('https://pol.cyberservice.sbs/api/v1/auth/exchange-code', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ code: '99998888' }),
@@ -991,10 +991,10 @@ test('Auth routes emit structured error codes alongside localized messages', asy
     env,
     dummyCtx
   );
-  assert.equal(expiredCodeRes.status, 401);
-  const expiredJson = (await expiredCodeRes.json()) as { success: boolean; code: string };
-  assert.equal(expiredJson.success, false);
-  assert.equal(expiredJson.code, 'EXPIRED_CONNECT_CODE');
+  assert.equal(exchangeDisabledRes.status, 410);
+  const exchangeJson = (await exchangeDisabledRes.json()) as { success: boolean; code: string };
+  assert.equal(exchangeJson.success, false);
+  assert.equal(exchangeJson.code, 'CODE_LOGIN_DISABLED');
 
   const badLoginRes = await worker.fetch(
     new Request('https://pol.cyberservice.sbs/api/v1/auth/login', {
@@ -1011,7 +1011,7 @@ test('Auth routes emit structured error codes alongside localized messages', asy
   assert.equal(badLoginJson.code, 'INVALID_CREDENTIALS');
 });
 
-test('POST /api/v1/auth/code-login bypasses Telegram 2FA only when valid X-QA-Bypass-Secret matches QA_BYPASS_SECRET', async () => {
+test('POST /api/v1/auth/code-login keeps CORS preflight open and returns 410 CODE_LOGIN_DISABLED even with QA bypass', async () => {
   resetAllWorkerCachesForTests();
   const { db, sqlite } = createSqliteD1();
   const originalFetch = globalThis.fetch;
@@ -1025,15 +1025,13 @@ test('POST /api/v1/auth/code-login bypasses Telegram 2FA only when valid X-QA-By
     sqlite
       .prepare(
         `INSERT INTO users (id, user_uuid, telegram_id, username, first_name, role, status)
-         VALUES (101, 'qa-uuid-101', 99887766, 'qa_tester', 'QA', 'user', 'active'),
-                (102, 'user-uuid-102', 55443322, 'normal_user', 'Normal', 'user', 'active')`
+         VALUES (101, 'qa-uuid-101', 99887766, 'qa_tester', 'QA', 'user', 'active')`
       )
       .run();
     sqlite
       .prepare(
         `INSERT INTO subscriptions (id, user_id, tier, plan_tier, connect_code, token, status, traffic_limit_bytes, max_concurrent_devices, starts_at, expires_at)
-         VALUES (201, 101, 'Sentra Pro', 'pro', '80281109', 'sentra_qa_tok_101', 'active', 10737418240, 5, '2025-01-01T00:00:00Z', '2099-01-01T00:00:00Z'),
-                (202, 102, 'Sentra Pro', 'pro', '11223344', 'sentra_usr_tok_102', 'active', 10737418240, 5, '2025-01-01T00:00:00Z', '2099-01-01T00:00:00Z')`
+         VALUES (201, 101, 'Sentra Pro', 'pro', '80281109', 'sentra_qa_tok_101', 'active', 10737418240, 5, '2025-01-01T00:00:00Z', '2099-01-01T00:00:00Z')`
       )
       .run();
 
@@ -1043,7 +1041,7 @@ test('POST /api/v1/auth/code-login bypasses Telegram 2FA only when valid X-QA-By
       SENTRA_TEST_CODE: '80281109',
     };
 
-    // 1. CORS OPTIONS preflight permits X-QA-Bypass-Secret and all client compatibility headers from GitHub Pages origin
+    // 1. CORS OPTIONS preflight still permits client compatibility headers from GitHub Pages origin
     const requiredLoginHeaders = [
       'Content-Type',
       'X-Sentra-Client',
@@ -1083,19 +1081,14 @@ test('POST /api/v1/auth/code-login bypasses Telegram 2FA only when valid X-QA-By
       );
     }
 
-    // 1b. End-to-end POST /api/auth/login with GitHub Pages Origin + compatibility headers + QA bypass succeeds
-    const webQaLoginRes = await worker.fetch(
+    // 2. Both /api/auth/login (code payload) and /api/v1/auth/code-login return 410 CODE_LOGIN_DISABLED
+    const authLoginRes = await worker.fetch(
       new Request('https://pol.cyberservice.sbs/api/auth/login', {
         method: 'POST',
         headers: {
           Origin: 'https://illidan904.github.io',
           'Content-Type': 'application/json',
-          'X-Sentra-Client': 'SentraVPN/1.0.27',
-          'X-Client-Version': '1.0.27',
-          'X-App-Version': '1.0.27',
-          'X-Supported-Protocols': 'vless,vmess,trojan,ss,hy2,tuic',
           'X-Device-Id': 'pw-qa-browser-01',
-          'X-Device-Name': 'Chromium QA',
           'X-QA-Bypass-Secret': 'super-secret-qa-bypass-header',
         },
         body: JSON.stringify({ connect_code: '80281109', code: '80281109' }),
@@ -1103,71 +1096,16 @@ test('POST /api/v1/auth/code-login bypasses Telegram 2FA only when valid X-QA-By
       env,
       dummyCtx
     );
-    assert.equal(webQaLoginRes.status, 200);
+    assert.equal(authLoginRes.status, 410);
     assert.equal(
-      webQaLoginRes.headers.get('Access-Control-Allow-Origin'),
+      authLoginRes.headers.get('Access-Control-Allow-Origin'),
       'https://illidan904.github.io'
     );
-    const webQaLoginJson = (await webQaLoginRes.json()) as {
-      success: boolean;
-      requires_2fa: boolean;
-      access_token?: string;
-    };
-    assert.equal(webQaLoginJson.success, true);
-    assert.equal(webQaLoginJson.requires_2fa, false);
-    assert.equal(webQaLoginJson.access_token, 'jwt_sentra_sentra_qa_tok_101');
+    const authLoginJson = (await authLoginRes.json()) as { success?: boolean; code?: string };
+    assert.equal(authLoginJson.success, false);
+    assert.equal(authLoginJson.code, 'CODE_LOGIN_DISABLED');
 
-    // 2. Without X-QA-Bypass-Secret, even SENTRA_TEST_CODE strictly requires Telegram 2FA
-    const noHeaderRes = await worker.fetch(
-      new Request('https://pol.cyberservice.sbs/api/v1/auth/code-login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Device-Id': 'pw-qa-dev-01' },
-        body: JSON.stringify({ code: '80281109' }),
-      }),
-      env,
-      dummyCtx
-    );
-    assert.equal(noHeaderRes.status, 200);
-    const noHeaderJson = (await noHeaderRes.json()) as { requires_2fa?: boolean; status?: string };
-    assert.equal(noHeaderJson.requires_2fa, true);
-    assert.equal(noHeaderJson.status, 'pending');
-
-    // 3. With wrong X-QA-Bypass-Secret, Telegram 2FA is still strictly enforced
-    const wrongHeaderRes = await worker.fetch(
-      new Request('https://pol.cyberservice.sbs/api/v1/auth/code-login', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Device-Id': 'pw-qa-dev-01',
-          'X-QA-Bypass-Secret': 'wrong-secret',
-        },
-        body: JSON.stringify({ code: '80281109' }),
-      }),
-      env,
-      dummyCtx
-    );
-    const wrongHeaderJson = (await wrongHeaderRes.json()) as { requires_2fa?: boolean };
-    assert.equal(wrongHeaderJson.requires_2fa, true);
-
-    // 4. With valid X-QA-Bypass-Secret on a non-test code, Telegram 2FA is still strictly enforced
-    const otherUserRes = await worker.fetch(
-      new Request('https://pol.cyberservice.sbs/api/v1/auth/code-login', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Device-Id': 'pw-qa-dev-01',
-          'X-QA-Bypass-Secret': 'super-secret-qa-bypass-header',
-        },
-        body: JSON.stringify({ code: '11223344' }),
-      }),
-      env,
-      dummyCtx
-    );
-    const otherUserJson = (await otherUserRes.json()) as { requires_2fa?: boolean };
-    assert.equal(otherUserJson.requires_2fa, true);
-
-    // 5. Valid X-QA-Bypass-Secret + SENTRA_TEST_CODE issues session directly
-    const bypassRes = await worker.fetch(
+    const codeLoginRes = await worker.fetch(
       new Request('https://pol.cyberservice.sbs/api/v1/auth/code-login', {
         method: 'POST',
         headers: {
@@ -1180,24 +1118,17 @@ test('POST /api/v1/auth/code-login bypasses Telegram 2FA only when valid X-QA-By
       env,
       dummyCtx
     );
-    assert.equal(bypassRes.status, 200);
-    const bypassJson = (await bypassRes.json()) as {
-      success: boolean;
-      requires_2fa: boolean;
-      access_token?: string;
-      subscription?: { connect_code?: string };
-    };
-    assert.equal(bypassJson.success, true);
-    assert.equal(bypassJson.requires_2fa, false);
-    assert.equal(bypassJson.access_token, 'jwt_sentra_sentra_qa_tok_101');
-    assert.equal(bypassJson.subscription?.connect_code, '80281109');
+    assert.equal(codeLoginRes.status, 410);
+    const codeLoginJson = (await codeLoginRes.json()) as { success?: boolean; code?: string };
+    assert.equal(codeLoginJson.success, false);
+    assert.equal(codeLoginJson.code, 'CODE_LOGIN_DISABLED');
   } finally {
     globalThis.fetch = originalFetch;
     sqlite.close();
   }
 });
 
-test('POST /api/auth/login requires Telegram 2FA only once per web device_id and resets if revoked', async () => {
+test('POST /api/auth/login rejects connect-code payloads with 410 CODE_LOGIN_DISABLED and sends no Telegram 2FA', async () => {
   resetAllWorkerCachesForTests();
   const { db, sqlite } = createSqliteD1();
   const originalFetch = globalThis.fetch;
@@ -1228,10 +1159,8 @@ test('POST /api/auth/login requires Telegram 2FA only once per web device_id and
 
     const env = createEnv(db);
     const webDevice1 = '550e8400-e29b-41d4-a716-446655440001';
-    const webDevice2 = '550e8400-e29b-41d4-a716-446655440002';
 
-    // 1. First login from untrusted webDevice1 must trigger Telegram 2FA
-    const firstLoginRes = await worker.fetch(
+    const res = await worker.fetch(
       new Request('https://pol.cyberservice.sbs/api/auth/login', {
         method: 'POST',
         headers: {
@@ -1248,159 +1177,11 @@ test('POST /api/auth/login requires Telegram 2FA only once per web device_id and
       env,
       dummyCtx
     );
-    assert.equal(firstLoginRes.status, 200);
-    const firstLoginJson = (await firstLoginRes.json()) as {
-      requires_2fa?: boolean;
-      status?: string;
-      pending_login_id?: string;
-    };
-    assert.equal(firstLoginJson.requires_2fa, true);
-    assert.equal(firstLoginJson.status, 'pending');
-    assert.ok(firstLoginJson.pending_login_id);
-    assert.equal(telegramMessagesSent, 1);
-
-    // 2. Owner approves login request in Telegram webhook -> marks webDevice1 trusted
-    const approveRes = await worker.fetch(
-      new Request('https://pol.cyberservice.sbs/api/v1/telegram/webhook', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          update_id: 901,
-          callback_query: {
-            id: 'cb-approve-web-1',
-            from: { id: 77665544, first_name: 'Owner' },
-            message: { message_id: 801, chat: { id: 77665544, type: 'private' } },
-            data: `approve_login:${firstLoginJson.pending_login_id}`,
-          },
-        }),
-      }),
-      env,
-      dummyCtx
-    );
-    assert.equal(approveRes.status, 200);
-
-    // 3. Client polls login-status -> gets approved session
-    const statusRes = await worker.fetch(
-      new Request(
-        `https://pol.cyberservice.sbs/api/v1/auth/login-status?id=${encodeURIComponent(firstLoginJson.pending_login_id!)}`,
-        {
-          method: 'GET',
-          headers: { 'X-Device-Id': webDevice1 },
-        }
-      ),
-      env,
-      dummyCtx
-    );
-    assert.equal(statusRes.status, 200);
-    const statusJson = (await statusRes.json()) as {
-      status?: string;
-      requires_2fa?: boolean;
-      access_token?: string;
-    };
-    assert.equal(statusJson.status, 'approved');
-    assert.equal(statusJson.access_token, 'jwt_sentra_sentra_tok_web_trusted_501');
-
-    // Verify DB persisted is_trusted=1, platform='web', and subscription_code
-    const trustedRow = sqlite
-      .prepare('SELECT is_trusted, platform, subscription_code FROM device_sessions WHERE subscription_id = 501 AND device_identifier = ?')
-      .get(webDevice1) as { is_trusted: number; platform: string; subscription_code: string } | undefined;
-    assert.equal(trustedRow?.is_trusted, 1);
-    assert.equal(trustedRow?.platform, 'web');
-    assert.equal(trustedRow?.subscription_code, '31415926');
-
-    // 4. Subsequent login from same webDevice1 (after Sign Out) signs in immediately with zero Telegram prompt
-    const messagesBeforeSecond = telegramMessagesSent;
-    const repeatLoginRes = await worker.fetch(
-      new Request('https://pol.cyberservice.sbs/api/auth/login', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'CF-Connecting-IP': '198.51.100.41',
-        },
-        body: JSON.stringify({
-          code: '31415926',
-          device_id: webDevice1,
-          platform: 'web',
-        }),
-      }),
-      env,
-      dummyCtx
-    );
-    assert.equal(repeatLoginRes.status, 200);
-    const repeatJson = (await repeatLoginRes.json()) as {
-      success?: boolean;
-      requires_2fa?: boolean;
-      trusted_device?: boolean;
-      access_token?: string;
-    };
-    assert.equal(repeatJson.success, true);
-    assert.equal(repeatJson.requires_2fa, false);
-    assert.equal(repeatJson.trusted_device, true);
-    assert.equal(repeatJson.access_token, 'jwt_sentra_sentra_tok_web_trusted_501');
-    assert.equal(telegramMessagesSent, messagesBeforeSecond, 'Trusted web device must not re-send Telegram 2FA');
-
-    // 5. Different device (webDevice2) MUST still trigger Telegram 2FA
-    const secondDeviceRes = await worker.fetch(
-      new Request('https://pol.cyberservice.sbs/api/auth/login', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'CF-Connecting-IP': '198.51.100.42',
-        },
-        body: JSON.stringify({
-          code: '31415926',
-          device_id: webDevice2,
-          platform: 'web',
-        }),
-      }),
-      env,
-      dummyCtx
-    );
-    assert.equal(secondDeviceRes.status, 200);
-    const secondDeviceJson = (await secondDeviceRes.json()) as { requires_2fa?: boolean };
-    assert.equal(secondDeviceJson.requires_2fa, true);
-
-    // 6. Revoking webDevice1 clears trust so future login prompts Telegram 2FA again
-    const revokeRes = await worker.fetch(
-      new Request('https://pol.cyberservice.sbs/api/v1/client/devices/remove', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: 'Bearer sentra_tok_web_trusted_501',
-        },
-        body: JSON.stringify({
-          subscription_code: '31415926',
-          device_id: webDevice1,
-        }),
-      }),
-      env,
-      dummyCtx
-    );
-    assert.equal(revokeRes.status, 200);
-
-    const postRevokeLoginRes = await worker.fetch(
-      new Request('https://pol.cyberservice.sbs/api/auth/login', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'CF-Connecting-IP': '198.51.100.43',
-        },
-        body: JSON.stringify({
-          code: '31415926',
-          device_id: webDevice1,
-          platform: 'web',
-        }),
-      }),
-      env,
-      dummyCtx
-    );
-    assert.equal(postRevokeLoginRes.status, 200);
-    const postRevokeJson = (await postRevokeLoginRes.json()) as {
-      requires_2fa?: boolean;
-      trusted_device?: boolean;
-    };
-    assert.equal(postRevokeJson.requires_2fa, true);
-    assert.notEqual(postRevokeJson.trusted_device, true);
+    assert.equal(res.status, 410);
+    const json = (await res.json()) as { success?: boolean; code?: string };
+    assert.equal(json.success, false);
+    assert.equal(json.code, 'CODE_LOGIN_DISABLED');
+    assert.equal(telegramMessagesSent, 0);
   } finally {
     globalThis.fetch = originalFetch;
     sqlite.close();

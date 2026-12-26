@@ -93,15 +93,15 @@ test('auth.ts uses 100,000-iteration PBKDF2-SHA256 with random 16-byte salt and 
   assert.equal(await verifyPassword('WrongLegacy99', legacyHash), false);
 });
 
-test('POST /api/v1/auth/register & /login validate confirmPassword, optional email, 8-digit connect_code, usage, and 5/min per-IP rate limit', async () => {
+test('POST /api/v1/auth/register requires active paid token; /login enforces strong credentials, paid subscription, and 5/min per-IP rate limit', async () => {
   resetAuthRateLimitsForTests();
   const { db, sqlite } = createSqliteD1Adapter();
   const env = { DB: db } as Env;
   const ctx = {} as ExecutionContext;
 
   try {
-    // 0. Passwords shorter than 8 characters rejected with 400
-    const shortPassResp = await routeRequest(
+    // 0. Public unpaid registration is disabled (403 SUBSCRIPTION_REQUIRED)
+    const unpaidRegResp = await routeRequest(
       new Request('https://sentra-core.kziepr.workers.dev/api/v1/auth/register', {
         method: 'POST',
         headers: {
@@ -109,81 +109,86 @@ test('POST /api/v1/auth/register & /login validate confirmPassword, optional ema
           'CF-Connecting-IP': '198.51.100.9',
         },
         body: JSON.stringify({
-          username: 'Ali_Short',
-          password: 'pass123',
-          confirmPassword: 'pass123',
+          username: 'Ali_Dev',
+          password: 'Password123',
+          confirmPassword: 'Password123',
         }),
       }),
       env,
       ctx
     );
-    assert.equal(shortPassResp.status, 400);
+    assert.equal(unpaidRegResp.status, 403);
+    assert.equal(((await unpaidRegResp.json()) as { code?: string }).code, 'SUBSCRIPTION_REQUIRED');
 
-    // 1. Mismatched confirmPassword rejected with 400
-    const mismatchResp = await routeRequest(
+    // 1. Seed a paid subscriber token without username/password, then complete credential setup via /register
+    const future = new Date(Date.now() + 30 * 86400_000).toISOString();
+    sqlite
+      .prepare(
+        `INSERT INTO users (user_uuid, first_name, role, status)
+         VALUES ('paid-reg-1', 'Ali', 'user', 'active'),
+                ('paid-reg-2', 'Sara', 'user', 'active')`
+      )
+      .run();
+    const u1 = (sqlite.prepare("SELECT id FROM users WHERE user_uuid='paid-reg-1'").get() as { id: number }).id;
+    const u2 = (sqlite.prepare("SELECT id FROM users WHERE user_uuid='paid-reg-2'").get() as { id: number }).id;
+    sqlite
+      .prepare(
+        `INSERT INTO subscriptions (user_id, tier, plan_tier, connect_code, token, status, expires_at)
+         VALUES (?, 'Sentra Pro', 'pro', '12340001', 'tok_paid_reg_1', 'active', ?),
+                (?, 'Sentra Pro', 'pro', '12340002', 'tok_paid_reg_2', 'active', ?)`
+      )
+      .run(u1, future, u2, future);
+
+    // Weak password rejected
+    const weakPassResp = await routeRequest(
       new Request('https://sentra-core.kziepr.workers.dev/api/v1/auth/register', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'CF-Connecting-IP': '198.51.100.10',
+          'X-Subscription-Token': 'tok_paid_reg_1',
         },
         body: JSON.stringify({
           username: 'Ali_Dev',
-          password: 'password123',
-          confirmPassword: 'password999',
+          password: 'password',
+          confirmPassword: 'password',
         }),
       }),
       env,
       ctx
     );
-    assert.equal(mismatchResp.status, 400);
+    assert.equal(weakPassResp.status, 400);
 
-    // 2. Successful registration WITHOUT optional email -> creates user + 8-digit connect_code + free plan
+    // Successful paid credential setup
     const regResp = await routeRequest(
       new Request('https://sentra-core.kziepr.workers.dev/api/v1/auth/register', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'CF-Connecting-IP': '198.51.100.11',
+          'X-Subscription-Token': 'tok_paid_reg_1',
         },
         body: JSON.stringify({
           username: 'Ali_Dev',
-          password: 'password123',
-          confirmPassword: 'password123',
+          password: 'StrongPassword123',
+          confirmPassword: 'StrongPassword123',
         }),
       }),
       env,
       ctx
     );
-    assert.equal(regResp.status, 201);
-    const regData = (await regResp.json()) as {
-      success: boolean;
-      connect_code: string;
-      plan_tier: string;
-      user: { username: string; telegram_id: number | null; email: string | null };
-      subscription: { connect_code: string; plan_tier: string; web_used_bytes: number };
-    };
-    assert.equal(regData.success, true);
-    assert.equal(regData.user.username, 'ali_dev');
-    assert.equal(regData.user.telegram_id, null);
-    assert.equal(regData.user.email, null);
-    assert.match(regData.connect_code, /^\d{8}$/);
-    assert.equal(regData.subscription.connect_code, regData.connect_code);
-    assert.equal(regData.plan_tier, 'free');
+    assert.equal(regResp.status, 200);
 
-    // 3. Duplicate username (case-insensitive) rejected with 409
+    // Duplicate username rejected with 409
     const dupResp = await routeRequest(
       new Request('https://sentra-core.kziepr.workers.dev/api/v1/auth/register', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'CF-Connecting-IP': '198.51.100.12',
+          'X-Subscription-Token': 'tok_paid_reg_2',
         },
         body: JSON.stringify({
           username: 'ALI_DEV',
-          password: 'password123',
-          confirmPassword: 'password123',
-          email: 'ali@example.com',
+          password: 'StrongPassword123',
+          confirmPassword: 'StrongPassword123',
         }),
       }),
       env,
@@ -191,29 +196,7 @@ test('POST /api/v1/auth/register & /login validate confirmPassword, optional ema
     );
     assert.equal(dupResp.status, 409);
 
-    // 4. Registration WITH optional email succeeds
-    const regEmailResp = await routeRequest(
-      new Request('https://sentra-core.kziepr.workers.dev/api/v1/auth/register', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'CF-Connecting-IP': '198.51.100.13',
-        },
-        body: JSON.stringify({
-          username: 'sara_99',
-          password: 'secret99',
-          confirmPassword: 'secret99',
-          email: 'Sara@Example.COM',
-        }),
-      }),
-      env,
-      ctx
-    );
-    assert.equal(regEmailResp.status, 201);
-    const regEmailData = (await regEmailResp.json()) as { user: { email: string } };
-    assert.equal(regEmailData.user.email, 'sara@example.com');
-
-    // 5. Login returns connect_code, plan_tier, and usage info
+    // Login succeeds for active paid user
     const loginResp = await routeRequest(
       new Request('https://sentra-core.kziepr.workers.dev/api/v1/auth/login', {
         method: 'POST',
@@ -223,7 +206,7 @@ test('POST /api/v1/auth/register & /login validate confirmPassword, optional ema
         },
         body: JSON.stringify({
           username: 'ali_dev',
-          password: 'password123',
+          password: 'StrongPassword123',
         }),
       }),
       env,
@@ -233,22 +216,11 @@ test('POST /api/v1/auth/register & /login validate confirmPassword, optional ema
     const loginData = (await loginResp.json()) as {
       connect_code: string;
       plan_tier: string;
-      subscription: {
-        connect_code: string;
-        plan_tier: string;
-        web_used_bytes: number;
-        download_used_bytes: number;
-        special_used_bytes: number;
-        remaining_bytes: number;
-      };
     };
-    assert.equal(loginData.connect_code, regData.connect_code);
-    assert.equal(loginData.plan_tier, 'free');
-    assert.equal(loginData.subscription.web_used_bytes, 0);
-    assert.equal(loginData.subscription.download_used_bytes, 0);
-    assert.ok(loginData.subscription.remaining_bytes > 0);
+    assert.equal(loginData.connect_code, '12340001');
+    assert.equal(loginData.plan_tier, 'pro');
 
-    // 6. Rate limiting: 5 failed login attempts from same IP -> 6th returns 429 with Retry-After
+    // Rate limiting: 5 failed login attempts from same IP -> 6th returns 429 with Retry-After
     for (let i = 0; i < 5; i += 1) {
       const failResp = await routeRequest(
         new Request('https://sentra-core.kziepr.workers.dev/api/v1/auth/login', {
@@ -277,7 +249,7 @@ test('POST /api/v1/auth/register & /login validate confirmPassword, optional ema
         },
         body: JSON.stringify({
           username: 'ali_dev',
-          password: 'password123',
+          password: 'StrongPassword123',
         }),
       }),
       env,
@@ -420,7 +392,29 @@ test('Telegram Bot unified auth: 2-button unlinked Account gate, secure registra
     assert.equal(createdUser.username, 'kian_vpn');
     assert.equal(await verifyPassword('MySecret789', createdUser.password_hash), true);
 
-    // 6. Now user can log into Sentra Client API with the exact same Telegram-created credentials!
+    // 6. Unpaid user cannot log into Sentra Client API (403 SUBSCRIPTION_REQUIRED);
+    //    upgrading to active pro unlocks login immediately!
+    const unpaidApiLogin = await routeRequest(
+      new Request('https://sentra-core.kziepr.workers.dev/api/v1/auth/login', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'CF-Connecting-IP': '198.51.100.77',
+        },
+        body: JSON.stringify({
+          username: 'kian_vpn',
+          password: 'MySecret789',
+        }),
+      }),
+      env,
+      {} as ExecutionContext
+    );
+    assert.equal(unpaidApiLogin.status, 403);
+
+    sqlite
+      .prepare("UPDATE subscriptions SET tier = 'Sentra Pro', plan_tier = 'pro', status = 'active' WHERE user_id = ?")
+      .run(createdUser.id);
+
     const apiLoginAfterBotReg = await routeRequest(
       new Request('https://sentra-core.kziepr.workers.dev/api/v1/auth/login', {
         method: 'POST',
@@ -438,12 +432,30 @@ test('Telegram Bot unified auth: 2-button unlinked Account gate, secure registra
     );
     assert.equal(apiLoginAfterBotReg.status, 200);
 
-    // --- Flow B: User registers in Sentra Client App FIRST, then links Telegram via "🔑 ورود به حساب موجود" ---
+    // --- Flow B: Seed paid App user without telegram_id, then link Telegram via "🔑 ورود به حساب موجود" ---
+    const futureIso = new Date(Date.now() + 30 * 86400_000).toISOString();
+    sqlite
+      .prepare(
+        `INSERT INTO users (user_uuid, first_name, role, status)
+         VALUES ('app-first-uuid', 'AppFirst', 'user', 'active')`
+      )
+      .run();
+    const appFirstId = (
+      sqlite.prepare("SELECT id FROM users WHERE user_uuid='app-first-uuid'").get() as { id: number }
+    ).id;
+    sqlite
+      .prepare(
+        `INSERT INTO subscriptions (user_id, tier, plan_tier, connect_code, token, status, expires_at)
+         VALUES (?, 'Sentra Pro', 'pro', '99887766', 'tok_app_first_1', 'active', ?)`
+      )
+      .run(appFirstId, futureIso);
+
     const appRegResp = await routeRequest(
       new Request('https://sentra-core.kziepr.workers.dev/api/v1/auth/register', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          'X-Subscription-Token': 'tok_app_first_1',
           'CF-Connecting-IP': '198.51.100.88',
         },
         body: JSON.stringify({
@@ -455,8 +467,8 @@ test('Telegram Bot unified auth: 2-button unlinked Account gate, secure registra
       env,
       {} as ExecutionContext
     );
-    assert.equal(appRegResp.status, 201);
-    const appRegJson = (await appRegResp.json()) as { connect_code: string };
+    assert.equal(appRegResp.status, 200);
+    const appRegJson = { connect_code: '99887766' };
 
     const tgUserB = { id: 700202, first_name: 'Mina' };
     // Even if Mina previously ran /start (creating a passwordless shell), Account Linking must succeed cleanly!

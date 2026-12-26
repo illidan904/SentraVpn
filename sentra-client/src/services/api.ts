@@ -516,10 +516,7 @@ async function fetchBackendJson<T>(
   const timeoutMs = options?.timeoutMs ?? 10000;
   const isCredentialAuthPath =
     path.startsWith('/api/auth/') ||
-    path.startsWith('/api/v1/auth/login') ||
-    path.startsWith('/api/v1/auth/register') ||
-    path.startsWith('/api/v1/auth/code-login') ||
-    path.startsWith('/api/v1/auth/exchange-code');
+    path.startsWith('/api/v1/auth/login');
 
   const tryUrls = async (
     urls: string[]
@@ -564,8 +561,12 @@ async function fetchBackendJson<T>(
           }
           const isOwnershipError =
             response.status === 403 && errCode === 'DEVICE_OWNERSHIP_MISMATCH';
+          const isSubscriptionRequired =
+            response.status === 403 && errCode === 'SUBSCRIPTION_REQUIRED';
           throw new ApiRequestError(
-            isCredentialAuthPath || isOwnershipError ? detail : `AUTH_EXPIRED:${detail}`,
+            isCredentialAuthPath || isOwnershipError || isSubscriptionRequired
+              ? detail
+              : `AUTH_EXPIRED:${detail}`,
             {
               status: response.status,
               code: errCode || (isCredentialAuthPath ? undefined : 'AUTH_EXPIRED'),
@@ -707,13 +708,27 @@ async function fetchBackendConfigWithEtag(
 
         if (response.status === 401 || response.status === 403) {
           let detail = 'نشست کاربری منقضی یا لغو شده است. لطفاً دوباره وارد شوید.';
+          let errCode = '';
           try {
-            const errJson = (await response.json()) as { error?: string; message?: string };
+            const errJson = (await response.json()) as {
+              error?: string;
+              message?: string;
+              code?: string;
+            };
             if (errJson.error || errJson.message) {
               detail = errJson.error || errJson.message || detail;
             }
+            if (typeof errJson.code === 'string') {
+              errCode = errJson.code;
+            }
           } catch {
             // keep default message
+          }
+          if (response.status === 403 && errCode === 'SUBSCRIPTION_REQUIRED') {
+            throw new ApiRequestError(detail, {
+              status: 403,
+              code: 'SUBSCRIPTION_REQUIRED',
+            });
           }
           throw new Error(`AUTH_EXPIRED:${detail}`);
         }
@@ -759,8 +774,11 @@ async function fetchBackendConfigWithEtag(
         };
       } catch (err) {
         clearTimeout(timer);
+        if (err instanceof ApiRequestError) {
+          throw err;
+        }
         const message = err instanceof Error ? err.message : String(err);
-        if (message.startsWith('AUTH_EXPIRED:')) {
+        if (message.startsWith('AUTH_EXPIRED:') || message.includes('SUBSCRIPTION_REQUIRED')) {
           throw err;
         }
         if (
@@ -989,7 +1007,7 @@ export async function fetchSingboxClientConfig(
     return validated.config;
   } catch (primaryErr) {
     const msg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
-    if (!msg.startsWith('AUTH_EXPIRED:')) {
+    if (!msg.startsWith('AUTH_EXPIRED:') && !msg.includes('SUBSCRIPTION_REQUIRED')) {
       if (cached?.config) {
         return cached.config;
       }
@@ -1098,214 +1116,6 @@ export async function loginWithCredentials(
   }
   saveLocalSession(session);
   return session;
-}
-
-export async function registerWithCredentials(
-  username: string,
-  password: string,
-  confirmPassword: string = password,
-  email?: string
-): Promise<PersistedSession> {
-  const cleanEmail = email?.trim() || undefined;
-  if (isTauriRuntime()) {
-    const state = await invokeTauri<{
-      auth_token?: string | null;
-      subscription_token?: string | null;
-      connect_code?: string | null;
-      plan_tier?: string | null;
-      username?: string;
-      tier?: string;
-      expires_at?: string | null;
-    }>('register_with_credentials', {
-      username,
-      password,
-      confirmPassword,
-      email: cleanEmail ?? null,
-    });
-
-    if (!state.subscription_token) {
-      throw new Error('ثبت‌نام انجام شد اما توکن نشست دریافت نشد.');
-    }
-    const session: PersistedSession = {
-      auth_token: state.auth_token || state.subscription_token,
-      subscription_token: state.subscription_token,
-      connect_code: state.connect_code ?? null,
-      plan_tier: state.plan_tier ?? 'free',
-      username: state.username || username,
-      tier: state.tier || '',
-      expires_at: state.expires_at ?? null,
-    };
-    saveLocalSession(session);
-    await saveAndroidEncryptedSession(session);
-    return session;
-  }
-
-  const deviceMeta = await resolveClientDeviceMetadata();
-  const data = await fetchBackendJson<RawAuthApiResponse>('/api/v1/auth/register', {
-    method: 'POST',
-    headers: buildDeviceHeaders(deviceMeta),
-    body: JSON.stringify({
-      username,
-      password,
-      confirmPassword,
-      ...(cleanEmail ? { email: cleanEmail } : {}),
-      device_id: deviceMeta.device_id,
-      device_identifier: deviceMeta.device_id,
-      device_name: deviceMeta.device_name,
-      os: deviceMeta.os,
-      app_version: deviceMeta.app_version,
-      client_version: deviceMeta.app_version,
-    }),
-  });
-
-  const session = parseAuthSessionResponse(data, username);
-  if (!session) {
-    throw new Error('پاسخ ثبت‌نام از سرور فاقد توکن معتبر است.');
-  }
-  saveLocalSession(session);
-  return session;
-}
-
-export interface LoginOtpCodeOptions {
-  onPending2fa?: (info: {
-    pendingLoginId: string;
-    expiresAt?: string;
-    expiresInSeconds?: number;
-    message?: string;
-  }) => void;
-  signal?: AbortSignal;
-  pollIntervalMs?: number;
-}
-
-export async function loginWithOtpCode(
-  code: string,
-  options?: LoginOtpCodeOptions
-): Promise<PersistedSession> {
-  const normalizedCode = normalizeSubscriptionCode(code);
-  if (!/^\d{8}$/.test(normalizedCode)) {
-    throw new UserInputValidationError('کد اتصال باید دقیقاً ۸ رقم عددی باشد.');
-  }
-
-  if (isTauriRuntime()) {
-    const state = await invokeTauri<{
-      auth_token?: string | null;
-      subscription_token?: string | null;
-      connect_code?: string | null;
-      plan_tier?: string | null;
-      username?: string;
-      tier?: string;
-      expires_at?: string | null;
-    }>('login_with_code', { code: normalizedCode });
-
-    if (!state.subscription_token) {
-      throw new Error('ورود با کد ناموفق بود.');
-    }
-    const stateCode = normalizeSubscriptionCode(state.connect_code);
-    const session: PersistedSession = {
-      auth_token: state.auth_token || state.subscription_token,
-      subscription_token: state.subscription_token,
-      connect_code: /^\d{8}$/.test(stateCode) ? stateCode : normalizedCode,
-      plan_tier: state.plan_tier ?? undefined,
-      username: state.username || '',
-      tier: state.tier || '',
-      expires_at: state.expires_at ?? null,
-    };
-    saveLocalSession(session);
-    await saveAndroidEncryptedSession(session);
-    return session;
-  }
-
-  const deviceMeta = await resolveClientDeviceMetadata();
-  let authData = await fetchBackendJson<RawAuthApiResponse>('/api/auth/login', {
-    method: 'POST',
-    headers: buildDeviceHeaders(deviceMeta),
-    body: JSON.stringify({
-      connect_code: normalizedCode,
-      code: normalizedCode,
-      device_id: deviceMeta.device_id,
-      device_identifier: deviceMeta.device_id,
-      device_name: deviceMeta.device_name,
-      os: deviceMeta.os,
-      platform: deviceMeta.platform,
-      ...(deviceMeta.user_agent ? { user_agent: deviceMeta.user_agent } : {}),
-      app_version: deviceMeta.app_version,
-      client_version: deviceMeta.app_version,
-    }),
-  });
-
-  if (authData?.requires_2fa && authData.pending_login_id) {
-    const pendingId = authData.pending_login_id;
-    const expiresInSec = Number(authData.expires_in_seconds || 120);
-    const pollIntervalMs = Math.max(50, options?.pollIntervalMs ?? 2000);
-    const deadlineMs = Date.now() + Math.max(30, expiresInSec + 5) * 1000;
-
-    options?.onPending2fa?.({
-      pendingLoginId: pendingId,
-      expiresAt: authData.expires_at ?? undefined,
-      expiresInSeconds: expiresInSec,
-      message: authData.message,
-    });
-
-    while (Date.now() < deadlineMs) {
-      if (options?.signal?.aborted) {
-        throw new Error('ورود لغو شد.');
-      }
-      await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          options?.signal?.removeEventListener('abort', onAbort);
-          resolve();
-        }, pollIntervalMs);
-        const onAbort = () => {
-          clearTimeout(timer);
-          reject(new Error('ورود لغو شد.'));
-        };
-        if (options?.signal) {
-          options.signal.addEventListener('abort', onAbort, { once: true });
-        }
-      });
-
-      const pollData = await fetchBackendJson<RawAuthApiResponse>(
-        `/api/v1/auth/login-status?id=${encodeURIComponent(pendingId)}`,
-        {
-          method: 'GET',
-          headers: buildDeviceHeaders(deviceMeta),
-        }
-      );
-
-      if (pollData.status === 'approved') {
-        authData = pollData;
-        break;
-      }
-      if (pollData.status === 'denied') {
-        throw new Error(
-          pollData.error || pollData.message || 'درخواست ورود توسط مالک اشتراک در تلگرام رد شد.'
-        );
-      }
-      if (pollData.status === 'expired') {
-        throw new Error(
-          pollData.error ||
-            pollData.message ||
-            'مهلت تأیید دو مرحله‌ای تلگرام به پایان رسید. لطفاً دوباره وارد شوید.'
-        );
-      }
-    }
-
-    if (authData?.requires_2fa && authData.status !== 'approved') {
-      throw new Error('مهلت تأیید دو مرحله‌ای تلگرام به پایان رسید. لطفاً دوباره وارد شوید.');
-    }
-  }
-
-  const session = parseAuthSessionResponse(authData);
-  if (!session) {
-    throw new Error('کد اتصال ۸ رقمی واردشده معتبر نیست.');
-  }
-  const respCode = normalizeSubscriptionCode(session.connect_code);
-  const withCode: PersistedSession = {
-    ...session,
-    connect_code: /^\d{8}$/.test(respCode) ? respCode : normalizedCode,
-  };
-  saveLocalSession(withCode);
-  return withCode;
 }
 
 interface CachedEtagEntry<T> {

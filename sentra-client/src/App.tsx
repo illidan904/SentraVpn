@@ -87,6 +87,7 @@ import { computeJitteredIntervalMs } from './utils/endpointFallback';
 import {
   type AppUpdateProgress,
   type GithubReleaseUpdate,
+  ApiRequestError,
   addEcosystemOutboundToServer,
   checkGithubLatestRelease,
   connectVpnNative,
@@ -101,6 +102,7 @@ import {
   isTauriRuntime,
   loadPersonalConfigs,
   logoutSession,
+  openExternalUrl,
   refreshDynamicEndpoints,
   openBatteryOptimizationSettingsNative,
   pingServerNode,
@@ -332,6 +334,7 @@ export const App: React.FC = () => {
   const [diagnosticsRunning, setDiagnosticsRunning] = useState(false);
   const [diagnosticsReport, setDiagnosticsReport] = useState<ConnectionDiagnosticsReport | null>(null);
   const [upgradeModalOpen, setUpgradeModalOpen] = useState(false);
+  const [subscriptionRequired, setSubscriptionRequired] = useState(false);
   const [webConnectModalOpen, setWebConnectModalOpen] = useState(false);
   const [offlineBridgeOpen, setOfflineBridgeOpen] = useState(false);
   const [offlineBridgeTab, setOfflineBridgeTab] = useState<OfflineBridgeTab>('offline');
@@ -614,6 +617,18 @@ export const App: React.FC = () => {
           saveCachedProfileV1({ outbounds: data.outbounds });
         }
         setSyncError(null);
+        const subStatus = String(data.subscription?.status || '').toLowerCase();
+        const subPlanTier = String(data.subscription?.plan_tier || '').toLowerCase();
+        const subExpiresMs = data.subscription?.expires_at
+          ? Date.parse(String(data.subscription.expires_at))
+          : NaN;
+        const isExpired = Number.isFinite(subExpiresMs) && subExpiresMs < Date.now();
+        const isPaid = subPlanTier === 'pro' || subPlanTier === 'flow_plus';
+        if (subStatus !== 'active' || !isPaid || isExpired) {
+          setSubscriptionRequired(true);
+        } else {
+          setSubscriptionRequired(false);
+        }
 
         // Reflect live account/subscription updates (e.g. Telegram upgrades, plan_tier changes, or account linking)
         setSession((prev) => {
@@ -793,12 +808,20 @@ export const App: React.FC = () => {
         });
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Sync failed';
-        if (msg.startsWith('AUTH_EXPIRED:')) {
+        const isSubRequired =
+          (err instanceof ApiRequestError && err.code === 'SUBSCRIPTION_REQUIRED') ||
+          msg.includes('SUBSCRIPTION_REQUIRED');
+        if (isSubRequired) {
+          pushLog('WARN', 'Active paid subscription required to use SentraVPN app.');
+          setSubscriptionRequired(true);
+          setSyncError(null);
+        } else if (msg.startsWith('AUTH_EXPIRED:')) {
           const clean = msg.replace('AUTH_EXPIRED:', '').trim();
           pushLog('ERROR', `Session expired: ${clean}`);
           userWantsConnectedRef.current = false;
           hasHydratedCloudStateRef.current = false;
           lastRemoteStateUpdatedAtMsRef.current = 0;
+          setSubscriptionRequired(false);
           await logoutSession();
           setSession(null);
           setBootstrap(null);
@@ -1022,8 +1045,8 @@ export const App: React.FC = () => {
               status: 'active',
             },
             subscription: {
-              tier: restored.tier || 'Sentra Lite',
-              plan_tier: restored.plan_tier || 'free',
+              tier: restored.tier || 'اشتراک جامع SentraVPN',
+              plan_tier: restored.plan_tier || 'pro',
               connect_code: restored.connect_code ?? null,
               token: restored.subscription_token,
               status: 'active',
@@ -1036,7 +1059,7 @@ export const App: React.FC = () => {
               download_used_mb: 0,
               static_ip_used_mb: 0,
               active_devices_count: 1,
-              max_concurrent_devices: 2,
+              max_concurrent_devices: 3,
               remaining_days: 30,
               expires_at: restored.expires_at || new Date(Date.now() + 30 * 86400_000).toISOString(),
             },
@@ -1587,6 +1610,7 @@ export const App: React.FC = () => {
 
   const handleAuthenticated = async (newSession: PersistedSession) => {
     setAuthNotice(null);
+    setSubscriptionRequired(false);
     hasHydratedCloudStateRef.current = false;
     lastRemoteStateUpdatedAtMsRef.current = 0;
     if (syncStatePushTimerRef.current) {
@@ -1622,6 +1646,7 @@ export const App: React.FC = () => {
     await disconnectGamingDns().catch(() => {});
     setActiveGamingDns(null);
     await logoutSession();
+    setSubscriptionRequired(false);
     setSession(null);
     setBootstrap(null);
     setDonations([]);
@@ -2325,18 +2350,82 @@ export const App: React.FC = () => {
     );
   }
 
+  if (subscriptionRequired) {
+    const cleanBot = (bootstrap?.bot_username || DEFAULT_TELEGRAM_BOT_USERNAME || 'sentraconnect_bot')
+      .replace(/^@/, '')
+      .trim() || 'sentraconnect_bot';
+    const telegramBotUrl = `https://t.me/${encodeURIComponent(cleanBot)}`;
+    const isRtl = lang === 'fa';
+    return (
+      <div
+        data-testid="subscription-required-lock"
+        className="flex min-h-screen w-full items-center justify-center bg-slate-50 dark:bg-[#0B0C0F] px-4 py-10 text-slate-900 dark:text-slate-100"
+      >
+        <div className="w-full max-w-md rounded-2xl border border-amber-500/35 bg-white dark:bg-[#14161B] p-6 sm:p-7 text-center space-y-5 shadow-xl">
+          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-amber-500/12 text-amber-500">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+              <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+            </svg>
+          </div>
+          <div className="space-y-2">
+            <h1 className="text-lg font-bold text-slate-900 dark:text-white">
+              {isRtl
+                ? 'اشتراک شما فعال نیست / به پایان رسیده'
+                : 'Subscription Inactive or Expired'}
+            </h1>
+            <p className="text-xs leading-6 text-slate-600 dark:text-slate-400">
+              {isRtl
+                ? `استفاده از اپلیکیشن SentraVPN نیازمند اشتراک فعال است. برای تمدید یا فعال‌سازی اشتراک جامع به ربات تلگرام @${cleanBot} مراجعه کنید و سپس دکمه بررسی مجدد را بزنید.`
+                : `An active paid subscription is required to use the SentraVPN app. Renew your subscription via @${cleanBot} on Telegram, then refresh.`}
+            </p>
+          </div>
+          <div className="space-y-2.5">
+            <button
+              type="button"
+              data-testid="subscription-lock-renew-btn"
+              onClick={() => void openExternalUrl(telegramBotUrl)}
+              className="flex w-full min-h-[44px] items-center justify-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-white transition"
+            >
+              <span>{isRtl ? `تمدید اشتراک در @${cleanBot}` : `Renew on @${cleanBot}`}</span>
+            </button>
+            <button
+              type="button"
+              data-testid="subscription-lock-refresh-btn"
+              disabled={syncing}
+              onClick={() => void syncWithServer(session)}
+              className="flex w-full min-h-[44px] items-center justify-center gap-2 rounded-xl border border-slate-200 dark:border-[#262A34] bg-slate-50 dark:bg-[#1C1F26] hover:border-emerald-500/50 disabled:opacity-60 px-4 py-2.5 text-sm font-medium text-slate-800 dark:text-slate-200 transition"
+            >
+              <span>
+                {syncing
+                  ? isRtl
+                    ? 'در حال بررسی...'
+                    : 'Checking...'
+                  : isRtl
+                  ? 'بررسی مجدد اشتراک'
+                  : 'Refresh Subscription'}
+              </span>
+            </button>
+            <button
+              type="button"
+              data-testid="subscription-lock-logout-btn"
+              onClick={() => void handleLogout()}
+              className="flex w-full min-h-[40px] items-center justify-center rounded-xl text-xs font-medium text-slate-500 hover:text-rose-500 dark:text-slate-400 dark:hover:text-rose-400 transition"
+            >
+              <span>{isRtl ? 'خروج از حساب کاربری' : 'Sign Out'}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   const outbounds = bootstrap?.outbounds || [];
   const totalProfilesCount = outbounds.length + personalConfigs.length;
   const effectiveSubscription: BootstrapSubscription =
     bootstrap?.subscription || {
-      tier:
-        session.tier ||
-        (session.plan_tier === 'flow_plus'
-          ? 'Sentra Flow+'
-          : session.plan_tier === 'pro'
-          ? 'Sentra Pro'
-          : 'Sentra Lite'),
-      plan_tier: session.plan_tier || 'free',
+      tier: session.tier || 'اشتراک جامع SentraVPN',
+      plan_tier: session.plan_tier || 'pro',
       connect_code: session.connect_code ?? null,
       token: session.subscription_token,
       status: 'active',
@@ -2346,27 +2435,18 @@ export const App: React.FC = () => {
       traffic_limit_bytes:
         session.traffic_limit_bytes && session.traffic_limit_bytes > 0
           ? session.traffic_limit_bytes
-          : session.plan_tier === 'flow_plus'
-          ? 120 * 1024 * 1024 * 1024
-          : session.plan_tier === 'pro'
-          ? 50 * 1024 * 1024 * 1024
-          : 5 * 1024 * 1024 * 1024,
+          : 50 * 1024 * 1024 * 1024,
       remaining_bytes:
         session.traffic_limit_bytes && session.traffic_limit_bytes > 0
           ? Math.max(0, session.traffic_limit_bytes - (session.used_bytes ?? 0))
-          : session.plan_tier === 'flow_plus'
-          ? 120 * 1024 * 1024 * 1024
-          : session.plan_tier === 'pro'
-          ? 50 * 1024 * 1024 * 1024
-          : 5 * 1024 * 1024 * 1024,
+          : 50 * 1024 * 1024 * 1024,
       used_gb: session.used_gb,
       total_gb: session.total_gb,
       web_browsing_used_mb: 0,
       download_used_mb: 0,
       static_ip_used_mb: 0,
       active_devices_count: 1,
-      max_concurrent_devices:
-        session.plan_tier === 'flow_plus' ? 5 : session.plan_tier === 'pro' ? 3 : 2,
+      max_concurrent_devices: 3,
       remaining_days: 30,
       expires_at: session.expires_at || new Date(Date.now() + 30 * 86400_000).toISOString(),
     };

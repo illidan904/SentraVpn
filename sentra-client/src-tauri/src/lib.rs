@@ -282,8 +282,6 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            commands::login_with_code,
-            commands::register_with_credentials,
             commands::login_with_credentials,
             commands::get_telegram_link_code,
             commands::get_client_state,

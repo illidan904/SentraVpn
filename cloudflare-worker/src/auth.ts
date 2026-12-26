@@ -145,13 +145,55 @@ export function validateUnifiedUsername(
   return { ok: true, username: normalized };
 }
 
+const COMMON_WEAK_PASSWORDS = new Set([
+  '12345678',
+  '123456789',
+  '1234567890',
+  '00000000',
+  '11111111',
+  '87654321',
+  'password',
+  'password1',
+  'password123',
+  'pass1234',
+  'qwerty123',
+  'qwertyuiop',
+  'abc12345',
+  'abcd1234',
+  'a1234567',
+  'admin123',
+  'sentravpn',
+  'sentra123',
+  'test1234',
+  'user1234',
+  'letmein1',
+  'iloveyou',
+  'welcome1',
+  'monkey123',
+  'dragon12',
+  'master12',
+  'sunshine',
+  'princess',
+  'football',
+  'baseball',
+]);
+
 /**
- * Validates a unified password (min 8 chars, max 128 chars).
+ * Validates a unified password:
+ * - 8 to 128 characters, not whitespace-only
+ * - Rejects common weak passwords
+ * - Requires at least 1 letter AND 1 digit, OR a passphrase with >= 16 non-whitespace chars
  */
 export function validateUnifiedPassword(
   raw: unknown
 ): { ok: true; password: string } | { ok: false; error: string } {
   const password = typeof raw === 'string' ? raw : '';
+  if (password.trim().length === 0) {
+    return {
+      ok: false,
+      error: 'رمز عبور نمی‌تواند خالی یا فقط شامل فاصله باشد.',
+    };
+  }
   if (password.length < 8) {
     return {
       ok: false,
@@ -162,6 +204,21 @@ export function validateUnifiedPassword(
     return {
       ok: false,
       error: 'طول رمز عبور نباید بیشتر از ۱۲۸ کاراکتر باشد.',
+    };
+  }
+  if (COMMON_WEAK_PASSWORDS.has(password.trim().toLowerCase())) {
+    return {
+      ok: false,
+      error: 'این رمز عبور بسیار ساده و رایج است. لطفاً رمز قوی‌تری انتخاب کنید.',
+    };
+  }
+  const hasLetter = /[a-zA-Z]/.test(password);
+  const hasDigit = /[0-9]/.test(password);
+  const nonWhitespaceLen = password.replace(/\s+/g, '').length;
+  if (!(hasLetter && hasDigit) && nonWhitespaceLen < 16) {
+    return {
+      ok: false,
+      error: 'رمز عبور باید شامل حداقل یک حرف انگلیسی و یک عدد باشد (یا حداقل ۱۶ کاراکتر غیرفاصله).',
     };
   }
   return { ok: true, password };

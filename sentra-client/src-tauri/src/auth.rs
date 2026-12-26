@@ -170,7 +170,7 @@ impl AuthManager {
             .and_then(|s| s.get("tier"))
             .and_then(|t| t.as_str())
             .or_else(|| data.get("tier").and_then(|t| t.as_str()))
-            .unwrap_or("Sentra Lite")
+            .unwrap_or("اشتراک جامع SentraVPN")
             .to_string();
 
         let uname = data
@@ -222,136 +222,6 @@ impl AuthManager {
             remaining_bytes,
             expires_at,
         })
-    }
-
-    /// Register a new account with username, password, confirmPassword, and optional email
-    pub async fn register_with_credentials(
-        username: &str,
-        password: &str,
-        confirm_password: Option<&str>,
-        email: Option<&str>,
-    ) -> Result<SessionData, String> {
-        let clean_username = username.trim().to_lowercase();
-
-        if clean_username.len() < 3 || clean_username.len() > 24 {
-            return Err("نام کاربری باید بین ۳ تا ۲۴ کاراکتر باشد.".to_string());
-        }
-        if !clean_username.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            return Err("نام کاربری فقط می‌تواند شامل حروف انگلیسی، اعداد و زیرخط (_) باشد.".to_string());
-        }
-        if password.len() < 8 {
-            return Err("رمز عبور باید حداقل ۸ کاراکتر باشد.".to_string());
-        }
-        let confirm = confirm_password.unwrap_or(password);
-        if confirm != password {
-            return Err("رمز عبور و تکرار رمز عبور مطابقت ندارند.".to_string());
-        }
-
-        let client = Self::build_http_client()?;
-
-        let dev_id = Self::get_or_create_device_id();
-        let dev_name = Self::get_device_name();
-        let app_ver = env!("CARGO_PKG_VERSION");
-
-        let mut request_payload = json!({
-            "username": clean_username,
-            "password": password,
-            "confirmPassword": confirm,
-            "device_id": dev_id,
-            "device_identifier": dev_id,
-            "device_name": dev_name,
-            "os": if cfg!(target_os = "android") { "android" } else { "windows" },
-            "app_version": app_ver,
-            "client_version": app_ver
-        });
-        if let Some(raw_email) = email {
-            let clean_email = raw_email.trim().to_lowercase();
-            if !clean_email.is_empty() {
-                request_payload["email"] = json!(clean_email);
-            }
-        }
-
-        let mut resp_opt = None;
-        let mut last_err = None;
-        let initial_urls = get_backend_urls();
-
-        for (idx, base_url) in initial_urls.iter().enumerate() {
-            let url = format!("{}/api/v1/auth/register", base_url);
-            info!("Registering user via endpoint: {}", url);
-            match client.post(&url).json(&request_payload).send().await {
-                Ok(resp) => {
-                    if ApiEndpointResolver::should_failover_status(resp.status()) {
-                        warn!(
-                            "Backend {} returned HTTP {} on register; backing off before fallback...",
-                            base_url,
-                            resp.status()
-                        );
-                        resp_opt = Some(resp);
-                        let backoff_ms = ApiEndpointResolver::compute_backoff_with_jitter_ms(idx);
-                        tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
-                        continue;
-                    }
-                    mark_backend_url_working(base_url);
-                    resp_opt = Some(resp);
-                    break;
-                }
-                Err(e) => {
-                    warn!("Failed to reach {} on register: {}", base_url, e);
-                    last_err = Some(e);
-                }
-            }
-        }
-
-        if resp_opt.as_ref().map(|r| r.status().is_server_error()).unwrap_or(true) {
-            for base_url in discover_untried_fallback_urls(&initial_urls).await {
-                let url = format!("{}/api/v1/auth/register", base_url);
-                info!("Retrying register via GitHub fallback endpoint: {}", url);
-                match client.post(&url).json(&request_payload).send().await {
-                    Ok(resp) => {
-                        if resp.status().is_server_error() {
-                            resp_opt = Some(resp);
-                            continue;
-                        }
-                        mark_backend_url_working(&base_url);
-                        resp_opt = Some(resp);
-                        break;
-                    }
-                    Err(e) => {
-                        last_err = Some(e);
-                    }
-                }
-            }
-        }
-
-        match resp_opt {
-            Some(resp) if resp.status().is_success() => {
-                let data: serde_json::Value = resp
-                    .json()
-                    .await
-                    .map_err(|e| format!("خطا در پردازش پاسخ سرور: {}", e))?;
-
-                let session = Self::parse_session_payload(&data, &clean_username)?;
-                let _ = Self::save_session(&session);
-                Ok(session)
-            }
-            Some(resp) => {
-                let status = resp.status();
-                let err_text = resp.text().await.unwrap_or_default();
-                if let Ok(err_json) = serde_json::from_str::<serde_json::Value>(&err_text) {
-                    if let Some(msg) = err_json.get("message").and_then(|m| m.as_str()) {
-                        return Err(msg.to_string());
-                    }
-                    if let Some(msg) = err_json.get("error").and_then(|m| m.as_str()) {
-                        return Err(msg.to_string());
-                    }
-                }
-                Err(format!("خطا در ثبت‌نام حساب کاربری جدید (کد وضعیت {}).", status.as_u16()))
-            }
-            None => {
-                let err_msg = last_err.map(|e| e.to_string()).unwrap_or_else(|| "سرور پاسخگو نیست".to_string());
-                Err(format!("عدم برقراری ارتباط با سرور مرکزی سنترا: لطفاً اتصال اینترنت خود را بررسی کنید ({})", err_msg))
-            }
-        }
     }
 
     /// Login directly with username or email and password
@@ -457,6 +327,13 @@ impl AuthManager {
                     let code = err_json.get("code").and_then(|c| c.as_str()).unwrap_or("");
                     if code == "MAX_DEVICES_REACHED" {
                         return Err("MAX_DEVICES_REACHED: سقف اتصال هم‌زمان ۳ دستگاه برای این اشتراک تکمیل شده است. لطفاً از بخش مدیریت دستگاه‌ها یکی از دستگاه‌های قبلی را حذف کنید.".to_string());
+                    } else if code == "SUBSCRIPTION_REQUIRED" {
+                        let msg = err_json
+                            .get("error")
+                            .or_else(|| err_json.get("message"))
+                            .and_then(|m| m.as_str())
+                            .unwrap_or("استفاده از اپلیکیشن SentraVPN نیازمند اشتراک فعال است.");
+                        return Err(format!("SUBSCRIPTION_REQUIRED: {}", msg));
                     } else if code == "ACCOUNT_SUSPENDED" {
                         let msg = err_json
                             .get("message")
@@ -506,130 +383,6 @@ impl AuthManager {
         Err("خطا در تولید کد اتصال موقت تلگرام. لطفاً اتصال اینترنت خود را بررسی نمایید.".to_string())
     }
 
-    /// Validate 8-digit OTP with sentra-core backend or handle sandbox fallback
-    pub async fn login_with_code(code: &str) -> Result<SessionData, String> {
-        let clean_code = code.trim();
-        if clean_code.len() != 8 || !clean_code.chars().all(|c| c.is_ascii_digit()) {
-            return Err("کد ورود باید دقیقاً ۸ رقم عددی باشد.".to_string());
-        }
-
-        info!("Sending 8-digit auth code [{}] to Sentra Core API...", clean_code);
-
-        let client = Self::build_http_client()?;
-
-        let dev_id = Self::get_or_create_device_id();
-        let dev_name = Self::get_device_name();
-        let app_ver = env!("CARGO_PKG_VERSION");
-
-        let request_payload = json!({
-            "code": clean_code,
-            "device_id": dev_id,
-            "device_identifier": dev_id,
-            "device_name": dev_name,
-            "os": if cfg!(target_os = "android") { "android" } else { "windows" },
-            "app_version": app_ver,
-            "client_version": app_ver
-        });
-
-        // Try backend endpoints with automatic fallback + GitHub Raw recovery
-        let mut resp_opt = None;
-        let mut last_err = None;
-        let initial_urls = get_backend_urls();
-
-        for (idx, base_url) in initial_urls.iter().enumerate() {
-            let url = format!("{}/api/v1/auth/code-login", base_url);
-            info!("Attempting authentication via endpoint: {}", url);
-            match client.post(&url).json(&request_payload).send().await {
-                Ok(resp) => {
-                    if ApiEndpointResolver::should_failover_status(resp.status()) {
-                        warn!(
-                            "Backend {} returned HTTP {} on code-login; backing off before fallback...",
-                            base_url,
-                            resp.status()
-                        );
-                        resp_opt = Some(resp);
-                        let backoff_ms = ApiEndpointResolver::compute_backoff_with_jitter_ms(idx);
-                        tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
-                        continue;
-                    }
-                    mark_backend_url_working(base_url);
-                    resp_opt = Some(resp);
-                    break;
-                }
-                Err(e) => {
-                    warn!("Failed to reach {} ({}). Switching to next fallback endpoint...", base_url, e);
-                    last_err = Some(e);
-                }
-            }
-        }
-
-        if resp_opt
-            .as_ref()
-            .map(|r| ApiEndpointResolver::should_failover_status(r.status()))
-            .unwrap_or(true)
-        {
-            for base_url in discover_untried_fallback_urls(&initial_urls).await {
-                let url = format!("{}/api/v1/auth/code-login", base_url);
-                info!("Retrying code-login via GitHub fallback endpoint: {}", url);
-                match client.post(&url).json(&request_payload).send().await {
-                    Ok(resp) => {
-                        if resp.status().is_server_error() {
-                            resp_opt = Some(resp);
-                            continue;
-                        }
-                        mark_backend_url_working(&base_url);
-                        resp_opt = Some(resp);
-                        break;
-                    }
-                    Err(e) => {
-                        last_err = Some(e);
-                    }
-                }
-            }
-        }
-
-        match resp_opt {
-            Some(resp) if resp.status().is_success() => {
-                let data: serde_json::Value = resp
-                    .json()
-                    .await
-                    .map_err(|e| format!("خطا در پردازش پاسخ سرور: {}", e))?;
-
-                let session = Self::parse_session_payload(&data, "کاربر")?;
-                let _ = Self::save_session(&session);
-                Ok(session)
-            }
-            Some(resp) => {
-                let status = resp.status();
-                let err_text = resp.text().await.unwrap_or_default();
-                warn!("Backend rejected auth code (HTTP {}): {}", status, err_text);
-
-                if let Ok(err_json) = serde_json::from_str::<serde_json::Value>(&err_text) {
-                    let code = err_json.get("code").and_then(|c| c.as_str()).unwrap_or("");
-                    if code == "MAX_DEVICES_REACHED" {
-                        return Err("MAX_DEVICES_REACHED: سقف اتصال هم‌زمان ۳ دستگاه برای این اشتراک تکمیل شده است. لطفاً از بخش مدیریت دستگاه‌ها یکی از دستگاه‌های قبلی را حذف کنید.".to_string());
-                    } else if code == "ACCOUNT_SUSPENDED" {
-                        let msg = err_json
-                            .get("message")
-                            .and_then(|m| m.as_str())
-                            .unwrap_or("حساب شما به دلیل الگوی مصرف ترافیک غیرعادی موقتاً متوقف شده است. لطفاً با پشتیبانی در ارتباط باشید.");
-                        return Err(format!("ACCOUNT_SUSPENDED: {}", msg));
-                    }
-                    if let Some(msg) = err_json.get("message").and_then(|m| m.as_str()) {
-                        return Err(msg.to_string());
-                    }
-                }
-
-                Err(format!("کد ورود نامعتبر است یا منقضی شده است (HTTP {}).", status))
-            }
-            None => {
-                let err_msg = last_err.map(|e| e.to_string()).unwrap_or_else(|| "Network unreachable".to_string());
-                warn!("Could not reach any Sentra Core backend ({}).", err_msg);
-                Err("ارتباط با سرور سنترا برقرار نشد. لطفاً اتصال اینترنت خود را بررسی نمایید.".to_string())
-            }
-        }
-    }
-
     /// Fetch live user profile, subscription, devices, synced client state, and ALL active outbounds from /api/v1/client/bootstrap
     pub async fn fetch_bootstrap(subscription_token: &str) -> Result<serde_json::Value, String> {
         let client = Self::build_http_client()?;
@@ -669,6 +422,9 @@ impl AuthManager {
                 Ok(resp) => {
                     let status = resp.status();
                     let body = resp.text().await.unwrap_or_default();
+                    if status.as_u16() == 403 && body.contains("SUBSCRIPTION_REQUIRED") {
+                        return Err(format!("SUBSCRIPTION_REQUIRED: {}", body));
+                    }
                     if status.as_u16() == 401 || status.as_u16() == 403 || status.as_u16() == 404 {
                         return Err(format!("AUTH_EXPIRED: {}", body));
                     }

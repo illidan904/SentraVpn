@@ -114,8 +114,7 @@ export function tierHasStaticIp(tier: string, planTier?: string | null): boolean
 
 export function tierHasGaming(tier: string, planTier?: string | null): boolean {
   const normalizedPlan = (planTier || '').trim().toLowerCase();
-  if (normalizedPlan === 'flow_plus') return true;
-  if (normalizedPlan === 'pro') return false;
+  if (normalizedPlan === 'pro' || normalizedPlan === 'flow_plus') return true;
 
   const lower = tier.trim().toLowerCase();
   if (!lower || lower === 'sentra lite' || lower === 'lite' || lower === 'free' || lower === 'sentra pro' || lower === 'pro') {
@@ -147,17 +146,8 @@ export function subscriptionCanAccessSpecialMode(
   const specialQuota = Number(sub.special_quota_bytes || 0);
   const specialUsed = Number(sub.special_used_bytes || 0);
 
-  if (plan === 'flow_plus') {
-    const quotaExceeded = specialQuota > 0 && specialUsed >= specialQuota;
-    return { allowed: !quotaExceeded, isTrial: false, quotaExceeded };
-  }
-
-  if (plan === 'pro') {
-    if (mode !== 'static_ip') {
-      return { allowed: false, isTrial: false, quotaExceeded: false };
-    }
-    const quotaExceeded = specialQuota > 0 && specialUsed >= specialQuota;
-    return { allowed: !quotaExceeded, isTrial: false, quotaExceeded };
+  if (plan === 'flow_plus' || plan === 'pro') {
+    return { allowed: true, isTrial: false, quotaExceeded: false };
   }
 
   // Free plan: allowed ONLY when one-time 1GB special trial credit is active & remaining
@@ -1395,8 +1385,7 @@ export function canPlanAccessIosExportTier(
   userPlanTier: PlanTier,
   targetTier: IosExportTier
 ): boolean {
-  if (userPlanTier === 'flow_plus') return true;
-  if (userPlanTier === 'pro') return targetTier === 'lite' || targetTier === 'pro';
+  if (userPlanTier === 'flow_plus' || userPlanTier === 'pro') return true;
   return targetTier === 'lite';
 }
 

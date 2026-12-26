@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  ApiRequestError,
   isTauriRuntime,
-  loginWithOtpCode,
+  loginWithCredentials,
   logoutSession,
   removeUserDevice,
   resolveClientDeviceMetadata,
@@ -70,11 +71,11 @@ test('web device identity persists UUID v4 under sentra_device_id across logouts
   }
 });
 
-test('loginWithOtpCode sends device_id + platform="web" to /api/auth/login and handles Telegram 2FA polling and trusted bypass', async () => {
+test('loginWithCredentials sends device_id + platform="web" to /api/v1/auth/login and preserves 403 SUBSCRIPTION_REQUIRED', async () => {
   const { store, restore } = installMockLocalStorage();
   const originalFetch = globalThis.fetch;
   const requests: Array<{ url: string; method: string; body: Record<string, unknown> | null }> = [];
-  let statusPolls = 0;
+  let callCount = 0;
 
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
@@ -84,66 +85,32 @@ test('loginWithOtpCode sends device_id + platform="web" to /api/auth/login and h
         ? (JSON.parse(init.body) as Record<string, unknown>)
         : null;
     requests.push({ url, method, body });
+    callCount += 1;
 
-    if (url.endsWith('/api/auth/login')) {
-      const firstRun = requests.filter((r) => r.url.endsWith('/api/auth/login')).length === 1;
-      if (firstRun) {
-        return new Response(
-          JSON.stringify({
-            success: true,
-            requires_2fa: true,
-            status: 'pending',
-            pending_login_id: 'pend-2fa-uuid-1',
-            expires_in_seconds: 120,
-            message: 'در انتظار تایید تلگرام...',
-          }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } }
-        );
-      }
+    if (url.endsWith('/api/v1/auth/login') && callCount === 1) {
       return new Response(
         JSON.stringify({
-          success: true,
-          requires_2fa: false,
-          trusted_device: true,
-          access_token: 'jwt_sentra_trusted_tok',
-          subscription: {
-            token: 'sentra_trusted_tok',
-            connect_code: '48291034',
-            tier: 'Sentra Pro',
-            plan_tier: 'pro',
-            expires_at: '2029-01-01T00:00:00.000Z',
-          },
-          user: {
-            username: 'trusted_gamer',
-          },
+          success: false,
+          code: 'SUBSCRIPTION_REQUIRED',
+          error: 'استفاده از اپلیکیشن SentraVPN نیازمند اشتراک فعال است.',
         }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } }
+        { status: 403, headers: { 'Content-Type': 'application/json' } }
       );
     }
 
-    if (url.includes('/api/v1/auth/login-status?id=pend-2fa-uuid-1')) {
-      statusPolls += 1;
-      if (statusPolls === 1) {
-        return new Response(JSON.stringify({ status: 'pending', requires_2fa: true }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        });
-      }
+    if (url.endsWith('/api/v1/auth/login')) {
       return new Response(
         JSON.stringify({
           success: true,
-          status: 'approved',
-          requires_2fa: false,
-          access_token: 'jwt_sentra_approved_tok',
+          access_token: 'jwt_sentra_paid_tok',
           subscription: {
-            token: 'sentra_approved_tok',
-            connect_code: '48291034',
-            tier: 'Sentra Pro',
+            token: 'sentra_paid_tok',
+            tier: 'اشتراک جامع SentraVPN',
             plan_tier: 'pro',
             expires_at: '2029-01-01T00:00:00.000Z',
           },
           user: {
-            username: 'approved_gamer',
+            username: 'paid_subscriber',
           },
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
@@ -154,33 +121,26 @@ test('loginWithOtpCode sends device_id + platform="web" to /api/auth/login and h
   }) as typeof fetch;
 
   try {
-    let pendingNoticeReceived = '';
-    const firstSession = await loginWithOtpCode('۴۸۲۹-۱۰۳۴', {
-      pollIntervalMs: 50,
-      onPending2fa(info) {
-        pendingNoticeReceived = info.pendingLoginId;
-      },
-    });
+    await assert.rejects(
+      () => loginWithCredentials('free_user', 'StrongPass1'),
+      (err: unknown) => {
+        assert.ok(err instanceof ApiRequestError);
+        assert.equal(err.status, 403);
+        assert.equal(err.code, 'SUBSCRIPTION_REQUIRED');
+        assert.ok(!err.message.startsWith('AUTH_EXPIRED:'));
+        return true;
+      }
+    );
 
-    assert.equal(pendingNoticeReceived, 'pend-2fa-uuid-1');
-    assert.equal(statusPolls, 2);
-    assert.equal(firstSession.subscription_token, 'sentra_approved_tok');
-    assert.equal(firstSession.connect_code, '48291034');
+    const session = await loginWithCredentials('paid_subscriber', 'StrongPass1');
+    assert.equal(session.subscription_token, 'sentra_paid_tok');
+    assert.equal(session.plan_tier, 'pro');
 
     const persistedDeviceId = store.get('sentra_device_id');
     assert.ok(persistedDeviceId && UUID_V4_RE.test(persistedDeviceId));
-    assert.equal(requests[0]?.body?.device_id, persistedDeviceId);
-    assert.equal(requests[0]?.body?.platform, 'web');
-    assert.equal(requests[0]?.body?.code, '48291034');
-
-    // Simulate logout & second login from the same browser -> immediate trusted-device sign-in
-    await logoutSession();
-    assert.equal(store.get('sentra_device_id'), persistedDeviceId);
-
-    const pollsBeforeSecond = statusPolls;
-    const secondSession = await loginWithOtpCode('48291034', { pollIntervalMs: 50 });
-    assert.equal(statusPolls, pollsBeforeSecond, 'Trusted device must NOT poll 2FA status');
-    assert.equal(secondSession.subscription_token, 'sentra_trusted_tok');
+    assert.equal(requests[1]?.body?.device_id, persistedDeviceId);
+    assert.equal(requests[1]?.body?.platform, 'web');
+    assert.equal(requests[1]?.body?.username, 'paid_subscriber');
   } finally {
     globalThis.fetch = originalFetch;
     restore();

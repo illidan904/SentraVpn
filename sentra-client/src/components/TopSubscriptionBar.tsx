@@ -47,7 +47,7 @@ export const TopSubscriptionBar: React.FC<TopSubscriptionBarProps> = ({
 
         <div className="h-6 md:h-7 w-px bg-slate-200 dark:bg-[#262A34] shrink-0" />
 
-        {/* Real Volume Bar + Unboxed Web/Download Quota Breakdown */}
+        {/* Unified Paid Subscription Usage Bar */}
         <div className="flex flex-col gap-1 min-w-[118px] sm:min-w-[184px]">
           <div className="flex items-center justify-between gap-2 text-[10px] md:text-[11px] text-slate-600 dark:text-slate-300">
             <span className="hidden sm:inline-flex items-center gap-1 text-slate-500 dark:text-slate-400">
@@ -66,33 +66,11 @@ export const TopSubscriptionBar: React.FC<TopSubscriptionBarProps> = ({
               style={{ transform: `scaleX(${Math.max(0, Math.min(1, usagePct / 100))})` }}
             />
           </div>
-          {subscription && quotas.hasSplitQuota && (
-            <div
-              data-testid="quota-breakdown"
-              className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] leading-tight text-slate-500 dark:text-slate-400 tabular-nums"
-            >
-              <span>
-                {t(lang, 'quotaBreakdownWeb', {
-                  used: formatBytes(quotas.webUsedBytes),
-                  limit: formatBytes(quotas.webLimitBytes),
-                })}
-              </span>
-              <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">
-                ·
-              </span>
-              <span>
-                {t(lang, 'quotaBreakdownDownload', {
-                  used: formatBytes(quotas.downloadUsedBytes),
-                  limit: formatBytes(quotas.downloadLimitBytes),
-                })}
-              </span>
-            </div>
-          )}
         </div>
 
         <div className="hidden lg:block h-7 w-px bg-slate-200 dark:bg-[#262A34]" />
 
-        {/* Real Remaining Days (No Expiry for Sentra Lite / Free) */}
+        {/* Remaining Subscription Days */}
         <div className="hidden lg:flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300 whitespace-nowrap">
           <CalendarClock size={14} strokeWidth={1.5} className="text-slate-400 shrink-0" />
           <span className="tabular-nums">

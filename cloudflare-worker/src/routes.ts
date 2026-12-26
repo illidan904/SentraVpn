@@ -45,6 +45,13 @@ import {
   type IosExportTier,
 } from './singboxCompiler.ts';
 import { buildIosV2BoxSubscription, encodeBase64Utf8 } from './iosV2Box.ts';
+import {
+  CODE_LOGIN_DISABLED_CODE,
+  CODE_LOGIN_DISABLED_MESSAGE_FA,
+  SUBSCRIPTION_REQUIRED_CODE,
+  SUBSCRIPTION_REQUIRED_MESSAGE_FA,
+  isActivePaidSubscription,
+} from './paidAccess.ts';
 import { handleAdminNodesPurge } from './adminNodePurge.ts';
 import {
   handleAdminCreatePanel,
@@ -3186,6 +3193,9 @@ export async function routeRequest(
     if (Number.isFinite(expiresMs) && expiresMs <= Date.now()) {
       return errorResponse(403, 'اشتراک شما منقضی شده است.', 'SUBSCRIPTION_EXPIRED');
     }
+    if (!isActivePaidSubscription(found.sub)) {
+      return errorResponse(403, SUBSCRIPTION_REQUIRED_MESSAGE_FA, SUBSCRIPTION_REQUIRED_CODE);
+    }
 
     const revCheck = await assertDeviceSessionNotRevoked(env.DB, found.sub.id, request);
     if (!revCheck.ok) {
@@ -3390,6 +3400,9 @@ export async function routeRequest(
 
     if (found.user.status !== 'active' || found.sub.status !== 'active') {
       return errorResponse(403, 'حساب یا اشتراک شما غیرفعال است.', 'ACCOUNT_SUSPENDED');
+    }
+    if (!isActivePaidSubscription(found.sub)) {
+      return errorResponse(403, SUBSCRIPTION_REQUIRED_MESSAGE_FA, SUBSCRIPTION_REQUIRED_CODE);
     }
 
     // Enforce instant revocation BEFORE auto-registering/updating device session
@@ -4094,7 +4107,9 @@ export async function routeRequest(
     });
   }
 
-  // 10. Auth: Register (POST /api/v1/auth/register)
+  // 10. Auth: Register / Credential Setup (POST /api/v1/auth/register)
+  // Public unpaid registration is disabled; only an existing active paid subscriber
+  // presenting a valid subscription token may set or update their app credentials here.
   if (method === 'POST' && path === '/api/v1/auth/register') {
     const clientIp = extractClientIp(request);
     const rate = checkAuthFailureRateLimit(clientIp);
@@ -4118,6 +4133,19 @@ export async function routeRequest(
     } catch {
       recordAuthFailure(clientIp);
       return errorResponse(400, 'بدنه درخواست معتبر نیست.', 'INVALID_BODY');
+    }
+
+    const authToken = extractAuthToken(request, body.token);
+    if (!authToken) {
+      return errorResponse(403, SUBSCRIPTION_REQUIRED_MESSAGE_FA, SUBSCRIPTION_REQUIRED_CODE);
+    }
+    const paidFound = await getSubscriptionWithUser(env.DB, authToken);
+    if (
+      !paidFound ||
+      paidFound.user.status !== 'active' ||
+      !isActivePaidSubscription(paidFound.sub)
+    ) {
+      return errorResponse(403, SUBSCRIPTION_REQUIRED_MESSAGE_FA, SUBSCRIPTION_REQUIRED_CODE);
     }
 
     const usernameCheck = validateUnifiedUsername(body.username);
@@ -4146,118 +4174,57 @@ export async function routeRequest(
     }
 
     const username = usernameCheck.username;
-    const email = emailCheck.email;
+    const email = emailCheck.email ?? paidFound.user.email ?? null;
 
-    const exists = await env.DB.prepare('SELECT id FROM users WHERE LOWER(username) = LOWER(?) LIMIT 1')
-      .bind(username)
+    const exists = await env.DB.prepare(
+      'SELECT id FROM users WHERE LOWER(username) = LOWER(?) AND id != ? LIMIT 1'
+    )
+      .bind(username, paidFound.user.id)
       .first<{ id: number }>();
     if (exists) {
       recordAuthFailure(clientIp);
       return errorResponse(409, 'این نام کاربری قبلاً ثبت شده است.', 'USERNAME_TAKEN');
     }
 
-    const userUuid = crypto.randomUUID();
     const passwordHash = await hashPassword(passwordCheck.password);
-    const token = generateSubscriptionToken();
-    const connectCode = await generateUniqueConnectCode(env.DB);
-    const expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
-    const freeQuotas = await getFreeQuotaSettings(env.DB);
-    const initialTrafficLimit = freeQuotas.webQuotaBytes + freeQuotas.downloadQuotaBytes;
-
-    const userRes = await env.DB.prepare(
-      `INSERT INTO users (user_uuid, telegram_id, username, email, password_hash, first_name, role, status)
-       VALUES (?, NULL, ?, ?, ?, ?, 'user', 'active')`
+    await env.DB.prepare(
+      `UPDATE users
+       SET username = ?, email = ?, password_hash = ?, updated_at = CURRENT_TIMESTAMP
+       WHERE id = ?`
     )
-      .bind(userUuid, username, email, passwordHash, username)
+      .bind(username, email, passwordHash, paidFound.user.id)
       .run();
-
-    const userId = userRes.meta.last_row_id;
-    const subRes = await env.DB.prepare(
-      `INSERT INTO subscriptions (
-         user_id, tier, plan_tier, connect_code, token, status,
-         traffic_limit_bytes, max_concurrent_devices,
-         web_used_bytes, download_used_bytes, special_quota_bytes, special_used_bytes,
-         has_used_special_trial, expires_at
-       ) VALUES (?, 'Sentra Lite', 'free', ?, ?, 'active', ?, 3, 0, 0, 0, 0, 0, ?)`
-    )
-      .bind(userId, connectCode, token, initialTrafficLimit, expiresAt)
-      .run();
-
-    const newSubId = Number(subRes.meta?.last_row_id || 0);
-    let regSessionRowId: number | undefined;
-    let regSessionToken: string | null = null;
-    const regDeviceMeta = extractDeviceMetadataFromRequest(request, body);
-    if (newSubId > 0 && regDeviceMeta.deviceId.length >= 4) {
-      const regRes = await registerOrUpdateDeviceSession(
-        env.DB,
-        { id: newSubId, max_concurrent_devices: 3 },
-        regDeviceMeta,
-        { enforceLimit: false, issueSessionToken: true, clearRevoked: true }
-      ).catch(() => null);
-      if (regRes) {
-        regSessionRowId = regRes.sessionRowId;
-        regSessionToken = regRes.sessionToken ?? null;
-      }
-    }
 
     clearAuthFailures(clientIp);
 
-    const regCountry =
-      String(request.headers.get('CF-IPCountry') || 'XX').trim().toUpperCase().slice(0, 8) || 'XX';
-    const alertTgIdReg = await resolveOwnerTelegramIdForUser(env.DB, {
-      telegram_id: null,
-      email,
-    });
-    if (alertTgIdReg) {
-      await sendCredentialSecurityAlertTelegram({
-        env,
-        ctx,
-        telegramId: alertTgIdReg,
-        userId: Number(userId),
-        sessionRowId: regSessionRowId,
-        deviceMeta: regDeviceMeta,
-        country: regCountry,
-        isRegister: true,
-      });
-    }
-
+    const planTier = resolvePlanTier(paidFound.sub);
     return jsonResponse(
       {
         success: true,
-        access_token: `jwt_sentra_${token}`,
+        access_token: `jwt_sentra_${paidFound.sub.token}`,
         token_type: 'Bearer',
-        device_session_token: regSessionToken,
-        connect_code: connectCode,
-        plan_tier: 'free',
+        connect_code: paidFound.sub.connect_code,
+        plan_tier: planTier,
         user: {
-          id: userId,
-          user_uuid: userUuid,
-          telegram_id: null,
+          id: paidFound.user.id,
+          user_uuid: paidFound.user.user_uuid,
+          telegram_id: paidFound.user.telegram_id,
           username,
           email,
-          first_name: username,
-          role: 'user',
+          first_name: paidFound.user.first_name,
+          role: paidFound.user.role,
         },
         subscription: {
-          tier: 'Sentra Lite',
-          plan_tier: 'free',
-          connect_code: connectCode,
-          token,
-          status: 'active',
-          traffic_limit_bytes: initialTrafficLimit,
-          remaining_bytes: initialTrafficLimit,
-          web_used_bytes: 0,
-          download_used_bytes: 0,
-          special_quota_bytes: 0,
-          special_used_bytes: 0,
-          has_used_special_trial: false,
-          free_web_quota_gb: freeQuotas.webQuotaGb,
-          free_download_quota_gb: freeQuotas.downloadQuotaGb,
-          max_concurrent_devices: 3,
-          expires_at: expiresAt,
+          tier: paidFound.sub.tier,
+          plan_tier: planTier,
+          connect_code: paidFound.sub.connect_code,
+          token: paidFound.sub.token,
+          status: paidFound.sub.status,
+          max_concurrent_devices: paidFound.sub.max_concurrent_devices,
+          expires_at: paidFound.sub.expires_at,
         },
       },
-      201
+      200
     );
   }
 
@@ -4612,7 +4579,7 @@ export async function routeRequest(
       (typeof body.code === 'string' && body.code.trim().length > 0) ||
       (typeof body.connect_code === 'string' && body.connect_code.trim().length > 0)
     ) {
-      return await processCodeLoginBody(body);
+      return errorResponse(410, CODE_LOGIN_DISABLED_MESSAGE_FA, CODE_LOGIN_DISABLED_CODE);
     }
 
     const identifier = normalizeLoginIdentifier(body.username);
@@ -4655,30 +4622,8 @@ export async function routeRequest(
       .first<SubscriptionRow>();
 
     const freeQuotas = await getFreeQuotaSettings(env.DB);
-    if (!sub) {
-      const token = generateSubscriptionToken();
-      const connectCode = await generateUniqueConnectCode(env.DB);
-      const expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
-      const initialLimit = freeQuotas.webQuotaBytes + freeQuotas.downloadQuotaBytes;
-      await env.DB.prepare(
-        `INSERT INTO subscriptions (
-           user_id, tier, plan_tier, connect_code, token, status,
-           traffic_limit_bytes, max_concurrent_devices,
-           web_used_bytes, download_used_bytes, special_quota_bytes, special_used_bytes,
-           has_used_special_trial, expires_at
-         ) VALUES (?, 'Sentra Lite', 'free', ?, ?, 'active', ?, 3, 0, 0, 0, 0, 0, ?)`
-      )
-        .bind(user.id, connectCode, token, initialLimit, expiresAt)
-        .run();
-      sub = await env.DB.prepare(
-        `SELECT ${SUB_SELECT_COLS} FROM subscriptions WHERE user_id = ? ORDER BY id DESC LIMIT 1`
-      )
-        .bind(user.id)
-        .first<SubscriptionRow>();
-    }
-
-    if (!sub) {
-      return errorResponse(500, 'خطا در بازیابی اشتراک کاربر.', 'SUBSCRIPTION_LOOKUP_FAILED');
+    if (!sub || !isActivePaidSubscription(sub)) {
+      return errorResponse(403, SUBSCRIPTION_REQUIRED_MESSAGE_FA, SUBSCRIPTION_REQUIRED_CODE);
     }
 
     if (!sub.connect_code) {
@@ -4777,39 +4722,12 @@ export async function routeRequest(
     });
   }
 
-  // 12. Auth: Login with Permanent 8-Digit Connect Code (requires Telegram 2FA once per untrusted device)
+  // 12. Auth: 8-Digit Connect Code Login is deprecated (410 Gone)
   if (
     method === 'POST' &&
     (path === '/api/v1/auth/exchange-code' || path === '/api/v1/auth/code-login')
   ) {
-    const clientIp = extractClientIp(request);
-    const upstashRate = await checkUpstashRateLimit(env, {
-      key: `rl:auth:login:${clientIp}`,
-      maxRequests: AUTH_LOGIN_RATE_LIMIT_MAX,
-      windowSeconds: AUTH_LOGIN_RATE_LIMIT_WINDOW_SEC,
-    });
-    if (!upstashRate.allowed) {
-      return jsonResponse(
-        {
-          success: false,
-          error: 'تعداد درخواست‌های ورود بیش از حد مجاز است. لطفاً چند دقیقه دیگر دوباره تلاش کنید.',
-          message: 'Too many login requests. Please retry later.',
-          code: 'RATE_LIMITED',
-          retry_after_seconds: upstashRate.retryAfterSec,
-        },
-        429,
-        { 'Retry-After': String(upstashRate.retryAfterSec) }
-      );
-    }
-
-    let body: Record<string, unknown>;
-    try {
-      body = (await request.json()) as Record<string, unknown>;
-    } catch {
-      return errorResponse(400, 'بدنه درخواست معتبر نیست.', 'INVALID_BODY');
-    }
-
-    return await processCodeLoginBody(body);
+    return errorResponse(410, CODE_LOGIN_DISABLED_MESSAGE_FA, CODE_LOGIN_DISABLED_CODE);
   }
 
   // 12c. Auth: Poll Telegram 2FA Pending Login Status (GET /api/auth/login-status & /api/v1/auth/login-status)
@@ -5282,6 +5200,9 @@ export async function routeRequest(
     if (!found) return errorResponse(401, 'توکن اشتراک معتبر نیست.', 'INVALID_TOKEN');
     if (found.user.status !== 'active' || found.sub.status !== 'active') {
       return errorResponse(403, 'حساب کاربری یا اشتراک شما غیرفعال شده است.', 'ACCOUNT_SUSPENDED');
+    }
+    if (!isActivePaidSubscription(found.sub)) {
+      return errorResponse(403, SUBSCRIPTION_REQUIRED_MESSAGE_FA, SUBSCRIPTION_REQUIRED_CODE);
     }
 
     const revCheck = await assertDeviceSessionNotRevoked(env.DB, found.sub.id, request);

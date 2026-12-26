@@ -480,18 +480,43 @@ test('Telegram bot main menu & ios_connect_guide callback create Sentra Lite + 8
       inline_keyboard: Array<Array<{ text: string; url?: string; callback_data?: string }>>;
     };
     const buttons = markup.inline_keyboard.flat();
-    const appStoreBtn = buttons.find((b) =>
-      b.text.includes('نصب برنامه sing-box از App Store')
+    const freeGuideBtn = buttons.find((b) => b.callback_data === 'free_connect_guide');
+    assert.ok(freeGuideBtn, 'Free users should be redirected to free Hiddify/sing-box guide');
+    assert.ok(buttons.some((b) => b.callback_data === 'user_upgrade'));
+
+    // 1b. Clicking free_connect_guide shows Hiddify & sing-box App Store install links
+    tgCalls.length = 0;
+    const freeResp = await handleTelegramWebhook(
+      new Request('https://pol.cyberservice.sbs/api/v1/telegram/webhook', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          update_id: 9015,
+          callback_query: {
+            id: 'cb_free_guide',
+            from: tgUser,
+            message: { message_id: 10, chat: { id: 888999, type: 'private' } },
+            data: 'free_connect_guide',
+          },
+        }),
+      }),
+      env
     );
-    const profileBtn = buttons.find((b) =>
-      b.text.includes('نصب خودکار پروفایل SentraVPN')
+    assert.equal(freeResp.status, 200);
+    const freeCall = tgCalls.find((c) => c.method === 'editMessageText' || c.method === 'sendMessage');
+    assert.ok(freeCall);
+    const freeButtons = (
+      freeCall.body.reply_markup as {
+        inline_keyboard: Array<Array<{ text: string; url?: string; callback_data?: string }>>;
+      }
+    ).inline_keyboard.flat();
+    assert.ok(
+      freeButtons.some((b) => b.url === 'https://apps.apple.com/app/hiddify-proxy-vpn/id6596777532'),
+      'Free guide should include Hiddify App Store link'
     );
-    assert.ok(appStoreBtn);
-    assert.equal(appStoreBtn.url, 'https://apps.apple.com/app/sing-box-vt/id6673731168');
-    assert.ok(profileBtn);
-    assert.equal(
-      profileBtn.url,
-      `https://pol.cyberservice.sbs/ios/connect?code=${subRow.connect_code}`
+    assert.ok(
+      freeButtons.some((b) => b.url === 'https://apps.apple.com/app/sing-box-vt/id6673731168'),
+      'Free guide should include sing-box App Store link'
     );
 
     // 2. Verify main menu inline view includes 🍎 اتصال آیفون (iOS) button
@@ -697,7 +722,7 @@ test('GET /api/v1/ios/export enforces plan-tier access, emits full Quality-Engin
       400
     );
 
-    // 2. Plan-tier hierarchy enforcement (403 on higher tiers)
+    // 2. Plan-tier hierarchy enforcement (403 on higher tiers for free; unified pro/flow_plus parity)
     assert.equal(
       (await routeRequest(new Request('https://pol.cyberservice.sbs/api/v1/ios/export?code=10000001&tier=pro'), env)).status,
       403
@@ -708,7 +733,7 @@ test('GET /api/v1/ios/export enforces plan-tier access, emits full Quality-Engin
     );
     assert.equal(
       (await routeRequest(new Request('https://pol.cyberservice.sbs/api/v1/ios/export?code=20000002&tier=flow_plus'), env)).status,
-      403
+      200
     );
 
     // 3. Auto-update JSON request (no download=1): headers & full healthy repository for Lite (all 7 Germany nodes, NO France/Finland/Dead)
@@ -900,16 +925,37 @@ test('Telegram bot iOS menu includes auto-update links & per-tier file buttons, 
         inline_keyboard: Array<Array<{ text: string; url?: string; callback_data?: string }>>;
       }
     ).inline_keyboard.flat();
-    assert.ok(String(guideCall.body.text).includes('hiddify://import/https://pol.cyberservice.sbs/api/v1/ios/export?code='));
-    assert.ok(String(guideCall.body.text).includes('sing-box://import-remote-profile?url=https://pol.cyberservice.sbs/api/v1/ios/export?code='));
-    assert.ok(guideButtons.some((b) => b.url === 'https://apps.apple.com/app/hiddify-proxy-vpn/id6596777532'));
-    const hiddifyAutoIdx = guideButtons.findIndex((b) => b.url?.includes('/ios/connect?code=') && b.url?.includes('&tier=lite&app=hiddify'));
-    const singboxAutoIdx = guideButtons.findIndex((b) => b.url?.includes('/ios/connect?code=') && b.url?.includes('&tier=lite&app=singbox'));
-    const liteBackupIdx = guideButtons.findIndex((b) => b.callback_data === 'ios_export_file:lite');
-    assert.ok(hiddifyAutoIdx !== -1 && singboxAutoIdx !== -1 && liteBackupIdx !== -1);
-    assert.ok(hiddifyAutoIdx < liteBackupIdx && singboxAutoIdx < liteBackupIdx);
-    assert.ok(guideButtons.some((b) => b.callback_data === 'ios_export_file:pro'));
-    assert.ok(guideButtons.some((b) => b.callback_data === 'ios_export_file:flow_plus'));
+    // 1. Free user clicking ios_connect_guide sees upgrade prompt + redirect to free_connect_guide
+    assert.ok(guideButtons.some((b) => b.callback_data === 'user_upgrade'));
+    assert.ok(guideButtons.some((b) => b.callback_data === 'free_connect_guide'));
+
+    // 1b. Clicking free_connect_guide shows Hiddify/sing-box App Store links
+    tgCalls.length = 0;
+    await handleTelegramWebhook(
+      new Request('https://pol.cyberservice.sbs/api/v1/telegram/webhook', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          update_id: 9105,
+          callback_query: {
+            id: 'cb_free_guide_2',
+            from: tgUser,
+            message: { message_id: 11, chat: { id: 991122, type: 'private' } },
+            data: 'free_connect_guide',
+          },
+        }),
+      }),
+      env
+    );
+    const freeGuideCall = tgCalls.find((c) => c.method === 'editMessageText' || c.method === 'sendMessage');
+    assert.ok(freeGuideCall?.body);
+    const freeGuideButtons = (
+      freeGuideCall.body.reply_markup as {
+        inline_keyboard: Array<Array<{ text: string; url?: string; callback_data?: string }>>;
+      }
+    ).inline_keyboard.flat();
+    assert.ok(freeGuideButtons.some((b) => b.url === 'https://apps.apple.com/app/hiddify-proxy-vpn/id6596777532'));
+    assert.ok(freeGuideButtons.some((b) => b.url === 'https://apps.apple.com/app/sing-box-vt/id6673731168'));
 
     // 2. Free user clicks ios_export_file:pro -> denied with Upgrade prompt + NO sendDocument
     tgCalls.length = 0;

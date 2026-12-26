@@ -90,7 +90,7 @@ test('Multi-user shared donated/outbound nodes: userA and userB both receive and
       .prepare(
         `INSERT INTO subscriptions (user_id, tier, plan_tier, connect_code, token, status, expires_at, max_concurrent_devices, panel_id, core_username, core_sub_url)
          VALUES (?, 'Sentra Pro', 'pro', '11112222', 'tok_shared_user_a', 'active', '2029-01-01T00:00:00.000Z', 1, 1, 'sentra_userA', 'https://panel-a.example.com/sub/userA'),
-                (?, 'Sentra Lite', 'free', '33334444', 'tok_shared_user_b', 'active', '2029-01-01T00:00:00.000Z', 1, NULL, NULL, NULL)`
+                (?, 'Sentra Pro', 'pro', '33334444', 'tok_shared_user_b', 'active', '2029-01-01T00:00:00.000Z', 1, NULL, NULL, NULL)`
       )
       .run(userA.id, userB.id);
 

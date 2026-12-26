@@ -250,7 +250,7 @@ test('/api/v1/client/config auto-tunes sing-box config per Iranian ISP (MCI frag
     sqlite
       .prepare(
         `INSERT INTO subscriptions (user_id, tier, plan_tier, connect_code, token, status, expires_at)
-         VALUES (?, 'Sentra Lite', 'free', '55119922', 'tok_isp_1', 'active', '2027-12-31T00:00:00Z')`
+         VALUES (?, 'Sentra Pro', 'pro', '55119922', 'tok_isp_1', 'active', '2027-12-31T00:00:00Z')`
       )
       .run(uRow.id);
 

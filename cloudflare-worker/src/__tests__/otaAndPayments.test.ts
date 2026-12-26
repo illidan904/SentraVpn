@@ -172,7 +172,7 @@ test('POST /api/v1/client/config normalizes Persian/Arabic connect codes and tol
     sqlite
       .prepare(
         `INSERT INTO subscriptions (user_id, token, connect_code, tier, plan_tier, status, traffic_limit_bytes, used_bytes, expires_at)
-         VALUES (?, 'sentra_legacy_win_token_001', '12345678', 'Sentra Lite', 'free', 'active', 5368709120, 0, ?)`
+         VALUES (?, 'sentra_legacy_win_token_001', '12345678', 'Sentra Pro', 'pro', 'active', 5368709120, 0, ?)`
       )
       .run(user.id, futureIso);
 

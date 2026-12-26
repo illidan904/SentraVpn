@@ -575,7 +575,7 @@ test('error-only policy: routine /start and /api/v1/auth/register do NOT send me
       env
     );
 
-    // 2. Routine API user registration
+    // 2. Unpaid public API registration is blocked with 403 without spamming topic_logs_id
     const regResp = await routeRequest(
       new Request('https://sentra-core.kziepr.workers.dev/api/v1/auth/register', {
         method: 'POST',
@@ -589,7 +589,7 @@ test('error-only policy: routine /start and /api/v1/auth/register do NOT send me
       env,
       {} as ExecutionContext
     );
-    assert.equal(regResp.status, 201);
+    assert.equal(regResp.status, 403);
 
     const logTopicPosts = calls.filter(
       (c) => c.body.chat_id === -100777888 && c.body.message_thread_id === 101
@@ -695,8 +695,8 @@ test('sendErrorAlert, dispatchErrorAlert (waitUntil), Telegram API ok:false aler
       .run();
     sqlite
       .prepare(
-        `INSERT INTO subscriptions (user_id, tier, token, status, traffic_limit_bytes, max_concurrent_devices, expires_at)
-         VALUES (?, 'Sentra Lite', 'tok_corrupt_check', 'active', 10737418240, 3, '2027-01-01T00:00:00.000Z')`
+        `INSERT INTO subscriptions (user_id, tier, plan_tier, token, status, traffic_limit_bytes, max_concurrent_devices, expires_at)
+         VALUES (?, 'Sentra Pro', 'pro', 'tok_corrupt_check', 'active', 10737418240, 3, '2027-01-01T00:00:00.000Z')`
       )
       .run(Number(insertedUser.lastInsertRowid));
     sqlite

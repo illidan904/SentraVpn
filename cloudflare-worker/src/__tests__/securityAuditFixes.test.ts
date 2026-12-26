@@ -281,6 +281,16 @@ test('PBKDF2-SHA256 100k new hashes and legacy 15k hashes both verify cleanly du
       )
       .run(newHash);
 
+    const legacyRow = sqlite.prepare("SELECT id FROM users WHERE user_uuid = 'legacy-uuid-1'").get() as { id: number };
+    const modernRow = sqlite.prepare("SELECT id FROM users WHERE user_uuid = 'modern-uuid-1'").get() as { id: number };
+    sqlite
+      .prepare(
+        `INSERT INTO subscriptions (user_id, tier, plan_tier, connect_code, token, status, expires_at)
+         VALUES (?, 'Sentra Pro', 'pro', '11110001', 'tok_legacy_pro_1', 'active', '2029-01-01T00:00:00Z'),
+                (?, 'Sentra Pro', 'pro', '11110002', 'tok_modern_pro_1', 'active', '2029-01-01T00:00:00Z')`
+      )
+      .run(legacyRow.id, modernRow.id);
+
     const env = { DB: db } as Env;
     const ctx = {} as ExecutionContext;
 

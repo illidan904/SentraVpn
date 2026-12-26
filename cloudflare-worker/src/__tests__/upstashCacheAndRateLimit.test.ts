@@ -488,8 +488,8 @@ test('cache:isp:<id> caches GET /api/network/isp (180s), invalidates on telemetr
     const telemetry429Body = (await telemetry429.json()) as { code?: string };
     assert.equal(telemetry429Body.code, 'RATE_LIMITED');
 
-    // 3. Enforce 10 requests / 5 minutes on POST /api/auth/login -> 11th returns HTTP 429
-    for (let i = 1; i <= 10; i += 1) {
+    // 3. Enforce failed login rate limit on POST /api/auth/login (5 failures/min -> 6th returns HTTP 429)
+    for (let i = 1; i <= 5; i += 1) {
       const loginAttempt = await worker.fetch(
         new Request('https://pol.cyberservice.sbs/api/auth/login', {
           method: 'POST',
@@ -497,7 +497,7 @@ test('cache:isp:<id> caches GET /api/network/isp (180s), invalidates on telemetr
             'Content-Type': 'application/json',
             'CF-Connecting-IP': '203.0.113.88',
           },
-          body: JSON.stringify({ code: '99998888', device_id: '550e8400-e29b-41d4-a716-446655440099' }),
+          body: JSON.stringify({ username: 'unknown_user', password: 'WrongPassword1', device_id: '550e8400-e29b-41d4-a716-446655440099' }),
         }),
         env,
         dummyCtx
@@ -512,7 +512,7 @@ test('cache:isp:<id> caches GET /api/network/isp (180s), invalidates on telemetr
           'Content-Type': 'application/json',
           'CF-Connecting-IP': '203.0.113.88',
         },
-        body: JSON.stringify({ code: '99998888', device_id: '550e8400-e29b-41d4-a716-446655440099' }),
+        body: JSON.stringify({ username: 'unknown_user', password: 'WrongPassword1', device_id: '550e8400-e29b-41d4-a716-446655440099' }),
       }),
       env,
       dummyCtx

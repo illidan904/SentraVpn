@@ -109,31 +109,21 @@ export const UpgradeModal: React.FC<UpgradeModalProps> = ({
           </button>
         </div>
 
-        {/* Plan Comparison Cards */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <div className="rounded-xl border border-slate-200/90 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/50 p-4 space-y-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-sm font-bold text-slate-900 dark:text-white">Sentra Pro</span>
-              <span className="font-mono text-xs font-bold text-emerald-600 dark:text-emerald-400 tabular-nums">
-                {lang === 'fa' ? '۳۰۰,۰۰۰ ت' : 'Pro'}
-              </span>
-            </div>
-            <p className="text-xs leading-5 text-slate-600 dark:text-slate-400">
-              {t(lang, 'upgradeProSummary')}
-            </p>
+        {/* Single Unified Paid Subscription Card */}
+        <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/5 p-4 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-sm font-bold text-slate-900 dark:text-white">
+              {lang === 'fa' ? 'اشتراک جامع SentraVPN' : 'SentraVPN All-Inclusive'}
+            </span>
+            <span className="font-mono text-xs font-bold text-emerald-600 dark:text-emerald-400 tabular-nums">
+              {lang === 'fa' ? '۱۲۰,۰۰۰ ت / ماه' : '120,000 T / mo'}
+            </span>
           </div>
-
-          <div className="rounded-xl border border-slate-200/90 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/50 p-4 space-y-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-sm font-bold text-slate-900 dark:text-white">Sentra Flow+</span>
-              <span className="font-mono text-xs font-bold text-sky-600 dark:text-sky-400 tabular-nums">
-                {lang === 'fa' ? '۱۵۰,۰۰۰ ت' : 'Flow+'}
-              </span>
-            </div>
-            <p className="text-xs leading-5 text-slate-600 dark:text-slate-400">
-              {t(lang, 'upgradeFlowSummary')}
-            </p>
-          </div>
+          <p className="text-xs leading-5 text-slate-600 dark:text-slate-300">
+            {lang === 'fa'
+              ? 'دسترسی کامل به اپلیکیشن اندروید و ویندوز، تمام سرورهای پرسرعت، DNS گیمینگ و وایرگارد، و خروجی اختصاصی آیفون (V2Ray + WireGuard + OpenVPN).'
+              : 'Full access to Android & Windows apps, all high-speed servers, Gaming DNS & WireGuard, and dedicated iOS exports (V2Ray + WireGuard + OpenVPN).'}
+          </p>
         </div>
 
         <button

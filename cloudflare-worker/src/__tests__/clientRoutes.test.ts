@@ -25,7 +25,8 @@ function createClientMockDb() {
   const sub = {
     id: 20,
     user_id: 10,
-    tier: 'Sentra Lite',
+    tier: 'Sentra Pro',
+    plan_tier: 'pro',
     token: 'sub-token-xyz-123',
     status: 'active',
     upload_bytes: 1024,
@@ -211,7 +212,7 @@ test('GET /api/v1/client/bootstrap returns user, subscription, devices, modes, o
   assert.equal(body.success, true);
   assert.equal(body.bot_username, 'sentraconnect_bot');
   assert.equal(body.user.username, 'ali_sentra');
-  assert.equal(body.subscription.tier, 'Sentra Lite');
+  assert.equal(body.subscription.tier, 'Sentra Pro');
   assert.equal(body.devices.length, 1);
   assert.equal(body.devices[0].device_id, 'win-pc-001');
   assert.equal(body.outbounds.length, 1);

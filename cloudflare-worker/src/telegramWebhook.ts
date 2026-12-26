@@ -66,6 +66,15 @@ import {
   toggleWgGamingNodeActive,
 } from './gamingAccess.ts';
 import {
+  UNIFIED_PRO_LABEL_FA,
+  UNIFIED_PRO_PLAN_PRICE_TOMAN,
+  buildSafeDownloadFilename,
+  buildWireguardGamingConf,
+  isActivePaidSubscription,
+  listActiveOpenVpnConfigs,
+  resolveOpenVpnFileContent,
+} from './paidAccess.ts';
+import {
   ADMIN_PERMISSION_LABELS,
   ADMIN_PERMISSIONS,
   applyDiscountToman,
@@ -1141,6 +1150,68 @@ async function tgSendJsonDocument(
   } catch (err) {
     console.error('[Telegram sendDocument Fetch Error]', err);
     await sendErrorAlert(env, 'Telegram API Fetch (sendDocument JSON)', err);
+    return false;
+  }
+}
+
+async function tgSendTextDocument(
+  env: Env,
+  chatId: number,
+  filename: string,
+  content: string,
+  caption: string,
+  replyMarkup?: Record<string, unknown>
+): Promise<boolean> {
+  const botToken = resolveBotToken(env);
+  if (!botToken) {
+    console.error('MISSING TELEGRAM_BOT_TOKEN');
+    return false;
+  }
+
+  try {
+    const form = new FormData();
+    form.append('chat_id', String(chatId));
+    form.append('caption', sanitizeTelegramText(caption, 1024));
+    form.append('parse_mode', 'HTML');
+    if (replyMarkup) {
+      form.append('reply_markup', JSON.stringify(sanitizeTelegramReplyMarkup(replyMarkup)));
+    }
+    form.append(
+      'document',
+      new Blob([content], { type: 'text/plain; charset=utf-8' }),
+      filename
+    );
+
+    const resp = await fetch(`https://api.telegram.org/bot${botToken}/sendDocument`, {
+      method: 'POST',
+      body: form,
+    });
+    const rawText = await resp.text();
+    let parsed: TelegramApiResponse | null = null;
+    try {
+      parsed = JSON.parse(rawText) as TelegramApiResponse;
+    } catch {
+      parsed = null;
+    }
+
+    if (!resp.ok || !parsed || parsed.ok !== true) {
+      const desc = safeTruncate(parsed?.description ?? rawText, 500);
+      console.error('[Telegram sendDocument Text Error]', {
+        http_status: resp.status,
+        error_code: parsed?.error_code ?? null,
+        description: desc,
+      });
+      await sendErrorAlert(
+        env,
+        'Telegram API (sendDocument Text)',
+        `HTTP ${resp.status} | code=${parsed?.error_code ?? 'unknown'} | ${desc}`
+      );
+      return false;
+    }
+    return true;
+  } catch (err) {
+    console.error('[Telegram sendDocument Text Fetch Error]', err);
+    await sendErrorAlert(env, 'Telegram API Fetch (sendDocument Text)', err);
     return false;
   }
 }
@@ -3393,11 +3464,14 @@ function buildUserMenuHomeView(
           { text: '🤝 اهدای اوتباند / سابلینک', callback_data: 'user_donate_outbound' },
         ],
         [
-          { text: '📥 دانلود اپلیکیشن', callback_data: 'user_download_app' },
-          { text: '🍎 اتصال آیفون (iOS)', callback_data: 'ios_connect_guide' },
+          { text: '🆓 اتصال رایگان', callback_data: 'free_connect_guide' },
+          { text: '🍎 اتصال آیفون (ویژه اشتراکی)', callback_data: 'ios_connect_guide' },
         ],
         [
+          { text: '📥 دانلود اپلیکیشن', callback_data: 'user_download_app' },
           { text: '📖 راهنمای اتصال', callback_data: 'user_guide' },
+        ],
+        [
           { text: '🎫 پشتیبانی و تیکت', callback_data: 'user_support' },
         ],
       ]
@@ -3549,11 +3623,24 @@ async function buildUserAccountView(
   }
 
   const inlineRows: Array<Array<{ text: string; callback_data: string }>> = [];
-  if (planTier === 'free' && !hasUsedTrial) {
+  if (isActivePaidSubscription(sub)) {
     inlineRows.push([
       {
-        text: '🎁 فعال‌سازی تست رایگان ۱ گیگابایتی (آیپی ثابت + گیمینگ)',
-        callback_data: 'user_activate_special_trial',
+        text: '🔐 تنظیم / تغییر نام کاربری و رمز عبور',
+        callback_data: 'user_setup_credentials',
+      },
+    ]);
+    inlineRows.push([
+      {
+        text: '🍎 اتصال آیفون (ویژه اشتراکی)',
+        callback_data: 'ios_connect_guide',
+      },
+    ]);
+  } else {
+    inlineRows.push([
+      {
+        text: '🆓 اتصال رایگان (Hiddify / sing-box)',
+        callback_data: 'free_connect_guide',
       },
     ]);
   }
@@ -3655,85 +3742,51 @@ function buildUserUpgradeView(
   sub: SubscriptionRow | null,
   appliedPromo?: PromoCodeRow | null
 ): { text: string; replyMarkup: Record<string, unknown> } {
-  const planTier = sub ? resolvePlanTier(sub) : 'free';
-  const nowSec = Math.floor(Date.now() / 1000);
-  const hasActiveGamingDns =
-    sub?.gaming_dns_expires_at != null && Number(sub.gaming_dns_expires_at) > nowSec;
-  const currentLabel =
-    planTier === 'flow_plus'
-      ? 'Sentra Flow+'
-      : planTier === 'pro'
-      ? 'Sentra Pro'
-      : hasActiveGamingDns
-      ? 'DNS گیمینگ (Gaming DNS)'
-      : 'رایگان (Free)';
+  const isPaidActive = isActivePaidSubscription(sub);
+  const currentLabel = isPaidActive ? UNIFIED_PRO_LABEL_FA : 'رایگان (فقط در ربات تلگرام)';
 
-  const gamingDnsPrice = appliedPromo
-    ? applyDiscountToman(GAMING_DNS_PLAN_PRICE_TOMAN, appliedPromo.discount_percent)
-    : GAMING_DNS_PLAN_PRICE_TOMAN;
-  const proPrice = appliedPromo
-    ? applyDiscountToman(PRO_PLAN_PRICE_TOMAN, appliedPromo.discount_percent)
-    : PRO_PLAN_PRICE_TOMAN;
-  const flowPrice = appliedPromo
-    ? applyDiscountToman(FLOW_PLUS_PLAN_PRICE_TOMAN, appliedPromo.discount_percent)
-    : FLOW_PLUS_PLAN_PRICE_TOMAN;
+  const unifiedPrice = appliedPromo
+    ? applyDiscountToman(UNIFIED_PRO_PLAN_PRICE_TOMAN, appliedPromo.discount_percent)
+    : UNIFIED_PRO_PLAN_PRICE_TOMAN;
 
   const promoSuffix = appliedPromo ? `:${appliedPromo.id}` : '';
   const promoBanner = appliedPromo
     ? `🏷 <b>کد تخفیف فعال:</b> <code>${escapeHtml(appliedPromo.code)}</code> (<b>${appliedPromo.discount_percent}% تخفیف</b>)\n\n`
     : '';
 
-  const gamingDnsDisplayText = appliedPromo
-    ? `${gamingDnsPrice.toLocaleString('en-US')} تومان (ماهانه) <s>${GAMING_DNS_PLAN_PRICE_TOMAN.toLocaleString('en-US')}</s>`
-    : '۸۰,۰۰۰ تومان (ماهانه)';
-  const proDisplayText = appliedPromo
-    ? `${proPrice.toLocaleString('en-US')} تومان (ماهانه) <s>${PRO_PLAN_PRICE_TOMAN.toLocaleString('en-US')}</s>`
-    : '۱۲۰,۰۰۰ تومان (ماهانه)';
-  const flowDisplayText = appliedPromo
-    ? `${flowPrice.toLocaleString('en-US')} تومان (ماهانه) <s>${FLOW_PLUS_PLAN_PRICE_TOMAN.toLocaleString('en-US')}</s>`
-    : '۱۸۰,۰۰۰ تومان (ماهانه)';
+  const priceDisplay = appliedPromo
+    ? `${unifiedPrice.toLocaleString('en-US')} تومان (ماهانه) <s>${UNIFIED_PRO_PLAN_PRICE_TOMAN.toLocaleString('en-US')}</s>`
+    : `${UNIFIED_PRO_PLAN_PRICE_TOMAN.toLocaleString('en-US')} تومان (ماهانه)`;
 
   return {
     text:
-      `💎 <b>ارتقای اشتراک SentraVPN</b>\n\n` +
-      `پلن فعلی شما: <b>${escapeHtml(currentLabel)}</b>\n` +
+      `💎 <b>${UNIFIED_PRO_LABEL_FA}</b>\n\n` +
+      `وضعیت فعلی شما: <b>${escapeHtml(currentLabel)}</b>\n` +
       `${promoBanner}` +
-      `🎮 <b>اشتراک DNS گیمینگ — ${gamingDnsDisplayText}</b>\n` +
-      `• ⚡ دسترسی ۳۰ روزه نامحدود به بهینه‌ساز هوشمند DNS گیمینگ و کاهش پینگ (مخصوص بازی‌ها و رفع تحریم بدون تغییر اشتراک VPN)\n\n` +
-      `🚀 <b>پلن Sentra Pro — ${proDisplayText}</b>\n` +
-      `• 🌐 وبگردی و 📥 دانلود: <b>♾️ نامحدود</b> + 🎮 دسترسی کامل DNS گیمینگ\n` +
-      `• 🛡 بخش ویژه: <b>۳۰ گیگابایت آیپی ثابت اختصاصی</b> (مناسب ترید، هوش مصنوعی و حساب‌های حساس)\n\n` +
-      `🔥 <b>پلن Sentra Flow+ — ${flowDisplayText}</b>\n` +
-      `• 🌐 وبگردی و 📥 دانلود: <b>♾️ نامحدود</b> + 🎮 دسترسی کامل DNS گیمینگ\n` +
-      `• 🛡 بخش ویژه: <b>۵۰ گیگابایت آیپی ثابت + 🎮 گیمینگ کم‌تاخیر</b>\n\n` +
-      `💡 پلن مورد نظر را انتخاب کنید، فیش واریزی ارسال نمایید یا اگر کد لایسنس دارید آن را فعال کنید:`,
+      `SentraVPN یک اشتراک جامع و یکپارچه دارد که تمام امکانات را یک‌جا فعال می‌کند:\n\n` +
+      `• 📱 دسترسی کامل به اپلیکیشن رسمی <b>اندروید و ویندوز</b> (با نام کاربری و رمز عبور)\n` +
+      `• 🌐 دسترسی به <b>تمام سرورها و پروتکل‌ها</b> با مسیریابی هوشمند\n` +
+      `• 🎮 دسترسی کامل به <b>DNS گیمینگ</b> و <b>WireGuard گیمینگ</b> (در صورت فعال بودن)\n` +
+      `• 🍎 لینک اشتراک اختصاصی آیفون (<b>V2Ray</b>) + فایل‌های <b>WireGuard .conf</b> و <b>OpenVPN .ovpn</b> (در صورت وجود)\n` +
+      `• 🛡 آی‌پی ثابت و مصرف پایه بدون محدودیت‌های نسخه رایگان\n\n` +
+      `💰 <b>هزینه اشتراک ماهانه (۳۰ روز):</b> <b>${priceDisplay}</b>\n\n` +
+      `💡 برای استفاده رایگان، از بخش «🆓 اتصال رایگان» (Hiddify / sing-box) استفاده کنید:`,
     replyMarkup: {
       inline_keyboard: [
         [
           {
-            text: appliedPromo
-              ? `🎮 اشتراک DNS گیمینگ (${gamingDnsPrice.toLocaleString('en-US')} تومان)`
-              : '🎮 اشتراک DNS گیمینگ (۸۰,۰۰۰ تومان)',
-            callback_data: `user_submit_receipt_gaming_dns${promoSuffix}`,
-          },
-        ],
-        [
-          {
-            text: `🚀 ارتقا به Sentra Pro (${proPrice.toLocaleString('en-US')} تومان)`,
+            text: `💎 خرید / تمدید ${UNIFIED_PRO_LABEL_FA} (${unifiedPrice.toLocaleString('en-US')} تومان)`,
             callback_data: `user_submit_receipt_pro${promoSuffix}`,
-          },
-        ],
-        [
-          {
-            text: `🔥 ارتقا به Sentra Flow+ (${flowPrice.toLocaleString('en-US')} تومان)`,
-            callback_data: `user_submit_receipt_flow${promoSuffix}`,
           },
         ],
         [
           { text: '🔑 فعال‌سازی کد لایسنس', callback_data: 'user_redeem_license' },
           { text: '🏷 اعمال کد تخفیف', callback_data: 'user_apply_promo' },
         ],
-        [{ text: '🤝 اهدای اوتباند / سابلینک (دریافت پلن هدیه)', callback_data: 'user_donate_outbound' }],
+        [
+          { text: '🆓 اتصال رایگان (Hiddify / sing-box)', callback_data: 'free_connect_guide' },
+        ],
+        [{ text: '🤝 اهدای اوتباند / سابلینک (دریافت اشتراک هدیه)', callback_data: 'user_donate_outbound' }],
         [{ text: '🔙 منوی اصلی', callback_data: 'user_menu_home' }],
       ],
     },
@@ -3884,97 +3937,131 @@ async function buildUserDownloadAppView(
   };
 }
 
+function buildFreeConnectGuideView(
+  env: Env,
+  connectCode: string
+): { text: string; replyMarkup: Record<string, unknown> } {
+  const origin = resolveIosPublicOrigin(env);
+  const encodedCode = encodeURIComponent(connectCode);
+  const freeSubUrl = `${origin}/sub/${encodedCode}`;
+  const hiddifyAddUrl = `${origin}/ios/connect?code=${encodedCode}&tier=lite&app=hiddify`;
+  const singboxAddUrl = `${origin}/ios/connect?code=${encodedCode}&tier=lite&app=singbox`;
+
+  return {
+    text:
+      `🆓 <b>اتصال رایگان SentraVPN (بدون نیاز به ورود در اپلیکیشن)</b>\n\n` +
+      `نسخه رایگان فقط داخل ربات تلگرام و از طریق برنامه‌های <b>Hiddify</b> و <b>sing-box</b> ارائه می‌شود:\n\n` +
+      `۱️⃣ یکی از برنامه‌های زیر را نصب کنید.\n` +
+      `۲️⃣ دکمه «افزودن» همان برنامه را بزنید یا لینک اشتراک رایگان زیر را کپی کنید:\n` +
+      `<code>${escapeHtml(freeSubUrl)}</code>\n\n` +
+      `💎 <i>برای دسترسی به اپلیکیشن رسمی اندروید و ویندوز، DNS گیمینگ و اتصال اختصاصی آیفون، اشتراک جامع SentraVPN را تهیه کنید.</i>`,
+    replyMarkup: {
+      inline_keyboard: [
+        [
+          { text: '📥 نصب هیدیفای', url: HIDDIFY_IOS_APP_STORE_URL },
+          { text: '🚀 افزودن به هیدیفای', url: hiddifyAddUrl },
+        ],
+        [
+          { text: '📥 نصب sing-box', url: IOS_APP_STORE_URL },
+          { text: '⚡ افزودن به sing-box', url: singboxAddUrl },
+        ],
+        [{ text: '💎 تهیه اشتراک جامع SentraVPN', callback_data: 'user_upgrade' }],
+        [{ text: '🔙 منوی اصلی', callback_data: 'user_menu_home' }],
+      ],
+    },
+  };
+}
+
+async function buildPaidIosConnectGuideView(
+  env: Env,
+  sub: SubscriptionRow
+): Promise<{ text: string; replyMarkup: Record<string, unknown> }> {
+  const origin = resolveIosPublicOrigin(env);
+  const encodedToken = encodeURIComponent(sub.token);
+  const v2raySubUrl = `${origin}/sub/${encodedToken}?format=v2ray`;
+
+  const [wgNodes, openVpnConfigs] = await Promise.all([
+    listWgGamingNodes(env.DB, true).catch(() => []),
+    listActiveOpenVpnConfigs(env.DB).catch(() => []),
+  ]);
+
+  const rows: Array<Array<{ text: string; callback_data?: string; url?: string }>> = [];
+  rows.push([
+    { text: '📥 نصب Hiddify / V2Box', url: HIDDIFY_IOS_APP_STORE_URL },
+    { text: '📥 نصب sing-box', url: IOS_APP_STORE_URL },
+  ]);
+
+  if (wgNodes.length > 0) {
+    for (const node of wgNodes.slice(0, 4)) {
+      rows.push([
+        {
+          text: `🎮 دانلود WireGuard (${sanitizeTelegramText(node.name, 28)})`,
+          callback_data: `paid_wg_export:${node.id}`,
+        },
+      ]);
+    }
+  }
+
+  if (openVpnConfigs.length > 0) {
+    for (const ovpn of openVpnConfigs.slice(0, 4)) {
+      rows.push([
+        {
+          text: `🛡 دانلود OpenVPN (${sanitizeTelegramText(ovpn.name, 28)})`,
+          callback_data: `paid_ovpn_export:${ovpn.id}`,
+        },
+      ]);
+    }
+  }
+
+  rows.push([{ text: '📥 فایل پشتیبان آفلاین (Pro .json)', callback_data: 'ios_export_file:pro' }]);
+  rows.push([
+    { text: '👤 حساب کاربری', callback_data: 'user_account' },
+    { text: '🔙 منوی اصلی', callback_data: 'user_menu_home' },
+  ]);
+
+  const wgNote =
+    wgNodes.length > 0
+      ? `🎮 <b>WireGuard گیمینگ:</b> <b>${wgNodes.length}</b> پروفایل فعال آماده دانلود (.conf) در دکمه‌های زیر.`
+      : '🎮 <b>WireGuard گیمینگ:</b> در حال حاضر پروفایل فعالی ثبت نشده است.';
+  const ovpnNote =
+    openVpnConfigs.length > 0
+      ? `🛡 <b>OpenVPN:</b> <b>${openVpnConfigs.length}</b> پروفایل فعال آماده دانلود (.ovpn) در دکمه‌های زیر.`
+      : '🛡 <b>OpenVPN:</b> در حال حاضر کانفیگ OpenVPN فعالی وجود ندارد.';
+
+  return {
+    text:
+      `🍎 <b>اتصال آیفون (ویژه اشتراکی SentraVPN)</b>\n\n` +
+      `🔗 <b>لینک اشتراک اختصاصی V2Ray (سازگار با V2Box، Streisand، Shadowrocket و Hiddify):</b>\n` +
+      `<code>${escapeHtml(v2raySubUrl)}</code>\n\n` +
+      `${wgNote}\n` +
+      `${ovpnNote}\n\n` +
+      `💡 لینک بالا را در برنامه دلخواه خود Import کنید یا فایل‌های آماده را از دکمه‌های زیر دریافت نمایید.`,
+    replyMarkup: { inline_keyboard: rows },
+  };
+}
+
 function buildIosConnectGuideView(
   env: Env,
   connectCode: string,
   userPlanTier: 'free' | 'pro' | 'flow_plus' = 'free'
 ): { text: string; replyMarkup: Record<string, unknown> } {
+  if (userPlanTier === 'free') {
+    return buildFreeConnectGuideView(env, connectCode);
+  }
   const origin = resolveIosPublicOrigin(env);
   const encodedCode = encodeURIComponent(connectCode);
-  const iosConnectUrl = `${origin}/ios/connect?code=${encodedCode}`;
-  const defaultExportTier =
-    userPlanTier === 'flow_plus' ? 'flow_plus' : userPlanTier === 'pro' ? 'pro' : 'lite';
-  const primaryExportUrl = `${origin}/api/v1/ios/export?code=${encodedCode}&tier=${defaultExportTier}`;
-  const primaryHiddifyDeepLink = `hiddify://import/${primaryExportUrl}#SentraVPN`;
-  const primarySingboxDeepLink = `sing-box://import-remote-profile?url=${primaryExportUrl}#SentraVPN`;
-
-  const autoUpdateRows: Array<Array<{ text: string; url: string }>> = [
-    [
-      {
-        text: '🚀 افزودن خودآپدیت به Hiddify (Lite)',
-        url: `${origin}/ios/connect?code=${encodedCode}&tier=lite&app=hiddify`,
-      },
-      {
-        text: '⚡ افزودن خودآپدیت به sing-box (Lite)',
-        url: `${origin}/ios/connect?code=${encodedCode}&tier=lite&app=singbox`,
-      },
-    ],
-  ];
-  if (canPlanAccessIosExportTier(userPlanTier, 'pro')) {
-    autoUpdateRows.push([
-      {
-        text: '🚀 افزودن خودآپدیت به Hiddify (Pro)',
-        url: `${origin}/ios/connect?code=${encodedCode}&tier=pro&app=hiddify`,
-      },
-      {
-        text: '⚡ افزودن خودآپدیت به sing-box (Pro)',
-        url: `${origin}/ios/connect?code=${encodedCode}&tier=pro&app=singbox`,
-      },
-    ]);
-  }
-  if (canPlanAccessIosExportTier(userPlanTier, 'flow_plus')) {
-    autoUpdateRows.push([
-      {
-        text: '🚀 افزودن خودآپدیت به Hiddify (Flow+)',
-        url: `${origin}/ios/connect?code=${encodedCode}&tier=flow_plus&app=hiddify`,
-      },
-      {
-        text: '⚡ افزودن خودآپدیت به sing-box (Flow+)',
-        url: `${origin}/ios/connect?code=${encodedCode}&tier=flow_plus&app=singbox`,
-      },
-    ]);
-  }
-
+  const v2raySubUrl = `${origin}/sub/${encodedCode}?format=v2ray`;
   return {
     text:
-      `🍎 <b>اتصال هوشمند SentraVPN در آیفون (iOS)</b>\n\n` +
-      `برای کاربران آیفون هیچ نیازی به لینک خام V2Ray نیست! اولویت اول، پروفایل خودآپدیت <b>Hiddify</b> و <b>sing-box</b> است که هر <b>۲ ساعت</b> خودکار نودهای سالم را آپدیت کرده و حجم و اعتبار حساب شما را نمایش می‌دهد.\n\n` +
-      `<b>اولویت ۱ — پروفایل خودآپدیت (توصیه‌شده):</b>\n` +
-      `۱️⃣ ابتدا یکی از برنامه‌های <b>Hiddify</b> یا <b>sing-box</b> را از App Store نصب کنید.\n` +
-      `۲️⃣ دکمه پروفایل خودآپدیت بخش مجاز خود را لمس کنید (یا یکی از لینک‌های مستقیم زیر را کپی/باز کنید):\n` +
-      `• <b>Hiddify:</b> <code>${escapeHtml(primaryHiddifyDeepLink)}</code>\n` +
-      `• <b>sing-box:</b> <code>${escapeHtml(primarySingboxDeepLink)}</code>\n\n` +
-      `<b>اولویت ۲ (پشتیبان) — فایل آفلاین JSON:</b>\n` +
-      `در صورت نیاز به وارد کردن دستی فایل، از دکمه‌های پشتیبان پایین صفحه استفاده کنید.\n\n` +
-      `🔑 <b>کد اختصاصی حساب شما:</b> <code>${escapeHtml(connectCode)}</code>`,
+      `🍎 <b>اتصال آیفون (ویژه اشتراکی SentraVPN)</b>\n\n` +
+      `🔗 <b>لینک اشتراک V2Ray:</b>\n<code>${escapeHtml(v2raySubUrl)}</code>`,
     replyMarkup: {
       inline_keyboard: [
         [
-          {
-            text: '📥 مرحله ۱: نصب برنامه sing-box از App Store',
-            url: IOS_APP_STORE_URL,
-          },
-          {
-            text: '📥 نصب برنامه Hiddify از App Store',
-            url: HIDDIFY_IOS_APP_STORE_URL,
-          },
+          { text: '📥 نصب Hiddify / V2Box', url: HIDDIFY_IOS_APP_STORE_URL },
+          { text: '📥 نصب sing-box', url: IOS_APP_STORE_URL },
         ],
-        [
-          {
-            text: '⚡ مرحله ۲: نصب خودکار پروفایل SentraVPN',
-            url: iosConnectUrl,
-          },
-        ],
-        ...autoUpdateRows,
-        [
-          { text: '📥 فایل پشتیبان آفلاین رایگان (Lite .json)', callback_data: 'ios_export_file:lite' },
-        ],
-        [
-          { text: '📥 فایل پشتیبان آفلاین ویژه (Pro .json)', callback_data: 'ios_export_file:pro' },
-        ],
-        [
-          { text: '📥 فایل پشتیبان آفلاین پلاس (Flow+ .json)', callback_data: 'ios_export_file:flow_plus' },
-        ],
+        [{ text: '📥 فایل پشتیبان آفلاین (Pro .json)', callback_data: 'ios_export_file:pro' }],
         [
           { text: '👤 حساب کاربری', callback_data: 'user_account' },
           { text: '🔙 منوی اصلی', callback_data: 'user_menu_home' },
@@ -4887,19 +4974,146 @@ async function handleCallbackQuery(
       return;
     }
 
-    // --- iOS Smart sing-box & Hiddify One-Click Guide ---
-    if (data === 'ios_connect_guide' || data === 'user_ios_menu' || data === 'user_guide_ios') {
+    // --- Free Connection Guide (Hiddify & sing-box — open to all users) ---
+    if (data === 'free_connect_guide') {
       const { sub } = await ensureTelegramUserAndSubscription(
         env.DB,
         q.from,
         isEnvAdmin(env, telegramId)
       );
       const connectCode = await ensureSubscriptionConnectCode(env.DB, sub);
-      await sendOrEditView(
+      await sendOrEditView(env, chatId, messageId, buildFreeConnectGuideView(env, connectCode));
+      return;
+    }
+
+    // --- Manual Paid Credential Setup Trigger ---
+    if (data === 'user_setup_credentials') {
+      const { sub } = await ensureTelegramUserAndSubscription(
+        env.DB,
+        q.from,
+        isEnvAdmin(env, telegramId)
+      );
+      if (!isActivePaidSubscription(sub)) {
+        await tgSendMessage(
+          env,
+          chatId,
+          '🔒 تنظیم نام کاربری و رمز عبور اپلیکیشن مخصوص کاربران دارای اشتراک فعال است.',
+          {
+            inline_keyboard: [
+              [{ text: `💎 خرید ${UNIFIED_PRO_LABEL_FA}`, callback_data: 'user_upgrade' }],
+              [{ text: '🆓 اتصال رایگان', callback_data: 'free_connect_guide' }],
+            ],
+          }
+        );
+        return;
+      }
+      await setBotState(env.DB, telegramId, 'paid_cred_username');
+      await tgSendMessage(
         env,
         chatId,
-        messageId,
-        buildIosConnectGuideView(env, connectCode, resolvePlanTier(sub))
+        `🔐 <b>تنظیم نام کاربری و رمز عبور اپلیکیشن (مرحله ۱ از ۳)</b>\n\n` +
+          `لطفاً <b>نام کاربری</b> دلخواه خود را وارد کنید (۳ تا ۲۴ کاراکتر انگلیسی، عدد یا <code>_</code>):`,
+        buildCancelStateInlineMarkup()
+      );
+      return;
+    }
+
+    // --- Paid iOS V2Ray + WireGuard + OpenVPN Guide ---
+    if (data === 'ios_connect_guide' || data === 'user_ios_menu' || data === 'user_guide_ios') {
+      const { sub } = await ensureTelegramUserAndSubscription(
+        env.DB,
+        q.from,
+        isEnvAdmin(env, telegramId)
+      );
+      if (!isActivePaidSubscription(sub)) {
+        await sendOrEditView(env, chatId, messageId, {
+          text:
+            `🔒 <b>اتصال آیفون (ویژه اشتراکی)</b>\n\n` +
+            `این بخش (لینک اشتراک V2Ray، فایل WireGuard گیمینگ و OpenVPN) مخصوص کاربران دارای اشتراک فعال <b>${UNIFIED_PRO_LABEL_FA}</b> است.\n\n` +
+            `برای استفاده رایگان، از بخش «🆓 اتصال رایگان» (Hiddify و sing-box) استفاده کنید.`,
+          replyMarkup: {
+            inline_keyboard: [
+              [{ text: `💎 خرید ${UNIFIED_PRO_LABEL_FA}`, callback_data: 'user_upgrade' }],
+              [{ text: '🆓 اتصال رایگان (Hiddify / sing-box)', callback_data: 'free_connect_guide' }],
+              [{ text: '🔙 منوی اصلی', callback_data: 'user_menu_home' }],
+            ],
+          },
+        });
+        return;
+      }
+      const view = await buildPaidIosConnectGuideView(env, sub);
+      await sendOrEditView(env, chatId, messageId, view);
+      return;
+    }
+
+    // --- Paid WireGuard Gaming .conf Export ---
+    if (data.startsWith('paid_wg_export:')) {
+      const nodeId = Number(data.slice('paid_wg_export:'.length));
+      if (!Number.isSafeInteger(nodeId) || nodeId <= 0) return;
+      const { sub } = await ensureTelegramUserAndSubscription(
+        env.DB,
+        q.from,
+        isEnvAdmin(env, telegramId)
+      );
+      if (!isActivePaidSubscription(sub)) {
+        await tgSendMessage(
+          env,
+          chatId,
+          '🔒 دانلود فایل WireGuard گیمینگ مخصوص کاربران دارای اشتراک فعال است.'
+        );
+        return;
+      }
+      const nodes = await listWgGamingNodes(env.DB, true).catch(() => []);
+      const node = nodes.find((n) => n.id === nodeId);
+      if (!node) {
+        await tgSendMessage(env, chatId, '⚠️ این پروفایل WireGuard در حال حاضر فعال نیست.');
+        return;
+      }
+      const confText = buildWireguardGamingConf(node);
+      const filename = buildSafeDownloadFilename(`SentraWG-${node.name}`, 'conf');
+      await tgSendTextDocument(
+        env,
+        chatId,
+        filename,
+        confText,
+        `🎮 <b>پروفایل WireGuard گیمینگ: ${escapeHtml(node.name)}</b>\n` +
+          `فایل بالا را در برنامه <b>WireGuard</b> آیفون، ویندوز یا اندروید Import کنید.`
+      );
+      return;
+    }
+
+    // --- Paid OpenVPN .ovpn Export (only active rows in DB) ---
+    if (data.startsWith('paid_ovpn_export:')) {
+      const outboundId = Number(data.slice('paid_ovpn_export:'.length));
+      if (!Number.isSafeInteger(outboundId) || outboundId <= 0) return;
+      const { sub } = await ensureTelegramUserAndSubscription(
+        env.DB,
+        q.from,
+        isEnvAdmin(env, telegramId)
+      );
+      if (!isActivePaidSubscription(sub)) {
+        await tgSendMessage(
+          env,
+          chatId,
+          '🔒 دانلود فایل OpenVPN مخصوص کاربران دارای اشتراک فعال است.'
+        );
+        return;
+      }
+      const ovpns = await listActiveOpenVpnConfigs(env.DB).catch(() => []);
+      const target = ovpns.find((r) => r.id === outboundId);
+      const ovpnContent = target ? resolveOpenVpnFileContent(target.raw_uri) : null;
+      if (!target || !ovpnContent) {
+        await tgSendMessage(env, chatId, '⚠️ در حال حاضر فایل OpenVPN فعالی موجود نیست.');
+        return;
+      }
+      const filename = buildSafeDownloadFilename(`SentraOVPN-${target.name}`, 'ovpn');
+      await tgSendTextDocument(
+        env,
+        chatId,
+        filename,
+        ovpnContent,
+        `🛡 <b>پروفایل OpenVPN: ${escapeHtml(target.name)}</b>\n` +
+          `فایل بالا را در برنامه <b>OpenVPN Connect</b> Import کنید.`
       );
       return;
     }
@@ -5260,7 +5474,7 @@ async function handleCallbackQuery(
 
         const payRow = await env.DB.prepare(
           `SELECT p.id, p.user_id, p.plan, p.amount, p.receipt_file_id, p.file_unique_id, p.status,
-                  u.telegram_id, u.first_name, u.username
+                  u.telegram_id, u.first_name, u.username, u.password_hash
            FROM payments p
            JOIN users u ON u.id = p.user_id
            WHERE p.id = ?
@@ -5278,6 +5492,7 @@ async function handleCallbackQuery(
             telegram_id: number | null;
             first_name: string;
             username: string | null;
+            password_hash: string | null;
           }>();
 
         if (!payRow) {
@@ -5423,6 +5638,10 @@ async function handleCallbackQuery(
                 ? '♾️ حجم پایه نامحدود + ۵۰ گیگابایت سرور ویژه'
                 : '♾️ حجم پایه نامحدود + ۲۰ گیگابایت سرور ویژه';
             const expiresDateShort = nextExpiresIso.slice(0, 10);
+            const needsAppCreds = !payRow.username || !payRow.password_hash;
+            if (needsAppCreds) {
+              await setBotState(env.DB, payRow.telegram_id, 'paid_cred_username');
+            }
             await tgSendMessage(
               env,
               payRow.telegram_id,
@@ -5430,7 +5649,10 @@ async function handleCallbackQuery(
                 `💎 پلن فعال‌شده: <b>${escapeHtml(targetTier)}</b>\n` +
                 `📊 سهمیه: <b>${quotaLine}</b>\n` +
                 `📅 اعتبار تا: <code>${escapeHtml(expiresDateShort)}</code> (۳۰ روز)\n\n` +
-                `از بخش «👤 حساب کاربری» یا اپلیکیشن SentraVPN می‌توانید متصل شوید.`
+                (needsAppCreds
+                  ? `🔐 <b>مرحله ۱ از ۳ — تنظیم نام کاربری اپلیکیشن:</b>\nبرای ورود به اپلیکیشن SentraVPN، لطفاً همین حالا <b>نام کاربری</b> دلخواه خود را ارسال کنید (۳ تا ۲۴ کاراکتر انگلیسی، عدد یا <code>_</code>):`
+                  : `از بخش «👤 حساب کاربری» یا اپلیکیشن SentraVPN با نام کاربری و رمز عبور خود می‌توانید متصل شوید.`),
+              needsAppCreds ? buildCancelStateInlineMarkup() : undefined
             );
           }
         } else {
@@ -7557,6 +7779,148 @@ async function handleTextMessage(
     // cancel the FSM state first so menu buttons always stay responsive.
     const state = await getBotState(env.DB, telegramId);
     if (state && !text.startsWith('/') && !menuAction) {
+      if (state.state_type === 'paid_cred_username') {
+        const usernameCheck = validateUnifiedUsername(text);
+        if (!usernameCheck.ok) {
+          await tgSendMessage(
+            env,
+            chatId,
+            `❌ ${escapeHtml(usernameCheck.error)}\n\nلطفاً نام کاربری معتبر دیگری وارد کنید:`,
+            buildCancelStateInlineMarkup()
+          );
+          return;
+        }
+        const ensured = existing?.user
+          ? existing
+          : await ensureTelegramUserAndSubscription(env.DB, from, envAdmin);
+        const dup = await env.DB.prepare(
+          'SELECT id FROM users WHERE LOWER(username) = LOWER(?) AND id != ? LIMIT 1'
+        )
+          .bind(usernameCheck.username, ensured.user.id)
+          .first<{ id: number }>();
+        if (dup) {
+          await tgSendMessage(
+            env,
+            chatId,
+            '❌ این نام کاربری قبلاً انتخاب شده است. لطفاً نام کاربری دیگری ارسال کنید:',
+            buildCancelStateInlineMarkup()
+          );
+          return;
+        }
+        await setBotState(env.DB, telegramId, 'paid_cred_password', {
+          username: usernameCheck.username,
+        });
+        await tgSendMessage(
+          env,
+          chatId,
+          `🔐 <b>تنظیم اطلاعات ورود اپلیکیشن (مرحله ۲ از ۳ — رمز عبور)</b>\n\n` +
+            `نام کاربری: <code>${escapeHtml(usernameCheck.username)}</code>\n` +
+            `لطفاً یک <b>رمز عبور قوی</b> ارسال کنید (حداقل ۸ کاراکتر شامل حرف انگلیسی و عدد):\n\n` +
+            `<i>🛡 پیام رمز عبور شما بلافاصله از چت حذف می‌شود.</i>`,
+          buildCancelStateInlineMarkup()
+        );
+        return;
+      }
+
+      if (state.state_type === 'paid_cred_password') {
+        await tgDeleteMessage(env, chatId, msg.message_id);
+        const payload = JSON.parse(state.payload_json || '{}') as { username?: string };
+        const username = (payload.username || '').trim().toLowerCase();
+        if (!username) {
+          await clearBotState(env.DB, telegramId);
+          await tgSendMessage(env, chatId, '⚠️ جلسه تنظیم رمز منقضی شد. لطفاً از بخش «👤 حساب کاربری» دوباره تلاش کنید.');
+          return;
+        }
+        const passwordCheck = validateUnifiedPassword(text);
+        if (!passwordCheck.ok) {
+          await tgSendMessage(
+            env,
+            chatId,
+            `❌ ${escapeHtml(passwordCheck.error)}\n\nلطفاً رمز عبور قوی‌تری ارسال کنید:`,
+            buildCancelStateInlineMarkup()
+          );
+          return;
+        }
+        // Hash immediately — plaintext password is never persisted in telegram_states
+        const pendingHash = await hashPassword(passwordCheck.password);
+        await setBotState(env.DB, telegramId, 'paid_cred_confirm', {
+          username,
+          password_hash: pendingHash,
+        });
+        await tgSendMessage(
+          env,
+          chatId,
+          `🔁 <b>تنظیم اطلاعات ورود اپلیکیشن (مرحله ۳ از ۳ — تکرار رمز عبور)</b>\n\n` +
+            `لطفاً رمز عبور خود را <b>مجدداً ارسال کنید</b> تا مطابقت آن تأیید شود:\n\n` +
+            `<i>🛡 پیام شما بلافاصله پس از بررسی از چت حذف می‌شود.</i>`,
+          buildCancelStateInlineMarkup()
+        );
+        return;
+      }
+
+      if (state.state_type === 'paid_cred_confirm') {
+        await tgDeleteMessage(env, chatId, msg.message_id);
+        const payload = JSON.parse(state.payload_json || '{}') as {
+          username?: string;
+          password_hash?: string;
+        };
+        const username = (payload.username || '').trim().toLowerCase();
+        const pendingHash = payload.password_hash || '';
+        if (!username || !pendingHash) {
+          await clearBotState(env.DB, telegramId);
+          await tgSendMessage(env, chatId, '⚠️ جلسه تنظیم رمز منقضی شد. لطفاً از بخش «👤 حساب کاربری» دوباره تلاش کنید.');
+          return;
+        }
+        const matches = await verifyPassword(text, pendingHash);
+        if (!matches) {
+          await tgSendMessage(
+            env,
+            chatId,
+            `❌ <b>تکرار رمز عبور مطابقت نداشت.</b>\n\nلطفاً تکرار رمز عبور را مجدداً ارسال کنید (یا برای شروع مجدد «❌ انصراف» را بزنید):`,
+            buildCancelStateInlineMarkup()
+          );
+          return;
+        }
+        await clearBotState(env.DB, telegramId);
+        const ensured = existing?.user
+          ? existing
+          : await ensureTelegramUserAndSubscription(env.DB, from, envAdmin);
+        const dup = await env.DB.prepare(
+          'SELECT id FROM users WHERE LOWER(username) = LOWER(?) AND id != ? LIMIT 1'
+        )
+          .bind(username, ensured.user.id)
+          .first<{ id: number }>();
+        if (dup) {
+          await tgSendMessage(
+            env,
+            chatId,
+            '❌ این نام کاربری هم‌اکنون توسط کاربر دیگری ثبت شده است. لطفاً از بخش «👤 حساب کاربری» نام دیگری انتخاب کنید.',
+            buildMainKeyboard(true, isAdmin, env)
+          );
+          return;
+        }
+        await env.DB.prepare(
+          `UPDATE users
+           SET username = ?, password_hash = ?, updated_at = CURRENT_TIMESTAMP
+           WHERE id = ?`
+        )
+          .bind(username, pendingHash, ensured.user.id)
+          .run();
+        if (ensured.sub) {
+          await bumpSubscriptionAccountRev(env.DB, ensured.sub.id);
+        }
+        await tgSendMessage(
+          env,
+          chatId,
+          `✅ <b>نام کاربری و رمز عبور اپلیکیشن با موفقیت ذخیره شد!</b>\n\n` +
+            `👤 نام کاربری: <code>${escapeHtml(username)}</code>\n` +
+            `🔐 رمز عبور: <i>به‌صورت رمزنگاری‌شده ذخیره شد</i>\n\n` +
+            `هم‌اکنون می‌توانید با این نام کاربری و رمز عبور وارد اپلیکیشن <b>SentraVPN</b> (اندروید / ویندوز) شوید.`,
+          buildMainKeyboard(true, isAdmin, env)
+        );
+        return;
+      }
+
       if (state.state_type === 'awaiting_register_username') {
         const usernameCheck = validateUnifiedUsername(text);
         if (!usernameCheck.ok) {
@@ -8083,6 +8447,10 @@ async function handleTextMessage(
           dataLimitBytes: 500 * GIB_BYTES,
           expiresAtIso: redeemed.expiresAt,
         });
+        const needsAppCreds = !ensured.user.username || !ensured.user.password_hash;
+        if (needsAppCreds) {
+          await setBotState(env.DB, telegramId, 'paid_cred_username');
+        }
         await tgSendMessage(
           env,
           chatId,
@@ -8090,8 +8458,11 @@ async function handleTextMessage(
             `🔑 کد: <code>${escapeHtml(redeemed.license.license_key)}</code>\n` +
             `💎 پلن فعال‌شده: <b>${escapeHtml(redeemed.planLabel)}</b>\n` +
             `⏳ مدت اضافه‌شده: <b>${redeemed.license.duration_days} روز</b>\n` +
-            `📅 تاریخ انقضای جدید: <code>${escapeHtml(redeemed.expiresAt.slice(0, 10))}</code>`,
-          buildMainKeyboard(true, isAdmin, env)
+            `📅 تاریخ انقضای جدید: <code>${escapeHtml(redeemed.expiresAt.slice(0, 10))}</code>` +
+            (needsAppCreds
+              ? `\n\n🔐 <b>مرحله ۱ از ۳ — تنظیم نام کاربری اپلیکیشن:</b>\nبرای ورود به اپلیکیشن SentraVPN، لطفاً همین حالا <b>نام کاربری</b> دلخواه خود را ارسال کنید (۳ تا ۲۴ کاراکتر انگلیسی، عدد یا <code>_</code>):`
+              : ''),
+          needsAppCreds ? buildCancelStateInlineMarkup() : buildMainKeyboard(true, isAdmin, env)
         );
         return;
       }
@@ -9372,8 +9743,19 @@ async function handleTextMessage(
 
       case 'ios_menu': {
         const { sub } = await ensureTelegramUserAndSubscription(env.DB, from, envAdmin);
-        const connectCode = await ensureSubscriptionConnectCode(env.DB, sub);
-        const view = buildIosConnectGuideView(env, connectCode);
+        if (!isActivePaidSubscription(sub)) {
+          const connectCode = await ensureSubscriptionConnectCode(env.DB, sub);
+          const freeView = buildFreeConnectGuideView(env, connectCode);
+          await tgSendMessage(
+            env,
+            chatId,
+            `🔒 بخش اتصال اختصاصی آیفون ویژه کاربران دارای اشتراک فعال <b>${UNIFIED_PRO_LABEL_FA}</b> است.\n\n` +
+              freeView.text,
+            freeView.replyMarkup
+          );
+          return;
+        }
+        const view = await buildPaidIosConnectGuideView(env, sub);
         await tgSendMessage(env, chatId, view.text, view.replyMarkup);
         return;
       }
@@ -9408,6 +9790,10 @@ async function handleTextMessage(
             dataLimitBytes: 500 * GIB_BYTES,
             expiresAtIso: redeemed.expiresAt,
           });
+          const needsAppCreds = !ensured.user.username || !ensured.user.password_hash;
+          if (needsAppCreds) {
+            await setBotState(env.DB, telegramId, 'paid_cred_username');
+          }
           await tgSendMessage(
             env,
             chatId,
@@ -9415,8 +9801,11 @@ async function handleTextMessage(
               `🔑 کد: <code>${escapeHtml(redeemed.license.license_key)}</code>\n` +
               `💎 پلن فعال‌شده: <b>${escapeHtml(redeemed.planLabel)}</b>\n` +
               `⏳ مدت اضافه‌شده: <b>${redeemed.license.duration_days} روز</b>\n` +
-              `📅 تاریخ انقضای جدید: <code>${escapeHtml(redeemed.expiresAt.slice(0, 10))}</code>`,
-            buildMainKeyboard(true, isAdmin, env)
+              `📅 تاریخ انقضای جدید: <code>${escapeHtml(redeemed.expiresAt.slice(0, 10))}</code>` +
+              (needsAppCreds
+                ? `\n\n🔐 <b>مرحله ۱ از ۳ — تنظیم نام کاربری اپلیکیشن:</b>\nبرای ورود به اپلیکیشن SentraVPN، لطفاً همین حالا <b>نام کاربری</b> دلخواه خود را ارسال کنید (۳ تا ۲۴ کاراکتر انگلیسی، عدد یا <code>_</code>):`
+                : ''),
+            needsAppCreds ? buildCancelStateInlineMarkup() : buildMainKeyboard(true, isAdmin, env)
           );
           return;
         }

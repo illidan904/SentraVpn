@@ -176,7 +176,7 @@ test('Public /sub/* routes return 403; /api/v1/client/connect & /config enforce 
     sqlite
       .prepare(
         `INSERT INTO subscriptions (user_id, tier, plan_tier, connect_code, token, status, expires_at)
-         VALUES (?, 'Sentra Lite', 'free', '48291037', 'tok_code_user_1', 'active', '2027-12-31T00:00:00Z')`
+         VALUES (?, 'Sentra Pro', 'pro', '48291037', 'tok_code_user_1', 'active', '2027-12-31T00:00:00Z')`
       )
       .run(uRow.id);
     sqlite
@@ -269,10 +269,10 @@ test('Public /sub/* routes return 403; /api/v1/client/connect & /config enforce 
       config: { outbounds: unknown[] };
     };
     assert.equal(okJson.success, true);
-    assert.equal(okJson.plan_tier, 'free');
+    assert.equal(okJson.plan_tier, 'pro');
     assert.ok(Array.isArray(okJson.config.outbounds));
 
-    // 5. POST /api/v1/auth/code-login accepts permanent 8-digit connect_code
+    // 5. POST /api/v1/auth/code-login is disabled (410 Gone)
     const loginResp = await routeRequest(
       new Request('https://sentra-core.kziepr.workers.dev/api/v1/auth/code-login', {
         method: 'POST',
@@ -284,13 +284,9 @@ test('Public /sub/* routes return 403; /api/v1/client/connect & /config enforce 
       }),
       env
     );
-    assert.equal(loginResp.status, 200);
-    const loginData = (await loginResp.json()) as {
-      subscription: { connect_code: string; plan_tier: string; token: string };
-    };
-    assert.equal(loginData.subscription.connect_code, '48291037');
-    assert.equal(loginData.subscription.plan_tier, 'free');
-    assert.equal(loginData.subscription.token, 'tok_code_user_1');
+    assert.equal(loginResp.status, 410);
+    const loginData = (await loginResp.json()) as { code: string };
+    assert.equal(loginData.code, 'CODE_LOGIN_DISABLED');
   } finally {
     sqlite.close();
   }
@@ -377,7 +373,8 @@ test('Telegram Bot: Free/Pro/Flow+ account views, atomic 1GB trial double-click 
     assert.ok(accFreeText.includes(subRow.connect_code));
     assert.ok(accFreeText.includes('سقف 2 GB'));
     assert.ok(accFreeText.includes('سقف 3 GB'));
-    assert.ok(JSON.stringify(accFree[0].body.reply_markup).includes('user_activate_special_trial'));
+    assert.ok(JSON.stringify(accFree[0].body.reply_markup).includes('free_connect_guide'));
+    assert.equal(JSON.stringify(accFree[0].body.reply_markup).includes('user_activate_special_trial'), false);
 
     // 3. Activate 1GB Special Trial (no special nodes exist yet -> saved notice) + double-click guard
     const trial1 = await sendUpdate({
@@ -415,16 +412,14 @@ test('Telegram Bot: Free/Pro/Flow+ account views, atomic 1GB trial double-click 
       false
     );
 
-    // 4. Upgrade menu shows exact 2 plans (120,000 Pro / 180,000 Flow+) and approving 180k sets flow_plus
+    // 4. Upgrade menu shows the single unified paid plan (120,000 Toman)
     const upgCalls = await sendUpdate({
       update_id: 5,
       message: { message_id: 3, chat: { id: 888002, type: 'private' }, from: user, text: '💎 ارتقای اشتراک' },
     });
     const upgText = String(upgCalls[0].body.text || '');
-    assert.ok(upgText.includes('Sentra Pro'));
-    assert.ok(upgText.includes('۱۲۰,۰۰۰ تومان'));
-    assert.ok(upgText.includes('Sentra Flow+'));
-    assert.ok(upgText.includes('۱۸۰,۰۰۰ تومان'));
+    assert.ok(upgText.includes('اشتراک جامع SentraVPN'));
+    assert.ok(upgText.includes('120,000 تومان'));
 
     await sendUpdate({
       update_id: 6,
