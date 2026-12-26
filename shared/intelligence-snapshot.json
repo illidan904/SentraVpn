@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "version": "2026.12.25-ccdee667",
-  "updated_at": "2026-12-25T18:26:31Z",
+  "version": "2026.12.26-ccdee667",
+  "updated_at": "2026-12-26T04:54:46Z",
   "source": "https://www.ipdeny.com/ipblocks/data/aggregated/ir-aggregated.zone",
   "iran_cidrs": [
     "2.144.0.0/14",
