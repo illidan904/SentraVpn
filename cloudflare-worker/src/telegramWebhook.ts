@@ -376,6 +376,8 @@ function matchMenuAction(rawText: string): MenuAction | null {
     return 'admin';
   }
   if (
+    text === '/menu' ||
+    /^\/menu@[A-Za-z0-9_]+(\s|$)/.test(text) ||
     text === USER_BTN.BACK ||
     text === USER_BTN.CANCEL ||
     norm === '🔙 بازگشت' ||
@@ -1311,28 +1313,13 @@ async function saveTelegramReleaseFile(
   };
 }
 
-function buildMainKeyboard(
-  isRegistered: boolean,
-  isAdmin: boolean,
-  _env?: Env
-): Record<string, unknown> {
-  const accountOrAuthBtn = isRegistered
-    ? { text: USER_BTN.ACCOUNT }
-    : { text: USER_BTN.AUTH };
+const REMOVE_LEGACY_KEYBOARD_MARKUP: Record<string, unknown> = {
+  remove_keyboard: true,
+};
 
-  const rows: Array<Array<{ text: string }>> = [
-    [accountOrAuthBtn],
-    [{ text: USER_BTN.UPGRADE }, { text: USER_BTN.DONATE_OUTBOUND }],
-    [{ text: USER_BTN.DOWNLOAD_APP }, { text: USER_BTN.IOS_CONNECT }],
-    [{ text: USER_BTN.GUIDE }, { text: USER_BTN.SUPPORT }],
-    [{ text: USER_BTN.INVITE_FRIENDS }],
-  ];
-  if (isAdmin) {
-    rows.push([{ text: ADMIN_PANEL_BUTTON }]);
-  }
+function buildBackToMainInlineMarkup(): Record<string, unknown> {
   return {
-    keyboard: rows,
-    resize_keyboard: true,
+    inline_keyboard: [[{ text: '🔙 منوی اصلی', callback_data: 'user_menu_home' }]],
   };
 }
 
@@ -3438,13 +3425,13 @@ function buildUserMenuHomeView(
   isAdmin: boolean,
   _env?: Env
 ): { text: string; replyMarkup: Record<string, unknown> } {
+  const isPaidActive = isActivePaidSubscription(sub);
   const planTier = sub ? resolvePlanTier(sub) : 'free';
-  const planLabel =
-    planTier === 'flow_plus'
+  const planLabel = isPaidActive
+    ? planTier === 'flow_plus'
       ? 'Sentra Flow+'
-      : planTier === 'pro'
-      ? 'Sentra Pro'
-      : 'رایگان (Free)';
+      : 'Sentra Pro'
+    : 'رایگان (Free)';
 
   const greeting = user
     ? `👋 <b>منوی اصلی SentraVPN</b>\n\n` +
@@ -7704,7 +7691,11 @@ async function handleTextMessage(
           : `👋 خوش آمدید <b>${escapeHtml(user.first_name)}</b>!\n\n` +
             `حساب شما متصل و آماده استفاده است.\n` +
             `🔑 <b>کد اتصال ۸ رقمی:</b> <code>${escapeHtml(connectCode)}</code>`;
-        await tgSendMessage(env, chatId, welcome, buildMainKeyboard(true, isAdmin, env));
+        // Telegram forbids combining remove_keyboard and inline_keyboard in one message.
+        // Send the welcome/cleanup message first to clear any legacy Reply Keyboard, then render the single Inline main menu.
+        await tgSendMessage(env, chatId, welcome, REMOVE_LEGACY_KEYBOARD_MARKUP);
+        const homeMenu = buildUserMenuHomeView(user, sub, isAdmin, env);
+        await tgSendMessage(env, chatId, homeMenu.text, homeMenu.replyMarkup);
         if (startPayload === 'buy_gaming_dns' || startPayload === 'upgrade') {
           const upgradeView = buildUserUpgradeView(sub);
           await tgSendMessage(env, chatId, upgradeView.text, upgradeView.replyMarkup);
@@ -7895,7 +7886,7 @@ async function handleTextMessage(
             env,
             chatId,
             '❌ این نام کاربری هم‌اکنون توسط کاربر دیگری ثبت شده است. لطفاً از بخش «👤 حساب کاربری» نام دیگری انتخاب کنید.',
-            buildMainKeyboard(true, isAdmin, env)
+            buildBackToMainInlineMarkup()
           );
           return;
         }
@@ -7916,7 +7907,7 @@ async function handleTextMessage(
             `👤 نام کاربری: <code>${escapeHtml(username)}</code>\n` +
             `🔐 رمز عبور: <i>به‌صورت رمزنگاری‌شده ذخیره شد</i>\n\n` +
             `هم‌اکنون می‌توانید با این نام کاربری و رمز عبور وارد اپلیکیشن <b>SentraVPN</b> (اندروید / ویندوز) شوید.`,
-          buildMainKeyboard(true, isAdmin, env)
+          buildBackToMainInlineMarkup()
         );
         return;
       }
@@ -8043,7 +8034,7 @@ async function handleTextMessage(
             env,
             chatId,
             '❌ این نام کاربری هم‌اکنون توسط کاربر دیگری ثبت شده است. لطفاً از بخش «👤 حساب کاربری» دوباره ثبت‌نام کنید.',
-            buildMainKeyboard(isRegistered, isAdmin, env)
+            buildBackToMainInlineMarkup()
           );
           return;
         }
@@ -8138,7 +8129,7 @@ async function handleTextMessage(
             `👤 <b>نام کاربری:</b> <code>${escapeHtml(targetUser.username || username)}</code>\n` +
             `🔑 <b>کد اتصال ۸ رقمی:</b> <code>${escapeHtml(connectCode)}</code>\n\n` +
             `از این پس می‌توانید با همین نام کاربری و رمز عبور یا کد اتصال ۸ رقمی در اپلیکیشن SentraVPN وارد شوید.`,
-          buildMainKeyboard(true, effectiveIsAdmin, env)
+          buildBackToMainInlineMarkup()
         );
         const accountView = await buildUserAccountView(env, targetUser, targetSub);
         await tgSendMessage(env, chatId, accountView.text, accountView.replyMarkup);
@@ -8184,7 +8175,7 @@ async function handleTextMessage(
             env,
             chatId,
             '❌ نام کاربری یا رمز عبور اشتباه است. لطفاً از بخش «👤 حساب کاربری» دوباره تلاش کنید.',
-            buildMainKeyboard(isRegistered, isAdmin, env)
+            buildBackToMainInlineMarkup()
           );
           return;
         }
@@ -8194,7 +8185,7 @@ async function handleTextMessage(
             env,
             chatId,
             '⛔ حساب کاربری شما تعلیق شده است.',
-            buildMainKeyboard(isRegistered, isAdmin, env)
+            buildBackToMainInlineMarkup()
           );
           return;
         }
@@ -8204,7 +8195,7 @@ async function handleTextMessage(
             env,
             chatId,
             '⛔ این حساب کاربری قبلاً به یک حساب تلگرام دیگر متصل شده است. در صورت نیاز با پشتیبانی تماس بگیرید.',
-            buildMainKeyboard(isRegistered, isAdmin, env)
+            buildBackToMainInlineMarkup()
           );
           return;
         }
@@ -8216,7 +8207,7 @@ async function handleTextMessage(
               env,
               chatId,
               '⚠️ تلگرام شما هم‌اکنون به یک حساب ثبت‌نام‌شده دیگر متصل است.',
-              buildMainKeyboard(true, isAdmin, env)
+              buildBackToMainInlineMarkup()
             );
             return;
           }
@@ -8283,7 +8274,7 @@ async function handleTextMessage(
             `👤 <b>حساب:</b> <code>${escapeHtml(linkedUser.username || linkedUser.first_name)}</code>\n` +
             (connectCode ? `🔑 <b>کد اتصال ۸ رقمی:</b> <code>${escapeHtml(connectCode)}</code>\n` : '') +
             `حساب اپلیکیشن شما با موفقیت به تلگرام متصل شد.`,
-          buildMainKeyboard(true, loggedInIsAdmin, env)
+          buildBackToMainInlineMarkup()
         );
         if (linkedSub) {
           const accountView = await buildUserAccountView(env, linkedUser, linkedSub);
@@ -8392,14 +8383,14 @@ async function handleTextMessage(
             chatId,
             `🤝 <b>سپاس از حمایت شما!</b>\n` +
               `اوتباند/سابلینک <b>${escapeHtml(parsed.tag)}</b> بررسی، با استاندارد <code>sing-box 1.14+</code> کامپایل و به‌صورت خودکار در <b>بخش رایگان (Free)</b> فعال شد و گزارش آن برای مدیریت ارسال گردید.`,
-            buildMainKeyboard(true, isAdmin, env)
+            buildBackToMainInlineMarkup()
           );
         } catch (err) {
           await tgSendMessage(
             env,
             chatId,
             `❌ <b>کانفیگ رد شد:</b>\n${escapeHtml(err instanceof Error ? err.message : 'خطا در ثبت اوتباند.')}`,
-            buildMainKeyboard(true, isAdmin, env)
+            buildBackToMainInlineMarkup()
           );
         }
         return;
@@ -8436,7 +8427,7 @@ async function handleTextMessage(
             env,
             chatId,
             `❌ <b>فعال‌سازی لایسنس ناموفق:</b>\n${escapeHtml(redeemed.error)}`,
-            buildMainKeyboard(true, isAdmin, env)
+            buildBackToMainInlineMarkup()
           );
           return;
         }
@@ -8462,7 +8453,7 @@ async function handleTextMessage(
             (needsAppCreds
               ? `\n\n🔐 <b>مرحله ۱ از ۳ — تنظیم نام کاربری اپلیکیشن:</b>\nبرای ورود به اپلیکیشن SentraVPN، لطفاً همین حالا <b>نام کاربری</b> دلخواه خود را ارسال کنید (۳ تا ۲۴ کاراکتر انگلیسی، عدد یا <code>_</code>):`
               : ''),
-          needsAppCreds ? buildCancelStateInlineMarkup() : buildMainKeyboard(true, isAdmin, env)
+          needsAppCreds ? buildCancelStateInlineMarkup() : buildBackToMainInlineMarkup()
         );
         return;
       }
@@ -8475,7 +8466,7 @@ async function handleTextMessage(
               env,
               chatId,
               '❌ لطفاً آدرس سابلینک را به‌صورت متن ارسال کنید.',
-              buildMainKeyboard(true, isAdmin, env)
+              buildBackToMainInlineMarkup()
             );
             return;
           }
@@ -8504,7 +8495,7 @@ async function handleTextMessage(
               env,
               chatId,
               '⏳ شما در ۲۴ ساعت گذشته حداکثر تعداد مجاز (۳ سابلینک) را ارسال کرده‌اید. لطفاً فردا مجدداً تلاش کنید.',
-              buildMainKeyboard(true, isAdmin, env)
+              buildBackToMainInlineMarkup()
             );
             return;
           }
@@ -8521,7 +8512,7 @@ async function handleTextMessage(
               env,
               chatId,
               '⚠️ این سابلینک قبلاً در سیستم ثبت شده است.',
-              buildMainKeyboard(true, isAdmin, env)
+              buildBackToMainInlineMarkup()
             );
             return;
           }
@@ -8543,7 +8534,7 @@ async function handleTextMessage(
             `🤝 <b>سپاس از حمایت شما!</b>\n\n` +
               `سابلینک اهدایی شما (#${newSourceId}) با موفقیت ثبت شد و در صف بررسی امنیتی مدیریت قرار گرفت.\n` +
               `پس از تأیید ادمین، نتیجه به شما اطلاع داده خواهد شد.`,
-            buildMainKeyboard(true, isAdmin, env)
+            buildBackToMainInlineMarkup()
           );
 
           // Notify admins with approve/reject inline buttons
@@ -8580,7 +8571,7 @@ async function handleTextMessage(
             env,
             chatId,
             `🚫 ${escapeHtml(err instanceof Error ? err.message : 'سابلینک ارسال‌شده نامعتبر است.')}`,
-            buildMainKeyboard(true, isAdmin, env)
+            buildBackToMainInlineMarkup()
           );
         }
         return;
@@ -8637,7 +8628,7 @@ async function handleTextMessage(
             env,
             chatId,
             '⚠️ این فیش یا کد پیگیری قبلاً در سیستم ثبت شده است.',
-            buildMainKeyboard(true, isAdmin, env)
+            buildBackToMainInlineMarkup()
           );
           return;
         }
@@ -8691,7 +8682,7 @@ async function handleTextMessage(
             `💎 پلن درخواستی: <b>${escapeHtml(planDisplay)}</b>\n` +
             `💰 مبلغ: <b>${amount.toLocaleString('en-US')} تومان</b>\n\n` +
             `پس از تأیید مدیریت، اشتراک شما به‌صورت خودکار فعال و اطلاع‌رسانی خواهد شد.`,
-          buildMainKeyboard(true, isAdmin, env)
+          buildBackToMainInlineMarkup()
         );
 
         // 2. Forward receipt photo/reference directly to Super Admin chat IDs with Approve/Reject inline keyboard
@@ -8802,7 +8793,7 @@ async function handleTextMessage(
             `🎫 شماره تیکت: <code>${escapeHtml(ticketNumber)}</code>\n` +
             `📌 موضوع: <b>${escapeHtml(subject)}</b>\n\n` +
             `تیم پشتیبانی در کوتاه‌ترین زمان درخواست شما را بررسی خواهد کرد.`,
-          buildMainKeyboard(true, isAdmin, env)
+          buildBackToMainInlineMarkup()
         );
 
         const fullName =
@@ -9709,10 +9700,17 @@ async function handleTextMessage(
     // --- Route Recognized Menu Actions ---
     switch (menuAction) {
       case 'back': {
-        const welcome = isRegistered
-          ? `👋 خوش آمدید <b>${escapeHtml(existing!.user.first_name)}</b>!\nحساب شما متصل و آماده استفاده است.`
-          : `👋 به <b>Sentra Platform</b> خوش آمدید!\n\nبرای شروع، روی دکمه <b>📝 ثبت‌نام / ورود</b> کلیک کنید.`;
-        await tgSendMessage(env, chatId, welcome, buildMainKeyboard(isRegistered, isAdmin, env));
+        const cleanupText = isRegistered
+          ? `👋 خوش آمدید <b>${escapeHtml(existing!.user.first_name)}</b>!`
+          : `👋 به <b>SentraVPN</b> خوش آمدید!`;
+        await tgSendMessage(env, chatId, cleanupText, REMOVE_LEGACY_KEYBOARD_MARKUP);
+        const homeMenu = buildUserMenuHomeView(
+          existing?.user || null,
+          existing?.sub || null,
+          isAdmin,
+          env
+        );
+        await tgSendMessage(env, chatId, homeMenu.text, homeMenu.replyMarkup);
         return;
       }
 
@@ -9779,7 +9777,7 @@ async function handleTextMessage(
               env,
               chatId,
               `❌ <b>فعال‌سازی لایسنس ناموفق:</b>\n${escapeHtml(redeemed.error)}`,
-              buildMainKeyboard(true, isAdmin, env)
+              buildBackToMainInlineMarkup()
             );
             return;
           }
@@ -9805,7 +9803,7 @@ async function handleTextMessage(
               (needsAppCreds
                 ? `\n\n🔐 <b>مرحله ۱ از ۳ — تنظیم نام کاربری اپلیکیشن:</b>\nبرای ورود به اپلیکیشن SentraVPN، لطفاً همین حالا <b>نام کاربری</b> دلخواه خود را ارسال کنید (۳ تا ۲۴ کاراکتر انگلیسی، عدد یا <code>_</code>):`
                 : ''),
-            needsAppCreds ? buildCancelStateInlineMarkup() : buildMainKeyboard(true, isAdmin, env)
+            needsAppCreds ? buildCancelStateInlineMarkup() : buildBackToMainInlineMarkup()
           );
           return;
         }
@@ -9913,7 +9911,7 @@ async function handleTextMessage(
         await tgSendMessage(
           env,
           chatId,
-          'از دکمه‌های منوی پایین یا گزینه سریع زیر برای ادامه استفاده کنید:',
+          'از دکمه‌های منوی زیر برای ادامه استفاده کنید:',
           quickMenu.replyMarkup
         );
       }

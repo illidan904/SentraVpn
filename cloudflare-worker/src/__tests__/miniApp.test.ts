@@ -354,7 +354,7 @@ test('Telegram Bot omits removed Mini App graphic panel button from main menu an
   }) as typeof fetch;
 
   try {
-    // 1. /start ReplyKeyboard must NOT render the removed Mini App graphic panel button
+    // 1. /start clears legacy ReplyKeyboard and renders single Inline main menu without removed Mini App graphic panel button
     const startRes = await routeRequest(
       new Request('https://sentra-core.kziepr.workers.dev/api/v1/telegram/webhook', {
         method: 'POST',
@@ -372,26 +372,32 @@ test('Telegram Bot omits removed Mini App graphic panel button from main menu an
       env
     );
     assert.equal(startRes.status, 200);
+    assert.equal(
+      (sentCalls[0].body.reply_markup as Record<string, unknown>).remove_keyboard,
+      true,
+      '/start welcome must clear legacy ReplyKeyboard'
+    );
     const startRows = (
-      sentCalls[0].body.reply_markup as {
-        keyboard: Array<Array<{ text: string; web_app?: { url: string } }>>;
+      sentCalls[1].body.reply_markup as {
+        inline_keyboard: Array<Array<{ text: string; web_app?: { url: string }; callback_data?: string }>>;
+        keyboard?: unknown;
       }
-    ).keyboard;
-    const startKeyboard = startRows.flat();
-    const miniAppMainBtn = startKeyboard.find(
+    ).inline_keyboard;
+    assert.equal((sentCalls[1].body.reply_markup as Record<string, unknown>).keyboard, undefined);
+    const startInlineButtons = startRows.flat();
+    const miniAppMainBtn = startInlineButtons.find(
       (b) => b.web_app?.url || b.text.includes('پنل گرافیکی')
     );
-    assert.equal(miniAppMainBtn, undefined, 'Main keyboard must not contain graphic panel button');
-    assert.equal(startRows[0].length, 1, 'Row 1 must be a full-width single button');
-    assert.equal(startRows[0][0].text, '👤 حساب کاربری', 'Row 1 must be 👤 حساب کاربری');
+    assert.equal(miniAppMainBtn, undefined, 'Main inline menu must not contain graphic panel button');
+    assert.equal(startRows[0][0].text, '👤 حساب کاربری', 'Row 1 must include 👤 حساب کاربری');
     assert.equal(
-      startKeyboard.some((b) => b.text.includes('فعال‌سازی کد لایسنس')),
+      startInlineButtons.some((b) => b.text.includes('فعال‌سازی کد لایسنس')),
       false,
-      'Main keyboard must NOT include standalone license redemption button'
+      'Main inline menu must NOT include standalone license redemption button'
     );
     assert.ok(
-      startKeyboard.some((b) => b.text === '🤝 اهدای اوتباند / سابلینک'),
-      'Main keyboard must use اهدای اوتباند / سابلینک wording'
+      startInlineButtons.some((b) => b.text === '🤝 اهدای اوتباند / سابلینک'),
+      'Main inline menu must use اهدای اوتباند / سابلینک wording'
     );
 
     // 2. Account view inline keyboard must NOT contain graphic panel button and must show full account details

@@ -86,9 +86,13 @@ test('/start inserts user + subscription against real schema.sql and awaits send
 
     assert.equal(resp.status, 200);
     assert.equal(fetchCompletedBeforeResponse, true);
-    assert.equal(sentCalls.length, 1);
+    assert.equal(sentCalls.length, 2);
     assert.ok(sentCalls[0].url.includes('/sendMessage'));
     assert.equal(sentCalls[0].body.chat_id, 9001);
+    assert.equal((sentCalls[0].body.reply_markup as Record<string, unknown>).remove_keyboard, true);
+    assert.ok(sentCalls[1].url.includes('/sendMessage'));
+    assert.equal(sentCalls[1].body.chat_id, 9001);
+    assert.ok(Array.isArray((sentCalls[1].body.reply_markup as { inline_keyboard?: unknown }).inline_keyboard));
 
     const userRow = sqlite
       .prepare('SELECT id, telegram_id, username, role, status FROM users WHERE telegram_id = ?')
@@ -254,7 +258,7 @@ test('DB role="admin" shows 🛠 پنل مدیریت in /start and opens /admin 
       } as Env);
     };
 
-    // 1. /start as DB admin -> keyboard includes '🛠 پنل مدیریت'
+    // 1. /start as DB admin -> clears legacy ReplyKeyboard then sends single Inline menu including '🛠 ورود به پنل مدیریت'
     const startResp = await sendUpdate({
       update_id: 201,
       message: {
@@ -265,11 +269,23 @@ test('DB role="admin" shows 🛠 پنل مدیریت in /start and opens /admin 
       },
     });
     assert.equal(startResp.status, 200);
-    const startMarkup = sentCalls[0].body.reply_markup as { keyboard: Array<Array<{ text: string }>> };
-    const flatButtons = startMarkup.keyboard.flat().map((b) => b.text);
-    assert.ok(flatButtons.includes('🛠 پنل مدیریت'), 'Expected 🛠 پنل مدیریت in main menu for DB admin');
+    const cleanupMarkup = sentCalls[0].body.reply_markup as Record<string, unknown>;
+    assert.equal(cleanupMarkup.remove_keyboard, true, 'Expected /start welcome message to clear legacy Reply Keyboard');
+    assert.equal(cleanupMarkup.inline_keyboard, undefined, 'Telegram forbids combining remove_keyboard and inline_keyboard');
+    assert.equal(cleanupMarkup.keyboard, undefined, 'Must never attach persistent Reply Keyboard');
 
-    // 2. Clicking '🛠 پنل مدیریت' opens admin panel with Add Node, Subscriptions, Stats
+    const startMenuMarkup = sentCalls[1].body.reply_markup as {
+      inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
+      keyboard?: unknown;
+    };
+    assert.equal(startMenuMarkup.keyboard, undefined, 'Main menu must be Inline Keyboard only');
+    const flatInline = startMenuMarkup.inline_keyboard.flat();
+    assert.ok(
+      flatInline.some((b) => b.callback_data === 'adm_panel_home' && b.text.includes('پنل مدیریت')),
+      'Expected 🛠 ورود به پنل مدیریت in inline main menu for DB admin'
+    );
+
+    // 2. Legacy text '🛠 پنل مدیریت' still routes to admin panel with Add Node, Subscriptions, Stats
     await sendUpdate({
       update_id: 202,
       message: {
@@ -279,7 +295,7 @@ test('DB role="admin" shows 🛠 پنل مدیریت in /start and opens /admin 
         text: '🛠 پنل مدیریت',
       },
     });
-    const panelMsg = sentCalls[1].body;
+    const panelMsg = sentCalls[2].body;
     assert.ok(String(panelMsg.text).includes('پنل مدیریت'));
     const inlineData = (
       panelMsg.reply_markup as { inline_keyboard: Array<Array<{ callback_data: string }>> }
@@ -300,7 +316,7 @@ test('DB role="admin" shows 🛠 پنل مدیریت in /start and opens /admin 
         text: '/admin',
       },
     });
-    assert.ok(String(sentCalls[2].body.text).includes('پنل مدیریت'));
+    assert.ok(String(sentCalls[3].body.text).includes('پنل مدیریت'));
 
     // 4. Stats callback returns live stats
     await sendUpdate({
@@ -372,19 +388,18 @@ test('env.ADMIN_TELEGRAM_ID grants admin menu and non-admin users are denied /ad
       }),
       env
     );
-    const adminButtons = (
-      sentCalls[0].body.reply_markup as { keyboard: Array<Array<{ text: string }>> }
-    ).keyboard
-      .flat()
-      .map((b) => b.text);
-    assert.ok(adminButtons.includes('🛠 پنل مدیریت'));
+    assert.equal((sentCalls[0].body.reply_markup as Record<string, unknown>).remove_keyboard, true);
+    const adminInlineButtons = (
+      sentCalls[1].body.reply_markup as { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> }
+    ).inline_keyboard.flat();
+    assert.ok(adminInlineButtons.some((b) => b.callback_data === 'adm_panel_home'));
 
     const envAdminRow = sqlite
       .prepare('SELECT role FROM users WHERE telegram_id = ?')
       .get(888001) as { role: string };
     assert.equal(envAdminRow.role, 'admin');
 
-    // 2. Non-admin runs /start -> no admin button
+    // 2. Non-admin runs /start -> removes legacy keyboard & sends inline menu without admin button
     await handleTelegramWebhook(
       new Request('https://sentra-core.kziepr.workers.dev/api/v1/telegram/webhook', {
         method: 'POST',
@@ -401,12 +416,11 @@ test('env.ADMIN_TELEGRAM_ID grants admin menu and non-admin users are denied /ad
       }),
       env
     );
-    const userButtons = (
-      sentCalls[1].body.reply_markup as { keyboard: Array<Array<{ text: string }>> }
-    ).keyboard
-      .flat()
-      .map((b) => b.text);
-    assert.ok(!userButtons.includes('🛠 پنل مدیریت'));
+    assert.equal((sentCalls[2].body.reply_markup as Record<string, unknown>).remove_keyboard, true);
+    const userInlineButtons = (
+      sentCalls[3].body.reply_markup as { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> }
+    ).inline_keyboard.flat();
+    assert.ok(!userInlineButtons.some((b) => b.callback_data === 'adm_panel_home'));
 
     // 3. Non-admin tries /admin -> access denied
     await handleTelegramWebhook(
@@ -425,7 +439,7 @@ test('env.ADMIN_TELEGRAM_ID grants admin menu and non-admin users are denied /ad
       }),
       env
     );
-    assert.ok(String(sentCalls[2].body.text).includes('⛔ دسترسی غیرمجاز'));
+    assert.ok(String(sentCalls[4].body.text).includes('⛔ دسترسی غیرمجاز'));
   } finally {
     globalThis.fetch = originalFetch;
     sqlite.close();
@@ -1269,6 +1283,123 @@ test('editMessageText and editMessageReplyMarkup ignore "message is not modified
   } finally {
     globalThis.fetch = originalFetch;
     console.error = originalError;
+    sqlite.close();
+  }
+});
+
+test('bot unifies menu to single Inline Keyboard, clears legacy Reply Keyboard on /start and /menu, and routes legacy button text cleanly', async () => {
+  const { db, sqlite } = createSqliteD1Adapter();
+  const originalFetch = globalThis.fetch;
+  const sentCalls: Array<{ method: string; body: Record<string, unknown> }> = [];
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const method = url.split('/').pop() || '';
+    const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+    sentCalls.push({ method, body });
+    return new Response(JSON.stringify({ ok: true, result: { message_id: 300 + sentCalls.length } }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  try {
+    const env = {
+      DB: db,
+      TELEGRAM_BOT_TOKEN: '123456:TEST_TOKEN',
+      ADMIN_TELEGRAM_ID: '990001',
+    } as Env;
+
+    const send = async (update: Record<string, unknown>) =>
+      await handleTelegramWebhook(
+        new Request('https://sentra-core.kziepr.workers.dev/api/v1/telegram/webhook', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(update),
+        }),
+        env
+      );
+
+    const regularUser = { id: 990002, first_name: 'Sara', username: 'sara_u' };
+
+    // 1. /start sends remove_keyboard cleanup FIRST, then single inline_keyboard menu (never ReplyKeyboardMarkup)
+    await send({
+      update_id: 901,
+      message: { message_id: 1, chat: { id: 990002, type: 'private' }, from: regularUser, text: '/start' },
+    });
+    assert.equal(sentCalls.length, 2);
+    const firstMarkup = sentCalls[0].body.reply_markup as Record<string, unknown>;
+    assert.equal(firstMarkup.remove_keyboard, true);
+    assert.equal(firstMarkup.inline_keyboard, undefined);
+    assert.equal(firstMarkup.keyboard, undefined);
+
+    const secondMarkup = sentCalls[1].body.reply_markup as {
+      inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
+      keyboard?: unknown;
+    };
+    assert.equal(secondMarkup.keyboard, undefined);
+    assert.ok(Array.isArray(secondMarkup.inline_keyboard) && secondMarkup.inline_keyboard.length > 0);
+    assert.ok(String(sentCalls[1].body.text).includes('منوی اصلی SentraVPN'));
+    const freeButtons = secondMarkup.inline_keyboard.flat();
+    assert.ok(freeButtons.some((b) => b.callback_data === 'free_connect_guide'));
+    assert.ok(freeButtons.some((b) => b.callback_data === 'ios_connect_guide'));
+    assert.equal(freeButtons.some((b) => b.callback_data === 'adm_panel_home'), false);
+
+    // 2. /menu also clears legacy Reply Keyboard and renders the single Inline main menu
+    sentCalls.length = 0;
+    await send({
+      update_id: 902,
+      message: { message_id: 2, chat: { id: 990002, type: 'private' }, from: regularUser, text: '/menu' },
+    });
+    assert.equal(sentCalls.length, 2);
+    assert.equal((sentCalls[0].body.reply_markup as Record<string, unknown>).remove_keyboard, true);
+    assert.equal((sentCalls[1].body.reply_markup as Record<string, unknown>).keyboard, undefined);
+    assert.ok(Array.isArray((sentCalls[1].body.reply_markup as { inline_keyboard?: unknown }).inline_keyboard));
+
+    // 3. Legacy Reply Keyboard text ('🔙 بازگشت') and ('🤝 اهدای اوتباند / سابلینک') route cleanly without emitting ReplyKeyboardMarkup
+    sentCalls.length = 0;
+    await send({
+      update_id: 903,
+      message: { message_id: 3, chat: { id: 990002, type: 'private' }, from: regularUser, text: '🔙 بازگشت' },
+    });
+    assert.equal((sentCalls[0].body.reply_markup as Record<string, unknown>).remove_keyboard, true);
+    assert.ok(Array.isArray((sentCalls[1].body.reply_markup as { inline_keyboard?: unknown }).inline_keyboard));
+
+    sentCalls.length = 0;
+    await send({
+      update_id: 904,
+      message: {
+        message_id: 4,
+        chat: { id: 990002, type: 'private' },
+        from: regularUser,
+        text: '🤝 اهدای اوتباند / سابلینک',
+      },
+    });
+    assert.equal(sentCalls.length, 1);
+    const donateMarkup = sentCalls[0].body.reply_markup as {
+      inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
+      keyboard?: unknown;
+    };
+    assert.equal(donateMarkup.keyboard, undefined);
+    assert.ok(donateMarkup.inline_keyboard.flat().some((b) => b.callback_data === 'user_menu_home'));
+
+    // 4. Verify zero outgoing messages in the entire flow ever attach persistent `keyboard:`
+    const adminUser = { id: 990001, first_name: 'Admin' };
+    sentCalls.length = 0;
+    await send({
+      update_id: 905,
+      message: { message_id: 5, chat: { id: 990001, type: 'private' }, from: adminUser, text: '/start' },
+    });
+    for (const c of sentCalls) {
+      const rm = c.body.reply_markup as Record<string, unknown> | undefined;
+      assert.equal(rm?.keyboard, undefined, 'No bot message may attach ReplyKeyboardMarkup');
+    }
+    const adminFlat = (
+      sentCalls[1].body.reply_markup as { inline_keyboard: Array<Array<{ callback_data: string }>> }
+    ).inline_keyboard.flat();
+    assert.ok(adminFlat.some((b) => b.callback_data === 'adm_panel_home'));
+  } finally {
+    globalThis.fetch = originalFetch;
     sqlite.close();
   }
 });
