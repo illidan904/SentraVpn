@@ -265,6 +265,8 @@ function escapeHtml(input: string): string {
     .replace(/>/g, '&gt;');
 }
 
+const escapeTelegramHtml = escapeHtml;
+
 function formatGb(bytes: number): string {
   return (Math.max(0, bytes) / (1024 * 1024 * 1024)).toFixed(2);
 }
@@ -3426,32 +3428,27 @@ function buildUserMenuHomeView(
   _env?: Env
 ): { text: string; replyMarkup: Record<string, unknown> } {
   const isPaidActive = isActivePaidSubscription(sub);
-  const planTier = sub ? resolvePlanTier(sub) : 'free';
-  const planLabel = isPaidActive
-    ? planTier === 'flow_plus'
-      ? 'Sentra Flow+'
-      : 'Sentra Pro'
-    : 'رایگان (Free)';
+  const planStatusLabel = isPaidActive ? 'اشتراک فعال (Paid)' : 'رایگان (Free)';
+  const safeName = user ? escapeTelegramHtml(user.first_name || 'کاربر عزیز') : '';
 
   const greeting = user
-    ? `👋 <b>منوی اصلی SentraVPN</b>\n\n` +
-      `👤 کاربر: <b>${escapeHtml(user.first_name)}</b>\n` +
-      `💎 پلن فعال: <b>${escapeHtml(planLabel)}</b>\n\n` +
-      `بخش مورد نظر خود را انتخاب کنید:`
-    : `👋 <b>به SentraVPN خوش آمدید!</b>\n\nبرای دریافت کد اتصال ۸ رقمی اختصاصی و استفاده از اپلیکیشن رسمی SentraVPN، ابتدا ثبت‌نام یا ورود انجام دهید:`;
+    ? `✨ <b>به SentraVPN خوش آمدید، ${safeName}!</b>\n\n` +
+      `🛡 اتصال سریع، پایدار و ضدفیلتر با مسیریابی هوشمند.\n\n` +
+      `💎 وضعیت اشتراک: <b>${escapeTelegramHtml(planStatusLabel)}</b>\n\n` +
+      `👇 از <b>منوی اصلی SentraVPN</b> بخش مورد نظر خود را انتخاب کنید:`
+    : `✨ <b>به SentraVPN خوش آمدید!</b>\n\n` +
+      `🛡 اتصال سریع، پایدار و ضدفیلتر با مسیریابی هوشمند.\n\n` +
+      `برای شروع، ثبت‌نام یا ورود انجام دهید:`;
 
   const inlineRows: Array<Array<{ text: string; callback_data: string }>> = user
     ? [
-        [
-          { text: '👤 حساب کاربری', callback_data: 'user_account' },
-          { text: '🎁 دعوت از دوستان', callback_data: 'user_referral_menu' },
-        ],
-        [
-          { text: '💎 ارتقای اشتراک', callback_data: 'user_upgrade' },
-          { text: '🤝 اهدای اوتباند / سابلینک', callback_data: 'user_donate_outbound' },
-        ],
+        [{ text: '👤 حساب کاربری', callback_data: 'user_account' }],
         [
           { text: '🆓 اتصال رایگان', callback_data: 'free_connect_guide' },
+          { text: '💎 ارتقای اشتراک', callback_data: 'user_upgrade' },
+        ],
+        [
+          { text: '🤝 اهدای اوتباند / سابلینک', callback_data: 'user_donate_outbound' },
           { text: '🍎 اتصال آیفون (ویژه اشتراکی)', callback_data: 'ios_connect_guide' },
         ],
         [
@@ -3459,6 +3456,7 @@ function buildUserMenuHomeView(
           { text: '📖 راهنمای اتصال', callback_data: 'user_guide' },
         ],
         [
+          { text: '🎁 دعوت از دوستان', callback_data: 'user_referral_menu' },
           { text: '🎫 پشتیبانی و تیکت', callback_data: 'user_support' },
         ],
       ]
@@ -3924,35 +3922,22 @@ async function buildUserDownloadAppView(
   };
 }
 
-function buildFreeConnectGuideView(
-  env: Env,
-  connectCode: string
-): { text: string; replyMarkup: Record<string, unknown> } {
-  const origin = resolveIosPublicOrigin(env);
-  const encodedCode = encodeURIComponent(connectCode);
-  const freeSubUrl = `${origin}/sub/${encodedCode}`;
-  const hiddifyAddUrl = `${origin}/ios/connect?code=${encodedCode}&tier=lite&app=hiddify`;
-  const singboxAddUrl = `${origin}/ios/connect?code=${encodedCode}&tier=lite&app=singbox`;
-
+function buildFreeConnectGuideView(): { text: string; replyMarkup: Record<string, unknown> } {
   return {
     text:
-      `🆓 <b>اتصال رایگان SentraVPN (بدون نیاز به ورود در اپلیکیشن)</b>\n\n` +
-      `نسخه رایگان فقط داخل ربات تلگرام و از طریق برنامه‌های <b>Hiddify</b> و <b>sing-box</b> ارائه می‌شود:\n\n` +
-      `۱️⃣ یکی از برنامه‌های زیر را نصب کنید.\n` +
-      `۲️⃣ دکمه «افزودن» همان برنامه را بزنید یا لینک اشتراک رایگان زیر را کپی کنید:\n` +
-      `<code>${escapeHtml(freeSubUrl)}</code>\n\n` +
+      `🆓 <b>اتصال رایگان SentraVPN</b>\n\n` +
+      `نسخه رایگان فقط از طریق فایل اتصال آفلاین و برنامه‌های <b>Hiddify</b> یا <b>sing-box</b> ارائه می‌شود:\n\n` +
+      `۱️⃣ یکی از برنامه‌های <b>Hiddify</b> یا <b>sing-box</b> را نصب کنید.\n` +
+      `۲️⃣ دکمه «📦 دریافت فایل اتصال رایگان (.json)» را بزنید و فایل ارسال‌شده را مستقیم در برنامه Import کنید.\n\n` +
       `💎 <i>برای دسترسی به اپلیکیشن رسمی اندروید و ویندوز، DNS گیمینگ و اتصال اختصاصی آیفون، اشتراک جامع SentraVPN را تهیه کنید.</i>`,
     replyMarkup: {
       inline_keyboard: [
+        [{ text: '📦 دریافت فایل اتصال رایگان (.json)', callback_data: 'ios_export_file:lite' }],
         [
-          { text: '📥 نصب هیدیفای', url: HIDDIFY_IOS_APP_STORE_URL },
-          { text: '🚀 افزودن به هیدیفای', url: hiddifyAddUrl },
-        ],
-        [
+          { text: '📥 نصب Hiddify', url: HIDDIFY_IOS_APP_STORE_URL },
           { text: '📥 نصب sing-box', url: IOS_APP_STORE_URL },
-          { text: '⚡ افزودن به sing-box', url: singboxAddUrl },
         ],
-        [{ text: '💎 تهیه اشتراک جامع SentraVPN', callback_data: 'user_upgrade' }],
+        [{ text: '💎 ارتقای اشتراک', callback_data: 'user_upgrade' }],
         [{ text: '🔙 منوی اصلی', callback_data: 'user_menu_home' }],
       ],
     },
@@ -4033,7 +4018,7 @@ function buildIosConnectGuideView(
   userPlanTier: 'free' | 'pro' | 'flow_plus' = 'free'
 ): { text: string; replyMarkup: Record<string, unknown> } {
   if (userPlanTier === 'free') {
-    return buildFreeConnectGuideView(env, connectCode);
+    return buildFreeConnectGuideView();
   }
   const origin = resolveIosPublicOrigin(env);
   const encodedCode = encodeURIComponent(connectCode);
@@ -4963,13 +4948,12 @@ async function handleCallbackQuery(
 
     // --- Free Connection Guide (Hiddify & sing-box — open to all users) ---
     if (data === 'free_connect_guide') {
-      const { sub } = await ensureTelegramUserAndSubscription(
+      await ensureTelegramUserAndSubscription(
         env.DB,
         q.from,
         isEnvAdmin(env, telegramId)
       );
-      const connectCode = await ensureSubscriptionConnectCode(env.DB, sub);
-      await sendOrEditView(env, chatId, messageId, buildFreeConnectGuideView(env, connectCode));
+      await sendOrEditView(env, chatId, messageId, buildFreeConnectGuideView());
       return;
     }
 
@@ -7656,7 +7640,7 @@ async function handleTextMessage(
         );
         const startAdminAccess = await resolveAdminAccess(env, telegramId, user);
         const isAdmin = startAdminAccess.isAdmin;
-        const connectCode = await ensureSubscriptionConnectCode(env.DB, sub);
+        await ensureSubscriptionConnectCode(env.DB, sub);
 
         // Credit referrer (+3 days) ONLY for brand-new users joining via `/start ref_<TG_ID>`
         const startPayload = text.replace(/^\/start(?:@[A-Za-z0-9_]+)?\s*/i, '').trim();
@@ -7682,15 +7666,18 @@ async function handleTextMessage(
           }
         }
 
+        const safeFirstName = escapeTelegramHtml(user.first_name || 'کاربر عزیز');
+        const startPlanStatus = isActivePaidSubscription(sub)
+          ? 'اشتراک فعال (Paid)'
+          : 'رایگان (Free)';
         const welcome = isNewUser
-          ? `👋 به <b>SentraVPN</b> خوش آمدید <b>${escapeHtml(user.first_name)}</b>!\n\n` +
-            `✅ حساب شما به‌صورت خودکار ایجاد و فعال شد:\n` +
-            `🔑 <b>کد اتصال ۸ رقمی شما:</b> <code>${escapeHtml(connectCode)}</code>\n` +
-            `💎 <b>پلن اولیه:</b> رایگان (Free)${referralWelcomeNote}\n` +
-            `از دکمه «👤 حساب کاربری» کد اتصال و وضعیت حجم خود را ببینید و اپلیکیشن رسمی SentraVPN را از «📥 دانلود اپلیکیشن» دریافت کنید.`
-          : `👋 خوش آمدید <b>${escapeHtml(user.first_name)}</b>!\n\n` +
-            `حساب شما متصل و آماده استفاده است.\n` +
-            `🔑 <b>کد اتصال ۸ رقمی:</b> <code>${escapeHtml(connectCode)}</code>`;
+          ? `✨ <b>سلام ${safeFirstName}، به SentraVPN خوش آمدید!</b>\n\n` +
+            `🛡 اتصال سریع، پایدار و ضدفیلتر با مسیریابی هوشمند.\n` +
+            `💎 وضعیت اشتراک: <b>${escapeTelegramHtml(startPlanStatus)}</b>${referralWelcomeNote}\n\n` +
+            `برای مشاهده اطلاعات کامل حساب، وارد بخش «👤 حساب کاربری» شوید.`
+          : `✨ <b>خوش برگشتید، ${safeFirstName}!</b>\n\n` +
+            `🛡 سرویس <b>SentraVPN</b> آماده اتصال سریع و پایدار است.\n` +
+            `💎 وضعیت اشتراک: <b>${escapeTelegramHtml(startPlanStatus)}</b>`;
         // Telegram forbids combining remove_keyboard and inline_keyboard in one message.
         // Send the welcome/cleanup message first to clear any legacy Reply Keyboard, then render the single Inline main menu.
         await tgSendMessage(env, chatId, welcome, REMOVE_LEGACY_KEYBOARD_MARKUP);
@@ -8126,9 +8113,8 @@ async function handleTextMessage(
           env,
           chatId,
           `🎉 <b>ثبت‌نام یکپارچه با موفقیت انجام شد!</b>\n\n` +
-            `👤 <b>نام کاربری:</b> <code>${escapeHtml(targetUser.username || username)}</code>\n` +
-            `🔑 <b>کد اتصال ۸ رقمی:</b> <code>${escapeHtml(connectCode)}</code>\n\n` +
-            `از این پس می‌توانید با همین نام کاربری و رمز عبور یا کد اتصال ۸ رقمی در اپلیکیشن SentraVPN وارد شوید.`,
+            `👤 <b>نام کاربری:</b> <code>${escapeTelegramHtml(targetUser.username || username)}</code>\n\n` +
+            `اطلاعات کامل حساب شما در بخش «👤 حساب کاربری» قابل مشاهده است.`,
           buildBackToMainInlineMarkup()
         );
         const accountView = await buildUserAccountView(env, targetUser, targetSub);
@@ -8271,8 +8257,7 @@ async function handleTextMessage(
           env,
           chatId,
           `✅ <b>ورود موفق و همگام‌سازی کامل!</b>\n\n` +
-            `👤 <b>حساب:</b> <code>${escapeHtml(linkedUser.username || linkedUser.first_name)}</code>\n` +
-            (connectCode ? `🔑 <b>کد اتصال ۸ رقمی:</b> <code>${escapeHtml(connectCode)}</code>\n` : '') +
+            `👤 <b>حساب:</b> <code>${escapeTelegramHtml(linkedUser.username || linkedUser.first_name)}</code>\n` +
             `حساب اپلیکیشن شما با موفقیت به تلگرام متصل شد.`,
           buildBackToMainInlineMarkup()
         );
@@ -9742,8 +9727,7 @@ async function handleTextMessage(
       case 'ios_menu': {
         const { sub } = await ensureTelegramUserAndSubscription(env.DB, from, envAdmin);
         if (!isActivePaidSubscription(sub)) {
-          const connectCode = await ensureSubscriptionConnectCode(env.DB, sub);
-          const freeView = buildFreeConnectGuideView(env, connectCode);
+          const freeView = buildFreeConnectGuideView();
           await tgSendMessage(
             env,
             chatId,

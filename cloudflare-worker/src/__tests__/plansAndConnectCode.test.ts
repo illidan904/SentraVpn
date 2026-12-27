@@ -350,9 +350,9 @@ test('Telegram Bot: Free/Pro/Flow+ account views, atomic 1GB trial double-click 
     assert.match(subRow.connect_code, /^\d{8}$/);
     assert.equal(subRow.plan_tier, 'free');
     const startText = String(startCalls[0].body.text || '');
-    assert.ok(startText.includes(subRow.connect_code));
+    assert.equal(startText.includes(subRow.connect_code), false);
     assert.equal(startText.includes('/sub/'), false);
-    const kbJson = JSON.stringify(startCalls[0].body.reply_markup || {});
+    const kbJson = JSON.stringify(startCalls[1]?.body.reply_markup || startCalls[0].body.reply_markup || {});
     assert.equal(kbJson.includes('دریافت کانفیگ'), false);
     assert.equal(kbJson.includes('دریافت لینک اشتراک'), false);
 

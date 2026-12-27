@@ -1403,3 +1403,194 @@ test('bot unifies menu to single Inline Keyboard, clears legacy Reply Keyboard o
     sqlite.close();
   }
 });
+
+test('redesigned /start welcome, exact main menu inline row order, 8-digit code restricted to Account, and no /sub/ URL in Free Connect', async () => {
+  const { db, sqlite } = createSqliteD1Adapter();
+  const originalFetch = globalThis.fetch;
+  const sentCalls: Array<{ method: string; body: Record<string, unknown> }> = [];
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const method = url.split('/').pop() || '';
+    const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+    sentCalls.push({ method, body });
+    return new Response(JSON.stringify({ ok: true, result: { message_id: 500 + sentCalls.length } }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  try {
+    const env = {
+      DB: db,
+      TELEGRAM_BOT_TOKEN: '123456:TEST_TOKEN',
+      ADMIN_TELEGRAM_ID: '991001',
+      PUBLIC_BASE_URL: 'https://edge-secret.cyberservice.sbs',
+    } as Env;
+
+    const send = async (update: Record<string, unknown>) =>
+      await handleTelegramWebhook(
+        new Request('https://sentra-core.kziepr.workers.dev/api/v1/telegram/webhook', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(update),
+        }),
+        env
+      );
+
+    const userWithHtmlName = { id: 991002, first_name: 'Ali <Pro> & Co', username: 'ali_menu_test' };
+
+    // 1. /start renders polished escaped Persian welcome, shows Free plan status, hides 8-digit code, and enforces exact inline row order
+    await send({
+      update_id: 1001,
+      message: { message_id: 1, chat: { id: 991002, type: 'private' }, from: userWithHtmlName, text: '/start' },
+    });
+
+    const subRow = sqlite
+      .prepare('SELECT id, connect_code FROM subscriptions ORDER BY id DESC LIMIT 1')
+      .get() as { id: number; connect_code: string };
+    assert.match(subRow.connect_code, /^\d{8}$/);
+
+    assert.equal(sentCalls.length, 2);
+    const welcomeText = String(sentCalls[0].body.text || '');
+    const menuText = String(sentCalls[1].body.text || '');
+
+    // Escaped user name and plan status shown; 8-digit connect_code strictly hidden from /start
+    assert.ok(welcomeText.includes('Ali &lt;Pro&gt; &amp; Co'));
+    assert.equal(welcomeText.includes('<Pro>'), false);
+    assert.ok(welcomeText.includes('رایگان (Free)'));
+    assert.equal(welcomeText.includes(subRow.connect_code), false, '/start welcome must NOT expose 8-digit code');
+
+    assert.ok(menuText.includes('Ali &lt;Pro&gt; &amp; Co'));
+    assert.ok(menuText.includes('رایگان (Free)'));
+    assert.equal(menuText.includes(subRow.connect_code), false, '/start main menu must NOT expose 8-digit code');
+
+    const rows = (
+      sentCalls[1].body.reply_markup as {
+        inline_keyboard: Array<Array<{ text: string; callback_data?: string }>>;
+      }
+    ).inline_keyboard;
+
+    // Exact 5 rows for non-admin users
+    assert.equal(rows.length, 5);
+    assert.deepEqual(
+      rows[0].map((b) => [b.text, b.callback_data]),
+      [['👤 حساب کاربری', 'user_account']],
+      'Row 1 must contain ONLY full-width 👤 حساب کاربری'
+    );
+    assert.deepEqual(
+      rows[1].map((b) => [b.text, b.callback_data]),
+      [
+        ['🆓 اتصال رایگان', 'free_connect_guide'],
+        ['💎 ارتقای اشتراک', 'user_upgrade'],
+      ],
+      'Row 2 must pair 🆓 اتصال رایگان with 💎 ارتقای اشتراک'
+    );
+    assert.deepEqual(
+      rows[2].map((b) => [b.text, b.callback_data]),
+      [
+        ['🤝 اهدای اوتباند / سابلینک', 'user_donate_outbound'],
+        ['🍎 اتصال آیفون (ویژه اشتراکی)', 'ios_connect_guide'],
+      ],
+      'Row 3 must pair 🤝 اهدای اوتباند / سابلینک with 🍎 اتصال آیفون (ویژه اشتراکی)'
+    );
+    assert.deepEqual(
+      rows[3].map((b) => [b.text, b.callback_data]),
+      [
+        ['📥 دانلود اپلیکیشن', 'user_download_app'],
+        ['📖 راهنمای اتصال', 'user_guide'],
+      ],
+      'Row 4 must pair 📥 دانلود اپلیکیشن with 📖 راهنمای اتصال'
+    );
+    assert.deepEqual(
+      rows[4].map((b) => [b.text, b.callback_data]),
+      [
+        ['🎁 دعوت از دوستان', 'user_referral_menu'],
+        ['🎫 پشتیبانی و تیکت', 'user_support'],
+      ],
+      'Row 5 must pair 🎁 دعوت از دوستان with 🎫 پشتیبانی و تیکت'
+    );
+
+    // 2. 🆓 اتصال رایگان must NOT expose raw /sub/ URL, worker domain, or 8-digit code
+    sentCalls.length = 0;
+    await send({
+      update_id: 1002,
+      callback_query: {
+        id: 'cb_free_clean',
+        from: userWithHtmlName,
+        message: { message_id: 502, chat: { id: 991002, type: 'private' } },
+        data: 'free_connect_guide',
+      },
+    });
+    const freeViewCall = sentCalls.find((c) => c.method === 'editMessageText' || c.method === 'sendMessage');
+    assert.ok(freeViewCall);
+    const freeText = String(freeViewCall.body.text || '');
+    const freeMarkupJson = JSON.stringify(freeViewCall.body.reply_markup || {});
+    assert.equal(freeText.includes('/sub/'), false, 'Free section text must NOT contain raw /sub/ URL');
+    assert.equal(freeMarkupJson.includes('/sub/'), false, 'Free section buttons must NOT contain raw /sub/ URL');
+    assert.equal(freeText.includes('cyberservice.sbs'), false, 'Free section must NOT leak worker domain');
+    assert.equal(freeMarkupJson.includes('cyberservice.sbs'), false, 'Free section buttons must NOT leak worker domain');
+    assert.equal(freeText.includes(subRow.connect_code), false, 'Free section must NOT display 8-digit code');
+    assert.equal(freeMarkupJson.includes(subRow.connect_code), false, 'Free section buttons must NOT embed 8-digit code');
+    assert.ok(freeMarkupJson.includes('ios_export_file:lite'), 'Free section must offer safe offline JSON export');
+
+    // 3. 👤 حساب کاربری DOES display the 8-digit connect_code
+    sqlite
+      .prepare("UPDATE users SET password_hash = 'pbkdf2_sha256$100000$aa$bb' WHERE telegram_id = 991002")
+      .run();
+    sentCalls.length = 0;
+    await send({
+      update_id: 1003,
+      callback_query: {
+        id: 'cb_acct_code',
+        from: userWithHtmlName,
+        message: { message_id: 502, chat: { id: 991002, type: 'private' } },
+        data: 'user_account',
+      },
+    });
+    const acctCall = sentCalls.find((c) => c.method === 'editMessageText' || c.method === 'sendMessage');
+    assert.ok(acctCall);
+    assert.ok(
+      String(acctCall.body.text || '').includes(subRow.connect_code),
+      'Account section MUST display the user 8-digit connect_code'
+    );
+
+    // 4. Paid user sees اشتراک فعال (Paid) and Admin sees Row 6 full-width 🛠 ورود به پنل مدیریت
+    sqlite
+      .prepare("UPDATE subscriptions SET tier = 'Sentra Pro', plan_tier = 'pro', status = 'active', expires_at = '2099-01-01T00:00:00Z' WHERE id = ?")
+      .run(subRow.id);
+    sentCalls.length = 0;
+    await send({
+      update_id: 1004,
+      message: { message_id: 2, chat: { id: 991002, type: 'private' }, from: userWithHtmlName, text: '/start' },
+    });
+    assert.ok(String(sentCalls[0].body.text || '').includes('اشتراک فعال (Paid)'));
+    assert.ok(String(sentCalls[1].body.text || '').includes('اشتراک فعال (Paid)'));
+    assert.equal(String(sentCalls[0].body.text || '').includes(subRow.connect_code), false);
+
+    sentCalls.length = 0;
+    await send({
+      update_id: 1005,
+      message: {
+        message_id: 3,
+        chat: { id: 991001, type: 'private' },
+        from: { id: 991001, first_name: 'Admin' },
+        text: '/start',
+      },
+    });
+    const adminRows = (
+      sentCalls[1].body.reply_markup as {
+        inline_keyboard: Array<Array<{ text: string; callback_data?: string }>>;
+      }
+    ).inline_keyboard;
+    assert.equal(adminRows.length, 6);
+    assert.deepEqual(
+      adminRows[5].map((b) => [b.text, b.callback_data]),
+      [['🛠 ورود به پنل مدیریت', 'adm_panel_home']],
+      'Row 6 for admins must be full-width 🛠 ورود به پنل مدیریت'
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    sqlite.close();
+  }
+});

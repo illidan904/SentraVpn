@@ -2,11 +2,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test, expect } from '@playwright/test';
 
-const TEST_CONNECT_CODE = (process.env.SENTRA_TEST_CODE || '80281109').trim();
+const TEST_USERNAME = (process.env.SENTRA_TEST_USERNAME || '').trim();
+const TEST_PASSWORD = (process.env.SENTRA_TEST_PASSWORD || '').trim();
+const TEST_SUB_CODE = (process.env.SENTRA_TEST_CODE || '80281109').trim();
 const QA_BYPASS_SECRET = (process.env.QA_BYPASS_SECRET || '').trim();
 const WORKER_API_BASE = (process.env.QA_WORKER_BASE_URL || 'https://pol.cyberservice.sbs').replace(/\/+$/, '');
 const RAW_MARKDOWN_PATTERN = /#{2,}|\*\*|```|`/;
-const PERSIAN_SCRIPT_PATTERN = /[\u0600-\u06FF]/;
+const AUTH_ERROR_PATTERN = /نام کاربری|رمز عبور|اشتباه|نامعتبر|اشتراک|invalid|unauthorized|failed/i;
 const TIMEOUT_TEXT_PATTERN = /\btimed\s*out\b|\btimeout\b|تایم‌اوت|تایم\s*اوت/i;
 const DIAGNOSTICS_PATH = path.resolve(process.cwd(), 'test-results', 'failure-diagnostics.json');
 
@@ -98,7 +100,13 @@ async function waitForAuthReady(page) {
   await page.getByTestId('auth-lang-en').waitFor({ state: 'visible', timeout: 25000 });
 }
 
-async function loginWithTestCode(page) {
+async function loginWithTestCredentials(page) {
+  if (!TEST_USERNAME || !TEST_PASSWORD) {
+    throw new Error(
+      'Missing SENTRA_TEST_USERNAME or SENTRA_TEST_PASSWORD environment variables for paid-subscriber QA login'
+    );
+  }
+
   await waitForAuthReady(page);
 
   const enButton = page.getByTestId('auth-lang-en');
@@ -111,14 +119,36 @@ async function loginWithTestCode(page) {
     });
   }
 
+  /** @type {string[]} */
+  const authRequestUrls = [];
+  const onRequest = (req) => {
+    const url = req.url();
+    if (req.method() === 'POST' && /\/api\/(v1\/)?auth\//i.test(url)) {
+      authRequestUrls.push(url);
+    }
+  };
+  page.on('request', onRequest);
+
   try {
-    await page.locator('#auth-otp').fill(TEST_CONNECT_CODE);
-    await page.locator('main form button[type="submit"]').click();
+    await page.getByTestId('auth-username-input').fill(TEST_USERNAME);
+    await page.getByTestId('auth-password-input').fill(TEST_PASSWORD);
+
+    const loginResponsePromise = page.waitForResponse(
+      (res) =>
+        res.request().method() === 'POST' && /\/api\/v1\/auth\/login(?:\?|$)/i.test(res.url()),
+      { timeout: 25000 }
+    );
+    await page.getByTestId('auth-submit-btn').click();
+
+    const loginResponse = await loginResponsePromise;
+    expect(loginResponse.status()).toBe(200);
+    expect(authRequestUrls.some((u) => /\/code-login|\/exchange-code/i.test(u))).toBe(false);
 
     const sidebarNav = page.locator('aside nav');
     await expect(sidebarNav).toBeVisible({ timeout: 25000 });
     return sidebarNav;
   } finally {
+    page.off('request', onRequest);
     if (QA_BYPASS_SECRET) {
       await page.setExtraHTTPHeaders({});
     }
@@ -157,13 +187,27 @@ test.afterEach(async ({ page: _page }, testInfo) => {
 });
 
 test.describe('Sentra Web Synthetic QA Health', () => {
-  test('1. Initial load clears splash screen and Update Banner contains no raw Markdown', async ({
+  test('1. Initial load renders paid-only Username/Password form (no 8-digit code or free bypass) and clean Update Banner', async ({
     page,
   }, testInfo) => {
     const diag = trackDiagnostics(page, testInfo.testId);
 
     await waitForAuthReady(page);
-    await expect(page.getByTestId('auth-tab-connect-code')).toBeVisible();
+
+    // Paid-only gate: clean Username + Password form with NO 8-digit code input and NO guest/free-mode bypass
+    await expect(page.getByTestId('auth-username-input')).toBeVisible();
+    await expect(page.getByTestId('auth-password-input')).toBeVisible();
+    await expect(page.getByTestId('auth-submit-btn')).toBeVisible();
+    await expect(page.getByTestId('paid-only-notice')).toBeVisible();
+
+    await expect(page.locator('#auth-otp')).toHaveCount(0);
+    await expect(page.getByTestId('auth-tab-connect-code')).toHaveCount(0);
+    await expect(page.getByTestId('auth-tab-register')).toHaveCount(0);
+    await expect(
+      page.locator('button', {
+        hasText: /guest|free\s*mode|skip\s*login|مهمان|ورود\s*رایگان|حالت\s*رایگان/i,
+      })
+    ).toHaveCount(0);
 
     await page.waitForLoadState('networkidle', { timeout: 6000 }).catch(() => {});
 
@@ -178,33 +222,37 @@ test.describe('Sentra Web Synthetic QA Health', () => {
     expect(diag.serverErrors5xx).toEqual([]);
   });
 
-  test('2. Invalid connect code in English mode renders localized English error without Persian fallback', async ({
+  test('2. Invalid username/password stays on login screen and displays visible auth error', async ({
     page,
   }, testInfo) => {
     const diag = trackDiagnostics(page, testInfo.testId);
 
     await waitForAuthReady(page);
 
-    const enButton = page.getByTestId('auth-lang-en');
-    await enButton.click();
-    await expect(enButton).toHaveAttribute('aria-checked', 'true');
+    /** @type {string[]} */
+    const authRequestUrls = [];
+    page.on('request', (req) => {
+      const url = req.url();
+      if (req.method() === 'POST' && /\/api\/(v1\/)?auth\//i.test(url)) {
+        authRequestUrls.push(url);
+      }
+    });
 
-    const connectCodeTab = page.getByTestId('auth-tab-connect-code');
-    if ((await connectCodeTab.getAttribute('aria-selected')) !== 'true') {
-      await connectCodeTab.click();
-    }
-
-    await page.locator('#auth-otp').fill('00000000');
-    await page.locator('main form button[type="submit"]').click();
+    await page.getByTestId('auth-username-input').fill('qa_invalid_user_000');
+    await page.getByTestId('auth-password-input').fill('WrongPass12345!');
+    await page.getByTestId('auth-submit-btn').click();
 
     const errorAlert = page.locator('main [role="alert"]');
     await expect(errorAlert).toBeVisible({ timeout: 15000 });
 
     const errorText = (await errorAlert.innerText()).trim();
     expect(errorText.length).toBeGreaterThan(0);
-    expect(errorText).toMatch(/invalid|expired|connect code|failed/i);
-    expect(errorText).not.toContain('کد اتصال ۸ رقمی نامعتبر');
-    expect(errorText).not.toMatch(PERSIAN_SCRIPT_PATTERN);
+    expect(errorText).toMatch(AUTH_ERROR_PATTERN);
+
+    // Must remain on login screen and never hit deprecated code-login / exchange-code endpoints
+    await expect(page.getByTestId('auth-username-input')).toBeVisible();
+    await expect(page.locator('aside nav')).toHaveCount(0);
+    expect(authRequestUrls.some((u) => /\/code-login|\/exchange-code/i.test(u))).toBe(false);
 
     expect(diag.pageErrors).toEqual([]);
     expect(diag.serverErrors5xx).toEqual([]);
@@ -214,7 +262,7 @@ test.describe('Sentra Web Synthetic QA Health', () => {
     page,
   }, testInfo) => {
     const diag = trackDiagnostics(page, testInfo.testId);
-    const sidebarNav = await loginWithTestCode(page);
+    const sidebarNav = await loginWithTestCredentials(page);
 
     const topHeader = page.locator('header');
     await expect(topHeader).toBeVisible();
@@ -328,7 +376,7 @@ test.describe('Sentra Web Synthetic QA Health', () => {
     expect(mciJson.tuning?.tlsFragment).toBe(true);
 
     // B. Authenticate and exercise Game-Centric Gaming Hub UI
-    await loginWithTestCode(page);
+    await loginWithTestCredentials(page);
 
     const gamingTab = page.getByTestId('nav-tab-gaming');
     await expect(gamingTab).toBeVisible();
@@ -389,7 +437,7 @@ test.describe('Sentra Web Synthetic QA Health', () => {
       expect(recommendedDns.length).toBeGreaterThan(0);
     }
 
-    const sidebarNav = await loginWithTestCode(page);
+    const sidebarNav = await loginWithTestCredentials(page);
 
     // Confirm Iran Direct Bypass toggle is enabled by default in Settings
     await sidebarNav.locator('button', { hasText: /Settings/i }).click();
@@ -573,8 +621,8 @@ test.describe('Sentra Web Synthetic QA Health', () => {
     });
     expect(cachedRes.status()).toBe(304);
 
-    // Confirm subscription output for test 8-digit connect code returns valid Base64 URIs & Clash/sing-box profiles
-    const subB64 = await request.get(`${WORKER_API_BASE}/sub/${TEST_CONNECT_CODE}`, {
+    // Confirm subscription output for test subscription code returns valid Base64 URIs & Clash/sing-box profiles
+    const subB64 = await request.get(`${WORKER_API_BASE}/sub/${TEST_SUB_CODE}`, {
       headers: { 'User-Agent': 'V2Box/5.0' },
     });
     if (subB64.status() === 200) {
@@ -586,13 +634,13 @@ test.describe('Sentra Web Synthetic QA Health', () => {
         expect(line).toMatch(/^(vless|vmess|trojan|ss|hy2|hysteria2|tuic):\/\//i);
       }
 
-      const subClash = await request.get(`${WORKER_API_BASE}/sub/${TEST_CONNECT_CODE}?format=clash`);
+      const subClash = await request.get(`${WORKER_API_BASE}/sub/${TEST_SUB_CODE}?format=clash`);
       expect(subClash.status()).toBe(200);
       const clashYaml = await subClash.text();
       expect(clashYaml).toContain('proxies:');
       expect(clashYaml).toContain('Sentra Game');
 
-      const subSingbox = await request.get(`${WORKER_API_BASE}/sub/${TEST_CONNECT_CODE}?format=singbox`);
+      const subSingbox = await request.get(`${WORKER_API_BASE}/sub/${TEST_SUB_CODE}?format=singbox`);
       expect(subSingbox.status()).toBe(200);
       const sbJson = await subSingbox.json();
       expect(Array.isArray(sbJson.outbounds)).toBe(true);

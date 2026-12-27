@@ -50,6 +50,8 @@ jobs:
       - name: Run Sentra Web synthetic health tests
         working-directory: qa-monitor
         env:
+          SENTRA_TEST_USERNAME: ${{ secrets.SENTRA_TEST_USERNAME }}
+          SENTRA_TEST_PASSWORD: ${{ secrets.SENTRA_TEST_PASSWORD }}
           SENTRA_TEST_CODE: ${{ secrets.SENTRA_TEST_CODE || '80281109' }}
           QA_BYPASS_SECRET: ${{ secrets.QA_BYPASS_SECRET }}
           QA_WORKER_BASE_URL: ${{ secrets.WORKER_BASE_URL || secrets.SENTRA_WORKER_URL || 'https://pol.cyberservice.sbs' }}
