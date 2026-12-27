@@ -3,6 +3,7 @@ import {
   AlertCircle,
   ArrowLeft,
   ArrowRight,
+  CheckCircle2,
   ExternalLink,
   Eye,
   EyeOff,
@@ -20,6 +21,7 @@ import type { PersistedSession, ThemeMode } from '../types/sentra';
 import { type Language, type TranslationKey, localizeAuthError, t } from '../i18n/translations';
 import { loginWithCredentials, openExternalUrl } from '../services/api';
 import { validateCredentialsForm } from '../utils/proxyParser';
+import { ForgotPasswordFlow } from './ForgotPasswordFlow';
 import { SentraLogo } from './SentraLogo';
 import { WorldMapBackdrop } from './WorldMapBackdrop';
 import { normalizeTelegramBotUsername } from '../constants';
@@ -49,6 +51,8 @@ export const AuthView: React.FC<AuthViewProps> = ({
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [mode, setMode] = useState<'login' | 'forgot'>('login');
+  const [successNotice, setSuccessNotice] = useState<string | null>(null);
   const [errorState, setErrorState] = useState<{
     source: unknown;
     fallbackKey: TranslationKey;
@@ -68,6 +72,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorState(null);
+    setSuccessNotice(null);
 
     const validationError = validateCredentialsForm(username, password, false, lang);
     if (validationError) {
@@ -87,7 +92,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
   };
 
   return (
-    <div className="relative flex min-h-screen w-full items-center justify-center overflow-hidden bg-slate-50 dark:bg-[#0B0C0F] px-4 py-10 text-slate-900 dark:text-slate-100">
+    <div className="relative flex min-h-screen w-full items-center justify-center overflow-hidden bg-slate-50 dark:bg-[#0B0C0F] px-4 pt-16 pb-10 text-slate-900 dark:text-slate-100">
       {/* Living dot-matrix world map with flowing encrypted bridge routes */}
       <WorldMapBackdrop ambientRoutes />
 
@@ -214,155 +219,220 @@ export const AuthView: React.FC<AuthViewProps> = ({
             </svg>
 
             <h1 className="mt-2 text-base font-bold text-slate-900 dark:text-white">
-              {t(lang, 'signIn')}
+              {mode === 'forgot'
+                ? isRtl
+                  ? 'بازیابی رمز عبور'
+                  : 'Reset Password'
+                : t(lang, 'signIn')}
             </h1>
             <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-              {isRtl
+              {mode === 'forgot'
+                ? isRtl
+                  ? 'تغییر رمز عبور از طریق کد ۸ رقمی حساب و کد تأیید تلگرام'
+                  : 'Verify via your 8-digit account code and Telegram OTP'
+                : isRtl
                 ? 'ورود با نام کاربری و رمز عبور اشتراک جامع SentraVPN'
                 : 'Sign in with your SentraVPN subscriber username and password'}
             </p>
           </div>
 
-          {error && (
-            <div
-              role="alert"
-              data-testid="auth-error-banner"
-              className="mt-4 flex items-start gap-2.5 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs leading-5 text-rose-700 dark:text-rose-300"
-            >
-              <AlertCircle size={16} className="mt-0.5 shrink-0" />
-              <span>{error}</span>
-            </div>
-          )}
+          {mode === 'forgot' ? (
+            <ForgotPasswordFlow
+              lang={lang}
+              onBackToLogin={() => {
+                setMode('login');
+                setErrorState(null);
+              }}
+              onPasswordResetSuccess={(returnedUsername) => {
+                if (returnedUsername) {
+                  setUsername(returnedUsername);
+                }
+                setPassword('');
+                setErrorState(null);
+                setSuccessNotice(
+                  isRtl
+                    ? 'رمز عبور شما با موفقیت تغییر یافت. اکنون می‌توانید با رمز جدید وارد شوید.'
+                    : 'Your password has been updated. You can now sign in with your new password.'
+                );
+                setMode('login');
+              }}
+            />
+          ) : (
+            <>
+              {successNotice && (
+                <div
+                  role="status"
+                  data-testid="auth-success-banner"
+                  className="mt-4 flex items-start gap-2.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs leading-5 text-emerald-800 dark:text-emerald-300"
+                >
+                  <CheckCircle2 size={16} className="mt-0.5 shrink-0" />
+                  <span>{successNotice}</span>
+                </div>
+              )}
 
-          <form
-            onSubmit={handleSubmit}
-            className="mt-5 space-y-4 animate-sentra-tab-panel"
-            noValidate
-          >
-            <div>
-              <label
-                htmlFor="auth-username"
-                className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300"
-              >
-                {t(lang, 'username')}
-              </label>
-              <div className="relative">
-                <User
-                  size={16}
-                  className="pointer-events-none absolute top-1/2 start-3.5 -translate-y-1/2 text-slate-400"
-                />
-                <input
-                  id="auth-username"
-                  data-testid="auth-username-input"
-                  type="text"
-                  dir="ltr"
-                  autoComplete="username"
-                  value={username}
-                  onChange={(e) => setUsername(e.target.value)}
-                  placeholder="username"
-                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-950/60 ps-10 pe-3.5 py-2.5 text-left text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
-                />
-              </div>
-            </div>
+              {error && (
+                <div
+                  role="alert"
+                  data-testid="auth-error-banner"
+                  className="mt-4 flex items-start gap-2.5 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs leading-5 text-rose-700 dark:text-rose-300"
+                >
+                  <AlertCircle size={16} className="mt-0.5 shrink-0" />
+                  <span>{error}</span>
+                </div>
+              )}
 
-            <div>
-              <label
-                htmlFor="auth-password"
-                className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300"
+              <form
+                onSubmit={handleSubmit}
+                className="mt-5 space-y-4"
+                noValidate
               >
-                {t(lang, 'password')}
-              </label>
-              <div className="relative">
-                <Lock
-                  size={16}
-                  className="pointer-events-none absolute top-1/2 start-3.5 -translate-y-1/2 text-slate-400"
-                />
-                <input
-                  id="auth-password"
-                  data-testid="auth-password-input"
-                  type={showPassword ? 'text' : 'password'}
-                  dir="ltr"
-                  autoComplete="current-password"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="••••••••"
-                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-950/60 ps-10 pe-10 py-2.5 text-left text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
-                />
+                <div>
+                  <label
+                    htmlFor="auth-username"
+                    className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300"
+                  >
+                    {t(lang, 'username')}
+                  </label>
+                  <div className="relative">
+                    <User
+                      size={16}
+                      className="pointer-events-none absolute top-1/2 start-3.5 -translate-y-1/2 text-slate-400"
+                    />
+                    <input
+                      id="auth-username"
+                      data-testid="auth-username-input"
+                      type="text"
+                      dir="ltr"
+                      autoComplete="username"
+                      value={username}
+                      onChange={(e) => setUsername(e.target.value)}
+                      placeholder="username"
+                      className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-950/60 ps-10 pe-3.5 py-2.5 text-left text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="auth-password"
+                    className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300"
+                  >
+                    {t(lang, 'password')}
+                  </label>
+                  <div className="relative">
+                    <Lock
+                      size={16}
+                      className="pointer-events-none absolute top-1/2 start-3.5 -translate-y-1/2 text-slate-400"
+                    />
+                    <input
+                      id="auth-password"
+                      data-testid="auth-password-input"
+                      type={showPassword ? 'text' : 'password'}
+                      dir="ltr"
+                      autoComplete="current-password"
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder="••••••••"
+                      className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-950/60 ps-10 pe-10 py-2.5 text-left text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
+                    />
+                    <button
+                      type="button"
+                      data-testid="toggle-password-visibility"
+                      aria-label={showPassword ? t(lang, 'hidePassword') : t(lang, 'showPassword')}
+                      aria-pressed={showPassword}
+                      onClick={() => setShowPassword((prev) => !prev)}
+                      className="absolute top-1/2 end-2.5 -translate-y-1/2 rounded-lg p-1.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 transition-colors"
+                    >
+                      {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+                    </button>
+                  </div>
+                </div>
+
+                <button
+                  type="submit"
+                  data-testid="auth-submit-btn"
+                  disabled={loading}
+                  className="group flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:scale-[0.98] disabled:opacity-60 px-4 py-3 text-sm font-semibold text-white transition duration-150"
+                >
+                  {loading && (
+                    <Loader2 size={16} className="animate-spin shrink-0" aria-hidden="true" />
+                  )}
+                  <span>{loading ? t(lang, 'connectingServer') : t(lang, 'signIn')}</span>
+                  {!loading && (
+                    <ArrowIcon
+                      size={17}
+                      className={`transition-transform duration-150 ${
+                        isRtl ? 'group-hover:-translate-x-0.5' : 'group-hover:translate-x-0.5'
+                      }`}
+                    />
+                  )}
+                </button>
+              </form>
+
+              <div className="mt-3 flex justify-center">
                 <button
                   type="button"
-                  data-testid="toggle-password-visibility"
-                  aria-label={showPassword ? t(lang, 'hidePassword') : t(lang, 'showPassword')}
-                  aria-pressed={showPassword}
-                  onClick={() => setShowPassword((prev) => !prev)}
-                  className="absolute top-1/2 end-2.5 -translate-y-1/2 rounded-lg p-1.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 transition-colors"
+                  data-testid="auth-forgot-password-btn"
+                  onClick={() => {
+                    setErrorState(null);
+                    setSuccessNotice(null);
+                    setMode('forgot');
+                  }}
+                  className="rounded-lg px-2.5 py-1 text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-emerald-600 dark:hover:text-emerald-400 transition-colors"
                 >
-                  {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+                  {isRtl ? 'فراموشی رمز عبور؟' : 'Forgot password?'}
                 </button>
               </div>
-            </div>
+            </>
+          )}
 
-            <button
-              type="submit"
-              data-testid="auth-submit-btn"
-              disabled={loading}
-              className="group flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:scale-[0.98] disabled:opacity-60 px-4 py-3 text-sm font-semibold text-white transition duration-150"
-            >
-              {loading && <Loader2 size={16} className="animate-spin shrink-0" aria-hidden="true" />}
-              <span>{loading ? t(lang, 'connectingServer') : t(lang, 'signIn')}</span>
-              {!loading && (
-                <ArrowIcon
-                  size={17}
-                  className={`transition-transform duration-150 ${
-                    isRtl ? 'group-hover:-translate-x-0.5' : 'group-hover:translate-x-0.5'
-                  }`}
-                />
+          {mode === 'login' && (
+            <>
+              {/* Paid Subscription Notice + Direct Telegram Bot Link */}
+              <div
+                data-testid="paid-only-notice"
+                className="mt-5 rounded-xl border border-emerald-500/25 bg-emerald-500/5 p-3.5 space-y-2.5"
+              >
+                <p className="text-xs leading-5 text-slate-700 dark:text-slate-300">
+                  {isRtl
+                    ? `استفاده از اپلیکیشن SentraVPN مخصوص کاربران دارای اشتراک است. برای تهیه اشتراک و ساخت نام کاربری و رمز عبور (یا استفاده از نسخه رایگان در Hiddify و sing-box) به ربات تلگرام @${cleanBot} مراجعه کنید.`
+                    : `The SentraVPN app is reserved for active paid subscribers. Visit @${cleanBot} on Telegram to purchase a subscription and set up your login credentials (or use the free tier via Hiddify / sing-box).`}
+                </p>
+                <button
+                  type="button"
+                  data-testid="auth-open-telegram-bot"
+                  onClick={() => void openExternalUrl(telegramBotUrl)}
+                  className="flex w-full items-center justify-center gap-2 rounded-lg border border-emerald-500/35 bg-white dark:bg-[#0B0C0F] hover:border-emerald-500 px-3 py-2 text-xs font-semibold text-emerald-700 dark:text-emerald-300 transition-colors"
+                >
+                  <Send size={13} className="shrink-0" />
+                  <span dir="ltr">@{cleanBot}</span>
+                  <ExternalLink size={12} className="opacity-75 shrink-0" />
+                </button>
+              </div>
+
+              {onOpenOfflineBridge && (
+                <div className="mt-4 pt-3.5 border-t border-slate-200/80 dark:border-[#262A34] space-y-2">
+                  <button
+                    type="button"
+                    data-testid="auth-open-offline-bridge-btn"
+                    onClick={() => onOpenOfflineBridge('offline')}
+                    className="flex w-full items-center justify-center gap-2 rounded-lg border border-slate-200 dark:border-[#262A34] bg-slate-50 dark:bg-[#0B0C0F] hover:border-emerald-500/50 px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 transition-colors duration-75"
+                  >
+                    <ShieldCheck size={14} className="text-emerald-500 shrink-0" />
+                    <span>{t(lang, 'emergencyBridgeBtn')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="auth-open-lan-bridge-btn"
+                    onClick={() => onOpenOfflineBridge('lan')}
+                    className="flex w-full items-center justify-center gap-2 rounded-lg border border-slate-200 dark:border-[#262A34] bg-slate-50 dark:bg-[#0B0C0F] hover:border-emerald-500/50 px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 transition-colors duration-75"
+                  >
+                    <Wifi size={14} className="text-emerald-500 shrink-0" />
+                    <span>{t(lang, 'lanNeighborBtn')}</span>
+                  </button>
+                </div>
               )}
-            </button>
-          </form>
-
-          {/* Paid Subscription Notice + Direct Telegram Bot Link */}
-          <div
-            data-testid="paid-only-notice"
-            className="mt-5 rounded-xl border border-emerald-500/25 bg-emerald-500/5 p-3.5 space-y-2.5"
-          >
-            <p className="text-xs leading-5 text-slate-700 dark:text-slate-300">
-              {isRtl
-                ? `استفاده از اپلیکیشن SentraVPN مخصوص کاربران دارای اشتراک است. برای تهیه اشتراک و ساخت نام کاربری و رمز عبور (یا استفاده از نسخه رایگان در Hiddify و sing-box) به ربات تلگرام @${cleanBot} مراجعه کنید.`
-                : `The SentraVPN app is reserved for active paid subscribers. Visit @${cleanBot} on Telegram to purchase a subscription and set up your login credentials (or use the free tier via Hiddify / sing-box).`}
-            </p>
-            <button
-              type="button"
-              data-testid="auth-open-telegram-bot"
-              onClick={() => void openExternalUrl(telegramBotUrl)}
-              className="flex w-full items-center justify-center gap-2 rounded-lg border border-emerald-500/35 bg-white dark:bg-[#0B0C0F] hover:border-emerald-500 px-3 py-2 text-xs font-semibold text-emerald-700 dark:text-emerald-300 transition-colors"
-            >
-              <Send size={13} className="shrink-0" />
-              <span dir="ltr">@{cleanBot}</span>
-              <ExternalLink size={12} className="opacity-75 shrink-0" />
-            </button>
-          </div>
-
-          {onOpenOfflineBridge && (
-            <div className="mt-4 pt-3.5 border-t border-slate-200/80 dark:border-[#262A34] space-y-2">
-              <button
-                type="button"
-                data-testid="auth-open-offline-bridge-btn"
-                onClick={() => onOpenOfflineBridge('offline')}
-                className="flex w-full items-center justify-center gap-2 rounded-lg border border-slate-200 dark:border-[#262A34] bg-slate-50 dark:bg-[#0B0C0F] hover:border-emerald-500/50 px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 transition-colors duration-75"
-              >
-                <ShieldCheck size={14} className="text-emerald-500 shrink-0" />
-                <span>{t(lang, 'emergencyBridgeBtn')}</span>
-              </button>
-              <button
-                type="button"
-                data-testid="auth-open-lan-bridge-btn"
-                onClick={() => onOpenOfflineBridge('lan')}
-                className="flex w-full items-center justify-center gap-2 rounded-lg border border-slate-200 dark:border-[#262A34] bg-slate-50 dark:bg-[#0B0C0F] hover:border-emerald-500/50 px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 transition-colors duration-75"
-              >
-                <Wifi size={14} className="text-emerald-500 shrink-0" />
-                <span>{t(lang, 'lanNeighborBtn')}</span>
-              </button>
-            </div>
+            </>
           )}
         </div>
       </main>

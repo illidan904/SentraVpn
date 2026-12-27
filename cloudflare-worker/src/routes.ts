@@ -52,6 +52,10 @@ import {
   SUBSCRIPTION_REQUIRED_MESSAGE_FA,
   isActivePaidSubscription,
 } from './paidAccess.ts';
+import {
+  handlePasswordResetConfirm,
+  handlePasswordResetRequest,
+} from './passwordReset.ts';
 import { handleAdminNodesPurge } from './adminNodePurge.ts';
 import {
   handleAdminCreatePanel,
@@ -4720,6 +4724,15 @@ export async function routeRequest(
         expires_at: sub.expires_at,
       },
     });
+  }
+
+  // 11b. Auth: Password Reset via 8-Digit Connect Code + 4-Digit Telegram OTP
+  if (method === 'POST' && path === '/api/v1/auth/password-reset/request') {
+    return handlePasswordResetRequest(request, env, extractClientIp(request));
+  }
+
+  if (method === 'POST' && path === '/api/v1/auth/password-reset/confirm') {
+    return handlePasswordResetConfirm(request, env, ctx, extractClientIp(request));
   }
 
   // 12. Auth: 8-Digit Connect Code Login is deprecated (410 Gone)

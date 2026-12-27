@@ -31,12 +31,17 @@ export { isValidSubscriptionCode, normalizeSubscriptionCode };
 export class ApiRequestError extends Error {
   readonly status?: number;
   readonly code?: string;
+  readonly retryAfterSec?: number;
 
-  constructor(message: string, options?: { status?: number; code?: string }) {
+  constructor(
+    message: string,
+    options?: { status?: number; code?: string; retryAfterSec?: number }
+  ) {
     super(message);
     this.name = 'ApiRequestError';
     this.status = options?.status;
     this.code = options?.code;
+    this.retryAfterSec = options?.retryAfterSec;
   }
 }
 
@@ -516,7 +521,8 @@ async function fetchBackendJson<T>(
   const timeoutMs = options?.timeoutMs ?? 10000;
   const isCredentialAuthPath =
     path.startsWith('/api/auth/') ||
-    path.startsWith('/api/v1/auth/login');
+    path.startsWith('/api/v1/auth/login') ||
+    path.startsWith('/api/v1/auth/password-reset/');
 
   const tryUrls = async (
     urls: string[]
@@ -588,7 +594,18 @@ async function fetchBackendJson<T>(
             (typeof parsed.message === 'string' && parsed.message) ||
             translateNetworkErrorToPersian(null, response.status);
           const errCode = typeof parsed.code === 'string' ? parsed.code : undefined;
-          if (shouldFailoverHttpStatus(response.status)) {
+          const retryAfterSec =
+            typeof parsed.retry_after_seconds === 'number' &&
+            Number.isFinite(parsed.retry_after_seconds)
+              ? Math.max(0, Math.ceil(parsed.retry_after_seconds))
+              : undefined;
+          const skipFailover =
+            (isCredentialAuthPath && response.status === 429) ||
+            errCode === 'COOLDOWN_ACTIVE' ||
+            errCode === 'RATE_LIMITED' ||
+            errCode === 'TELEGRAM_DELIVERY_FAILED' ||
+            errCode === 'TELEGRAM_NOT_CONFIGURED';
+          if (!skipFailover && shouldFailoverHttpStatus(response.status)) {
             networkFailure = true;
             lastError = msg;
             void reportClientError({
@@ -602,7 +619,11 @@ async function fetchBackendJson<T>(
             }
             continue;
           }
-          throw new ApiRequestError(msg, { status: response.status, code: errCode });
+          throw new ApiRequestError(msg, {
+            status: response.status,
+            code: errCode,
+            retryAfterSec,
+          });
         }
 
         if (baseUrl) markBackendUrlWorking(baseUrl);
@@ -1116,6 +1137,45 @@ export async function loginWithCredentials(
   }
   saveLocalSession(session);
   return session;
+}
+
+export interface PasswordResetRequestResponse {
+  success: boolean;
+  expires_in_sec: number;
+  cooldown_sec: number;
+}
+
+export interface PasswordResetConfirmResponse {
+  success: boolean;
+  username: string | null;
+}
+
+export async function requestPasswordReset(
+  connectCode: string
+): Promise<PasswordResetRequestResponse> {
+  const normalizedCode = normalizeSubscriptionCode(connectCode);
+  return fetchBackendJson<PasswordResetRequestResponse>('/api/v1/auth/password-reset/request', {
+    method: 'POST',
+    body: JSON.stringify({ connect_code: normalizedCode }),
+  });
+}
+
+export async function confirmPasswordReset(params: {
+  connectCode: string;
+  otpCode: string;
+  newPassword: string;
+  confirmPassword: string;
+}): Promise<PasswordResetConfirmResponse> {
+  const normalizedCode = normalizeSubscriptionCode(params.connectCode);
+  return fetchBackendJson<PasswordResetConfirmResponse>('/api/v1/auth/password-reset/confirm', {
+    method: 'POST',
+    body: JSON.stringify({
+      connect_code: normalizedCode,
+      otp_code: params.otpCode.trim(),
+      new_password: params.newPassword,
+      confirm_password: params.confirmPassword,
+    }),
+  });
 }
 
 interface CachedEtagEntry<T> {
