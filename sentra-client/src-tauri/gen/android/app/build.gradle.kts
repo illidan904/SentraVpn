@@ -138,9 +138,21 @@ android {
     }
 }
 
+configurations.all {
+    resolutionStrategy {
+        // Keep androidx.core compatible with compileSdk = 35 and AGP 8.5.2
+        // (1.16+ / 1.20+ require newer Android API levels and AGP 9.x AAR metadata).
+        force(
+            "androidx.core:core:1.15.0",
+            "androidx.core:core-ktx:1.15.0"
+        )
+    }
+}
+
 dependencies {
     implementation("androidx.webkit:webkit:1.12.1")
-    implementation("androidx.core:core-ktx:1.13.1")
+    implementation("androidx.core:core:1.15.0")
+    implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("com.google.android.material:material:1.12.0")
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
