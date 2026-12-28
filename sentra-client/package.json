@@ -16,11 +16,11 @@
     "tauri": "npx --yes @tauri-apps/cli@2"
   },
   "dependencies": {
-    "@sentry/react": "^11.19.0",
+    "@sentry/react": "^11.29.0",
     "@tauri-apps/api": "^2.13.0",
     "d3": "^7.9.2",
     "jsqr": "^1.4.0",
-    "lucide-react": "^1.78.0",
+    "lucide-react": "^1.96.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "workbox-window": "^7.4.1"
