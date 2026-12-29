@@ -19,6 +19,7 @@ target/
 # Release staging outputs
 release-dist/
 release-dist/*.apk
+release-dist/*.exe
 release-android/
 release-windows/
 release-desktop/
@@ -75,6 +76,7 @@ cloudflare-worker/wrangler.local.toml
 
 # Logs & temporary files
 *.log
+android-build.log
 npm-debug.log*
 *err*.txt
 *.bak

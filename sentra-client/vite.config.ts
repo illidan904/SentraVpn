@@ -13,7 +13,7 @@ const pkgJson = JSON.parse(
 const resolvedAppVersion = (
   process.env.VITE_APP_VERSION ||
   pkgJson.version ||
-  '1.0.38'
+  '0.0.40'
 )
   .trim()
   .replace(/^v+/i, '')

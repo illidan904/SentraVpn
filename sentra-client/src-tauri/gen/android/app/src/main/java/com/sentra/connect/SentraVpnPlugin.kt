@@ -530,7 +530,10 @@ class SentraVpnPlugin(private val activity: Activity) : Plugin(activity) {
                         connectTimeout = 15_000
                         readTimeout = 60_000
                         instanceFollowRedirects = false
-                        setRequestProperty("User-Agent", "SentraVPN-Android-Updater/1.0.15")
+                        setRequestProperty(
+                            "User-Agent",
+                            "SentraVPN-Android-Updater/${SentraDeviceIdentity.getAppVersion(activity.applicationContext)}"
+                        )
                     }
                     val code = c.responseCode
                     if (code in listOf(301, 302, 303, 307, 308)) {

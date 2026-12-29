@@ -5841,8 +5841,8 @@ export async function routeRequest(
     const rawTag =
       !gh.isFallback && gh.version && gh.version !== 'latest'
         ? gh.version
-        : dbAndroidVersion || dbWindowsVersion || 'v1.0.15';
-    const cleanVersion = rawTag.replace(/^v/i, '').trim() || '1.0.15';
+        : dbAndroidVersion || dbWindowsVersion || 'v0.0.40';
+    const cleanVersion = rawTag.replace(/^v/i, '').trim() || '0.0.40';
     const tag = rawTag.startsWith('v') ? rawTag : `v${cleanVersion}`;
     const changelogFa =
       gh.releaseNotes && gh.releaseNotes.trim().length > 0
@@ -5854,7 +5854,7 @@ export async function routeRequest(
         success: true,
         version: cleanVersion,
         tag,
-        min_required_version: '1.0.0',
+        min_required_version: '0.0.40',
         changelog_fa: changelogFa,
         published_at: gh.publishedAt,
         release_url: gh.releasePageUrl,
@@ -5959,14 +5959,14 @@ export async function routeRequest(
         const androidRel = releaseRows.find((r) => r.platform === 'android');
         const windowsRel = releaseRows.find((r) => r.platform === 'windows');
         const latestVersion =
-          androidRel?.version || windowsRel?.version || '1.0.15';
+          androidRel?.version || windowsRel?.version || '0.0.40';
 
         return jsonResponse(
           {
             success: true,
             latest_version: latestVersion,
-            min_supported_version: '1.0.0',
-            min_required_version: '1.0.0',
+            min_supported_version: '0.0.40',
+            min_required_version: '0.0.40',
             release_url: baseReleaseUrl,
             downloads: {
               android: `${publicOrigin}/api/v1/download/android`,
@@ -6156,11 +6156,11 @@ export async function routeRequest(
       windowsVersion,
     } = await getCachedAppReleaseVersions(env.DB);
     const fallbackAppVersion =
-      androidVersion !== '1.0.0'
+      androidVersion !== '1.0.0' && androidVersion !== '0.0.40'
         ? androidVersion
-        : windowsVersion !== '1.0.0'
+        : windowsVersion !== '1.0.0' && windowsVersion !== '0.0.40'
         ? windowsVersion
-        : '1.0.0';
+        : '0.0.40';
     const appVersion =
       normalizedPlatform === 'android'
         ? androidVersion
