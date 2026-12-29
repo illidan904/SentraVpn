@@ -92,12 +92,76 @@ function appendFailureDiagnostic(entry) {
   }
 }
 
+function getUsernameInput(page) {
+  return page
+    .locator(
+      '[data-testid="auth-username-input"], input[autocomplete="username"], input[name="username"]'
+    )
+    .first();
+}
+
+function getPasswordInput(page) {
+  return page
+    .locator(
+      '[data-testid="auth-password-input"], input[autocomplete="current-password"], input[name="password"], input[type="password"]'
+    )
+    .first();
+}
+
+function getAuthSubmitBtn(page) {
+  return page
+    .locator('[data-testid="auth-submit-btn"], form button[type="submit"]')
+    .first();
+}
+
+function getAuthErrorLocator(page) {
+  return page
+    .locator(
+      '[data-testid="auth-error-message"], [data-testid="auth-error-banner"], main [role="alert"]'
+    )
+    .first();
+}
+
+async function logAuthTimeoutDiagnostics(page, reason) {
+  try {
+    const url = page.url();
+    const title = await page.title().catch(() => '<unavailable>');
+    const headings = await page
+      .locator('h1, h2')
+      .allInnerTexts()
+      .then((items) => items.map((s) => s.replace(/\s+/g, ' ').trim()).filter(Boolean))
+      .catch(() => []);
+    const bodyPreview = await page
+      .locator('body')
+      .innerText({ timeout: 2000 })
+      .then((text) => text.replace(/\s+/g, ' ').trim().slice(0, 300))
+      .catch(() => '<unavailable>');
+    console.error(
+      `[QA auth wait timeout] ${reason} | url=${url} | title=${JSON.stringify(title)} | headings=${JSON.stringify(headings)} | body=${JSON.stringify(bodyPreview)}`
+    );
+  } catch {
+    // Non-fatal diagnostic logging failure
+  }
+}
+
 /**
- * Waits for the splash screen to clear and the AuthView controls to render.
+ * Waits for the splash screen to clear, initial hydration to finish, and the
+ * AuthView login form to render.
  */
 async function waitForAuthReady(page) {
   await page.goto('./', { waitUntil: 'domcontentloaded' });
-  await page.getByTestId('auth-lang-en').waitFor({ state: 'visible', timeout: 25000 });
+  await page.waitForLoadState('load', { timeout: 15000 }).catch(() => {});
+
+  const usernameInput = getUsernameInput(page);
+  try {
+    await usernameInput.waitFor({ state: 'visible', timeout: 25000 });
+  } catch (err) {
+    await logAuthTimeoutDiagnostics(
+      page,
+      err instanceof Error ? err.message : String(err)
+    );
+    throw err;
+  }
 }
 
 async function loginWithTestCredentials(page) {
@@ -110,6 +174,7 @@ async function loginWithTestCredentials(page) {
   await waitForAuthReady(page);
 
   const enButton = page.getByTestId('auth-lang-en');
+  await expect(enButton).toBeVisible({ timeout: 10000 });
   await enButton.click();
   await expect(enButton).toHaveAttribute('aria-checked', 'true');
 
@@ -130,15 +195,15 @@ async function loginWithTestCredentials(page) {
   page.on('request', onRequest);
 
   try {
-    await page.getByTestId('auth-username-input').fill(TEST_USERNAME);
-    await page.getByTestId('auth-password-input').fill(TEST_PASSWORD);
+    await getUsernameInput(page).fill(TEST_USERNAME);
+    await getPasswordInput(page).fill(TEST_PASSWORD);
 
     const loginResponsePromise = page.waitForResponse(
       (res) =>
         res.request().method() === 'POST' && /\/api\/v1\/auth\/login(?:\?|$)/i.test(res.url()),
       { timeout: 25000 }
     );
-    await page.getByTestId('auth-submit-btn').click();
+    await getAuthSubmitBtn(page).click();
 
     const loginResponse = await loginResponsePromise;
     expect(loginResponse.status()).toBe(200);
@@ -195,9 +260,9 @@ test.describe('Sentra Web Synthetic QA Health', () => {
     await waitForAuthReady(page);
 
     // Paid-only gate: clean Username + Password form with NO 8-digit code input and NO guest/free-mode bypass
-    await expect(page.getByTestId('auth-username-input')).toBeVisible();
-    await expect(page.getByTestId('auth-password-input')).toBeVisible();
-    await expect(page.getByTestId('auth-submit-btn')).toBeVisible();
+    await expect(getUsernameInput(page)).toBeVisible();
+    await expect(getPasswordInput(page)).toBeVisible();
+    await expect(getAuthSubmitBtn(page)).toBeVisible();
     await expect(page.getByTestId('paid-only-notice')).toBeVisible();
 
     await expect(page.locator('#auth-otp')).toHaveCount(0);
@@ -238,11 +303,11 @@ test.describe('Sentra Web Synthetic QA Health', () => {
       }
     });
 
-    await page.getByTestId('auth-username-input').fill('qa_invalid_user_000');
-    await page.getByTestId('auth-password-input').fill('WrongPass12345!');
-    await page.getByTestId('auth-submit-btn').click();
+    await getUsernameInput(page).fill('qa_invalid_user_000');
+    await getPasswordInput(page).fill('WrongPass12345!');
+    await getAuthSubmitBtn(page).click();
 
-    const errorAlert = page.locator('main [role="alert"]');
+    const errorAlert = getAuthErrorLocator(page);
     await expect(errorAlert).toBeVisible({ timeout: 15000 });
 
     const errorText = (await errorAlert.innerText()).trim();
@@ -250,7 +315,7 @@ test.describe('Sentra Web Synthetic QA Health', () => {
     expect(errorText).toMatch(AUTH_ERROR_PATTERN);
 
     // Must remain on login screen and never hit deprecated code-login / exchange-code endpoints
-    await expect(page.getByTestId('auth-username-input')).toBeVisible();
+    await expect(getUsernameInput(page)).toBeVisible();
     await expect(page.locator('aside nav')).toHaveCount(0);
     expect(authRequestUrls.some((u) => /\/code-login|\/exchange-code/i.test(u))).toBe(false);
 

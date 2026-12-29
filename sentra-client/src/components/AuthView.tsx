@@ -277,7 +277,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
                   className="mt-4 flex items-start gap-2.5 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs leading-5 text-rose-700 dark:text-rose-300"
                 >
                   <AlertCircle size={16} className="mt-0.5 shrink-0" />
-                  <span>{error}</span>
+                  <span data-testid="auth-error-message">{error}</span>
                 </div>
               )}
 
@@ -300,6 +300,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
                     />
                     <input
                       id="auth-username"
+                      name="username"
                       data-testid="auth-username-input"
                       type="text"
                       dir="ltr"
@@ -326,6 +327,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
                     />
                     <input
                       id="auth-password"
+                      name="password"
                       data-testid="auth-password-input"
                       type={showPassword ? 'text' : 'password'}
                       dir="ltr"

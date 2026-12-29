@@ -6,7 +6,8 @@ on:
       - main
     paths:
       - 'miniapp/**'
-      - 'sentra-client/public/**'
+      - 'sentra-client/**'
+      - '!sentra-client/src-tauri/**'
       - '.github/workflows/deploy-pages.yml'
   workflow_dispatch:
 
