@@ -24,7 +24,7 @@ import {
   SUBSCRIPTION_REQUIRED_MESSAGE_FA,
   isActivePaidSubscription,
 } from './paidAccess.ts';
-import { constantTimeEquals, sha256Hex } from './security.ts';
+import { constantTimeEquals, isValidEightDigitConnectCode, sha256Hex } from './security.ts';
 import { sanitizeTelegramPayload } from './telegramUtf8.ts';
 import {
   checkUpstashRateLimit,
@@ -40,6 +40,8 @@ export const PASSWORD_RESET_MAX_ATTEMPTS = 5;
 
 const OTP_RECORD_RE = /^otp_v1:([0-9a-f]{64}):(\d+)$/;
 const MAX_COOLDOWN_MAP_ENTRIES = 2_000;
+const OTP_MAX_ATTEMPTS_MESSAGE =
+  'تعداد تلاش‌های اشتباه به حداکثر رسید. کد تأیید باطل شد؛ لطفاً کد جدید دریافت کنید.';
 
 /**
  * Isolate-local resend cooldown map (used alongside Upstash Redis & D1 expiry timestamp
@@ -51,18 +53,19 @@ export function resetPasswordResetStateForTests(): void {
   resendCooldownMemory.clear();
 }
 
+const NO_STORE_JSON_HEADERS = {
+  'Content-Type': 'application/json; charset=utf-8',
+  'Cache-Control': 'no-store, no-cache, must-revalidate',
+} as const;
+
 function jsonResp(
-  data: unknown,
+  body: unknown,
   status = 200,
-  extraHeaders: Record<string, string> = {}
+  headers?: Record<string, string>
 ): Response {
-  return new Response(JSON.stringify(data), {
+  return Response.json(body, {
     status,
-    headers: {
-      'Content-Type': 'application/json; charset=utf-8',
-      'Cache-Control': 'no-store, no-cache, must-revalidate',
-      ...extraHeaders,
-    },
+    headers: headers ? { ...NO_STORE_JSON_HEADERS, ...headers } : NO_STORE_JSON_HEADERS,
   });
 }
 
@@ -84,6 +87,25 @@ function errorResp(
     status,
     extraHeaders
   );
+}
+
+function rateLimitedResp(
+  message: string,
+  retryAfterSec: number,
+  code = 'RATE_LIMITED'
+): Response {
+  return errorResp(
+    429,
+    message,
+    code,
+    { retry_after_seconds: retryAfterSec },
+    { 'Retry-After': String(retryAfterSec) }
+  );
+}
+
+function parseTelegramChatId(raw: unknown): number | null {
+  const id = Number(raw);
+  return Number.isSafeInteger(id) && id > 0 ? id : null;
 }
 
 /**
@@ -213,6 +235,22 @@ async function clearResendCooldown(env: Env, connectCode: string): Promise<void>
   await upstashDel(env, `pwreset:cd:${connectCode}`);
 }
 
+async function postTelegramMessage(
+  endpoint: string,
+  payload: Record<string, unknown>
+): Promise<{ ok: boolean; status: number }> {
+  const resp = await fetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(sanitizeTelegramPayload(payload, 'sendMessage')),
+  });
+  if (!resp.ok) {
+    return { ok: false, status: resp.status };
+  }
+  const parsed = (await resp.json().catch(() => null)) as { ok?: boolean } | null;
+  return { ok: parsed?.ok === true, status: resp.status };
+}
+
 /**
  * Sends a Telegram DM with HTML parse_mode and automatic plain-text fallback on Telegram HTTP 400 parse errors.
  */
@@ -226,52 +264,27 @@ async function sendTelegramPasswordResetMessage(
   if (!botToken) {
     return { ok: false, reason: 'not_configured' };
   }
-  if (!Number.isSafeInteger(chatId) || chatId <= 0) {
+  if (!parseTelegramChatId(chatId)) {
     return { ok: false, reason: 'delivery_failed' };
   }
 
   const endpoint = `https://api.telegram.org/bot${botToken}/sendMessage`;
   try {
-    const resp = await fetch(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(
-        sanitizeTelegramPayload(
-          {
-            chat_id: chatId,
-            text: htmlText,
-            parse_mode: 'HTML',
-            disable_web_page_preview: true,
-          },
-          'sendMessage'
-        )
-      ),
+    const primary = await postTelegramMessage(endpoint, {
+      chat_id: chatId,
+      text: htmlText,
+      parse_mode: 'HTML',
+      disable_web_page_preview: true,
     });
+    if (primary.ok) return { ok: true };
 
-    if (resp.ok) {
-      const parsed = (await resp.json().catch(() => null)) as { ok?: boolean } | null;
-      if (parsed?.ok === true) return { ok: true };
-    }
-
-    if (resp.status === 400) {
-      const retryResp = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(
-          sanitizeTelegramPayload(
-            {
-              chat_id: chatId,
-              text: plainFallbackText,
-              disable_web_page_preview: true,
-            },
-            'sendMessage'
-          )
-        ),
+    if (primary.status === 400) {
+      const fallback = await postTelegramMessage(endpoint, {
+        chat_id: chatId,
+        text: plainFallbackText,
+        disable_web_page_preview: true,
       });
-      if (retryResp.ok) {
-        const retryParsed = (await retryResp.json().catch(() => null)) as { ok?: boolean } | null;
-        if (retryParsed?.ok === true) return { ok: true };
-      }
+      if (fallback.ok) return { ok: true };
     }
 
     return { ok: false, reason: 'delivery_failed' };
@@ -294,6 +307,15 @@ interface ResetLookupRow {
   user_status: 'active' | 'suspended' | 'banned';
   auth_code: string | null;
   auth_code_expires_at: string | null;
+}
+
+async function clearStoredOtp(db: D1Database, userId: number): Promise<void> {
+  await db
+    .prepare(
+      'UPDATE users SET auth_code = NULL, auth_code_expires_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?'
+    )
+    .bind(userId)
+    .run();
 }
 
 async function lookupPaidUserByConnectCode(
@@ -326,73 +348,81 @@ async function lookupPaidUserByConnectCode(
     .first<ResetLookupRow>();
 }
 
-/**
- * POST /api/v1/auth/password-reset/request
- */
-export async function handlePasswordResetRequest(
-  request: Request,
+async function enforceResetRateLimits(
   env: Env,
-  clientIp: string
-): Promise<Response> {
-  const nowMs = Date.now();
-
+  clientIp: string,
+  nowMs: number,
+  options: { keyPrefix: string; maxRequests: number; upstashMessage: string }
+): Promise<Response | null> {
   const upstashRate = await checkUpstashRateLimit(env, {
-    key: `rl:auth:pwreset:req:${clientIp}`,
-    maxRequests: 10,
+    key: `${options.keyPrefix}:${clientIp}`,
+    maxRequests: options.maxRequests,
     windowSeconds: 300,
     nowMs,
   });
   if (!upstashRate.allowed) {
-    return errorResp(
-      429,
-      'تعداد درخواست‌های بازیابی رمز عبور بیش از حد مجاز است. لطفاً چند دقیقه دیگر تلاش کنید.',
-      'RATE_LIMITED',
-      { retry_after_seconds: upstashRate.retryAfterSec },
-      { 'Retry-After': String(upstashRate.retryAfterSec) }
-    );
+    return rateLimitedResp(options.upstashMessage, upstashRate.retryAfterSec);
   }
 
   const ipRate = checkAuthFailureRateLimit(clientIp, nowMs);
   if (!ipRate.allowed) {
-    return errorResp(
-      429,
+    return rateLimitedResp(
       'تعداد تلاش‌های ناموفق بیش از حد مجاز است. لطفاً یک دقیقه دیگر دوباره تلاش کنید.',
-      'RATE_LIMITED',
-      { retry_after_seconds: ipRate.retryAfterSec },
-      { 'Retry-After': String(ipRate.retryAfterSec) }
+      ipRate.retryAfterSec
     );
   }
 
+  return null;
+}
+
+async function parseResetBodyAndConnectCode(
+  request: Request,
+  clientIp: string,
+  nowMs: number
+): Promise<
+  | { ok: true; body: Record<string, unknown>; connectCode: string }
+  | { ok: false; response: Response }
+> {
   let body: Record<string, unknown>;
   try {
     body = (await request.json()) as Record<string, unknown>;
   } catch {
     recordAuthFailure(clientIp, nowMs);
-    return errorResp(400, 'بدنه درخواست معتبر نیست.', 'INVALID_BODY');
+    return { ok: false, response: errorResp(400, 'بدنه درخواست معتبر نیست.', 'INVALID_BODY') };
   }
 
   const connectCode = normalizeResetConnectCode(body.connect_code);
-  if (!/^\d{8}$/.test(connectCode)) {
+  if (!isValidEightDigitConnectCode(connectCode)) {
     recordAuthFailure(clientIp, nowMs);
-    return errorResp(
-      400,
-      'کد اتصال باید دقیقاً ۸ رقم عددی باشد.',
-      'INVALID_CONNECT_CODE'
-    );
+    return {
+      ok: false,
+      response: errorResp(400, 'کد اتصال باید دقیقاً ۸ رقم عددی باشد.', 'INVALID_CONNECT_CODE'),
+    };
   }
 
-  const row = await lookupPaidUserByConnectCode(env.DB, connectCode);
+  return { ok: true, body, connectCode };
+}
+
+async function resolveEligiblePaidResetUser(
+  db: D1Database,
+  connectCode: string,
+  clientIp: string,
+  nowMs: number
+): Promise<{ ok: true; row: ResetLookupRow } | { ok: false; response: Response }> {
+  const row = await lookupPaidUserByConnectCode(db, connectCode);
   if (!row) {
     recordAuthFailure(clientIp, nowMs);
-    return errorResp(
-      404,
-      'حساب کاربری با این کد ۸ رقمی یافت نشد.',
-      'SUBSCRIPTION_NOT_FOUND'
-    );
+    return {
+      ok: false,
+      response: errorResp(404, 'حساب کاربری با این کد ۸ رقمی یافت نشد.', 'SUBSCRIPTION_NOT_FOUND'),
+    };
   }
 
   if (row.user_status !== 'active') {
-    return errorResp(403, 'حساب کاربری شما تعلیق شده است.', 'ACCOUNT_SUSPENDED');
+    return {
+      ok: false,
+      response: errorResp(403, 'حساب کاربری شما تعلیق شده است.', 'ACCOUNT_SUSPENDED'),
+    };
   }
 
   const isPaid = isActivePaidSubscription(
@@ -405,11 +435,43 @@ export async function handlePasswordResetRequest(
     nowMs
   );
   if (!isPaid) {
-    return errorResp(403, SUBSCRIPTION_REQUIRED_MESSAGE_FA, SUBSCRIPTION_REQUIRED_CODE);
+    return {
+      ok: false,
+      response: errorResp(403, SUBSCRIPTION_REQUIRED_MESSAGE_FA, SUBSCRIPTION_REQUIRED_CODE),
+    };
   }
 
-  const telegramId = Number(row.telegram_id);
-  if (!Number.isSafeInteger(telegramId) || telegramId <= 0) {
+  return { ok: true, row };
+}
+
+/**
+ * POST /api/v1/auth/password-reset/request
+ */
+export async function handlePasswordResetRequest(
+  request: Request,
+  env: Env,
+  clientIp: string
+): Promise<Response> {
+  const nowMs = Date.now();
+
+  const rateLimited = await enforceResetRateLimits(env, clientIp, nowMs, {
+    keyPrefix: 'rl:auth:pwreset:req',
+    maxRequests: 10,
+    upstashMessage:
+      'تعداد درخواست‌های بازیابی رمز عبور بیش از حد مجاز است. لطفاً چند دقیقه دیگر تلاش کنید.',
+  });
+  if (rateLimited) return rateLimited;
+
+  const parsedInput = await parseResetBodyAndConnectCode(request, clientIp, nowMs);
+  if (!parsedInput.ok) return parsedInput.response;
+  const { connectCode } = parsedInput;
+
+  const eligible = await resolveEligiblePaidResetUser(env.DB, connectCode, clientIp, nowMs);
+  if (!eligible.ok) return eligible.response;
+  const { row } = eligible;
+
+  const telegramId = parseTelegramChatId(row.telegram_id);
+  if (!telegramId) {
     return errorResp(
       400,
       'حساب تلگرامی به این اشتراک متصل نیست. لطفاً از طریق پشتیبانی اقدام کنید.',
@@ -425,12 +487,10 @@ export async function handlePasswordResetRequest(
     nowMs
   );
   if (cooldownRemaining > 0) {
-    return errorResp(
-      429,
+    return rateLimitedResp(
       `کد تأیید اخیراً ارسال شده است. لطفاً ${cooldownRemaining} ثانیه دیگر دوباره تلاش کنید.`,
-      'COOLDOWN_ACTIVE',
-      { retry_after_seconds: cooldownRemaining },
-      { 'Retry-After': String(cooldownRemaining) }
+      cooldownRemaining,
+      'COOLDOWN_ACTIVE'
     );
   }
 
@@ -465,11 +525,7 @@ export async function handlePasswordResetRequest(
   const delivery = await sendTelegramPasswordResetMessage(env, telegramId, htmlMessage, plainMessage);
   if (!delivery.ok) {
     // Roll back stored OTP so user isn't locked out by an undelivered message
-    await env.DB.prepare(
-      'UPDATE users SET auth_code = NULL, auth_code_expires_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?'
-    )
-      .bind(row.user_id)
-      .run();
+    await clearStoredOtp(env.DB, row.user_id);
 
     if (delivery.reason === 'not_configured') {
       return errorResp(
@@ -505,46 +561,17 @@ export async function handlePasswordResetConfirm(
 ): Promise<Response> {
   const nowMs = Date.now();
 
-  const upstashRate = await checkUpstashRateLimit(env, {
-    key: `rl:auth:pwreset:confirm:${clientIp}`,
+  const rateLimited = await enforceResetRateLimits(env, clientIp, nowMs, {
+    keyPrefix: 'rl:auth:pwreset:confirm',
     maxRequests: 20,
-    windowSeconds: 300,
-    nowMs,
-  });
-  if (!upstashRate.allowed) {
-    return errorResp(
-      429,
+    upstashMessage:
       'تعداد تلاش‌های تأیید کد بیش از حد مجاز است. لطفاً چند دقیقه دیگر تلاش کنید.',
-      'RATE_LIMITED',
-      { retry_after_seconds: upstashRate.retryAfterSec },
-      { 'Retry-After': String(upstashRate.retryAfterSec) }
-    );
-  }
+  });
+  if (rateLimited) return rateLimited;
 
-  const ipRate = checkAuthFailureRateLimit(clientIp, nowMs);
-  if (!ipRate.allowed) {
-    return errorResp(
-      429,
-      'تعداد تلاش‌های ناموفق بیش از حد مجاز است. لطفاً یک دقیقه دیگر دوباره تلاش کنید.',
-      'RATE_LIMITED',
-      { retry_after_seconds: ipRate.retryAfterSec },
-      { 'Retry-After': String(ipRate.retryAfterSec) }
-    );
-  }
-
-  let body: Record<string, unknown>;
-  try {
-    body = (await request.json()) as Record<string, unknown>;
-  } catch {
-    recordAuthFailure(clientIp, nowMs);
-    return errorResp(400, 'بدنه درخواست معتبر نیست.', 'INVALID_BODY');
-  }
-
-  const connectCode = normalizeResetConnectCode(body.connect_code);
-  if (!/^\d{8}$/.test(connectCode)) {
-    recordAuthFailure(clientIp, nowMs);
-    return errorResp(400, 'کد اتصال باید دقیقاً ۸ رقم عددی باشد.', 'INVALID_CONNECT_CODE');
-  }
+  const parsedInput = await parseResetBodyAndConnectCode(request, clientIp, nowMs);
+  if (!parsedInput.ok) return parsedInput.response;
+  const { body, connectCode } = parsedInput;
 
   const otpCode = normalizeResetOtpCode(body.otp_code);
   if (!/^\d{4}$/.test(otpCode)) {
@@ -563,28 +590,9 @@ export async function handlePasswordResetConfirm(
     return errorResp(400, pwCheck.error, 'WEAK_PASSWORD');
   }
 
-  const row = await lookupPaidUserByConnectCode(env.DB, connectCode);
-  if (!row) {
-    recordAuthFailure(clientIp, nowMs);
-    return errorResp(404, 'حساب کاربری با این کد ۸ رقمی یافت نشد.', 'SUBSCRIPTION_NOT_FOUND');
-  }
-
-  if (row.user_status !== 'active') {
-    return errorResp(403, 'حساب کاربری شما تعلیق شده است.', 'ACCOUNT_SUSPENDED');
-  }
-
-  const isPaid = isActivePaidSubscription(
-    {
-      tier: row.tier,
-      plan_tier: row.plan_tier,
-      status: row.sub_status,
-      expires_at: row.expires_at,
-    },
-    nowMs
-  );
-  if (!isPaid) {
-    return errorResp(403, SUBSCRIPTION_REQUIRED_MESSAGE_FA, SUBSCRIPTION_REQUIRED_CODE);
-  }
+  const eligible = await resolveEligiblePaidResetUser(env.DB, connectCode, clientIp, nowMs);
+  if (!eligible.ok) return eligible.response;
+  const { row } = eligible;
 
   const parsedRecord = parseStoredOtpRecord(row.auth_code);
   if (!parsedRecord || !row.auth_code_expires_at) {
@@ -598,11 +606,7 @@ export async function handlePasswordResetConfirm(
 
   const expiresAtMs = parseUtcTimestampMs(row.auth_code_expires_at);
   if (!Number.isFinite(expiresAtMs) || expiresAtMs <= nowMs) {
-    await env.DB.prepare(
-      'UPDATE users SET auth_code = NULL, auth_code_expires_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?'
-    )
-      .bind(row.user_id)
-      .run();
+    await clearStoredOtp(env.DB, row.user_id);
     return errorResp(
       400,
       'کد تأیید منقضی شده است. لطفاً دوباره کد جدید دریافت کنید.',
@@ -611,17 +615,9 @@ export async function handlePasswordResetConfirm(
   }
 
   if (parsedRecord.attempts >= PASSWORD_RESET_MAX_ATTEMPTS) {
-    await env.DB.prepare(
-      'UPDATE users SET auth_code = NULL, auth_code_expires_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?'
-    )
-      .bind(row.user_id)
-      .run();
+    await clearStoredOtp(env.DB, row.user_id);
     recordAuthFailure(clientIp, nowMs);
-    return errorResp(
-      401,
-      'تعداد تلاش‌های اشتباه به حداکثر رسید. کد تأیید باطل شد؛ لطفاً کد جدید دریافت کنید.',
-      'OTP_MAX_ATTEMPTS'
-    );
+    return errorResp(401, OTP_MAX_ATTEMPTS_MESSAGE, 'OTP_MAX_ATTEMPTS');
   }
 
   const computedHash = await computeOtpHash({
@@ -636,17 +632,10 @@ export async function handlePasswordResetConfirm(
     recordAuthFailure(clientIp, nowMs);
     const nextAttempts = parsedRecord.attempts + 1;
     if (nextAttempts >= PASSWORD_RESET_MAX_ATTEMPTS) {
-      await env.DB.prepare(
-        'UPDATE users SET auth_code = NULL, auth_code_expires_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?'
-      )
-        .bind(row.user_id)
-        .run();
-      return errorResp(
-        401,
-        'تعداد تلاش‌های اشتباه به حداکثر رسید. کد تأیید باطل شد؛ لطفاً کد جدید دریافت کنید.',
-        'OTP_MAX_ATTEMPTS',
-        { remaining_attempts: 0 }
-      );
+      await clearStoredOtp(env.DB, row.user_id);
+      return errorResp(401, OTP_MAX_ATTEMPTS_MESSAGE, 'OTP_MAX_ATTEMPTS', {
+        remaining_attempts: 0,
+      });
     }
 
     const updatedRecord = formatStoredOtpRecord(parsedRecord.hashHex, nextAttempts);
@@ -679,8 +668,8 @@ export async function handlePasswordResetConfirm(
   clearAuthFailures(clientIp);
   await clearResendCooldown(env, connectCode);
 
-  const telegramId = Number(row.telegram_id);
-  if (Number.isSafeInteger(telegramId) && telegramId > 0) {
+  const telegramId = parseTelegramChatId(row.telegram_id);
+  if (telegramId) {
     const confirmText = '✅ رمز عبور حساب SentraVPN شما با موفقیت تغییر یافت.';
     const notifyTask = sendTelegramPasswordResetMessage(env, telegramId, confirmText, confirmText);
     if (ctx && typeof ctx.waitUntil === 'function') {

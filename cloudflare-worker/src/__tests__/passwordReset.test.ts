@@ -131,16 +131,49 @@ async function seedPaidAndFreeUsers(sqlite: DatabaseSync) {
   return { paidId, freeId, expId };
 }
 
-test('generateFourDigitOtp always produces 4-digit codes in range 1000..9999', () => {
-  for (let i = 0; i < 200; i += 1) {
-    const code = generateFourDigitOtp();
-    assert.match(code, /^\d{4}$/);
-    const num = Number(code);
-    assert.ok(num >= 1000 && num <= 9999, `OTP out of range: ${code}`);
-  }
-});
+interface PasswordResetTestHarness {
+  env: Env;
+  ctx: ExecutionContext;
+  sqlite: DatabaseSync;
+  tgCalls: CapturedTelegramCall[];
+  paidId: number;
+  freeId: number;
+  expId: number;
+  postAuth: (endpointPath: string, payload: Record<string, unknown>, ip: string) => Promise<Response>;
+  postResetRequest: (connectCode: string, ip: string) => Promise<Response>;
+  postResetConfirm: (
+    payload: {
+      connect_code: string;
+      otp_code: string;
+      new_password: string;
+      confirm_password: string;
+    },
+    ip: string
+  ) => Promise<Response>;
+  cleanup: () => void;
+}
 
-test('password-reset/request sends 4-digit OTP to Telegram, stores hashed OTP only, and enforces 60s cooldown', async () => {
+const TEST_BASE_URL = 'https://pol.cyberservice.sbs';
+
+function postResetEndpoint(
+  env: Env,
+  ctx: ExecutionContext,
+  endpointPath: string,
+  payload: Record<string, unknown>,
+  ip: string
+): Promise<Response> {
+  return routeRequest(
+    new Request(`${TEST_BASE_URL}${endpointPath}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': ip },
+      body: JSON.stringify(payload),
+    }),
+    env,
+    ctx
+  );
+}
+
+async function createPasswordResetTestEnv(): Promise<PasswordResetTestHarness> {
   resetAllWorkerCachesForTests();
   resetAuthRateLimitsForTests();
   resetUpstashFallbackForTests();
@@ -152,23 +185,59 @@ test('password-reset/request sends 4-digit OTP to Telegram, stores hashed OTP on
   const env = {
     DB: db,
     TELEGRAM_BOT_TOKEN: '123456:test-bot-token',
-    PUBLIC_BASE_URL: 'https://pol.cyberservice.sbs',
+    PUBLIC_BASE_URL: TEST_BASE_URL,
   } as unknown as Env;
   const ctx = {} as ExecutionContext;
+  const { paidId, freeId, expId } = await seedPaidAndFreeUsers(sqlite);
 
+  const postAuth = (endpointPath: string, payload: Record<string, unknown>, ip: string) =>
+    postResetEndpoint(env, ctx, endpointPath, payload, ip);
+
+  return {
+    env,
+    ctx,
+    sqlite,
+    tgCalls,
+    paidId,
+    freeId,
+    expId,
+    postAuth,
+    postResetRequest: (connectCode: string, ip: string) =>
+      postAuth('/api/v1/auth/password-reset/request', { connect_code: connectCode }, ip),
+    postResetConfirm: (payload, ip) => postAuth('/api/v1/auth/password-reset/confirm', payload, ip),
+    cleanup: () => {
+      restoreFetch();
+      resetPasswordResetStateForTests();
+      resetAuthRateLimitsForTests();
+      sqlite.close();
+    },
+  };
+}
+
+async function withPasswordResetEnv(
+  run: (harness: PasswordResetTestHarness) => Promise<void>
+): Promise<void> {
+  const harness = await createPasswordResetTestEnv();
   try {
-    const { paidId } = await seedPaidAndFreeUsers(sqlite);
+    await run(harness);
+  } finally {
+    harness.cleanup();
+  }
+}
 
+test('generateFourDigitOtp always produces 4-digit codes in range 1000..9999', () => {
+  for (let i = 0; i < 200; i += 1) {
+    const code = generateFourDigitOtp();
+    assert.match(code, /^\d{4}$/);
+    const num = Number(code);
+    assert.ok(num >= 1000 && num <= 9999, `OTP out of range: ${code}`);
+  }
+});
+
+test('password-reset/request sends 4-digit OTP to Telegram, stores hashed OTP only, and enforces 60s cooldown', async () => {
+  await withPasswordResetEnv(async ({ sqlite, tgCalls, paidId, postResetRequest }) => {
     // Accepts spaced/dashed 8-digit code cleanly
-    const res1 = await routeRequest(
-      new Request('https://pol.cyberservice.sbs/api/v1/auth/password-reset/request', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.10' },
-        body: JSON.stringify({ connect_code: '8844-2211' }),
-      }),
-      env,
-      ctx
-    );
+    const res1 = await postResetRequest('8844-2211', '198.51.100.10');
     assert.equal(res1.status, 200);
     const body1 = (await res1.json()) as {
       success: boolean;
@@ -194,377 +263,195 @@ test('password-reset/request sends 4-digit OTP to Telegram, stores hashed OTP on
     assert.ok(Date.parse(userRow.auth_code_expires_at) > Date.now() + 240_000);
 
     // Immediate resend is blocked by 60-second cooldown
-    const res2 = await routeRequest(
-      new Request('https://pol.cyberservice.sbs/api/v1/auth/password-reset/request', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.11' },
-        body: JSON.stringify({ connect_code: '88442211' }),
-      }),
-      env,
-      ctx
-    );
+    const res2 = await postResetRequest('88442211', '198.51.100.11');
     assert.equal(res2.status, 429);
     const body2 = (await res2.json()) as { code?: string; retry_after_seconds?: number };
     assert.equal(body2.code, 'COOLDOWN_ACTIVE');
     assert.ok((body2.retry_after_seconds ?? 0) > 0 && (body2.retry_after_seconds ?? 0) <= 60);
     assert.equal(tgCalls.length, 1, 'Cooldown must prevent sending a duplicate Telegram OTP');
-  } finally {
-    restoreFetch();
-    resetPasswordResetStateForTests();
-    resetAuthRateLimitsForTests();
-    sqlite.close();
-  }
+  });
 });
 
 test('password-reset/confirm increments wrong OTP attempts and wipes auth_code after 5 wrong tries', async () => {
-  resetAllWorkerCachesForTests();
-  resetAuthRateLimitsForTests();
-  resetUpstashFallbackForTests();
-  resetPasswordResetStateForTests();
+  await withPasswordResetEnv(
+    async ({ sqlite, tgCalls, paidId, postResetRequest, postResetConfirm }) => {
+      const reqRes = await postResetRequest('88442211', '198.51.100.20');
+      assert.equal(reqRes.status, 200);
+      const realOtp = extractOtpFromTelegramHtml(tgCalls[0]!.text);
+      const wrongOtp = realOtp === '9999' ? '1111' : '9999';
+      const wrongPayload = {
+        connect_code: '88442211',
+        otp_code: wrongOtp,
+        new_password: 'NewStrongPassword9',
+        confirm_password: 'NewStrongPassword9',
+      };
 
-  const { db, sqlite } = createSqliteD1();
-  const tgCalls: CapturedTelegramCall[] = [];
-  const restoreFetch = mockTelegramFetch(tgCalls);
-  const env = {
-    DB: db,
-    TELEGRAM_BOT_TOKEN: '123456:test-bot-token',
-  } as unknown as Env;
-  const ctx = {} as ExecutionContext;
+      // First 4 wrong attempts increment counter and keep auth_code active
+      for (let attempt = 1; attempt <= 4; attempt += 1) {
+        const res = await postResetConfirm(wrongPayload, '198.51.100.21');
+        assert.equal(res.status, 401);
+        const data = (await res.json()) as { code?: string; remaining_attempts?: number };
+        assert.equal(data.code, 'OTP_INVALID');
+        assert.equal(data.remaining_attempts, 5 - attempt);
 
-  try {
-    const { paidId } = await seedPaidAndFreeUsers(sqlite);
+        const row = sqlite
+          .prepare('SELECT auth_code FROM users WHERE id = ?')
+          .get(paidId) as { auth_code: string };
+        assert.ok(row.auth_code.endsWith(`:${attempt}`));
+      }
 
-    const reqRes = await routeRequest(
-      new Request('https://pol.cyberservice.sbs/api/v1/auth/password-reset/request', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.20' },
-        body: JSON.stringify({ connect_code: '88442211' }),
-      }),
-      env,
-      ctx
-    );
-    assert.equal(reqRes.status, 200);
-    const realOtp = extractOtpFromTelegramHtml(tgCalls[0]!.text);
-    const wrongOtp = realOtp === '9999' ? '1111' : '9999';
+      // 5th wrong attempt wipes auth_code immediately
+      const fifthRes = await postResetConfirm(wrongPayload, '198.51.100.21');
+      assert.equal(fifthRes.status, 401);
+      assert.equal(((await fifthRes.json()) as { code?: string }).code, 'OTP_MAX_ATTEMPTS');
 
-    // First 4 wrong attempts increment counter and keep auth_code active
-    for (let attempt = 1; attempt <= 4; attempt += 1) {
-      const res = await routeRequest(
-        new Request('https://pol.cyberservice.sbs/api/v1/auth/password-reset/confirm', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.21' },
-          body: JSON.stringify({
-            connect_code: '88442211',
-            otp_code: wrongOtp,
-            new_password: 'NewStrongPassword9',
-            confirm_password: 'NewStrongPassword9',
-          }),
-        }),
-        env,
-        ctx
+      const wipedRow = sqlite
+        .prepare('SELECT auth_code, auth_code_expires_at FROM users WHERE id = ?')
+        .get(paidId) as { auth_code: string | null; auth_code_expires_at: string | null };
+      assert.equal(wipedRow.auth_code, null);
+      assert.equal(wipedRow.auth_code_expires_at, null);
+
+      // Even using the real OTP from a fresh IP now fails because the code was wiped
+      const retryReal = await postResetConfirm(
+        { ...wrongPayload, otp_code: realOtp },
+        '198.51.100.22'
       );
-      assert.equal(res.status, 401);
-      const data = (await res.json()) as { code?: string; remaining_attempts?: number };
-      assert.equal(data.code, 'OTP_INVALID');
-      assert.equal(data.remaining_attempts, 5 - attempt);
-
-      const row = sqlite
-        .prepare('SELECT auth_code FROM users WHERE id = ?')
-        .get(paidId) as { auth_code: string };
-      assert.ok(row.auth_code.endsWith(`:${attempt}`));
+      assert.equal(retryReal.status, 400);
+      assert.equal(((await retryReal.json()) as { code?: string }).code, 'OTP_NOT_FOUND');
     }
-
-    // 5th wrong attempt wipes auth_code immediately
-    const fifthRes = await routeRequest(
-      new Request('https://pol.cyberservice.sbs/api/v1/auth/password-reset/confirm', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.21' },
-        body: JSON.stringify({
-          connect_code: '88442211',
-          otp_code: wrongOtp,
-          new_password: 'NewStrongPassword9',
-          confirm_password: 'NewStrongPassword9',
-        }),
-      }),
-      env,
-      ctx
-    );
-    assert.equal(fifthRes.status, 401);
-    assert.equal(((await fifthRes.json()) as { code?: string }).code, 'OTP_MAX_ATTEMPTS');
-
-    const wipedRow = sqlite
-      .prepare('SELECT auth_code, auth_code_expires_at FROM users WHERE id = ?')
-      .get(paidId) as { auth_code: string | null; auth_code_expires_at: string | null };
-    assert.equal(wipedRow.auth_code, null);
-    assert.equal(wipedRow.auth_code_expires_at, null);
-
-    // Even using the real OTP from a fresh IP now fails because the code was wiped
-    const retryReal = await routeRequest(
-      new Request('https://pol.cyberservice.sbs/api/v1/auth/password-reset/confirm', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.22' },
-        body: JSON.stringify({
-          connect_code: '88442211',
-          otp_code: realOtp,
-          new_password: 'NewStrongPassword9',
-          confirm_password: 'NewStrongPassword9',
-        }),
-      }),
-      env,
-      ctx
-    );
-    assert.equal(retryReal.status, 400);
-    assert.equal(((await retryReal.json()) as { code?: string }).code, 'OTP_NOT_FOUND');
-  } finally {
-    restoreFetch();
-    resetPasswordResetStateForTests();
-    resetAuthRateLimitsForTests();
-    sqlite.close();
-  }
+  );
 });
 
 test('password-reset/confirm rejects expired OTP (>5 min) cleanly and clears auth_code', async () => {
-  resetAllWorkerCachesForTests();
-  resetAuthRateLimitsForTests();
-  resetUpstashFallbackForTests();
-  resetPasswordResetStateForTests();
+  await withPasswordResetEnv(
+    async ({ sqlite, tgCalls, paidId, postResetRequest, postResetConfirm }) => {
+      const reqRes = await postResetRequest('88442211', '198.51.100.30');
+      assert.equal(reqRes.status, 200);
+      const otp = extractOtpFromTelegramHtml(tgCalls[0]!.text);
 
-  const { db, sqlite } = createSqliteD1();
-  const tgCalls: CapturedTelegramCall[] = [];
-  const restoreFetch = mockTelegramFetch(tgCalls);
-  const env = {
-    DB: db,
-    TELEGRAM_BOT_TOKEN: '123456:test-bot-token',
-  } as unknown as Env;
-  const ctx = {} as ExecutionContext;
+      // Backdate auth_code_expires_at beyond 5 minutes in the past
+      const expiredIso = new Date(Date.now() - 60_000).toISOString();
+      sqlite
+        .prepare('UPDATE users SET auth_code_expires_at = ? WHERE id = ?')
+        .run(expiredIso, paidId);
 
-  try {
-    const { paidId } = await seedPaidAndFreeUsers(sqlite);
-
-    const reqRes = await routeRequest(
-      new Request('https://pol.cyberservice.sbs/api/v1/auth/password-reset/request', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.30' },
-        body: JSON.stringify({ connect_code: '88442211' }),
-      }),
-      env,
-      ctx
-    );
-    assert.equal(reqRes.status, 200);
-    const otp = extractOtpFromTelegramHtml(tgCalls[0]!.text);
-
-    // Backdate auth_code_expires_at beyond 5 minutes in the past
-    const expiredIso = new Date(Date.now() - 60_000).toISOString();
-    sqlite
-      .prepare('UPDATE users SET auth_code_expires_at = ? WHERE id = ?')
-      .run(expiredIso, paidId);
-
-    const confirmRes = await routeRequest(
-      new Request('https://pol.cyberservice.sbs/api/v1/auth/password-reset/confirm', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.31' },
-        body: JSON.stringify({
+      const confirmRes = await postResetConfirm(
+        {
           connect_code: '88442211',
           otp_code: otp,
           new_password: 'FreshPassword2026',
           confirm_password: 'FreshPassword2026',
-        }),
-      }),
-      env,
-      ctx
-    );
-    assert.equal(confirmRes.status, 400);
-    assert.equal(((await confirmRes.json()) as { code?: string }).code, 'OTP_EXPIRED');
+        },
+        '198.51.100.31'
+      );
+      assert.equal(confirmRes.status, 400);
+      assert.equal(((await confirmRes.json()) as { code?: string }).code, 'OTP_EXPIRED');
 
-    const cleared = sqlite
-      .prepare('SELECT auth_code, auth_code_expires_at FROM users WHERE id = ?')
-      .get(paidId) as { auth_code: string | null; auth_code_expires_at: string | null };
-    assert.equal(cleared.auth_code, null);
-    assert.equal(cleared.auth_code_expires_at, null);
-  } finally {
-    restoreFetch();
-    resetPasswordResetStateForTests();
-    resetAuthRateLimitsForTests();
-    sqlite.close();
-  }
+      const cleared = sqlite
+        .prepare('SELECT auth_code, auth_code_expires_at FROM users WHERE id = ?')
+        .get(paidId) as { auth_code: string | null; auth_code_expires_at: string | null };
+      assert.equal(cleared.auth_code, null);
+      assert.equal(cleared.auth_code_expires_at, null);
+    }
+  );
 });
 
 test('password-reset/confirm updates password_hash, clears auth_code, bumps account_rev, notifies Telegram, and unlocks login with new password', async () => {
-  resetAllWorkerCachesForTests();
-  resetAuthRateLimitsForTests();
-  resetUpstashFallbackForTests();
-  resetPasswordResetStateForTests();
+  await withPasswordResetEnv(
+    async ({ sqlite, tgCalls, paidId, postAuth, postResetRequest, postResetConfirm }) => {
+      const reqRes = await postResetRequest('88442211', '198.51.100.40');
+      assert.equal(reqRes.status, 200);
+      const otp = extractOtpFromTelegramHtml(tgCalls[0]!.text);
 
-  const { db, sqlite } = createSqliteD1();
-  const tgCalls: CapturedTelegramCall[] = [];
-  const restoreFetch = mockTelegramFetch(tgCalls);
-  const env = {
-    DB: db,
-    TELEGRAM_BOT_TOKEN: '123456:test-bot-token',
-    PUBLIC_BASE_URL: 'https://pol.cyberservice.sbs',
-  } as unknown as Env;
-  const ctx = {} as ExecutionContext;
-
-  try {
-    const { paidId } = await seedPaidAndFreeUsers(sqlite);
-
-    const reqRes = await routeRequest(
-      new Request('https://pol.cyberservice.sbs/api/v1/auth/password-reset/request', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.40' },
-        body: JSON.stringify({ connect_code: '88442211' }),
-      }),
-      env,
-      ctx
-    );
-    assert.equal(reqRes.status, 200);
-    const otp = extractOtpFromTelegramHtml(tgCalls[0]!.text);
-
-    // Mismatched passwords rejected without burning OTP
-    const mismatchRes = await routeRequest(
-      new Request('https://pol.cyberservice.sbs/api/v1/auth/password-reset/confirm', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.41' },
-        body: JSON.stringify({
+      // Mismatched passwords rejected without burning OTP
+      const mismatchRes = await postResetConfirm(
+        {
           connect_code: '88442211',
           otp_code: otp,
           new_password: 'NewStrongPass42',
           confirm_password: 'DifferentPass42',
-        }),
-      }),
-      env,
-      ctx
-    );
-    assert.equal(mismatchRes.status, 400);
-    assert.equal(((await mismatchRes.json()) as { code?: string }).code, 'PASSWORD_MISMATCH');
+        },
+        '198.51.100.41'
+      );
+      assert.equal(mismatchRes.status, 400);
+      assert.equal(((await mismatchRes.json()) as { code?: string }).code, 'PASSWORD_MISMATCH');
 
-    // Valid OTP + matching strong password succeeds
-    const confirmRes = await routeRequest(
-      new Request('https://pol.cyberservice.sbs/api/v1/auth/password-reset/confirm', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.41' },
-        body: JSON.stringify({
+      // Valid OTP + matching strong password succeeds
+      const confirmRes = await postResetConfirm(
+        {
           connect_code: '88442211',
           otp_code: otp,
           new_password: 'NewStrongPass42',
           confirm_password: 'NewStrongPass42',
-        }),
-      }),
-      env,
-      ctx
-    );
-    assert.equal(confirmRes.status, 200);
-    const confirmBody = (await confirmRes.json()) as { success: boolean; username: string | null };
-    assert.equal(confirmBody.success, true);
-    assert.equal(confirmBody.username, 'paid_reset_user');
+        },
+        '198.51.100.41'
+      );
+      assert.equal(confirmRes.status, 200);
+      const confirmBody = (await confirmRes.json()) as { success: boolean; username: string | null };
+      assert.equal(confirmBody.success, true);
+      assert.equal(confirmBody.username, 'paid_reset_user');
 
-    // Verify DB state: password updated, OTP cleared, account_rev incremented
-    const userAfter = sqlite
-      .prepare('SELECT password_hash, auth_code, auth_code_expires_at FROM users WHERE id = ?')
-      .get(paidId) as {
-      password_hash: string;
-      auth_code: string | null;
-      auth_code_expires_at: string | null;
-    };
-    assert.equal(userAfter.auth_code, null);
-    assert.equal(userAfter.auth_code_expires_at, null);
-    assert.equal(await verifyPassword('NewStrongPass42', userAfter.password_hash), true);
-    assert.equal(await verifyPassword('OldStrongPass1', userAfter.password_hash), false);
+      // Verify DB state: password updated, OTP cleared, account_rev incremented
+      const userAfter = sqlite
+        .prepare('SELECT password_hash, auth_code, auth_code_expires_at FROM users WHERE id = ?')
+        .get(paidId) as {
+        password_hash: string;
+        auth_code: string | null;
+        auth_code_expires_at: string | null;
+      };
+      assert.equal(userAfter.auth_code, null);
+      assert.equal(userAfter.auth_code_expires_at, null);
+      assert.equal(await verifyPassword('NewStrongPass42', userAfter.password_hash), true);
+      assert.equal(await verifyPassword('OldStrongPass1', userAfter.password_hash), false);
 
-    const subAfter = sqlite
-      .prepare('SELECT account_rev FROM subscriptions WHERE user_id = ?')
-      .get(paidId) as { account_rev: number };
-    assert.equal(subAfter.account_rev, 4);
+      const subAfter = sqlite
+        .prepare('SELECT account_rev FROM subscriptions WHERE user_id = ?')
+        .get(paidId) as { account_rev: number };
+      assert.equal(subAfter.account_rev, 4);
 
-    // Telegram received confirmation DM
-    assert.equal(tgCalls.length, 2);
-    assert.equal(tgCalls[1]!.chat_id, 777001);
-    assert.ok(tgCalls[1]!.text.includes('رمز عبور حساب SentraVPN شما با موفقیت تغییر یافت'));
+      // Telegram received confirmation DM
+      assert.equal(tgCalls.length, 2);
+      assert.equal(tgCalls[1]!.chat_id, 777001);
+      assert.ok(tgCalls[1]!.text.includes('رمز عبور حساب SentraVPN شما با موفقیت تغییر یافت'));
 
-    // Subsequent login with old password fails, login with new password succeeds
-    const oldLogin = await routeRequest(
-      new Request('https://pol.cyberservice.sbs/api/v1/auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.42' },
-        body: JSON.stringify({ username: 'paid_reset_user', password: 'OldStrongPass1' }),
-      }),
-      env,
-      ctx
-    );
-    assert.equal(oldLogin.status, 401);
+      // Subsequent login with old password fails, login with new password succeeds
+      const oldLogin = await postAuth(
+        '/api/v1/auth/login',
+        { username: 'paid_reset_user', password: 'OldStrongPass1' },
+        '198.51.100.42'
+      );
+      assert.equal(oldLogin.status, 401);
 
-    const newLogin = await routeRequest(
-      new Request('https://pol.cyberservice.sbs/api/v1/auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.42' },
-        body: JSON.stringify({ username: 'paid_reset_user', password: 'NewStrongPass42' }),
-      }),
-      env,
-      ctx
-    );
-    assert.equal(newLogin.status, 200);
-  } finally {
-    restoreFetch();
-    resetPasswordResetStateForTests();
-    resetAuthRateLimitsForTests();
-    sqlite.close();
-  }
+      const newLogin = await postAuth(
+        '/api/v1/auth/login',
+        { username: 'paid_reset_user', password: 'NewStrongPass42' },
+        '198.51.100.42'
+      );
+      assert.equal(newLogin.status, 200);
+    }
+  );
 });
 
 test('password-reset rejects free and expired subscriptions with 403 SUBSCRIPTION_REQUIRED', async () => {
-  resetAllWorkerCachesForTests();
-  resetAuthRateLimitsForTests();
-  resetUpstashFallbackForTests();
-  resetPasswordResetStateForTests();
-
-  const { db, sqlite } = createSqliteD1();
-  const tgCalls: CapturedTelegramCall[] = [];
-  const restoreFetch = mockTelegramFetch(tgCalls);
-  const env = {
-    DB: db,
-    TELEGRAM_BOT_TOKEN: '123456:test-bot-token',
-  } as unknown as Env;
-  const ctx = {} as ExecutionContext;
-
-  try {
-    await seedPaidAndFreeUsers(sqlite);
-
+  await withPasswordResetEnv(async ({ tgCalls, postResetRequest, postResetConfirm }) => {
     for (const connectCode of ['11223344', '99887766']) {
-      const reqRes = await routeRequest(
-        new Request('https://pol.cyberservice.sbs/api/v1/auth/password-reset/request', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.50' },
-          body: JSON.stringify({ connect_code: connectCode }),
-        }),
-        env,
-        ctx
-      );
+      const reqRes = await postResetRequest(connectCode, '198.51.100.50');
       assert.equal(reqRes.status, 403, `Expected 403 for ${connectCode}`);
       assert.equal(((await reqRes.json()) as { code?: string }).code, SUBSCRIPTION_REQUIRED_CODE);
 
-      const confRes = await routeRequest(
-        new Request('https://pol.cyberservice.sbs/api/v1/auth/password-reset/confirm', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.51' },
-          body: JSON.stringify({
-            connect_code: connectCode,
-            otp_code: '1234',
-            new_password: 'NewStrongPass42',
-            confirm_password: 'NewStrongPass42',
-          }),
-        }),
-        env,
-        ctx
+      const confRes = await postResetConfirm(
+        {
+          connect_code: connectCode,
+          otp_code: '1234',
+          new_password: 'NewStrongPass42',
+          confirm_password: 'NewStrongPass42',
+        },
+        '198.51.100.51'
       );
       assert.equal(confRes.status, 403, `Expected 403 on confirm for ${connectCode}`);
       assert.equal(((await confRes.json()) as { code?: string }).code, SUBSCRIPTION_REQUIRED_CODE);
     }
 
     assert.equal(tgCalls.length, 0, 'No Telegram OTP should be sent for unpaid or expired users');
-  } finally {
-    restoreFetch();
-    resetPasswordResetStateForTests();
-    resetAuthRateLimitsForTests();
-    sqlite.close();
-  }
+  });
 });
