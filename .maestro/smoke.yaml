@@ -1,57 +1,120 @@
 appId: com.sentra.connect
 name: SentraVPN Android Smoke & Navigation E2E
+env:
+  TEST_USERNAME: ""
+  TEST_PASSWORD: ""
 ---
-# 1. Fresh launch and verify WebView renders main screen (no crash or blank screen)
+# 1. Fresh launch and verify paid-only Username + Password Login screen (AuthView)
 - launchApp:
     clearState: true
     stopApp: true
 
 - extendedWaitUntil:
     visible:
-      text: ".*(Sentra|خانه|Home|اتصال|Connect).*"
+      text: ".*(ورود کاربری|Sign In|نام کاربری|Username).*"
     timeout: 25000
 
-- takeScreenshot: "01-home-screen"
+- assertVisible:
+    text: ".*(نام کاربری|Username).*"
 
-# 2. Trigger initial node refresh if visible on Home
-- tapOn:
-    text: ".*(بروزرسانی|Refresh).*"
-    optional: true
+- assertVisible:
+    text: ".*(رمز عبور|Password).*"
 
-# 3. Navigate to Servers & Profiles view and verify nodes/profile screen renders
-- tapOn:
-    text: ".*(سرورها|Servers|پروفایل).*"
+- takeScreenshot: "01-login-screen"
 
-- extendedWaitUntil:
-    visible:
-      text: ".*(سرور|پروفایل|Server|Profile|Auto|خودکار|بروزرسانی|Refresh).*"
-    timeout: 12000
-
-- takeScreenshot: "02-profiles-screen"
-
-# 4. Trigger node refresh from Profiles view
-- tapOn:
-    text: ".*(بروزرسانی|Refresh).*"
-    optional: true
-
-# 5. Navigate to Settings view and verify core settings controls render
-- tapOn:
-    text: ".*(تنظیمات|Settings).*"
-
-- extendedWaitUntil:
-    visible:
-      text: ".*(تنظیمات|Settings|زبان|Language|DNS|پوسته|Theme).*"
-    timeout: 12000
-
-- takeScreenshot: "03-settings-screen"
-
-# 6. Return to Home view and confirm app stays responsive
-- tapOn:
-    text: ".*(خانه|Home).*"
-
-- extendedWaitUntil:
-    visible:
-      text: ".*(اتصال|Connect|Sentra).*"
+# 2. Verify Forgot Password recovery flow opens cleanly via 8-digit connect code UI
+- scrollUntilVisible:
+    element:
+      text: ".*(فراموشی رمز عبور|Forgot password).*"
+    direction: DOWN
     timeout: 10000
+    centerElement: true
 
-- takeScreenshot: "04-home-return"
+- tapOn:
+    text: ".*(فراموشی رمز عبور|Forgot password).*"
+
+- extendedWaitUntil:
+    visible:
+      text: ".*(بازیابی رمز عبور|Reset Password|کد ۸ رقمی|8-Digit|دریافت کد تأیید|Send Verification Code).*"
+    timeout: 12000
+
+- takeScreenshot: "02-forgot-password-screen"
+
+# 3. Navigate back to the Login screen and confirm UI remains responsive
+- scrollUntilVisible:
+    element:
+      text: ".*(بازگشت به صفحه ورود|Back to Sign In).*"
+    direction: DOWN
+    timeout: 10000
+    centerElement: true
+
+- tapOn:
+    text: ".*(بازگشت به صفحه ورود|Back to Sign In).*"
+
+- extendedWaitUntil:
+    visible:
+      text: ".*(ورود کاربری|Sign In|نام کاربری|Username).*"
+    timeout: 12000
+
+# 4. Optional authenticated dashboard navigation when test credentials are provided via CI secrets
+- runFlow:
+    when:
+      true: ${TEST_USERNAME.trim().length > 0 && TEST_PASSWORD.trim().length > 0}
+    commands:
+      - scrollUntilVisible:
+          element:
+            text: "^(نام کاربری|Username)$"
+          direction: UP
+          timeout: 10000
+          centerElement: true
+
+      - tapOn:
+          text: "^(نام کاربری|Username)$"
+      - inputText: ${TEST_USERNAME}
+
+      - tapOn:
+          text: "^(رمز عبور|Password)$"
+      - inputText: ${TEST_PASSWORD}
+
+      - hideKeyboard
+
+      - tapOn:
+          text: "^(ورود کاربری|Sign In)$"
+          index: 1
+
+      - extendedWaitUntil:
+          visible:
+            text: ".*(سرورها|Servers|پروفایل).*"
+          timeout: 25000
+
+      - takeScreenshot: "03-authenticated-dashboard"
+
+      - tapOn:
+          text: ".*(سرورها|Servers|پروفایل).*"
+
+      - extendedWaitUntil:
+          visible:
+            text: ".*(سرور|پروفایل|Server|Profile|Auto|خودکار|بروزرسانی|Refresh).*"
+          timeout: 12000
+
+      - takeScreenshot: "04-profiles-screen"
+
+      - tapOn:
+          text: ".*(تنظیمات|Settings).*"
+
+      - extendedWaitUntil:
+          visible:
+            text: ".*(تنظیمات|Settings|زبان|Language|DNS|پوسته|Theme).*"
+          timeout: 12000
+
+      - takeScreenshot: "05-settings-screen"
+
+      - tapOn:
+          text: ".*(خانه|Home).*"
+
+      - extendedWaitUntil:
+          visible:
+            text: ".*(اتصال|Connect|Sentra).*"
+          timeout: 10000
+
+      - takeScreenshot: "06-home-return"

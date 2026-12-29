@@ -233,6 +233,9 @@ jobs:
 
       - name: Run Maestro E2E & Logcat Crash Gate on Android Emulator
         uses: reactivecircus/android-emulator-runner@v2
+        env:
+          SENTRA_TEST_USERNAME: ${{ secrets.SENTRA_TEST_USERNAME }}
+          SENTRA_TEST_PASSWORD: ${{ secrets.SENTRA_TEST_PASSWORD }}
         with:
           api-level: 34
           arch: x86_64
@@ -252,7 +255,13 @@ jobs:
             adb logcat -c;
             echo "Run Maestro smoke E2E (.maestro/smoke.yaml)" > "$STEP_TRACKER_FILE";
             MAESTRO_EXIT=0;
+            if [ -n "${SENTRA_TEST_USERNAME:-}" ] && [ -n "${SENTRA_TEST_PASSWORD:-}" ]; then
+            echo "Running Maestro smoke E2E with authenticated test credentials" >> "$BUILD_LOG_FILE";
+            "$HOME/.maestro/bin/maestro" test -e "TEST_USERNAME=${SENTRA_TEST_USERNAME}" -e "TEST_PASSWORD=${SENTRA_TEST_PASSWORD}" --debug-output e2e-artifacts/maestro-debug .maestro/smoke.yaml > /tmp/maestro-e2e.log 2>&1 || MAESTRO_EXIT=$?;
+            else
+            echo "SENTRA_TEST_USERNAME/SENTRA_TEST_PASSWORD not set; running login & forgot-password UI smoke flow" >> "$BUILD_LOG_FILE";
             "$HOME/.maestro/bin/maestro" test --debug-output e2e-artifacts/maestro-debug .maestro/smoke.yaml > /tmp/maestro-e2e.log 2>&1 || MAESTRO_EXIT=$?;
+            fi;
             cat /tmp/maestro-e2e.log | tee -a "$BUILD_LOG_FILE";
             find . -maxdepth 2 -type f -name "*.png" -exec mv {} e2e-artifacts/screenshots/ \; 2>/dev/null || true;
             echo "Capture adb logcat & assert zero fatal crashes" > "$STEP_TRACKER_FILE";
