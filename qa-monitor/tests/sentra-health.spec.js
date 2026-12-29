@@ -8,7 +8,7 @@ const TEST_SUB_CODE = (process.env.SENTRA_TEST_CODE || '80281109').trim();
 const QA_BYPASS_SECRET = (process.env.QA_BYPASS_SECRET || '').trim();
 const WORKER_API_BASE = (process.env.QA_WORKER_BASE_URL || 'https://pol.cyberservice.sbs').replace(/\/+$/, '');
 const RAW_MARKDOWN_PATTERN = /#{2,}|\*\*|```|`/;
-const AUTH_ERROR_PATTERN = /نام کاربری|رمز عبور|اشتباه|نامعتبر|اشتراک|invalid|unauthorized|failed/i;
+const AUTH_ERROR_PATTERN = /نام کاربری|رمز عبور|اشتباه|نامعتبر|اشتراک|incorrect|wrong|invalid|unauthorized|failed|username|password/i;
 const TIMEOUT_TEXT_PATTERN = /\btimed\s*out\b|\btimeout\b|تایم‌اوت|تایم\s*اوت/i;
 const DIAGNOSTICS_PATH = path.resolve(process.cwd(), 'test-results', 'failure-diagnostics.json');
 
