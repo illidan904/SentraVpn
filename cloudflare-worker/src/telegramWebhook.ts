@@ -3516,7 +3516,9 @@ async function buildUserAccountView(
   const connectCode = await ensureSubscriptionConnectCode(env.DB, sub);
   const planTier = resolvePlanTier(sub);
   const statusLabel =
-    sub.status === 'active'
+    planTier === 'free' && sub.status !== 'disabled'
+      ? '🟢 فعال'
+      : sub.status === 'active'
       ? '🟢 فعال'
       : sub.status === 'expired'
       ? '🟡 منقضی‌شده'
@@ -3539,32 +3541,10 @@ async function buildUserAccountView(
   const explicitQuotaBytes = Math.max(0, Number(sub.quota_bytes || 0));
 
   if (planTier === 'free') {
-    const { webQuotaGb, downloadQuotaGb, webQuotaBytes, downloadQuotaBytes } =
-      await getFreeQuotaSettings(env.DB, env.SENTRA_KV);
-    const webUsedBytes = Math.max(
-      Number(sub.web_used_bytes || 0),
-      Math.round(Number(sub.web_browsing_used_mb || 0) * MIB_BYTES)
-    );
-    const dlUsedBytes = Math.max(
-      Number(sub.download_used_bytes || 0),
-      Math.round(Number(sub.download_used_mb || 0) * MIB_BYTES)
-    );
-    const totalQuotaBytes =
-      explicitQuotaBytes > 0
-        ? explicitQuotaBytes
-        : webQuotaBytes + downloadQuotaBytes + specialQuotaBytes;
-    const totalRemBytes = Math.max(0, totalQuotaBytes - liveUsedBytes);
-    const webRemBytes = Math.max(0, webQuotaBytes - webUsedBytes);
-    const dlRemBytes = Math.max(0, downloadQuotaBytes - dlUsedBytes);
-
     quotaSection =
-      `📊 <b>مصرف زنده کل اشتراک (سقف ${formatGb(totalQuotaBytes)} GB):</b>\n` +
-      `   • مصرف‌شده: <b>${formatUsageMbGb(liveUsedBytes)}</b> | باقیمانده: <b>${formatUsageMbGb(totalRemBytes)}</b>\n` +
-      `   • <code>${buildProgressBar(liveUsedBytes, totalQuotaBytes)}</code>\n\n` +
-      `🌐 <b>وبگردی (سقف ${webQuotaGb} GB):</b>\n` +
-      `   • مصرف‌شده: <b>${formatGb(webUsedBytes)} GB</b> | باقیمانده: <b>${formatGb(webRemBytes)} GB</b>\n` +
-      `📥 <b>دانلود (سقف ${downloadQuotaGb} GB):</b>\n` +
-      `   • مصرف‌شده: <b>${formatGb(dlUsedBytes)} GB</b> | باقیمانده: <b>${formatGb(dlRemBytes)} GB</b>`;
+      `📊 <b>حجم:</b> نامحدود ♾️\n` +
+      `🌐 <b>وبگردی:</b> ♾️ نامحدود\n` +
+      `📥 <b>دانلود:</b> ♾️ نامحدود`;
 
     if (specialQuotaBytes > 0) {
       const trialRem = Math.max(0, specialQuotaBytes - specialUsedBytes);
@@ -3665,8 +3645,8 @@ async function buildUserAccountView(
     ? Math.max(0, Math.ceil((expiresMs - Date.now()) / (24 * 60 * 60 * 1000)))
     : 0;
   const validityLine =
-    planTier === 'free' && remainingDays > 300
-      ? `⏳ <b>اعتبار زمانی:</b> ♾️ دائمی (<code>${escapeHtml(sub.expires_at.slice(0, 10))}</code>)`
+    planTier === 'free'
+      ? `⏳ <b>اعتبار:</b> دائمی (بدون محدودیت زمانی)`
       : `⏳ <b>اعتبار زمانی باقیمانده:</b> <b>${remainingDays} روز</b> (تا <code>${escapeHtml(sub.expires_at.slice(0, 10))}</code>)`;
 
   return {
@@ -3926,6 +3906,7 @@ function buildFreeConnectGuideView(): { text: string; replyMarkup: Record<string
   return {
     text:
       `🆓 <b>اتصال رایگان SentraVPN</b>\n\n` +
+      `حجم: <b>نامحدود ♾️</b> | اعتبار: <b>دائمی (بدون محدودیت زمانی)</b>\n\n` +
       `نسخه رایگان فقط از طریق فایل اتصال آفلاین و برنامه‌های <b>Hiddify</b> یا <b>sing-box</b> ارائه می‌شود:\n\n` +
       `۱️⃣ یکی از برنامه‌های <b>Hiddify</b> یا <b>sing-box</b> را نصب کنید.\n` +
       `۲️⃣ دکمه «📦 دریافت فایل اتصال رایگان (.json)» را بزنید و فایل ارسال‌شده را مستقیم در برنامه Import کنید.\n\n` +

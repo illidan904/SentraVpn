@@ -282,8 +282,8 @@ test('GET /sub/:code delivers lean iOS Hiddify profile (<=20 nodes, 5m urltest),
       (102, 'u-ios-2', 90102, 'ios_user_b', 'Bob', 'user', 'active');
     INSERT INTO subscriptions (id, user_id, tier, plan_tier, connect_code, token, status, traffic_limit_bytes, expires_at)
     VALUES
-      (201, 101, 'Sentra Lite', 'free', '11223344', 'sub_tok_user_alpha_001', 'active', 107374182400, '${expiresAt}'),
-      (202, 102, 'Sentra Lite', 'free', '55667788', 'sub_tok_user_beta_002', 'active', 107374182400, '${expiresAt}');
+      (201, 101, 'Sentra Pro', 'pro', '11223344', 'sub_tok_user_alpha_001', 'active', 107374182400, '${expiresAt}'),
+      (202, 102, 'Sentra Pro', 'pro', '55667788', 'sub_tok_user_beta_002', 'active', 107374182400, '${expiresAt}');
   `);
 
   const insertStmt = sqlite.prepare(

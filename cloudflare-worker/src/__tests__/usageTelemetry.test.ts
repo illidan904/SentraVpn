@@ -78,7 +78,7 @@ function seedUserSub(
          user_id, tier, plan_tier, connect_code, token, status,
          upload_bytes, download_bytes, used_bytes, quota_bytes, traffic_limit_bytes,
          expires_at
-       ) VALUES (?, 'Sentra Lite', 'free', ?, ?, 'active', 0, 0, ?, ?, ?, datetime('now', '+30 days'))`
+       ) VALUES (?, 'Sentra Pro', 'pro', ?, ?, 'active', 0, 0, ?, ?, ?, datetime('now', '+30 days'))`
     )
     .run(
       Number(userInfo.lastInsertRowid),

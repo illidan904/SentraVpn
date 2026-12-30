@@ -23,9 +23,16 @@ interface MemoryCounterEntry {
 }
 
 const memoryRateCounters = new Map<string, MemoryCounterEntry>();
+const memoryFreeActiveBuckets = new Map<number, Set<string>>();
+
+export const FREE_ACTIVE_BUCKET_WINDOW_MS = 15 * 60 * 1000;
+export const FREE_ACTIVE_BUCKET_TTL_SEC = 1200;
+const MAX_FALLBACK_FREE_MEMBERS_PER_BUCKET = 10_000;
+const MAX_FALLBACK_FREE_BUCKETS = 6;
 
 export function resetUpstashFallbackForTests(): void {
   memoryRateCounters.clear();
+  memoryFreeActiveBuckets.clear();
 }
 
 export function getUpstashCredentials(
@@ -629,4 +636,82 @@ export async function flushNodeAndSubCachesUpstash(
   return { ok: true, deletedKeys, epochBumped };
 }
 
+export interface FreeActiveLoadResult {
+  activeLoad: number;
+  slot: number;
+  source: 'upstash' | 'memory';
+}
 
+function recordMemoryFreeActiveLoad(
+  member: string,
+  slot: number
+): FreeActiveLoadResult {
+  // Prune stale slots so isolate RAM stays strictly bounded
+  for (const existingSlot of Array.from(memoryFreeActiveBuckets.keys())) {
+    if (existingSlot < slot - 2 || memoryFreeActiveBuckets.size > MAX_FALLBACK_FREE_BUCKETS) {
+      if (existingSlot !== slot) {
+        memoryFreeActiveBuckets.delete(existingSlot);
+      }
+    }
+  }
+  let bucket = memoryFreeActiveBuckets.get(slot);
+  if (!bucket) {
+    bucket = new Set<string>();
+    memoryFreeActiveBuckets.set(slot, bucket);
+  }
+  if (member && bucket.size < MAX_FALLBACK_FREE_MEMBERS_PER_BUCKET) {
+    bucket.add(member);
+  }
+  return {
+    activeLoad: bucket.size,
+    slot,
+    source: 'memory',
+  };
+}
+
+/**
+ * Tracks active free-tier clients within a 15-minute sliding bucket using Upstash Redis
+ * (`SADD` + `EXPIRE 1200` + `SCARD`) with zero D1 writes.
+ * Gracefully falls back to a bounded in-isolate `Map<number, Set<string>>` when Redis
+ * is unconfigured or unreachable.
+ */
+export async function recordAndGetFreeActiveLoad(
+  env: UpstashEnv,
+  clientSeedHash: string,
+  nowMs: number = Date.now()
+): Promise<FreeActiveLoadResult> {
+  const safeNow = Number.isFinite(nowMs) && nowMs > 0 ? nowMs : Date.now();
+  const slot = Math.floor(safeNow / FREE_ACTIVE_BUCKET_WINDOW_MS);
+  const member =
+    String(clientSeedHash || '')
+      .trim()
+      .replace(/[^a-zA-Z0-9_-]/g, '')
+      .slice(0, 32) || 'anon';
+
+  const creds = getUpstashCredentials(env);
+  if (!creds) {
+    return recordMemoryFreeActiveLoad(member, slot);
+  }
+
+  const key = `metrics:free:active_bucket:${slot}`;
+  const pipelineRes = await executeUpstashPipeline(creds, [
+    ['SADD', key, member],
+    ['EXPIRE', key, FREE_ACTIVE_BUCKET_TTL_SEC],
+    ['SCARD', key],
+  ]);
+
+  if (!pipelineRes || pipelineRes.length < 3 || pipelineRes[2]?.error) {
+    return recordMemoryFreeActiveLoad(member, slot);
+  }
+
+  const count = Number(pipelineRes[2]?.result);
+  if (!Number.isFinite(count) || count < 0) {
+    return recordMemoryFreeActiveLoad(member, slot);
+  }
+
+  return {
+    activeLoad: Math.max(1, Math.floor(count)),
+    slot,
+    source: 'upstash',
+  };
+}

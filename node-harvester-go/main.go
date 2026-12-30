@@ -22,8 +22,8 @@ func firstNonEmptyEnv(keys ...string) string {
 func main() {
 	var (
 		sourcesPath        = flag.String("sources", "sources.json", "Path to sources.json manifest")
-		maxCandidates      = flag.Int("max-candidates", 300, "Maximum deduplicated candidates to probe")
-		topN               = flag.Int("top", 40, "Maximum top-ranked nodes to sync to Worker")
+		maxCandidates      = flag.Int("max-candidates", 500, "Maximum deduplicated candidates to probe")
+		topN               = flag.Int("top", 200, "Maximum top-ranked nodes to sync to Worker")
 		workers            = flag.Int("workers", 64, "Concurrent goroutine workers for probing")
 		batchSize          = flag.Int("batch-size", 60, "Candidates per sing-box verification batch")
 		probeTimeoutMs     = flag.Int("probe-timeout-ms", 5000, "Per-probe HTTP timeout in milliseconds")

@@ -77,9 +77,11 @@ import {
 import {
   IOS_SUBSCRIPTION_NODE_CAP,
   balanceNodesDeterministicallyForUser,
+  computeElasticFreeNodeCap,
   detectIosSubscriptionClient,
   hashSubscriptionSeedShort,
   optimizeSingboxConfigForIos,
+  selectElasticFreeNodes,
 } from './subscriptionOptimizer.ts';
 import {
   hasAdminPermission,
@@ -104,6 +106,7 @@ import {
   getCachedSubPayloadRedis,
   getSubCacheEpochRedis,
   peekUpstashRateLimit,
+  recordAndGetFreeActiveLoad,
   setCachedSubPayloadRedis,
 } from './upstash.ts';
 import { applyIspTuningToSingboxConfig } from '../../shared/iranIsps.js';
@@ -274,10 +277,14 @@ function buildIosSubscriptionHeaders(params: {
   quotaBytes: number;
   expiresAt?: string | null;
   downloadFilename?: string | null;
+  unlimited?: boolean;
 }): Record<string, string> {
-  const safeUsed = Math.max(0, Math.floor(Number(params.usedBytes) || 0));
-  const safeTotal = Math.max(0, Math.floor(Number(params.quotaBytes) || 0));
-  const expiresMs = params.expiresAt ? Date.parse(params.expiresAt) : NaN;
+  const isUnlimited =
+    params.unlimited === true ||
+    (Math.max(0, Math.floor(Number(params.quotaBytes) || 0)) === 0 && !params.expiresAt);
+  const safeUsed = isUnlimited ? 0 : Math.max(0, Math.floor(Number(params.usedBytes) || 0));
+  const safeTotal = isUnlimited ? 0 : Math.max(0, Math.floor(Number(params.quotaBytes) || 0));
+  const expiresMs = !isUnlimited && params.expiresAt ? Date.parse(params.expiresAt) : NaN;
   const expireUnixSeconds =
     Number.isFinite(expiresMs) && expiresMs > 0 ? Math.floor(expiresMs / 1000) : 0;
 
@@ -895,7 +902,7 @@ function getEffectiveSpecialUsedBytes(sub: SubscriptionRow): number {
 
 function resolveUnifiedQuotaSnapshot(
   sub: SubscriptionRow,
-  freeQuotas: FreeQuotaSettings
+  _freeQuotas: FreeQuotaSettings
 ): {
   usedBytes: number;
   quotaBytes: number;
@@ -910,14 +917,11 @@ function resolveUnifiedQuotaSnapshot(
       Number(sub.upload_bytes || 0) + Number(sub.download_bytes || 0)
     )
   );
-  const explicitQuota = Math.max(0, Number(sub.quota_bytes || 0));
-  let quotaBytes = explicitQuota;
-  if (quotaBytes <= 0 && planTier === 'free') {
-    quotaBytes =
-      freeQuotas.webQuotaBytes +
-      freeQuotas.downloadQuotaBytes +
-      Math.max(0, Number(sub.special_quota_bytes || 0));
+  // Free tier has zero data and zero time limits — never report depleted or exceeded.
+  if (planTier === 'free') {
+    return { usedBytes, quotaBytes: 0, remainingBytes: 0, quotaExceeded: false };
   }
+  const quotaBytes = Math.max(0, Number(sub.quota_bytes || 0));
   const remainingBytes = quotaBytes > 0 ? Math.max(0, quotaBytes - usedBytes) : 0;
   const quotaExceeded = quotaBytes > 0 && usedBytes >= quotaBytes;
   return { usedBytes, quotaBytes, remainingBytes, quotaExceeded };
@@ -2791,7 +2795,13 @@ export async function routeRequest(
       return errorResponse(403, 'کد اتصال ۸ رقمی نامعتبر است.', 'INVALID_CONNECT_CODE');
     }
 
-    if (found.user.status !== 'active' || found.sub.status !== 'active') {
+    const planTier = resolvePlanTier(found.sub);
+    const isFreeTier = planTier === 'free';
+    if (
+      found.user.status !== 'active' ||
+      found.sub.status === 'disabled' ||
+      (!isFreeTier && found.sub.status !== 'active')
+    ) {
       return errorResponse(
         403,
         'حساب کاربری یا اشتراک شما غیرفعال است.',
@@ -2799,18 +2809,20 @@ export async function routeRequest(
       );
     }
 
-    const expiresMs = Date.parse(found.sub.expires_at);
-    if (Number.isFinite(expiresMs) && expiresMs <= Date.now()) {
-      return errorResponse(
-        403,
-        'اشتراک شما منقضی شده است. لطفاً از ربات تلگرام اشتراک خود را تمدید کنید.',
-        'SUBSCRIPTION_EXPIRED'
-      );
+    if (!isFreeTier) {
+      const expiresMs = Date.parse(found.sub.expires_at);
+      if (Number.isFinite(expiresMs) && expiresMs <= Date.now()) {
+        return errorResponse(
+          403,
+          'اشتراک شما منقضی شده است. لطفاً از ربات تلگرام اشتراک خود را تمدید کنید.',
+          'SUBSCRIPTION_EXPIRED'
+        );
+      }
     }
 
     const freeQuotas = await getFreeQuotaSettings(env.DB, env.SENTRA_KV);
     const quotaSnap = resolveUnifiedQuotaSnapshot(found.sub, freeQuotas);
-    if (quotaSnap.quotaExceeded) {
+    if (!isFreeTier && quotaSnap.quotaExceeded) {
       return errorResponse(
         403,
         'حجم اشتراک شما به پایان رسیده است. لطفاً از ربات تلگرام اشتراک خود را تمدید یا حجم اضافه کنید.',
@@ -2818,7 +2830,6 @@ export async function routeRequest(
       );
     }
 
-    const planTier = resolvePlanTier(found.sub);
     const tierLabel = planTier === 'flow_plus' ? 'Flow+' : planTier === 'pro' ? 'Pro' : 'Lite';
     const wantRaw = subFormat === 'raw' || url.searchParams.get('raw') === '1';
     const negotiatedFormat = negotiateSubscriptionFormat({
@@ -2834,8 +2845,26 @@ export async function routeRequest(
       client: subClient,
     });
     const clientVariant = isIosClient ? 'ios' : 'std';
-    const cacheKeySuffix = `${rawCode}:${negotiatedFormat}:${subMode || 'default'}:${clientVariant}`;
+    const userBalanceSeed = String(found.sub.token || rawCode);
+    const userEtagHash = hashSubscriptionSeedShort(userBalanceSeed);
+    const hourBucket = Math.floor(Date.now() / 3_600_000);
+    let freeActiveLoad = 0;
+    let elasticFreeNodeCap = 0;
+    if (isFreeTier) {
+      const loadSnap = await recordAndGetFreeActiveLoad(env, userEtagHash);
+      freeActiveLoad = loadSnap.activeLoad;
+      elasticFreeNodeCap = computeElasticFreeNodeCap(freeActiveLoad, { isIos: isIosClient });
+    }
+    const cacheKeySuffix = isFreeTier
+      ? `${rawCode}:${negotiatedFormat}:${subMode || 'default'}:${clientVariant}:free:h${hourBucket}:c${elasticFreeNodeCap}`
+      : `${rawCode}:${negotiatedFormat}:${subMode || 'default'}:${clientVariant}`;
     const subEpoch = await getSubCacheEpochRedis(env).catch(() => 'v1');
+    const freeDiagHeaders: Record<string, string> = isFreeTier
+      ? {
+          'X-Sentra-Free-Load': String(freeActiveLoad),
+          'X-Sentra-Node-Cap': String(elasticFreeNodeCap),
+        }
+      : {};
 
     const cachedSub = await getCachedSubPayloadRedis(env, cacheKeySuffix);
     if (cachedSub) {
@@ -2843,6 +2872,7 @@ export async function routeRequest(
         status: 200,
         headers: {
           ...cachedSub.headers,
+          ...freeDiagHeaders,
           'Cache-Control': 'no-store, no-cache, must-revalidate',
           Pragma: 'no-cache',
           'X-Sentra-Sub-Version': subEpoch,
@@ -2854,12 +2884,15 @@ export async function routeRequest(
 
     const pool = await getCachedActiveNodesPool(env.DB, env.SENTRA_KV, undefined, env);
     const effectiveSubEpoch = pool.subEpoch || subEpoch;
-    const userBalanceSeed = String(found.sub.token || rawCode);
-    const userEtagHash = hashSubscriptionSeedShort(userBalanceSeed);
-    const sortedDonated = balanceNodesDeterministicallyForUser(
-      pool.donated,
-      userBalanceSeed
-    );
+    const sortedDonated = isFreeTier
+      ? selectElasticFreeNodes(
+          pool.donated,
+          userBalanceSeed,
+          hourBucket,
+          elasticFreeNodeCap,
+          freeActiveLoad
+        )
+      : balanceNodesDeterministicallyForUser(pool.donated, userBalanceSeed);
 
     const panelExtra = await collectActivePanelExtraNodes(env, 4);
 
@@ -2890,7 +2923,9 @@ export async function routeRequest(
       let totalSingboxNodes = withPanels.totalNodeCount + firefoxOutbounds.length;
       if (isIosClient) {
         const optimized = optimizeSingboxConfigForIos(mergedConfig, {
-          maxNodes: IOS_SUBSCRIPTION_NODE_CAP,
+          maxNodes: isFreeTier
+            ? Math.min(elasticFreeNodeCap, IOS_SUBSCRIPTION_NODE_CAP)
+            : IOS_SUBSCRIPTION_NODE_CAP,
           isGaming: subMode === 'gaming',
         });
         finalSingboxConfig = optimized.config;
@@ -2902,9 +2937,11 @@ export async function routeRequest(
         usedBytes: quotaSnap.usedBytes,
         quotaBytes: quotaSnap.quotaBytes,
         expiresAt: found.sub.expires_at,
+        unlimited: isFreeTier,
       });
       const headers: Record<string, string> = {
         ...baseHeaders,
+        ...freeDiagHeaders,
         'Cache-Control': 'no-store, no-cache, must-revalidate',
         Pragma: 'no-cache',
         'profile-update-interval': '2',
@@ -3002,9 +3039,13 @@ export async function routeRequest(
       }
     }
 
-    const effectiveValidatedNodes = isIosClient
-      ? validatedNodes.slice(0, IOS_SUBSCRIPTION_NODE_CAP)
-      : validatedNodes;
+    const effectiveNodeCap = isFreeTier
+      ? elasticFreeNodeCap
+      : isIosClient
+      ? IOS_SUBSCRIPTION_NODE_CAP
+      : 0;
+    const effectiveValidatedNodes =
+      effectiveNodeCap > 0 ? validatedNodes.slice(0, effectiveNodeCap) : validatedNodes;
 
     if (negotiatedFormat === 'clash') {
       const yamlBody = compileClashYamlSubscription(effectiveValidatedNodes);
@@ -3014,7 +3055,9 @@ export async function routeRequest(
           usedBytes: quotaSnap.usedBytes,
           quotaBytes: quotaSnap.quotaBytes,
           expiresAt: found.sub.expires_at,
+          unlimited: isFreeTier,
         }),
+        ...freeDiagHeaders,
         'Content-Type': 'application/yaml; charset=utf-8',
         'Cache-Control': 'no-store, no-cache, must-revalidate',
         Pragma: 'no-cache',
@@ -3083,7 +3126,9 @@ export async function routeRequest(
         usedBytes: quotaSnap.usedBytes,
         quotaBytes: quotaSnap.quotaBytes,
         expiresAt: found.sub.expires_at,
+        unlimited: isFreeTier,
       }),
+      ...freeDiagHeaders,
       'Content-Type': 'text/plain; charset=utf-8',
       'Cache-Control': 'no-store, no-cache, must-revalidate',
       Pragma: 'no-cache',
@@ -3499,29 +3544,7 @@ export async function routeRequest(
       }
     }
 
-    if (planTier === 'free' && (mode === 'web_browsing' || mode === 'download')) {
-      const freeQuotas = await getFreeQuotaSettings(env.DB, env.SENTRA_KV);
-      if (
-        mode === 'web_browsing' &&
-        getEffectiveWebUsedBytes(found.sub) >= freeQuotas.webQuotaBytes
-      ) {
-        return errorResponse(
-          429,
-          `سهمیه وبگردی پلن رایگان (${freeQuotas.webQuotaGb} گیگابایت) به پایان رسیده است.`,
-          'QUOTA_EXCEEDED'
-        );
-      }
-      if (
-        mode === 'download' &&
-        getEffectiveDownloadUsedBytes(found.sub) >= freeQuotas.downloadQuotaBytes
-      ) {
-        return errorResponse(
-          429,
-          `سهمیه دانلود پلن رایگان (${freeQuotas.downloadQuotaGb} گیگابایت) به پایان رسیده است.`,
-          'QUOTA_EXCEEDED'
-        );
-      }
-    }
+    // Free tier web_browsing & download modes are permanently unlimited (no QUOTA_EXCEEDED block).
 
     const rawPlatform =
       (typeof body.platform === 'string' && body.platform.trim()) ||
@@ -3698,7 +3721,13 @@ export async function routeRequest(
       return errorResponse(403, 'کد اتصال ۸ رقمی نامعتبر است.', 'INVALID_CONNECT_CODE');
     }
 
-    if (found.user.status !== 'active' || found.sub.status !== 'active') {
+    const planTier = resolvePlanTier(found.sub);
+    const isFreeTier = planTier === 'free';
+    if (
+      found.user.status !== 'active' ||
+      found.sub.status === 'disabled' ||
+      (!isFreeTier && found.sub.status !== 'active')
+    ) {
       return errorResponse(
         403,
         'حساب کاربری یا اشتراک شما غیرفعال است.',
@@ -3706,18 +3735,20 @@ export async function routeRequest(
       );
     }
 
-    const expiresMs = Date.parse(found.sub.expires_at);
-    if (Number.isFinite(expiresMs) && expiresMs <= Date.now()) {
-      return errorResponse(
-        403,
-        'اشتراک شما منقضی شده است. لطفاً از ربات تلگرام اشتراک خود را تمدید کنید.',
-        'SUBSCRIPTION_EXPIRED'
-      );
+    if (!isFreeTier) {
+      const expiresMs = Date.parse(found.sub.expires_at);
+      if (Number.isFinite(expiresMs) && expiresMs <= Date.now()) {
+        return errorResponse(
+          403,
+          'اشتراک شما منقضی شده است. لطفاً از ربات تلگرام اشتراک خود را تمدید کنید.',
+          'SUBSCRIPTION_EXPIRED'
+        );
+      }
     }
 
     const freeQuotas = await getFreeQuotaSettings(env.DB, env.SENTRA_KV);
     const quotaSnap = resolveUnifiedQuotaSnapshot(found.sub, freeQuotas);
-    if (quotaSnap.quotaExceeded) {
+    if (!isFreeTier && quotaSnap.quotaExceeded) {
       return errorResponse(
         403,
         'حجم اشتراک شما به پایان رسیده است. لطفاً از ربات تلگرام اشتراک خود را تمدید یا حجم اضافه کنید.',
@@ -3726,7 +3757,6 @@ export async function routeRequest(
     }
 
     const pool = await getCachedActiveNodesPool(env.DB, env.SENTRA_KV, undefined, env);
-    const planTier = resolvePlanTier(found.sub);
     const { config } = compileIosSingboxProfile(pool.core, pool.donated, {
       planTier,
       maxPerCountry: 5,
@@ -3741,6 +3771,7 @@ export async function routeRequest(
       usedBytes: quotaSnap.usedBytes,
       quotaBytes: quotaSnap.quotaBytes,
       expiresAt: found.sub.expires_at,
+      unlimited: isFreeTier,
     });
 
     return new Response(JSON.stringify(config), {
@@ -3787,7 +3818,13 @@ export async function routeRequest(
       return errorResponse(403, 'کد اتصال ۸ رقمی نامعتبر است.', 'INVALID_CONNECT_CODE');
     }
 
-    if (found.user.status !== 'active' || found.sub.status !== 'active') {
+    const userPlanTier = resolvePlanTier(found.sub);
+    const isFreeUser = userPlanTier === 'free';
+    if (
+      found.user.status !== 'active' ||
+      found.sub.status === 'disabled' ||
+      (!isFreeUser && found.sub.status !== 'active')
+    ) {
       return errorResponse(
         403,
         'حساب کاربری یا اشتراک شما غیرفعال است.',
@@ -3795,18 +3832,20 @@ export async function routeRequest(
       );
     }
 
-    const expiresMs = Date.parse(found.sub.expires_at);
-    if (Number.isFinite(expiresMs) && expiresMs <= Date.now()) {
-      return errorResponse(
-        403,
-        'اشتراک شما منقضی شده است. لطفاً از ربات تلگرام اشتراک خود را تمدید کنید.',
-        'SUBSCRIPTION_EXPIRED'
-      );
+    if (!isFreeUser) {
+      const expiresMs = Date.parse(found.sub.expires_at);
+      if (Number.isFinite(expiresMs) && expiresMs <= Date.now()) {
+        return errorResponse(
+          403,
+          'اشتراک شما منقضی شده است. لطفاً از ربات تلگرام اشتراک خود را تمدید کنید.',
+          'SUBSCRIPTION_EXPIRED'
+        );
+      }
     }
 
     const freeQuotas = await getFreeQuotaSettings(env.DB, env.SENTRA_KV);
     const quotaSnap = resolveUnifiedQuotaSnapshot(found.sub, freeQuotas);
-    if (quotaSnap.quotaExceeded) {
+    if (!isFreeUser && quotaSnap.quotaExceeded) {
       return errorResponse(
         403,
         'حجم اشتراک شما به پایان رسیده است. لطفاً از ربات تلگرام اشتراک خود را تمدید یا حجم اضافه کنید.',
@@ -3814,7 +3853,6 @@ export async function routeRequest(
       );
     }
 
-    const userPlanTier = resolvePlanTier(found.sub);
     if (!canPlanAccessIosExportTier(userPlanTier, exportTier)) {
       const targetMeta = getIosExportTierMeta(exportTier);
       return errorResponse(
@@ -3854,6 +3892,7 @@ export async function routeRequest(
       quotaBytes: quotaSnap.quotaBytes,
       expiresAt: found.sub.expires_at,
       downloadFilename: isDownload ? meta.filename : null,
+      unlimited: isFreeUser,
     });
 
     return new Response(JSON.stringify(config), {
@@ -4937,7 +4976,12 @@ export async function routeRequest(
     const found = await getSubscriptionWithUser(env.DB, token);
     if (!found) return errorResponse(401, 'توکن معتبر نیست.');
 
-    if (found.user.status !== 'active' || found.sub.status !== 'active') {
+    const hbPlanTier = resolvePlanTier(found.sub);
+    if (
+      found.user.status !== 'active' ||
+      found.sub.status === 'disabled' ||
+      (hbPlanTier !== 'free' && found.sub.status !== 'active')
+    ) {
       return jsonResponse({
         action: 'disconnect',
         code: 'ACCOUNT_SUSPENDED',
@@ -4995,23 +5039,7 @@ export async function routeRequest(
     const nextSpecialBytes = getEffectiveSpecialUsedBytes(found.sub) + specialAddBytes;
     const specialQuotaBytes = Number(found.sub.special_quota_bytes || 0);
 
-    if (planTier === 'free') {
-      const freeQuotas = await getFreeQuotaSettings(env.DB, env.SENTRA_KV);
-      if (mode === 'web_browsing' && nextWebBytes >= freeQuotas.webQuotaBytes) {
-        return jsonResponse({
-          action: 'disconnect',
-          code: 'QUOTA_EXCEEDED',
-          message: `سهمیه وبگردی پلن رایگان (${freeQuotas.webQuotaGb} گیگابایت) به پایان رسیده است.`,
-        });
-      }
-      if (mode === 'download' && nextDlBytes >= freeQuotas.downloadQuotaBytes) {
-        return jsonResponse({
-          action: 'disconnect',
-          code: 'QUOTA_EXCEEDED',
-          message: `سهمیه دانلود پلن رایگان (${freeQuotas.downloadQuotaGb} گیگابایت) به پایان رسیده است.`,
-        });
-      }
-    }
+    // Free tier has zero data limits — never disconnect on QUOTA_EXCEEDED for free users.
 
     if (
       (mode === 'static_ip' || mode === 'gaming') &&
@@ -5025,10 +5053,9 @@ export async function routeRequest(
       });
     }
 
-    const totalUsed = found.sub.upload_bytes + found.sub.download_bytes + deltaBytes;
     const remaining =
       planTier === 'free'
-        ? Math.max(0, found.sub.traffic_limit_bytes - totalUsed)
+        ? 0
         : Math.max(0, specialQuotaBytes - nextSpecialBytes);
 
     return jsonResponse({
@@ -5385,19 +5412,19 @@ export async function routeRequest(
         {
           id: 'web_browsing',
           name: 'وب‌گردی',
-          status: isFree && webUsedBytes >= freeQuotas.webQuotaBytes ? 'depleted' : 'active',
-          daily_limit_mb: isFree ? freeWebMb : 0,
+          status: 'active',
+          daily_limit_mb: 0,
           used_today_mb: webUsedMb,
-          remaining_today_mb: isFree ? Math.max(0, freeWebMb - webUsedMb) : 0,
+          remaining_today_mb: 0,
           description: 'مناسب وب‌گردی، تلگرام، اینستاگرام و شبکه‌های اجتماعی',
         },
         {
           id: 'download',
           name: 'دانلود و استریم',
-          status: isFree && dlUsedBytes >= freeQuotas.downloadQuotaBytes ? 'depleted' : 'active',
-          daily_limit_mb: isFree ? freeDlMb : 0,
+          status: 'active',
+          daily_limit_mb: 0,
           used_today_mb: dlUsedMb,
-          remaining_today_mb: isFree ? Math.max(0, freeDlMb - dlUsedMb) : 0,
+          remaining_today_mb: 0,
           description: 'پهنای باند بهینه برای دانلود فایل و تماشای ویدیو',
         },
         {

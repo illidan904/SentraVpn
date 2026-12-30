@@ -427,8 +427,8 @@ test('Telegram Bot omits removed Mini App graphic panel button from main menu an
     assert.ok(acctText.includes('👤 <b>حساب کاربری'), 'Account view must show header');
     assert.ok(acctText.includes('600123'), 'Account view must include numeric Telegram ID');
     assert.ok(acctText.includes('کد اتصال'), 'Account view must include 8-digit connect code');
-    assert.ok(acctText.includes('اعتبار زمانی'), 'Account view must include validity info');
-    assert.ok(acctText.includes('مصرف') && acctText.includes('باقیمانده'), 'Account view must include quota info');
+    assert.ok(acctText.includes('اعتبار'), 'Account view must include validity info');
+    assert.ok(acctText.includes('نامحدود'), 'Account view must show unlimited quota for free tier');
     const acctInlineFlat = (
       sentCalls[0].body.reply_markup as {
         inline_keyboard: Array<Array<{ text: string; web_app?: { url: string } }>>;

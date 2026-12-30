@@ -364,15 +364,15 @@ test('Telegram Bot: Free/Pro/Flow+ account views, atomic 1GB trial double-click 
         888002
       );
 
-    // 2. Account view (Free) shows dynamic 2GB/3GB quotas + 1GB trial button
+    // 2. Account view (Free) shows unlimited quota + permanent validity
     const accFree = await sendUpdate({
       update_id: 2,
       message: { message_id: 2, chat: { id: 888002, type: 'private' }, from: user, text: '👤 حساب کاربری' },
     });
     const accFreeText = String(accFree[0].body.text || '');
     assert.ok(accFreeText.includes(subRow.connect_code));
-    assert.ok(accFreeText.includes('سقف 2 GB'));
-    assert.ok(accFreeText.includes('سقف 3 GB'));
+    assert.ok(accFreeText.includes('حجم:</b> نامحدود'));
+    assert.ok(accFreeText.includes('دائمی'));
     assert.ok(JSON.stringify(accFree[0].body.reply_markup).includes('free_connect_guide'));
     assert.equal(JSON.stringify(accFree[0].body.reply_markup).includes('user_activate_special_trial'), false);
 

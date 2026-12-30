@@ -538,7 +538,7 @@ test('User panel reply buttons, inline callbacks, and multi-step telegram_states
       message: { message_id: 21, chat: { id: 555001, type: 'private' }, from: user, text: '👤 حساب کاربری' },
     });
     assert.ok(String(accountCalls[0].body.text).includes('کد اتصال ۸ رقمی'));
-    assert.ok(String(accountCalls[0].body.text).includes('باقیمانده'));
+    assert.ok(String(accountCalls[0].body.text).includes('نامحدود'));
     assert.equal(String(accountCalls[0].body.text).includes('/sub/'), false);
 
     // Deprecated button text gently redirects to account view (never sends /sub/ links)

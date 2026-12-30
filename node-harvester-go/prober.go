@@ -42,7 +42,7 @@ func DefaultProbeOptions() ProbeOptions {
 		FallbackThreshold: 10,
 		FallbackMaxNodes:  20,
 		FallbackTimeoutMs: 800,
-		TopN:              40,
+		TopN:              200,
 		AllowFallback:     false,
 	}
 }
@@ -212,7 +212,7 @@ func ProbeCandidates(ctx context.Context, singboxBin string, candidates []Candid
 		opts.FallbackTimeoutMs = opts.MaxLatencyMs
 	}
 	if opts.TopN <= 0 {
-		opts.TopN = 40
+		opts.TopN = 200
 	}
 
 	var passed []TestedNode

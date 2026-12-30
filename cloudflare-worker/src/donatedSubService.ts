@@ -605,10 +605,13 @@ export function buildProvisionedSubscriptionHeaders(params: {
   tier: UsageTierRow;
   isSingbox: boolean;
 }): Record<string, string> {
-  const up = Math.max(0, Math.floor(params.account.used_upload_bytes || 0));
-  const down = Math.max(0, Math.floor(params.account.used_download_bytes || 0));
-  const total = Math.max(0, Math.floor(params.account.quota_bytes || 0));
-  const expireMs = Date.parse(params.account.expire_at);
+  const isUnlimited =
+    String(params.tier.slug || '').trim().toLowerCase() === 'free' ||
+    Number(params.account.quota_bytes || 0) <= 0;
+  const up = isUnlimited ? 0 : Math.max(0, Math.floor(params.account.used_upload_bytes || 0));
+  const down = isUnlimited ? 0 : Math.max(0, Math.floor(params.account.used_download_bytes || 0));
+  const total = isUnlimited ? 0 : Math.max(0, Math.floor(params.account.quota_bytes || 0));
+  const expireMs = isUnlimited ? NaN : Date.parse(params.account.expire_at);
   const expireUnix = Number.isFinite(expireMs) && expireMs > 0 ? Math.floor(expireMs / 1000) : 0;
 
   const title = `SentraVPN - ${params.tier.display_name}`;

@@ -23,7 +23,7 @@ import { invalidateNodesCache } from './workerCache.ts';
 
 export { filterEligibleActiveDonatedNodes };
 
-const MAX_HARVESTED_INPUT_NODES = 100;
+const MAX_HARVESTED_INPUT_NODES = 200;
 const HARVESTED_FRESH_WINDOW_MS = 90 * 60 * 1000; // 90 minutes (3 missed 30-minute cycles)
 
 const COUNTRY_ENGLISH_NAMES: Record<string, string> = {

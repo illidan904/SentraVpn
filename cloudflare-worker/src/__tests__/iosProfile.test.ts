@@ -247,7 +247,7 @@ test('GET /api/v1/ios/profile returns valid sing-box iOS JSON with clean Top-5-p
     const expectedLiteTitle = `base64:${btoa('SentraVPN - Lite')}`;
     assert.equal(resp.headers.get('profile-title'), expectedLiteTitle);
     const userInfo = resp.headers.get('subscription-userinfo') || '';
-    assert.match(userInfo, /^upload=0; download=536870912; total=21474836480; expire=\d+$/);
+    assert.equal(userInfo, 'upload=0; download=0; total=0; expire=0');
 
     const rawText = await resp.text();
     assert.equal(rawText.includes('PromoVpnChannel'), false);
@@ -328,6 +328,8 @@ test('GET /api/v1/ios/profile enforces 400/403 for invalid, expired, disabled, a
     connectCode: '11112222',
     token: 'tok-expired',
     telegramId: 777101,
+    tier: 'Sentra Pro',
+    planTier: 'pro',
     expiresSql: "datetime('now', '-2 days')",
   });
   seedSubscription(sqlite, {
@@ -340,6 +342,8 @@ test('GET /api/v1/ios/profile enforces 400/403 for invalid, expired, disabled, a
     connectCode: '55556666',
     token: 'tok-quota',
     telegramId: 777103,
+    tier: 'Sentra Pro',
+    planTier: 'pro',
     quotaBytes: 1000,
     usedBytes: 1200,
   });
@@ -747,9 +751,9 @@ test('GET /api/v1/ios/export enforces plan-tier access, emits full Quality-Engin
     assert.equal(liteResp.headers.get('Cache-Control'), 'no-store, no-cache, must-revalidate');
     assert.equal(liteResp.headers.get('profile-update-interval'), '2');
     assert.equal(liteResp.headers.get('profile-title'), `base64:${btoa('SentraVPN - Lite')}`);
-    assert.match(
+    assert.equal(
       liteResp.headers.get('subscription-userinfo') || '',
-      /^upload=0; download=262144000; total=10737418240; expire=\d+$/
+      'upload=0; download=0; total=0; expire=0'
     );
 
     const liteRaw = await liteResp.text();

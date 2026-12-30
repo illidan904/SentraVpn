@@ -1202,37 +1202,40 @@ export async function runAutomatedSubscriptionWarnings(
   for (const row of rows.results || []) {
     const planTier = resolvePlanTier({ tier: row.tier, plan_tier: row.plan_tier as any });
 
-    // 1. Expiry warning (< 3 days remaining for paid plans)
-    if (planTier !== 'free') {
-      const expMs = Date.parse(row.expires_at);
-      const lastWarnMs = row.expiry_warned_at ? Date.parse(row.expiry_warned_at) : NaN;
-      const recentlyWarned = Number.isFinite(lastWarnMs) && nowMs - lastWarnMs < repeatGuardMs;
-      if (Number.isFinite(expMs) && expMs > nowMs && expMs - nowMs <= threeDaysMs && !recentlyWarned) {
-        const remainingHours = Math.max(1, Math.ceil((expMs - nowMs) / (60 * 60 * 1000)));
-        const remainingLabel =
-          remainingHours >= 24
-            ? `${Math.ceil(remainingHours / 24)} روز`
-            : `${remainingHours} ساعت`;
-
-        await sendQuietTelegramDm(
-          env,
-          row.telegram_id,
-          `⏳ <b>هشدار نزدیک شدن به پایان اشتراک SentraVPN</b>\n\n` +
-            `سلام <b>${escapeTelegramHtml(row.first_name || 'کاربر')}</b>،\n` +
-            `کمتر از <b>${remainingLabel}</b> تا پایان اشتراک <b>${escapeTelegramHtml(row.tier)}</b> شما باقی مانده است.\n` +
-            `برای جلوگیری از قطع شدن دسترسی به سرورهای ویژه، همین حالا اشتراک خود را تمدید کنید:`,
-          renewMarkup
-        );
-        await env.DB.prepare(
-          `UPDATE subscriptions SET expiry_warned_at = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`
-        )
-          .bind(nowSql, row.id)
-          .run();
-        expiryWarningsSent += 1;
-      }
+    // Free tier is permanently unlimited (zero data and zero time limits) — skip all warnings.
+    if (planTier === 'free') {
+      continue;
     }
 
-    // 2. 80% Quota warning
+    // 1. Expiry warning (< 3 days remaining for paid plans)
+    const expMs = Date.parse(row.expires_at);
+    const lastWarnMs = row.expiry_warned_at ? Date.parse(row.expiry_warned_at) : NaN;
+    const recentlyWarned = Number.isFinite(lastWarnMs) && nowMs - lastWarnMs < repeatGuardMs;
+    if (Number.isFinite(expMs) && expMs > nowMs && expMs - nowMs <= threeDaysMs && !recentlyWarned) {
+      const remainingHours = Math.max(1, Math.ceil((expMs - nowMs) / (60 * 60 * 1000)));
+      const remainingLabel =
+        remainingHours >= 24
+          ? `${Math.ceil(remainingHours / 24)} روز`
+          : `${remainingHours} ساعت`;
+
+      await sendQuietTelegramDm(
+        env,
+        row.telegram_id,
+        `⏳ <b>هشدار نزدیک شدن به پایان اشتراک SentraVPN</b>\n\n` +
+          `سلام <b>${escapeTelegramHtml(row.first_name || 'کاربر')}</b>،\n` +
+          `کمتر از <b>${remainingLabel}</b> تا پایان اشتراک <b>${escapeTelegramHtml(row.tier)}</b> شما باقی مانده است.\n` +
+          `برای جلوگیری از قطع شدن دسترسی به سرورهای ویژه، همین حالا اشتراک خود را تمدید کنید:`,
+        renewMarkup
+      );
+      await env.DB.prepare(
+        `UPDATE subscriptions SET expiry_warned_at = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`
+      )
+        .bind(nowSql, row.id)
+        .run();
+      expiryWarningsSent += 1;
+    }
+
+    // 2. 80% Quota warning (paid plans only)
     const lastQuotaWarnMs = row.quota_warned_at ? Date.parse(row.quota_warned_at) : NaN;
     const recentlyQuotaWarned =
       Number.isFinite(lastQuotaWarnMs) && nowMs - lastQuotaWarnMs < repeatGuardMs;
@@ -1240,46 +1243,26 @@ export async function runAutomatedSubscriptionWarnings(
       let highestRatio = 0;
       let warningScope = '';
 
-      if (planTier === 'free') {
-        const webUsed = Math.max(
-          Number(row.web_used_bytes || 0),
-          Math.round(Number(row.web_browsing_used_mb || 0) * MIB_BYTES)
-        );
-        const dlUsed = Math.max(
-          Number(row.download_used_bytes || 0),
-          Math.round(Number(row.download_used_mb || 0) * MIB_BYTES)
-        );
-        const webRatio = freeQuotas.webQuotaBytes > 0 ? webUsed / freeQuotas.webQuotaBytes : 0;
-        const dlRatio = freeQuotas.downloadQuotaBytes > 0 ? dlUsed / freeQuotas.downloadQuotaBytes : 0;
-        if (webRatio >= dlRatio) {
-          highestRatio = webRatio;
-          warningScope = 'سهمیه وبگردی';
-        } else {
-          highestRatio = dlRatio;
-          warningScope = 'سهمیه دانلود';
-        }
+      const specialUsed = Math.max(
+        Number(row.special_used_bytes || 0),
+        Math.round(Number(row.static_ip_used_mb || 0) * MIB_BYTES)
+      );
+      const specialLimit =
+        Number(row.special_quota_bytes || 0) > 0
+          ? Number(row.special_quota_bytes)
+          : planTier === 'flow_plus'
+          ? FLOW_PLUS_SPECIAL_QUOTA_DEFAULT
+          : PRO_SPECIAL_QUOTA_DEFAULT;
+      const specialRatio = specialLimit > 0 ? specialUsed / specialLimit : 0;
+      const totalLimit = Number(row.traffic_limit_bytes || 0);
+      const totalUsed = Number(row.upload_bytes || 0) + Number(row.download_bytes || 0);
+      const totalRatio = totalLimit > 0 ? totalUsed / totalLimit : 0;
+      if (specialRatio >= totalRatio) {
+        highestRatio = specialRatio;
+        warningScope = 'سهمیه بخش ویژه';
       } else {
-        const specialUsed = Math.max(
-          Number(row.special_used_bytes || 0),
-          Math.round(Number(row.static_ip_used_mb || 0) * MIB_BYTES)
-        );
-        const specialLimit =
-          Number(row.special_quota_bytes || 0) > 0
-            ? Number(row.special_quota_bytes)
-            : planTier === 'flow_plus'
-            ? FLOW_PLUS_SPECIAL_QUOTA_DEFAULT
-            : PRO_SPECIAL_QUOTA_DEFAULT;
-        const specialRatio = specialLimit > 0 ? specialUsed / specialLimit : 0;
-        const totalLimit = Number(row.traffic_limit_bytes || 0);
-        const totalUsed = Number(row.upload_bytes || 0) + Number(row.download_bytes || 0);
-        const totalRatio = totalLimit > 0 ? totalUsed / totalLimit : 0;
-        if (specialRatio >= totalRatio) {
-          highestRatio = specialRatio;
-          warningScope = 'سهمیه بخش ویژه';
-        } else {
-          highestRatio = totalRatio;
-          warningScope = 'حجم کل اشتراک';
-        }
+        highestRatio = totalRatio;
+        warningScope = 'حجم کل اشتراک';
       }
 
       if (highestRatio >= 0.8) {

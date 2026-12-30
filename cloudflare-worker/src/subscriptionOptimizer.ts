@@ -9,6 +9,38 @@ import type { DonatedOutboundRow } from './types.ts';
 export const IOS_SUBSCRIPTION_NODE_CAP = 18;
 export const IOS_URLTEST_INTERVAL = '5m';
 export const IOS_URLTEST_TOLERANCE_MS = 150;
+export const FREE_ELASTIC_ANCHOR_COUNT = 5;
+
+/**
+ * Computes the adaptive node cap served to a free-tier subscription based on
+ * the current 15-minute active free-client load.
+ *
+ * - Low load (`< 40`): `15` nodes
+ * - Medium load (`40..149`): `25` nodes
+ * - High load (`150..299`): `35` nodes
+ * - Peak load (`>= 300`): `45` nodes
+ *
+ * iOS clients remain strictly capped at `IOS_SUBSCRIPTION_NODE_CAP` (18) to avoid
+ * `NEPacketTunnelProvider` 50MB Jetsam OOM kills.
+ */
+export function computeElasticFreeNodeCap(
+  activeLoad: number,
+  options?: { isIos?: boolean }
+): number {
+  const safeLoad = Number.isFinite(activeLoad) && activeLoad > 0 ? Math.floor(activeLoad) : 0;
+  let cap = 15;
+  if (safeLoad >= 300) {
+    cap = 45;
+  } else if (safeLoad >= 150) {
+    cap = 35;
+  } else if (safeLoad >= 40) {
+    cap = 25;
+  }
+  if (options?.isIos === true) {
+    return Math.min(cap, IOS_SUBSCRIPTION_NODE_CAP);
+  }
+  return cap;
+}
 
 const STRUCTURAL_OUTBOUND_TYPES = new Set([
   'selector',
@@ -254,6 +286,84 @@ export function balanceNodesDeterministicallyForUser<T extends DonatedOutboundRo
     return result.slice(0, options.maxCount);
   }
   return result;
+}
+
+/**
+ * Selects an elastic, deduplicated slice of healthy nodes for a free-tier user.
+ *
+ * - Deduplicates by protocol/host/port (falling back to numeric `id`).
+ * - Always ranks canonically by effective health score, official flag, and latency.
+ * - Low load (`activeLoad < 40`): serves up to `targetCap` top healthiest nodes.
+ * - Medium/high load (`activeLoad >= 40`): ALWAYS anchors the top-5 healthiest nodes
+ *   and distributes the remaining slots across the broader healthy pool using a
+ *   deterministic `hash(userToken + ':' + hourBucket)` rotation offset so concurrent
+ *   free users spread across different servers instead of piling onto one node.
+ */
+export function selectElasticFreeNodes<T extends DonatedOutboundRow>(
+  pool: readonly T[],
+  userToken: string,
+  hourBucket: number,
+  targetCap: number,
+  activeLoad: number
+): T[] {
+  if (!Array.isArray(pool) || pool.length === 0 || targetCap <= 0) {
+    return [];
+  }
+
+  const cap = Math.max(1, Math.floor(targetCap));
+  const seen = new Set<string>();
+  const deduped: T[] = [];
+
+  for (const row of pool) {
+    if (!row) continue;
+    const addr = String(row.server_address || '').trim().toLowerCase();
+    const port = Number(row.server_port || 0);
+    const proto = String(row.protocol || 'proxy').trim().toLowerCase();
+    const dedupKey = addr && port > 0 ? `${proto}|${addr}|${port}` : `id:${String(row.id ?? deduped.length)}`;
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+    deduped.push(row);
+  }
+
+  const ranked = [...deduped].sort((a, b) => {
+    const scoreA = computeEffectiveNodeScore(a.health_score, a.client_fail_reports);
+    const scoreB = computeEffectiveNodeScore(b.health_score, b.client_fail_reports);
+    if (scoreB !== scoreA) return scoreB - scoreA;
+    if ((b.is_official || 0) !== (a.is_official || 0)) {
+      return (b.is_official || 0) - (a.is_official || 0);
+    }
+    const pingA = Number(a.latency_ms) > 0 ? Number(a.latency_ms) : 9999;
+    const pingB = Number(b.latency_ms) > 0 ? Number(b.latency_ms) : 9999;
+    if (pingA !== pingB) return pingA - pingB;
+    return (Number(a.id) || 0) - (Number(b.id) || 0);
+  });
+
+  if (ranked.length <= cap) {
+    return ranked;
+  }
+
+  const safeLoad = Number.isFinite(activeLoad) && activeLoad > 0 ? Math.floor(activeLoad) : 0;
+  if (safeLoad < 40) {
+    return ranked.slice(0, cap);
+  }
+
+  const anchorCount = Math.min(FREE_ELASTIC_ANCHOR_COUNT, cap, ranked.length);
+  const anchor = ranked.slice(0, anchorCount);
+  const remainder = ranked.slice(anchorCount);
+  const needed = Math.min(cap - anchor.length, remainder.length);
+  if (needed <= 0) {
+    return anchor;
+  }
+
+  const safeToken = String(userToken || '').trim() || 'sentra-free';
+  const safeHour = Number.isFinite(hourBucket) ? Math.floor(hourBucket) : 0;
+  const offset = fnv1a32(`${safeToken}:${safeHour}`) % remainder.length;
+
+  const rotated: T[] = [];
+  for (let i = 0; i < needed; i++) {
+    rotated.push(remainder[(offset + i) % remainder.length]);
+  }
+  return [...anchor, ...rotated];
 }
 
 /**

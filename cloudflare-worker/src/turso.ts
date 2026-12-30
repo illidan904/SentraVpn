@@ -192,6 +192,11 @@ const TURSO_DDL_STATEMENTS: readonly string[] = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_telegram_sources_enabled_priority ON telegram_sources(enabled, priority ASC, username ASC)`,
   `INSERT OR IGNORE INTO telegram_sources (username, display_name, enabled, priority, max_nodes) VALUES ('meliproxyy', 'MeliProxyy Public Channel', 1, 1, 150)`,
+  `INSERT OR IGNORE INTO telegram_sources (username, display_name, enabled, priority, max_nodes) VALUES ('v2rayng_org', 'V2RayNG Org Public Channel', 1, 1, 150)`,
+  `INSERT OR IGNORE INTO telegram_sources (username, display_name, enabled, priority, max_nodes) VALUES ('PrivateVPNs', 'PrivateVPNs Public Channel', 1, 2, 150)`,
+  `INSERT OR IGNORE INTO telegram_sources (username, display_name, enabled, priority, max_nodes) VALUES ('DirectVPN', 'DirectVPN Public Channel', 1, 2, 150)`,
+  `INSERT OR IGNORE INTO telegram_sources (username, display_name, enabled, priority, max_nodes) VALUES ('v2ray_outlineir', 'V2Ray OutlineIR Public Channel', 1, 2, 150)`,
+  `INSERT OR IGNORE INTO telegram_sources (username, display_name, enabled, priority, max_nodes) VALUES ('ShadowProxy66', 'ShadowProxy66 Public Channel', 1, 2, 150)`,
   `CREATE TABLE IF NOT EXISTS intelligence_snapshots (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     version TEXT NOT NULL UNIQUE,
@@ -613,7 +618,7 @@ function mapTursoRowToDonatedOutbound(row: Record<string, unknown>, index: numbe
  */
 export async function fetchActiveHarvestedNodesFromTurso(
   env?: TursoEnvLike | null,
-  limit: number = 120
+  limit: number = 200
 ): Promise<DonatedOutboundRow[] | null> {
   const client = getTursoClient(env);
   if (!client) return null;

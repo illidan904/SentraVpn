@@ -122,7 +122,13 @@ CREATE INDEX IF NOT EXISTS idx_telegram_sources_enabled_priority
   ON telegram_sources(enabled, priority ASC, username ASC);
 
 INSERT OR IGNORE INTO telegram_sources (username, display_name, enabled, priority, max_nodes)
-VALUES ('meliproxyy', 'MeliProxyy Public Channel', 1, 1, 150);
+VALUES
+  ('meliproxyy', 'MeliProxyy Public Channel', 1, 1, 150),
+  ('v2rayng_org', 'V2RayNG Org Public Channel', 1, 1, 150),
+  ('PrivateVPNs', 'PrivateVPNs Public Channel', 1, 2, 150),
+  ('DirectVPN', 'DirectVPN Public Channel', 1, 2, 150),
+  ('v2ray_outlineir', 'V2Ray OutlineIR Public Channel', 1, 2, 150),
+  ('ShadowProxy66', 'ShadowProxy66 Public Channel', 1, 2, 150);
 
 -- 6. Multi-Panel Donation Engine (PasarGuard, 3x-ui, Marzban, Hiddify)
 CREATE TABLE IF NOT EXISTS donated_panels (

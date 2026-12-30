@@ -269,6 +269,7 @@ export function filterEligibleActiveDonatedNodes(
 }
 
 export const PUBLIC_NODES_MAX_CAP = 50;
+export const HEALTHY_CANDIDATE_POOL_CAP = 200;
 
 function effectiveNodeLatencyMs(row: DonatedOutboundRow): number {
   const lat = Number(row.latency_ms);

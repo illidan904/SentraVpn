@@ -5,7 +5,7 @@
     "timeoutMs": 10000,
     "maxBodyBytes": 2097152,
     "maxNodesPerSource": 150,
-    "maxCandidates": 350
+    "maxCandidates": 500
   },
   "telegram_defaults": {
     "delayMs": 1200,
@@ -17,6 +17,41 @@
       "name": "MeliProxyy Public Channel",
       "enabled": true,
       "priority": 1,
+      "max_nodes": 150
+    },
+    {
+      "username": "v2rayng_org",
+      "name": "V2RayNG Org Public Channel",
+      "enabled": true,
+      "priority": 1,
+      "max_nodes": 150
+    },
+    {
+      "username": "PrivateVPNs",
+      "name": "PrivateVPNs Public Channel",
+      "enabled": true,
+      "priority": 2,
+      "max_nodes": 150
+    },
+    {
+      "username": "DirectVPN",
+      "name": "DirectVPN Public Channel",
+      "enabled": true,
+      "priority": 2,
+      "max_nodes": 150
+    },
+    {
+      "username": "v2ray_outlineir",
+      "name": "V2Ray OutlineIR Public Channel",
+      "enabled": true,
+      "priority": 2,
+      "max_nodes": 150
+    },
+    {
+      "username": "ShadowProxy66",
+      "name": "ShadowProxy66 Public Channel",
+      "enabled": true,
+      "priority": 2,
       "max_nodes": 150
     }
   ],
@@ -92,6 +127,96 @@
       "priority": 2,
       "enabled": true,
       "max_nodes": 150
+    },
+    {
+      "id": "soroush-vmess",
+      "name": "SoroushMirzaei — VMess Collector",
+      "url": "https://raw.githubusercontent.com/soroushmirzaei/telegram-configs-collector/main/protocols/vmess",
+      "format": "auto",
+      "priority": 2,
+      "enabled": true,
+      "max_nodes": 120
+    },
+    {
+      "id": "soroush-trojan",
+      "name": "SoroushMirzaei — Trojan Collector",
+      "url": "https://raw.githubusercontent.com/soroushmirzaei/telegram-configs-collector/main/protocols/trojan",
+      "format": "auto",
+      "priority": 2,
+      "enabled": true,
+      "max_nodes": 120
+    },
+    {
+      "id": "soroush-tuic",
+      "name": "SoroushMirzaei — TUIC Collector",
+      "url": "https://raw.githubusercontent.com/soroushmirzaei/telegram-configs-collector/main/protocols/tuic",
+      "format": "auto",
+      "priority": 1,
+      "enabled": true,
+      "max_nodes": 120
+    },
+    {
+      "id": "yebekhe-tvc-trojan",
+      "name": "Yebekhe TVC — Trojan Feed",
+      "url": "https://raw.githubusercontent.com/yebekhe/TVC/main/subscriptions/xray/normal/trojan",
+      "format": "auto",
+      "priority": 2,
+      "enabled": true,
+      "max_nodes": 120
+    },
+    {
+      "id": "mahdibland-sub-vless",
+      "name": "MahdiBland — VLESS Aggregator",
+      "url": "https://raw.githubusercontent.com/mahdibland/V2RayAggregator/master/sub/splitted/vless.txt",
+      "format": "auto",
+      "priority": 1,
+      "enabled": true,
+      "max_nodes": 150
+    },
+    {
+      "id": "mahdibland-sub-trojan",
+      "name": "MahdiBland — Trojan Aggregator",
+      "url": "https://raw.githubusercontent.com/mahdibland/V2RayAggregator/master/sub/splitted/trojan.txt",
+      "format": "auto",
+      "priority": 2,
+      "enabled": true,
+      "max_nodes": 120
+    },
+    {
+      "id": "epodonios-trojan",
+      "name": "Epodonios — Trojan Splitted",
+      "url": "https://raw.githubusercontent.com/Epodonios/v2ray-configs/main/Splitted-By-Protocol/trojan.txt",
+      "format": "text",
+      "priority": 2,
+      "enabled": true,
+      "max_nodes": 120
+    },
+    {
+      "id": "barry-far-vmess",
+      "name": "Barry-Far — VMess Splitted",
+      "url": "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Splitted-By-Protocol/vmess.txt",
+      "format": "text",
+      "priority": 3,
+      "enabled": true,
+      "max_nodes": 120
+    },
+    {
+      "id": "barry-far-ss",
+      "name": "Barry-Far — Shadowsocks Splitted",
+      "url": "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Splitted-By-Protocol/ss.txt",
+      "format": "text",
+      "priority": 3,
+      "enabled": true,
+      "max_nodes": 120
+    },
+    {
+      "id": "barry-far-hy2",
+      "name": "Barry-Far — Hysteria2 Splitted",
+      "url": "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Splitted-By-Protocol/hysteria2.txt",
+      "format": "text",
+      "priority": 1,
+      "enabled": true,
+      "max_nodes": 120
     }
   ]
 }
