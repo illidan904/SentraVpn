@@ -927,6 +927,66 @@ function resolveUnifiedQuotaSnapshot(
   return { usedBytes, quotaBytes, remainingBytes, quotaExceeded };
 }
 
+async function validateSubscriptionDeliveryAccess(
+  env: Env,
+  found: { user: UserRow; sub: SubscriptionRow }
+): Promise<
+  | { ok: false; response: Response }
+  | {
+      ok: true;
+      planTier: ReturnType<typeof resolvePlanTier>;
+      isFreeTier: boolean;
+      freeQuotas: FreeQuotaSettings;
+      quotaSnap: ReturnType<typeof resolveUnifiedQuotaSnapshot>;
+    }
+> {
+  const planTier = resolvePlanTier(found.sub);
+  const isFreeTier = planTier === 'free';
+  if (
+    found.user.status !== 'active' ||
+    found.sub.status === 'disabled' ||
+    (!isFreeTier && found.sub.status !== 'active')
+  ) {
+    return {
+      ok: false,
+      response: errorResponse(
+        403,
+        'حساب کاربری یا اشتراک شما غیرفعال است.',
+        'SUBSCRIPTION_INACTIVE'
+      ),
+    };
+  }
+
+  if (!isFreeTier) {
+    const expiresMs = Date.parse(found.sub.expires_at);
+    if (Number.isFinite(expiresMs) && expiresMs <= Date.now()) {
+      return {
+        ok: false,
+        response: errorResponse(
+          403,
+          'اشتراک شما منقضی شده است. لطفاً از ربات تلگرام اشتراک خود را تمدید کنید.',
+          'SUBSCRIPTION_EXPIRED'
+        ),
+      };
+    }
+  }
+
+  const freeQuotas = await getFreeQuotaSettings(env.DB, env.SENTRA_KV);
+  const quotaSnap = resolveUnifiedQuotaSnapshot(found.sub, freeQuotas);
+  if (!isFreeTier && quotaSnap.quotaExceeded) {
+    return {
+      ok: false,
+      response: errorResponse(
+        403,
+        'حجم اشتراک شما به پایان رسیده است. لطفاً از ربات تلگرام اشتراک خود را تمدید یا حجم اضافه کنید.',
+        'QUOTA_EXCEEDED'
+      ),
+    };
+  }
+
+  return { ok: true, planTier, isFreeTier, freeQuotas, quotaSnap };
+}
+
 function generatePendingLoginId(): string {
   const bytes = new Uint8Array(12);
   crypto.getRandomValues(bytes);
@@ -2795,40 +2855,9 @@ export async function routeRequest(
       return errorResponse(403, 'کد اتصال ۸ رقمی نامعتبر است.', 'INVALID_CONNECT_CODE');
     }
 
-    const planTier = resolvePlanTier(found.sub);
-    const isFreeTier = planTier === 'free';
-    if (
-      found.user.status !== 'active' ||
-      found.sub.status === 'disabled' ||
-      (!isFreeTier && found.sub.status !== 'active')
-    ) {
-      return errorResponse(
-        403,
-        'حساب کاربری یا اشتراک شما غیرفعال است.',
-        'SUBSCRIPTION_INACTIVE'
-      );
-    }
-
-    if (!isFreeTier) {
-      const expiresMs = Date.parse(found.sub.expires_at);
-      if (Number.isFinite(expiresMs) && expiresMs <= Date.now()) {
-        return errorResponse(
-          403,
-          'اشتراک شما منقضی شده است. لطفاً از ربات تلگرام اشتراک خود را تمدید کنید.',
-          'SUBSCRIPTION_EXPIRED'
-        );
-      }
-    }
-
-    const freeQuotas = await getFreeQuotaSettings(env.DB, env.SENTRA_KV);
-    const quotaSnap = resolveUnifiedQuotaSnapshot(found.sub, freeQuotas);
-    if (!isFreeTier && quotaSnap.quotaExceeded) {
-      return errorResponse(
-        403,
-        'حجم اشتراک شما به پایان رسیده است. لطفاً از ربات تلگرام اشتراک خود را تمدید یا حجم اضافه کنید.',
-        'QUOTA_EXCEEDED'
-      );
-    }
+    const access = await validateSubscriptionDeliveryAccess(env, found);
+    if (!access.ok) return access.response;
+    const { planTier, isFreeTier, quotaSnap } = access;
 
     const tierLabel = planTier === 'flow_plus' ? 'Flow+' : planTier === 'pro' ? 'Pro' : 'Lite';
     const wantRaw = subFormat === 'raw' || url.searchParams.get('raw') === '1';
@@ -3721,40 +3750,9 @@ export async function routeRequest(
       return errorResponse(403, 'کد اتصال ۸ رقمی نامعتبر است.', 'INVALID_CONNECT_CODE');
     }
 
-    const planTier = resolvePlanTier(found.sub);
-    const isFreeTier = planTier === 'free';
-    if (
-      found.user.status !== 'active' ||
-      found.sub.status === 'disabled' ||
-      (!isFreeTier && found.sub.status !== 'active')
-    ) {
-      return errorResponse(
-        403,
-        'حساب کاربری یا اشتراک شما غیرفعال است.',
-        'SUBSCRIPTION_INACTIVE'
-      );
-    }
-
-    if (!isFreeTier) {
-      const expiresMs = Date.parse(found.sub.expires_at);
-      if (Number.isFinite(expiresMs) && expiresMs <= Date.now()) {
-        return errorResponse(
-          403,
-          'اشتراک شما منقضی شده است. لطفاً از ربات تلگرام اشتراک خود را تمدید کنید.',
-          'SUBSCRIPTION_EXPIRED'
-        );
-      }
-    }
-
-    const freeQuotas = await getFreeQuotaSettings(env.DB, env.SENTRA_KV);
-    const quotaSnap = resolveUnifiedQuotaSnapshot(found.sub, freeQuotas);
-    if (!isFreeTier && quotaSnap.quotaExceeded) {
-      return errorResponse(
-        403,
-        'حجم اشتراک شما به پایان رسیده است. لطفاً از ربات تلگرام اشتراک خود را تمدید یا حجم اضافه کنید.',
-        'QUOTA_EXCEEDED'
-      );
-    }
+    const access = await validateSubscriptionDeliveryAccess(env, found);
+    if (!access.ok) return access.response;
+    const { planTier, isFreeTier, quotaSnap } = access;
 
     const pool = await getCachedActiveNodesPool(env.DB, env.SENTRA_KV, undefined, env);
     const { config } = compileIosSingboxProfile(pool.core, pool.donated, {
@@ -3818,40 +3816,9 @@ export async function routeRequest(
       return errorResponse(403, 'کد اتصال ۸ رقمی نامعتبر است.', 'INVALID_CONNECT_CODE');
     }
 
-    const userPlanTier = resolvePlanTier(found.sub);
-    const isFreeUser = userPlanTier === 'free';
-    if (
-      found.user.status !== 'active' ||
-      found.sub.status === 'disabled' ||
-      (!isFreeUser && found.sub.status !== 'active')
-    ) {
-      return errorResponse(
-        403,
-        'حساب کاربری یا اشتراک شما غیرفعال است.',
-        'SUBSCRIPTION_INACTIVE'
-      );
-    }
-
-    if (!isFreeUser) {
-      const expiresMs = Date.parse(found.sub.expires_at);
-      if (Number.isFinite(expiresMs) && expiresMs <= Date.now()) {
-        return errorResponse(
-          403,
-          'اشتراک شما منقضی شده است. لطفاً از ربات تلگرام اشتراک خود را تمدید کنید.',
-          'SUBSCRIPTION_EXPIRED'
-        );
-      }
-    }
-
-    const freeQuotas = await getFreeQuotaSettings(env.DB, env.SENTRA_KV);
-    const quotaSnap = resolveUnifiedQuotaSnapshot(found.sub, freeQuotas);
-    if (!isFreeUser && quotaSnap.quotaExceeded) {
-      return errorResponse(
-        403,
-        'حجم اشتراک شما به پایان رسیده است. لطفاً از ربات تلگرام اشتراک خود را تمدید یا حجم اضافه کنید.',
-        'QUOTA_EXCEEDED'
-      );
-    }
+    const access = await validateSubscriptionDeliveryAccess(env, found);
+    if (!access.ok) return access.response;
+    const { planTier: userPlanTier, isFreeTier: isFreeUser, quotaSnap } = access;
 
     if (!canPlanAccessIosExportTier(userPlanTier, exportTier)) {
       const targetMeta = getIosExportTierMeta(exportTier);

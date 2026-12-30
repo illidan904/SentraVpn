@@ -173,6 +173,19 @@ function computeQualityWeight(row: DonatedOutboundRow): number {
   return effectiveScore + officialBonus + pingBonus;
 }
 
+function compareNodesByCanonicalQuality<T extends DonatedOutboundRow>(a: T, b: T): number {
+  const scoreA = computeEffectiveNodeScore(a.health_score, a.client_fail_reports);
+  const scoreB = computeEffectiveNodeScore(b.health_score, b.client_fail_reports);
+  if (scoreB !== scoreA) return scoreB - scoreA;
+  if ((b.is_official || 0) !== (a.is_official || 0)) {
+    return (b.is_official || 0) - (a.is_official || 0);
+  }
+  const pingA = Number(a.latency_ms) > 0 ? Number(a.latency_ms) : 9999;
+  const pingB = Number(b.latency_ms) > 0 ? Number(b.latency_ms) : 9999;
+  if (pingA !== pingB) return pingA - pingB;
+  return (Number(a.id) || 0) - (Number(b.id) || 0);
+}
+
 /**
  * Deterministically load-balances healthy nodes for a specific user token / connect code
  * to prevent thundering-herd pileups onto the same 1–2 top servers under peak load.
@@ -196,18 +209,7 @@ export function balanceNodesDeterministicallyForUser<T extends DonatedOutboundRo
   const normalizedSeed = String(userSeed || '').trim() || 'sentra-anonymous';
 
   // First establish canonical quality ranking (independent of input order for determinism)
-  const ranked = [...rows].sort((a, b) => {
-    const scoreA = computeEffectiveNodeScore(a.health_score, a.client_fail_reports);
-    const scoreB = computeEffectiveNodeScore(b.health_score, b.client_fail_reports);
-    if (scoreB !== scoreA) return scoreB - scoreA;
-    if ((b.is_official || 0) !== (a.is_official || 0)) {
-      return (b.is_official || 0) - (a.is_official || 0);
-    }
-    const pingA = Number(a.latency_ms) > 0 ? Number(a.latency_ms) : 9999;
-    const pingB = Number(b.latency_ms) > 0 ? Number(b.latency_ms) : 9999;
-    if (pingA !== pingB) return pingA - pingB;
-    return (Number(a.id) || 0) - (Number(b.id) || 0);
-  });
+  const ranked = [...rows].sort(compareNodesByCanonicalQuality);
 
   // Partition into healthy tiers so degraded nodes never jump ahead of healthy top-tier nodes,
   // while healthy peers spread load across users.
@@ -325,18 +327,7 @@ export function selectElasticFreeNodes<T extends DonatedOutboundRow>(
     deduped.push(row);
   }
 
-  const ranked = [...deduped].sort((a, b) => {
-    const scoreA = computeEffectiveNodeScore(a.health_score, a.client_fail_reports);
-    const scoreB = computeEffectiveNodeScore(b.health_score, b.client_fail_reports);
-    if (scoreB !== scoreA) return scoreB - scoreA;
-    if ((b.is_official || 0) !== (a.is_official || 0)) {
-      return (b.is_official || 0) - (a.is_official || 0);
-    }
-    const pingA = Number(a.latency_ms) > 0 ? Number(a.latency_ms) : 9999;
-    const pingB = Number(b.latency_ms) > 0 ? Number(b.latency_ms) : 9999;
-    if (pingA !== pingB) return pingA - pingB;
-    return (Number(a.id) || 0) - (Number(b.id) || 0);
-  });
+  const ranked = [...deduped].sort(compareNodesByCanonicalQuality);
 
   if (ranked.length <= cap) {
     return ranked;
