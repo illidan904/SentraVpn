@@ -364,13 +364,15 @@ test.describe('Sentra Web Synthetic QA Health', () => {
     }
 
     // Navigate to Settings -> verify Connected Devices & Current Device badge
-    await sidebarNav.locator('button', { hasText: /Settings/i }).click();
-    await expect(page.getByRole('heading', { name: /Connected Devices/i })).toBeVisible();
+    await sidebarNav.locator('button', { hasText: /Settings|تنظیمات/i }).click();
+    await expect(
+      page.getByRole('heading', { name: /Connected Devices|دستگاه‌های متصل/i })
+    ).toBeVisible();
 
     const currentDeviceRow = page.getByTestId('current-device-row');
     await expect(currentDeviceRow).toBeVisible({ timeout: 15000 });
     await expect(currentDeviceRow.getByTestId('current-device-badge')).toContainText(
-      /Current Device/i
+      /Current Device|دستگاه فعلی/i
     );
     await expect(page.getByTestId('device-remove-error')).toHaveCount(0);
 
@@ -386,7 +388,7 @@ test.describe('Sentra Web Synthetic QA Health', () => {
     expect(doctorText).not.toMatch(TIMEOUT_TEXT_PATTERN);
 
     // Navigate to Servers & Profiles -> trigger Test All and check Web-mode Core-verified latencies
-    await sidebarNav.locator('button', { hasText: /Servers/i }).click();
+    await sidebarNav.locator('button', { hasText: /Servers|سرورها/i }).click();
 
     const outboundsList = page.getByTestId('outbounds-list');
     await expect(outboundsList).toBeVisible({ timeout: 20000 });
