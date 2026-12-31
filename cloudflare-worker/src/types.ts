@@ -47,6 +47,7 @@ export interface Env {
   WARP_PEER_PUBLIC_KEY?: string;
   WARP_LOCAL_ADDRESS?: string;
   WARP_RESERVED_BYTES?: string;
+  STATIC_EDGE_BASE_URL?: string;
 }
 
 export interface DomesticRelayRow {

@@ -181,7 +181,7 @@ test('GET /open/:app/:token rejects unknown apps and invalid or unsafe tokens wi
   assert.equal(xssToken.status, 400);
 });
 
-test('Free-tier /sub/:code returns unlimited & hourly auto-update headers for Hiddify and sing-box', async () => {
+test('Free-tier /sub/:code returns unlimited & 6-hour auto-update headers for Hiddify and sing-box', async () => {
   resetAllWorkerCachesForTests();
   const { env, sqlite } = createSqliteTestEnv();
   seedFreeUserAndNode(sqlite, '55667788');
@@ -196,7 +196,7 @@ test('Free-tier /sub/:code returns unlimited & hourly auto-update headers for Hi
   for (const targetUrl of urls) {
     const resp = await routeRequest(new Request(targetUrl), env);
     assert.equal(resp.status, 200, targetUrl);
-    assert.equal(resp.headers.get('Profile-Update-Interval'), '1', targetUrl);
+    assert.equal(resp.headers.get('Profile-Update-Interval'), '6', targetUrl);
     assert.equal(
       resp.headers.get('Subscription-Userinfo'),
       'upload=0; download=0; total=0; expire=0',

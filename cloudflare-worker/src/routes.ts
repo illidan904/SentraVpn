@@ -116,6 +116,21 @@ import {
   selectElasticFreeNodes,
 } from './subscriptionOptimizer.ts';
 import {
+  FREE_POOL_EDGE_TTL_SECONDS,
+  FREE_POOL_ISOLATE_TTL_MS,
+  FREE_SUB_EDGE_TTL_SECONDS,
+  FREE_SUB_PROFILE_UPDATE_INTERVAL_HOURS,
+  buildFreeSubEdgeCachePath,
+  buildFreeSubNotModifiedResponse,
+  buildFreeSubWeakEtag,
+  buildFreeTokenBurstLimitResponse,
+  checkFreeTokenBurstLimit,
+  isKnownFreeTokenHash,
+  markKnownFreeTokenHash,
+  matchFreeSubEdgeCache,
+  storeFreeSubEdgeCache,
+} from './freeTierOptimization.ts';
+import {
   hasAdminPermission,
   redeemLicenseKeyAtomic,
   resolveAdminAccess,
@@ -356,7 +371,7 @@ function buildSubTierHeaderParams(params: {
     quotaBytes: params.quotaBytes,
     expiresAt: params.expiresAt,
     unlimited: params.isFreeTier,
-    updateIntervalHours: params.isFreeTier ? 1 : 2,
+    updateIntervalHours: params.isFreeTier ? FREE_SUB_PROFILE_UPDATE_INTERVAL_HOURS : 2,
     webPageUrl: params.isFreeTier ? FREE_SUB_WEB_PAGE_URL : undefined,
   };
 }
@@ -1026,9 +1041,32 @@ async function validateSubscriptionDeliveryAccess(
     }
   }
 
+  if (isFreeTier) {
+    // Free tier is unlimited: skip system_settings KV/D1 reads so cold Free requests
+    // perform zero KV.put writes and minimal D1 reads.
+    return {
+      ok: true,
+      planTier,
+      isFreeTier: true,
+      freeQuotas: {
+        webQuotaGb: 0,
+        downloadQuotaGb: 0,
+        webQuotaBytes: 0,
+        downloadQuotaBytes: 0,
+        totalQuotaBytes: 0,
+      },
+      quotaSnap: {
+        usedBytes: 0,
+        quotaBytes: 0,
+        remainingBytes: 0,
+        quotaExceeded: false,
+      },
+    };
+  }
+
   const freeQuotas = await getFreeQuotaSettings(env.DB, env.SENTRA_KV);
   const quotaSnap = resolveUnifiedQuotaSnapshot(found.sub, freeQuotas);
-  if (!isFreeTier && quotaSnap.quotaExceeded) {
+  if (quotaSnap.quotaExceeded) {
     return {
       ok: false,
       response: errorResponse(
@@ -1219,7 +1257,13 @@ export async function routeRequest(
       request,
       ctx,
       producer: async () => {
-        const pool = await getCachedActiveNodesPool(env.DB, env.SENTRA_KV, undefined, env);
+        const pool = await getCachedActiveNodesPool(env.DB, env.SENTRA_KV, undefined, env, {
+          skipKvWrite: true,
+          isolateTtlMs: FREE_POOL_ISOLATE_TTL_MS,
+          edgeCacheTtlSec: FREE_POOL_EDGE_TTL_SECONDS,
+          edgeOrigin: request,
+          ctx,
+        });
         const effectiveSubV = pool.subEpoch || subVersion || 'v1';
         const funnelRes = await buildUnifiedClientNodesListWithFunnel(env, pool, caps, {
           maxCap: PUBLIC_NODES_MAX_CAP,
@@ -2969,6 +3013,18 @@ export async function routeRequest(
       return errorResponse(400, 'کد اتصال باید دقیقاً ۸ رقم عددی باشد.', 'INVALID_CONNECT_CODE');
     }
 
+    // Soft anti-leak burst guard for known Free-tier tokens BEFORE hitting D1/Turso or compiling.
+    // Paid tokens are never added to `knownFreeTokenExpiry` and never throttled by this guard.
+    const preLookupCodeHash = hashSubscriptionSeedShort(rawCode);
+    let freeBurstChecked = false;
+    if (isKnownFreeTokenHash(preLookupCodeHash)) {
+      const burst = checkFreeTokenBurstLimit(preLookupCodeHash);
+      freeBurstChecked = true;
+      if (!burst.allowed) {
+        return buildFreeTokenBurstLimitResponse(burst.retryAfterSec);
+      }
+    }
+
     const found = await getSubscriptionWithUserByConnectCode(env.DB, rawCode);
     if (!found) {
       return errorResponse(403, 'کد اتصال ۸ رقمی نامعتبر است.', 'INVALID_CONNECT_CODE');
@@ -2977,6 +3033,14 @@ export async function routeRequest(
     const access = await validateSubscriptionDeliveryAccess(env, found);
     if (!access.ok) return access.response;
     const { planTier, isFreeTier, quotaSnap } = access;
+
+    if (isFreeTier && !freeBurstChecked) {
+      markKnownFreeTokenHash(preLookupCodeHash);
+      const burst = checkFreeTokenBurstLimit(preLookupCodeHash);
+      if (!burst.allowed) {
+        return buildFreeTokenBurstLimitResponse(burst.retryAfterSec);
+      }
+    }
 
     const tierLabel = planTier === 'flow_plus' ? 'Flow+' : planTier === 'pro' ? 'Pro' : 'Lite';
     const wantRaw = subFormat === 'raw' || url.searchParams.get('raw') === '1';
@@ -3014,24 +3078,77 @@ export async function routeRequest(
         }
       : {};
 
-    const cachedSub = await getCachedSubPayloadRedis(env, cacheKeySuffix);
-    if (cachedSub) {
-      return new Response(method === 'HEAD' ? null : cachedSub.body, {
-        status: 200,
-        headers: {
-          ...cachedSub.headers,
-          ...freeDiagHeaders,
-          'Cache-Control': 'no-store, no-cache, must-revalidate',
-          Pragma: 'no-cache',
-          'X-Sentra-Sub-Version': subEpoch,
-          'X-Sentra-Cache': 'HIT',
-          'X-Sentra-Sub-Cache': 'HIT',
-        },
-      });
+    if (!isFreeTier) {
+      const cachedSub = await getCachedSubPayloadRedis(env, cacheKeySuffix);
+      if (cachedSub) {
+        return new Response(method === 'HEAD' ? null : cachedSub.body, {
+          status: 200,
+          headers: {
+            ...cachedSub.headers,
+            'Cache-Control': 'no-store, no-cache, must-revalidate',
+            Pragma: 'no-cache',
+            'X-Sentra-Sub-Version': subEpoch,
+            'X-Sentra-Cache': 'HIT',
+            'X-Sentra-Sub-Cache': 'HIT',
+          },
+        });
+      }
     }
 
-    const pool = await getCachedActiveNodesPool(env.DB, env.SENTRA_KV, undefined, env);
+    const pool = isFreeTier
+      ? await getCachedActiveNodesPool(env.DB, env.SENTRA_KV, undefined, env, {
+          skipKvWrite: true,
+          isolateTtlMs: FREE_POOL_ISOLATE_TTL_MS,
+          edgeCacheTtlSec: FREE_POOL_EDGE_TTL_SECONDS,
+          edgeOrigin: request,
+          ctx,
+        })
+      : await getCachedActiveNodesPool(env.DB, env.SENTRA_KV, undefined, env);
     const effectiveSubEpoch = pool.subEpoch || subEpoch;
+
+    let freeWeakEtag = '';
+    let freeEdgeCachePath = '';
+    if (isFreeTier) {
+      freeWeakEtag = buildFreeSubWeakEtag({
+        poolRevision: `${effectiveSubEpoch}_${pool.version}`,
+        hourBucket,
+        nodeCap: elasticFreeNodeCap,
+        format: negotiatedFormat,
+        clientVariant,
+        tokenHash8: userEtagHash,
+      });
+      if (matchesWeakEtag(request.headers.get('If-None-Match'), freeWeakEtag)) {
+        return buildFreeSubNotModifiedResponse(freeWeakEtag, {
+          ...freeDiagHeaders,
+          'X-Sentra-Sub-Format': negotiatedFormat,
+          'X-Sentra-Sub-Version': effectiveSubEpoch,
+        });
+      }
+      freeEdgeCachePath = buildFreeSubEdgeCachePath({
+        subEpoch: effectiveSubEpoch,
+        tokenHash8: userEtagHash,
+        format: negotiatedFormat,
+        mode: subMode || 'default',
+        clientVariant,
+        hourBucket,
+        nodeCap: elasticFreeNodeCap,
+      });
+      const edgeHit = await matchFreeSubEdgeCache({
+        request,
+        cachePath: freeEdgeCachePath,
+        method,
+        expectedEtag: freeWeakEtag,
+        extraHeaders: {
+          ...freeDiagHeaders,
+          'X-Sentra-Sub-Version': effectiveSubEpoch,
+        },
+        ctx,
+      });
+      if (edgeHit) {
+        return edgeHit;
+      }
+    }
+
     const sortedDonated = isFreeTier
       ? selectElasticFreeNodes(
           pool.donated,
@@ -3060,9 +3177,14 @@ export async function routeRequest(
         panelExtra.outbounds,
         compiled.nodeCount
       );
-      // Strictly exclude Firefox HTTP ProxyPass outbounds from Gaming mode
+      // Strictly exclude Firefox HTTP ProxyPass outbounds from Gaming mode.
+      // For Free tier, omit SENTRA_KV so cold settings lookups never invoke KV.put.
       const firefoxOutbounds =
-        subMode === 'gaming' ? [] : await getActiveFirefoxEdgeOutbounds(env);
+        subMode === 'gaming'
+          ? []
+          : await getActiveFirefoxEdgeOutbounds(
+              isFreeTier ? { ...env, SENTRA_KV: undefined } : env
+            );
       const { config: mergedConfig } = injectFirefoxOutboundsIntoSingboxConfig(
         withPanels.config,
         firefoxOutbounds
@@ -3089,6 +3211,17 @@ export async function routeRequest(
           expiresAt: found.sub.expires_at,
         })
       );
+      const etagValue = isFreeTier
+        ? freeWeakEtag
+        : buildRevisionEtag([
+            'sub',
+            effectiveSubEpoch,
+            userEtagHash,
+            'singbox',
+            clientVariant,
+            totalSingboxNodes,
+            pool.version,
+          ]);
       const headers: Record<string, string> = {
         ...baseHeaders,
         ...freeDiagHeaders,
@@ -3102,23 +3235,26 @@ export async function routeRequest(
         'X-Sentra-Sub-Version': effectiveSubEpoch,
         'X-Sentra-Cache': totalSingboxNodes > 0 ? 'MISS' : 'BYPASS-EMPTY',
         'X-Sentra-Sub-Cache': totalSingboxNodes > 0 ? 'MISS' : 'BYPASS-EMPTY',
-        ETag: buildRevisionEtag([
-          'sub',
-          effectiveSubEpoch,
-          userEtagHash,
-          'singbox',
-          clientVariant,
-          totalSingboxNodes,
-          pool.version,
-        ]),
+        ETag: etagValue,
       };
 
       if (totalSingboxNodes > 0) {
-        await setCachedSubPayloadRedis(env, cacheKeySuffix, {
-          body: bodyJson,
-          contentType: headers['Content-Type'],
-          headers,
-        });
+        if (isFreeTier) {
+          await storeFreeSubEdgeCache({
+            cachePath: freeEdgeCachePath,
+            body: bodyJson,
+            headers,
+            origin: request,
+            ctx,
+            ttlSeconds: FREE_SUB_EDGE_TTL_SECONDS,
+          });
+        } else {
+          await setCachedSubPayloadRedis(env, cacheKeySuffix, {
+            body: bodyJson,
+            contentType: headers['Content-Type'],
+            headers,
+          });
+        }
       } else {
         headers['Cache-Control'] = 'no-store, no-cache, must-revalidate';
         headers['X-Sentra-Cache'] = 'BYPASS-EMPTY';
@@ -3198,6 +3334,17 @@ export async function routeRequest(
 
     if (negotiatedFormat === 'clash') {
       const yamlBody = compileClashYamlSubscription(effectiveValidatedNodes);
+      const etagValue = isFreeTier
+        ? freeWeakEtag
+        : buildRevisionEtag([
+            'sub',
+            effectiveSubEpoch,
+            userEtagHash,
+            'clash',
+            clientVariant,
+            effectiveValidatedNodes.length,
+            pool.version,
+          ]);
       const headers: Record<string, string> = {
         ...buildIosSubscriptionHeaders(
           buildSubTierHeaderParams({
@@ -3218,23 +3365,26 @@ export async function routeRequest(
         'X-Sentra-Sub-Version': effectiveSubEpoch,
         'X-Sentra-Cache': effectiveValidatedNodes.length > 0 ? 'MISS' : 'BYPASS-EMPTY',
         'X-Sentra-Sub-Cache': effectiveValidatedNodes.length > 0 ? 'MISS' : 'BYPASS-EMPTY',
-        ETag: buildRevisionEtag([
-          'sub',
-          effectiveSubEpoch,
-          userEtagHash,
-          'clash',
-          clientVariant,
-          effectiveValidatedNodes.length,
-          pool.version,
-        ]),
+        ETag: etagValue,
       };
 
       if (effectiveValidatedNodes.length > 0) {
-        await setCachedSubPayloadRedis(env, cacheKeySuffix, {
-          body: yamlBody,
-          contentType: headers['Content-Type'],
-          headers,
-        });
+        if (isFreeTier) {
+          await storeFreeSubEdgeCache({
+            cachePath: freeEdgeCachePath,
+            body: yamlBody,
+            headers,
+            origin: request,
+            ctx,
+            ttlSeconds: FREE_SUB_EDGE_TTL_SECONDS,
+          });
+        } else {
+          await setCachedSubPayloadRedis(env, cacheKeySuffix, {
+            body: yamlBody,
+            contentType: headers['Content-Type'],
+            headers,
+          });
+        }
       } else {
         headers['Cache-Control'] = 'no-store, no-cache, must-revalidate';
         headers['X-Sentra-Cache'] = 'BYPASS-EMPTY';
@@ -3270,6 +3420,17 @@ export async function routeRequest(
     const rawText = v2boxBundle.rawText || effectiveValidatedNodes.map((n) => n.uri).join('\n');
     const base64Text = v2boxBundle.base64Text || (rawText ? encodeBase64Utf8(rawText) : '');
     const count = v2boxBundle.entries.length || effectiveValidatedNodes.length;
+    const etagValue = isFreeTier
+      ? freeWeakEtag
+      : buildRevisionEtag([
+          'sub',
+          effectiveSubEpoch,
+          userEtagHash,
+          negotiatedFormat,
+          clientVariant,
+          count,
+          pool.version,
+        ]);
 
     const headers: Record<string, string> = {
       ...buildIosSubscriptionHeaders(
@@ -3293,24 +3454,27 @@ export async function routeRequest(
       'X-Sentra-Sub-Version': effectiveSubEpoch,
       'X-Sentra-Cache': count > 0 ? 'MISS' : 'BYPASS-EMPTY',
       'X-Sentra-Sub-Cache': count > 0 ? 'MISS' : 'BYPASS-EMPTY',
-      ETag: buildRevisionEtag([
-        'sub',
-        effectiveSubEpoch,
-        userEtagHash,
-        negotiatedFormat,
-        clientVariant,
-        count,
-        pool.version,
-      ]),
+      ETag: etagValue,
     };
 
     const bodyText = negotiatedFormat === 'raw' ? rawText : base64Text;
     if (count > 0) {
-      await setCachedSubPayloadRedis(env, cacheKeySuffix, {
-        body: bodyText,
-        contentType: headers['Content-Type'],
-        headers,
-      });
+      if (isFreeTier) {
+        await storeFreeSubEdgeCache({
+          cachePath: freeEdgeCachePath,
+          body: bodyText,
+          headers,
+          origin: request,
+          ctx,
+          ttlSeconds: FREE_SUB_EDGE_TTL_SECONDS,
+        });
+      } else {
+        await setCachedSubPayloadRedis(env, cacheKeySuffix, {
+          body: bodyText,
+          contentType: headers['Content-Type'],
+          headers,
+        });
+      }
     } else {
       headers['Cache-Control'] = 'no-store, no-cache, must-revalidate';
       headers['X-Sentra-Cache'] = 'BYPASS-EMPTY';

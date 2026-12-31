@@ -9,6 +9,7 @@
     "deploy": "wrangler deploy",
     "typecheck": "tsc --noEmit",
     "test": "node --experimental-strip-types --test src/__tests__/*.test.ts",
+    "export:static-intelligence": "node --experimental-strip-types ../scripts/export-static-intelligence.ts",
     "db:migrate:local": "wrangler d1 migrations apply sentra-db --local",
     "db:migrate:remote": "wrangler d1 migrations apply sentra-db --remote"
   },

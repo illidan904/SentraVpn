@@ -40,6 +40,79 @@ export function isValidOpenBridgeToken(raw: string): boolean {
   return OPEN_BRIDGE_TOKEN_RE.test((raw || '').trim());
 }
 
+export const STATIC_FREE_SHARD_COUNT = 20;
+
+export interface StaticFreeShardUrls {
+  shard: number;
+  hiddifySubUrl: string;
+  singboxSubUrl: string;
+  iosSubUrl: string;
+  hiddifyOpenUrl: string;
+  singboxOpenUrl: string;
+}
+
+/**
+ * Computes a deterministic shard index in `[0, shardCount - 1]` using FNV-1a 32-bit hashing.
+ */
+export function computeFreeUserShardIndex(
+  userIdOrSeed: string | number,
+  shardCount: number = STATIC_FREE_SHARD_COUNT
+): number {
+  const safeCount = Number.isInteger(shardCount) && shardCount > 0 ? shardCount : STATIC_FREE_SHARD_COUNT;
+  const input = String(userIdOrSeed ?? '').trim() || '0';
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0) % safeCount;
+}
+
+/**
+ * Validates and normalizes `STATIC_EDGE_BASE_URL` (must be strict HTTPS with no credentials).
+ */
+export function normalizeStaticEdgeBaseUrl(raw?: string | null): string | null {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed || trimmed.length > 256) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return null;
+    if (parsed.username || parsed.password) return null;
+    const host = parsed.hostname.toLowerCase();
+    if (!host || !host.includes('.') || host === 'localhost' || host.endsWith('.local')) {
+      return null;
+    }
+    return parsed.origin.replace(/\/+$/, '');
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Builds Cloudflare Pages static edge URLs for a Free-tier user assigned deterministically
+ * to one of 20 shards (`s0`..`s19`), eliminating Cloudflare Worker invocations.
+ */
+export function buildStaticFreeShardUrls(
+  staticBaseUrl: string,
+  userIdOrSeed: string | number
+): StaticFreeShardUrls | null {
+  const base = normalizeStaticEdgeBaseUrl(staticBaseUrl);
+  if (!base) return null;
+  const shard = computeFreeUserShardIndex(userIdOrSeed, STATIC_FREE_SHARD_COUNT);
+  const hiddifySubUrl = `${base}/free/hiddify/s${shard}.txt`;
+  const singboxSubUrl = `${base}/free/singbox/s${shard}.json`;
+  const iosSubUrl = `${base}/free/ios/s${shard}.json`;
+  const encodedName = encodeURIComponent(FREE_SUB_PROFILE_TITLE);
+  return {
+    shard,
+    hiddifySubUrl,
+    singboxSubUrl,
+    iosSubUrl,
+    hiddifyOpenUrl: `${base}/open.html?app=hiddify&sub=${encodeURIComponent(hiddifySubUrl)}&name=${encodedName}`,
+    singboxOpenUrl: `${base}/open.html?app=singbox&sub=${encodeURIComponent(singboxSubUrl)}&name=${encodedName}`,
+  };
+}
+
 export function buildOpenBridgeLinks(
   origin: string,
   app: OpenBridgeApp,

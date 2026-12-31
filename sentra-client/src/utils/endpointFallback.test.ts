@@ -5,6 +5,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   getOrderedBackendUrls,
+  getStaticEdgeBaseUrl,
   isTrustedApiHost,
   markBackendUrlWorking,
   parseEndpointsManifest,
@@ -14,6 +15,7 @@ import {
   resolveActiveApiBaseUrl,
   validateSafeApiOrigin,
 } from './endpointFallback';
+import { fetchIntelligenceSnapshot } from '../services/api';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -138,4 +140,90 @@ test('refreshEndpointsFromGitHub with probeHealth selects and persists first hea
   assert.equal(resolveActiveApiBaseUrl(), 'https://healthy-edge.example.com');
   resetEndpointsCacheForTests();
 });
+
+test('static_edge_url is validated in endpoints manifest and fetchIntelligenceSnapshot prefers static edge before falling back to Worker', async () => {
+  resetEndpointsCacheForTests();
+
+  const validManifest = parseEndpointsManifest({
+    schema_version: 1,
+    updated_at: '2026-12-31T00:00:00Z',
+    primary_api: 'https://pol.cyberservice.sbs',
+    fallback_apis: [],
+    static_edge_url: 'https://edge.sentravpn.sbs/',
+  });
+  assert.ok(validManifest);
+  assert.equal(validManifest.static_edge_url, 'https://edge.sentravpn.sbs');
+
+  const insecureManifest = parseEndpointsManifest({
+    schema_version: 1,
+    updated_at: '2026-12-31T00:00:00Z',
+    primary_api: 'https://pol.cyberservice.sbs',
+    fallback_apis: [],
+    static_edge_url: 'http://insecure.example.com',
+  });
+  assert.ok(insecureManifest);
+  assert.equal(insecureManifest.static_edge_url, undefined);
+
+  // Persist manifest containing static_edge_url
+  await refreshEndpointsFromGitHub({
+    force: true,
+    fetchImpl: async () =>
+      new Response(JSON.stringify(validManifest), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+  });
+  assert.equal(getStaticEdgeBaseUrl(), 'https://edge.sentravpn.sbs');
+
+  // 1. Static edge succeeds -> ZERO Worker calls
+  const staticCalls: string[] = [];
+  const staticResult = await fetchIntelligenceSnapshot({
+    fetchImpl: async (input) => {
+      const url = String(input);
+      staticCalls.push(url);
+      if (url === 'https://edge.sentravpn.sbs/v1/intelligence.json') {
+        return new Response(
+          JSON.stringify({
+            success: true,
+            version: '2026.12.31-static',
+            dns: { domestic: [], global_encrypted: [], anti_sanction_registry: [] },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('unexpected', { status: 500 });
+    },
+  });
+  assert.ok(staticResult);
+  assert.equal(staticResult.source, 'static_edge');
+  assert.equal(staticResult.url, 'https://edge.sentravpn.sbs/v1/intelligence.json');
+  assert.deepEqual(staticCalls, ['https://edge.sentravpn.sbs/v1/intelligence.json']);
+
+  // 2. Static edge fails -> seamless fallback to Worker /v1/intelligence
+  const fallbackCalls: string[] = [];
+  const fallbackResult = await fetchIntelligenceSnapshot({
+    fetchImpl: async (input) => {
+      const url = String(input);
+      fallbackCalls.push(url);
+      if (url.endsWith('/v1/intelligence.json')) {
+        return new Response('not found', { status: 404 });
+      }
+      return new Response(
+        JSON.stringify({
+          success: true,
+          version: '2026.12.31-worker',
+          dns: { domestic: [], global_encrypted: [], anti_sanction_registry: [] },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    },
+  });
+  assert.ok(fallbackResult);
+  assert.equal(fallbackResult.source, 'worker');
+  assert.equal(fallbackCalls[0], 'https://edge.sentravpn.sbs/v1/intelligence.json');
+  assert.ok(fallbackCalls[1].endsWith('/v1/intelligence'));
+
+  resetEndpointsCacheForTests();
+});
+
 

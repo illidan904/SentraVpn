@@ -38,6 +38,7 @@ class ConnectArgs {
     var tun2socksLoglevel: String = "warn"
     var clashApiPort: Int = 9090
     var allowedPackages: ArrayList<String>? = null
+    var allowedGamePackages: ArrayList<String>? = null
 }
 
 @InvokeArg
@@ -234,7 +235,10 @@ class SentraVpnPlugin(private val activity: Activity) : Plugin(activity) {
             val logLevelRaw = rawObj.optString("tun2socksLoglevel", rawObj.optString("tun2socks_loglevel", "warn"))
             val clashApiPortRaw = rawObj.optInt("clashApiPort", rawObj.optInt("clash_api_port", 9090))
             val allowedList = arrayListOf<String>()
-            val rawAllowedArr = rawObj.optJSONArray("allowedPackages") ?: rawObj.optJSONArray("allowed_packages")
+            val rawAllowedArr = rawObj.optJSONArray("allowedGamePackages")
+                ?: rawObj.optJSONArray("allowed_game_packages")
+                ?: rawObj.optJSONArray("allowedPackages")
+                ?: rawObj.optJSONArray("allowed_packages")
             if (rawAllowedArr != null) {
                 for (i in 0 until rawAllowedArr.length()) {
                     val pkg = rawAllowedArr.optString(i, "").trim()
@@ -252,6 +256,7 @@ class SentraVpnPlugin(private val activity: Activity) : Plugin(activity) {
                 tun2socksLoglevel = logLevelRaw
                 clashApiPort = clashApiPortRaw
                 allowedPackages = allowedList
+                allowedGamePackages = allowedList
             }
         }
 
@@ -262,7 +267,7 @@ class SentraVpnPlugin(private val activity: Activity) : Plugin(activity) {
 
         val resolvedServer = args.serverName.ifBlank { args.mode.ifBlank { "Sentra Auto" } }
         val resolvedAllowed = ArrayList(
-            (args.allowedPackages ?: arrayListOf())
+            ((args.allowedGamePackages?.takeIf { it.isNotEmpty() } ?: args.allowedPackages) ?: arrayListOf())
                 .map { it.trim() }
                 .filter { it.isNotEmpty() }
                 .distinct()

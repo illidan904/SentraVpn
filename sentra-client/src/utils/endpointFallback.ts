@@ -6,6 +6,7 @@ import {
   SENTRA_CLIENT_VERSION,
   SENTRA_SECONDARY_FALLBACK_URL,
   SENTRA_SUPPORTED_PROTOCOLS_HEADER,
+  STATIC_EDGE_BASE_URL,
   STATIC_NODES_SNAPSHOT_URLS,
 } from '../constants';
 
@@ -14,6 +15,7 @@ export interface EndpointsManifest {
   updated_at: string;
   primary_api: string;
   fallback_apis: string[];
+  static_edge_url?: string;
   min_supported_version?: string;
 }
 
@@ -124,11 +126,14 @@ export function parseEndpointsManifest(raw: unknown): EndpointsManifest | null {
       ? obj.min_supported_version.trim().slice(0, 32)
       : undefined;
 
+  const staticEdgeUrl = validateSafeApiOrigin(obj.static_edge_url) || undefined;
+
   return {
     schema_version: schemaVersion,
     updated_at: updatedAt,
     primary_api: effectivePrimary,
     fallback_apis: fallbackApis.filter((u) => u !== effectivePrimary),
+    static_edge_url: staticEdgeUrl,
     min_supported_version: minSupportedVersion,
   };
 }
@@ -227,6 +232,17 @@ export function getSecondaryFallbackUrls(): string[] {
  */
 export function getStaticNodesSnapshotUrls(): string[] {
   return [...STATIC_NODES_SNAPSHOT_URLS];
+}
+
+/**
+ * Returns the validated Cloudflare Pages static edge origin (from `VITE_STATIC_EDGE_BASE_URL`
+ * or `endpoints.json` `static_edge_url`), or `null` when not configured.
+ */
+export function getStaticEdgeBaseUrl(): string | null {
+  const fromEnv = validateSafeApiOrigin(STATIC_EDGE_BASE_URL);
+  if (fromEnv) return fromEnv;
+  const cached = loadPersistedCache();
+  return validateSafeApiOrigin(cached?.manifest.static_edge_url);
 }
 
 /**

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Activity,
   ArrowDown,
@@ -37,6 +37,11 @@ import { TrafficHistoryChart } from './TrafficHistoryChart';
 import { SitePingCard } from './SitePingCard';
 import type { TrafficPoint } from '../utils/trafficHistory';
 import { isTauriRuntime } from '../services/api';
+import {
+  type ControlPlaneStatus,
+  formatControlPlaneSourceBadge,
+  getControlPlaneStatusNative,
+} from '../services/gamingEngineApi';
 import { stripProtocolJargon } from '../utils/smartConnect';
 
 interface HomeViewProps {
@@ -109,6 +114,19 @@ export const HomeView: React.FC<HomeViewProps> = ({
 }) => {
   const [copiedIp, setCopiedIp] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [controlPlaneStatus, setControlPlaneStatus] = useState<ControlPlaneStatus | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    void getControlPlaneStatusNative().then((st) => {
+      if (active && st) setControlPlaneStatus(st);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const mirrorBadgeLabel = formatControlPlaneSourceBadge(controlPlaneStatus, lang);
 
   const isConnected = connectionStatus === 'connected';
   const isConnecting = connectionStatus === 'connecting' || autoResolving;
@@ -186,7 +204,15 @@ export const HomeView: React.FC<HomeViewProps> = ({
               </p>
             </div>
 
-            <div className="flex items-center gap-2 text-xs font-semibold">
+            <div className="flex flex-wrap items-center gap-2 text-xs font-semibold">
+              {mirrorBadgeLabel && (
+                <span
+                  data-testid="control-plane-mirror-indicator"
+                  className="inline-flex items-center rounded-lg border border-amber-500/35 bg-amber-500/[0.08] px-2.5 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300"
+                >
+                  {mirrorBadgeLabel}
+                </span>
+              )}
               <span
                 className={`h-2 w-2 rounded-full ${
                   isConnected

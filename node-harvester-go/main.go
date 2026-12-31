@@ -35,6 +35,8 @@ func main() {
 		reportJSON         = flag.String("report-json", "", "Optional output path for JSON summary report")
 		reportMD           = flag.String("report-md", "", "Optional output path for Markdown summary report")
 		snapshotOut        = flag.String("snapshot-out", "", "Optional output path for static fallback nodes-snapshot.json (max 50 diverse nodes)")
+		staticOut          = flag.String("static-out", "", "Optional output directory for Cloudflare Pages static edge bundle (defaults to STATIC_EDGE_OUT_DIR)")
+		staticAssetsDir    = flag.String("static-assets", "", "Optional static assets directory to copy into static-out (defaults to edge-static or ../edge-static)")
 		purgeAll           = flag.Bool("purge-all", false, "Purge all existing nodes from Turso, Upstash Redis, and Cloudflare Worker caches")
 		updateIntelligence = flag.Bool("update-intelligence", false, "Refresh ISP CIDRs, Smart DNS, and Game Server routing intelligence")
 		intelligenceOut    = flag.String("intelligence-out", "", "Optional output path for static fallback intelligence-snapshot.json")
@@ -192,6 +194,20 @@ func main() {
 			fmt.Fprintf(os.Stderr, "[sentra-harvester-go] WARN: Failed to write static snapshot %s: %v\n", *snapshotOut, err)
 		} else {
 			fmt.Printf("[sentra-harvester-go] Wrote static fallback snapshot (%d diverse nodes) to %s.\n", snapshot.TotalNodes, *snapshotOut)
+		}
+	}
+
+	resolvedStaticOut := strings.TrimSpace(*staticOut)
+	if resolvedStaticOut == "" {
+		resolvedStaticOut = firstNonEmptyEnv("STATIC_EDGE_OUT_DIR")
+	}
+	if resolvedStaticOut != "" && len(topNodes) > 0 {
+		staticRes, err := PublishStaticEdgeBundle(topNodes, strings.TrimSpace(*staticAssetsDir), resolvedStaticOut, checkedAt)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[sentra-harvester-go] WARN: Failed to publish static edge bundle to %s: %v\n", resolvedStaticOut, err)
+		} else {
+			fmt.Printf("[sentra-harvester-go] Published static edge bundle (%d pool nodes -> %d shards, %d static asset(s)) to %s.\n",
+				staticRes.PoolSize, staticRes.ShardCount, staticRes.CopiedAssets, staticRes.OutDir)
 		}
 	}
 

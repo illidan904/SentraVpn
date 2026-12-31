@@ -29,8 +29,8 @@ object ApiEndpointResolver {
     const val DEFAULT_PRIMARY_API = "https://pol.cyberservice.sbs"
 
     private val MANIFEST_URLS = listOf(
-        "https://raw.githubusercontent.com/illidan904/SentraVpn/main/endpoints.json",
-        "https://cdn.jsdelivr.net/gh/illidan904/SentraVpn@main/endpoints.json"
+        "https://cdn.jsdelivr.net/gh/illidan904/SentraVpn@main/endpoints.json",
+        "https://raw.githubusercontent.com/illidan904/SentraVpn/main/endpoints.json"
     )
 
     private const val MANIFEST_TTL_MS = 15 * 60 * 1000L

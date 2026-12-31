@@ -243,25 +243,37 @@ export async function resolveActiveWarpAccount(
   env: Env,
   wgRows?: WgGamingNodeRow[]
 ): Promise<WarpAccountBundle | null> {
-  // 1. Optional D1 `warp_accounts` table
+  // 1. Optional D1 `warp_accounts` table (supports both schema.sql columns and legacy aliases)
   try {
     const row = await env.DB.prepare(
-      `SELECT private_key, peer_public_key, local_address, reserved
+      `SELECT *
        FROM warp_accounts
        WHERE is_active = 1
        ORDER BY id DESC
        LIMIT 1`
     ).first<{
       private_key?: string;
+      public_key?: string;
       peer_public_key?: string;
+      ipv4_address?: string;
+      ipv6_address?: string;
       local_address?: string;
       reserved?: string;
     }>();
     if (row?.private_key && row.private_key.trim().length >= 32) {
+      const addresses = row.local_address
+        ? parseLocalAddressList(row.local_address)
+        : [row.ipv4_address, row.ipv6_address]
+            .map((v) => String(v || '').trim())
+            .filter(Boolean);
       return {
         private_key: row.private_key.trim(),
-        peer_public_key: (row.peer_public_key || WARP_DEFAULT_PEER_PUBLIC_KEY).trim(),
-        local_address: parseLocalAddressList(row.local_address),
+        peer_public_key: (
+          row.peer_public_key ||
+          row.public_key ||
+          WARP_DEFAULT_PEER_PUBLIC_KEY
+        ).trim(),
+        local_address: addresses.length > 0 ? addresses : ['172.16.0.2/32'],
         reserved: parseReservedTuple(row.reserved),
         mtu: 1280,
         source: 'warp_accounts',

@@ -14,13 +14,13 @@ pub const DEFAULT_PRIMARY_API_BASE: &str = "https://pol.cyberservice.sbs";
 pub const DEFAULT_SECONDARY_API_BASE: &str = "https://sentra-core.kziepr.workers.dev";
 
 pub const ENDPOINTS_MANIFEST_URLS: &[&str] = &[
-    "https://raw.githubusercontent.com/illidan904/SentraVpn/main/endpoints.json",
     "https://cdn.jsdelivr.net/gh/illidan904/SentraVpn@main/endpoints.json",
+    "https://raw.githubusercontent.com/illidan904/SentraVpn/main/endpoints.json",
 ];
 
 pub const STATIC_NODES_SNAPSHOT_URLS: &[&str] = &[
-    "https://raw.githubusercontent.com/illidan904/SentraVpn/main/nodes-snapshot.json",
     "https://cdn.jsdelivr.net/gh/illidan904/SentraVpn@main/nodes-snapshot.json",
+    "https://raw.githubusercontent.com/illidan904/SentraVpn/main/nodes-snapshot.json",
 ];
 
 const ENDPOINTS_TTL_SECS: u64 = 15 * 60;
@@ -42,6 +42,13 @@ pub struct EndpointsManifest {
     pub min_supported_version: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ControlPlaneStatus {
+    pub source: String, // "primary" | "fallback_mirror" | "jsdelivr_mirror" | "local_cache" | "sentra_bridge"
+    pub active_url: String,
+    pub is_fallback: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct CachedEndpointsState {
     #[serde(default, alias = "working_api")]
@@ -52,6 +59,8 @@ struct CachedEndpointsState {
     fallback_apis: Vec<String>,
     #[serde(default)]
     fetched_at_secs: u64,
+    #[serde(default)]
+    control_plane_source: Option<String>,
 }
 
 static RESOLVER_STATE: OnceLock<RwLock<CachedEndpointsState>> = OnceLock::new();
@@ -275,16 +284,59 @@ impl ApiEndpointResolver {
         urls
     }
 
+    /// Classifies an active API/mirror URL into a control-plane source category.
+    pub fn classify_control_plane_source(url: &str) -> String {
+        let lower = url.trim().to_ascii_lowercase();
+        if lower.starts_with("sentra-bridge://") || lower.contains("dns_txt") {
+            "sentra_bridge".to_string()
+        } else if lower.contains("cdn.jsdelivr.net") {
+            "jsdelivr_mirror".to_string()
+        } else if lower == "local_cache" {
+            "local_cache".to_string()
+        } else if lower.trim_end_matches('/') == DEFAULT_PRIMARY_API_BASE {
+            "primary".to_string()
+        } else {
+            "fallback_mirror".to_string()
+        }
+    }
+
+    /// Updates the tracked active control-plane source without altering API origins.
+    pub fn record_control_plane_source(source: &str) {
+        if let Ok(mut guard) = Self::state_lock().write() {
+            guard.control_plane_source = Some(source.to_string());
+        }
+    }
+
+    /// Returns the currently active control-plane source and URL for UI blackout indicators.
+    pub fn get_control_plane_status() -> ControlPlaneStatus {
+        let active_url = Self::active_base_url();
+        let source = Self::state_lock()
+            .read()
+            .ok()
+            .and_then(|g| g.control_plane_source.clone())
+            .unwrap_or_else(|| Self::classify_control_plane_source(&active_url));
+        let is_fallback = source != "primary";
+        ControlPlaneStatus {
+            source,
+            active_url,
+            is_fallback,
+        }
+    }
+
     /// Persists a verified healthy domain as `active_api_base`.
     pub fn mark_working(base_url: &str) {
         let Some(safe) = Self::validate_safe_api_origin(base_url) else {
             return;
         };
+        let source = Self::classify_control_plane_source(&safe);
         if let Ok(mut guard) = Self::state_lock().write() {
-            if guard.active_api_base.as_deref() == Some(safe.as_str()) {
+            if guard.active_api_base.as_deref() == Some(safe.as_str())
+                && guard.control_plane_source.as_deref() == Some(source.as_str())
+            {
                 return;
             }
             guard.active_api_base = Some(safe);
+            guard.control_plane_source = Some(source);
             Self::persist(&guard);
         }
     }
@@ -562,6 +614,9 @@ impl ApiEndpointResolver {
                 if resp.status().is_success() {
                     if let Ok(json) = resp.json::<serde_json::Value>().await {
                         if let Some(nodes) = Self::extract_nodes_array(&json) {
+                            Self::record_control_plane_source(&Self::classify_control_plane_source(
+                                snapshot_url,
+                            ));
                             let _ = crate::config_manager::ConfigManager::save_cached_nodes(
                                 app_dir,
                                 &nodes,
@@ -593,6 +648,7 @@ impl ApiEndpointResolver {
                 }
             }
             if !dns_nodes.is_empty() {
+                Self::record_control_plane_source("sentra_bridge");
                 let _ = crate::config_manager::ConfigManager::save_cached_nodes(
                     app_dir,
                     &dns_nodes,
@@ -605,6 +661,7 @@ impl ApiEndpointResolver {
         // Offline local cache fallback
         if let Some(cached) = crate::config_manager::ConfigManager::load_cached_nodes(app_dir) {
             if !cached.nodes.is_empty() {
+                Self::record_control_plane_source("local_cache");
                 warn!(
                     "Serving {} offline cached nodes from cached_nodes.json (source={})",
                     cached.nodes.len(),
@@ -703,5 +760,25 @@ mod tests {
         assert_eq!(parsed.schema_version, 2);
         assert_eq!(parsed.primary_api, "https://pol.cyberservice.sbs");
         assert!(parsed.fallback_apis.is_empty());
+    }
+
+    #[test]
+    fn jsdelivr_mirror_is_prioritized_before_github_raw() {
+        assert!(ENDPOINTS_MANIFEST_URLS[0].contains("cdn.jsdelivr.net"));
+        assert!(ENDPOINTS_MANIFEST_URLS[1].contains("raw.githubusercontent.com"));
+        assert!(STATIC_NODES_SNAPSHOT_URLS[0].contains("cdn.jsdelivr.net"));
+        assert!(STATIC_NODES_SNAPSHOT_URLS[1].contains("raw.githubusercontent.com"));
+        assert_eq!(
+            ApiEndpointResolver::classify_control_plane_source(DEFAULT_PRIMARY_API_BASE),
+            "primary"
+        );
+        assert_eq!(
+            ApiEndpointResolver::classify_control_plane_source(ENDPOINTS_MANIFEST_URLS[0]),
+            "jsdelivr_mirror"
+        );
+        assert_eq!(
+            ApiEndpointResolver::classify_control_plane_source("sentra-bridge://v1/abc"),
+            "sentra_bridge"
+        );
     }
 }

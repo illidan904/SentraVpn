@@ -123,6 +123,12 @@ pub struct ClientState {
     pub preferred_warp_endpoint: Option<String>,
     #[serde(default)]
     pub gaming_node_id: Option<String>,
+    #[serde(default)]
+    pub custom_mtu: Option<u16>,
+    #[serde(default = "default_per_game_tunnel")]
+    pub per_game_tunnel: bool,
+    #[serde(default)]
+    pub active_game_id: Option<String>,
     pub routing_mode: String, // "tunnel" | "system_proxy" | "proxy"
     pub local_socks5_port: u16,
     pub local_http_port: u16,
@@ -174,6 +180,9 @@ impl Default for ClientState {
             selected_personal_uri: None,
             preferred_warp_endpoint: None,
             gaming_node_id: None,
+            custom_mtu: None,
+            per_game_tunnel: default_per_game_tunnel(),
+            active_game_id: None,
             routing_mode: if cfg!(target_os = "windows") {
                 "system_proxy".to_string()
             } else {
@@ -212,6 +221,10 @@ fn default_active_proxy_port() -> u16 {
 
 fn default_active_clash_port() -> u16 {
     9090
+}
+
+fn default_per_game_tunnel() -> bool {
+    true
 }
 
 pub type AppState = Arc<Mutex<ClientState>>;

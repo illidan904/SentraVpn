@@ -2363,52 +2363,112 @@ pub async fn analyze_game_routes(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn build_per_game_gaming_config(
     mode: String,
-    process_names: Vec<String>,
-    auth_domains: Vec<String>,
+    game_id: Option<String>,
+    process_names: Option<Vec<String>>,
+    auth_domains: Option<Vec<String>>,
     gaming_outbound: Option<serde_json::Value>,
+    gaming_outbound_json: Option<String>,
     anti_sanction_dns: Option<String>,
+    per_game_tunnel: Option<bool>,
+    custom_mtu: Option<u16>,
     state: State<'_, AppState>,
 ) -> Result<serde_json::Value, String> {
-    let (proxy_port, clash_port) = {
-        let s = state.lock().await;
-        (s.active_proxy_port, s.active_clash_port)
+    let (proxy_port, clash_port, saved_mtu, saved_per_game) = {
+        let mut s = state.lock().await;
+        if let Some(mtu) = custom_mtu {
+            s.custom_mtu = Some(mtu.clamp(1280, 1420));
+        }
+        if let Some(flag) = per_game_tunnel {
+            s.per_game_tunnel = flag;
+        }
+        if let Some(ref gid) = game_id {
+            let trimmed = gid.trim();
+            s.active_game_id = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
+        (
+            s.active_proxy_port,
+            s.active_clash_port,
+            s.custom_mtu,
+            s.per_game_tunnel,
+        )
     };
+
+    let explicit_processes = process_names.unwrap_or_default();
+    let effective_processes = crate::game_profiles::resolve_effective_process_names(
+        game_id.as_deref(),
+        &explicit_processes,
+    );
+
+    let mut effective_domains = auth_domains.unwrap_or_default();
+    if effective_domains.is_empty() {
+        if let Some(profile) = game_id
+            .as_deref()
+            .and_then(crate::game_profiles::find_game_profile)
+        {
+            effective_domains = profile.auth_domains;
+        }
+    }
+
+    let resolved_outbound = match gaming_outbound {
+        Some(v) => Some(v),
+        None => match gaming_outbound_json.as_deref().map(str::trim) {
+            Some(raw) if !raw.is_empty() => Some(
+                serde_json::from_str::<serde_json::Value>(raw)
+                    .map_err(|e| format!("پیکربندی نود گیمینگ (JSON) نامعتبر است: {}", e))?,
+            ),
+            _ => None,
+        },
+    };
+
     let normalized = mode.trim().to_ascii_lowercase();
     if normalized == "auth_only" || normalized == "gaming_dns" {
         let dns_ip = anti_sanction_dns.as_deref().unwrap_or("10.202.10.10");
         return Ok(
             crate::config_manager::ConfigManager::build_auth_only_anti_sanction_config(
-                &auth_domains,
+                &effective_domains,
                 dns_ip,
-                gaming_outbound,
+                resolved_outbound,
                 proxy_port,
                 clash_port,
             ),
         );
     }
 
-    let outbound = gaming_outbound
-        .ok_or_else(|| "ساختار نود گیمینگ (gaming_outbound) برای تونل اختصاصی بازی الزامی است.".to_string())?;
+    let outbound = resolved_outbound.ok_or_else(|| {
+        "ساختار نود گیمینگ (gaming_outbound) برای تونل اختصاصی بازی الزامی است.".to_string()
+    })?;
+    let effective_per_game = per_game_tunnel.unwrap_or(saved_per_game);
+    let effective_mtu = custom_mtu.or(saved_mtu);
     Ok(
-        crate::config_manager::ConfigManager::build_per_game_wireguard_config(
+        crate::config_manager::ConfigManager::build_per_game_wireguard_config_with_options(
             outbound,
-            &process_names,
-            &auth_domains,
+            &effective_processes,
+            &effective_domains,
             anti_sanction_dns.as_deref(),
-            proxy_port,
-            clash_port,
+            effective_per_game,
+            effective_mtu,
+            (proxy_port, clash_port),
         ),
     )
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn start_per_game_tunnel(
     config_json: String,
     mode_label: Option<String>,
     server_label: Option<String>,
+    game_id: Option<String>,
+    per_game_tunnel: Option<bool>,
     allowed_packages: Option<Vec<String>>,
+    allowed_game_packages: Option<Vec<String>>,
     app: AppHandle,
     state: State<'_, AppState>,
     vpn: State<'_, Arc<VpnManager>>,
@@ -2417,7 +2477,16 @@ pub async fn start_per_game_tunnel(
         .map_err(|e| format!("پیکربندی JSON تونل گیمینگ نامعتبر است: {}", e))?;
     let mode = mode_label.unwrap_or_else(|| "gaming_wireguard".to_string());
     let server = server_label.unwrap_or_else(|| "Sentra Gaming".to_string());
-    let pkgs = allowed_packages.unwrap_or_default();
+    let use_per_game = per_game_tunnel.unwrap_or(true);
+    let explicit_pkgs = allowed_game_packages.or(allowed_packages).unwrap_or_default();
+    let pkgs = if use_per_game {
+        crate::game_profiles::resolve_effective_android_packages(
+            game_id.as_deref(),
+            &explicit_pkgs,
+        )
+    } else {
+        Vec::new()
+    };
     vpn.start_custom_singbox_config_with_apps(
         app,
         state.inner().clone(),
@@ -2460,6 +2529,70 @@ pub async fn set_preferred_gaming_route(
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty());
     Ok(true)
+}
+
+#[tauri::command]
+pub async fn discover_optimal_line_mtu(
+    target_host: Option<String>,
+    apply_to_state: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<crate::mtu_probe::LineMtuDiscoveryReport, String> {
+    let report = crate::mtu_probe::discover_optimal_line_mtu_native(target_host).await?;
+    if apply_to_state.unwrap_or(true) {
+        let mut s = state.lock().await;
+        s.custom_mtu = Some(report.recommended_wg_mtu);
+    }
+    Ok(report)
+}
+
+#[tauri::command]
+pub async fn get_windows_net_boost_status() -> Result<crate::windows_net_opt::WindowsNetBoostStatus, String>
+{
+    let app_dir = crate::auth::AuthManager::app_data_dir();
+    Ok(crate::windows_net_opt::get_windows_net_boost_status_native(&app_dir))
+}
+
+#[tauri::command]
+pub async fn apply_windows_net_boost(
+    game_exe_names: Option<Vec<String>>,
+) -> Result<crate::windows_net_opt::WindowsNetBoostStatus, String> {
+    let app_dir = crate::auth::AuthManager::app_data_dir();
+    let names = game_exe_names.unwrap_or_default();
+    crate::windows_net_opt::apply_windows_net_boost_native(&app_dir, &names)
+}
+
+#[tauri::command]
+pub async fn restore_windows_net_boost() -> Result<crate::windows_net_opt::WindowsNetBoostStatus, String>
+{
+    let app_dir = crate::auth::AuthManager::app_data_dir();
+    crate::windows_net_opt::restore_windows_net_boost_native(&app_dir)
+}
+
+#[tauri::command]
+pub async fn get_curated_game_profiles() -> Result<Vec<crate::game_profiles::CuratedGameProfile>, String>
+{
+    Ok(crate::game_profiles::list_curated_game_profiles())
+}
+
+#[tauri::command]
+pub async fn get_gaming_fallback_state(
+    vpn: State<'_, Arc<VpnManager>>,
+) -> Result<crate::gaming_fallback::GamingFallbackSnapshot, String> {
+    Ok(vpn.get_gaming_fallback_snapshot().await)
+}
+
+#[tauri::command]
+pub async fn set_gaming_fallback_tier_lock(
+    locked_tier: Option<crate::gaming_fallback::GamingFallbackTier>,
+    vpn: State<'_, Arc<VpnManager>>,
+) -> Result<crate::gaming_fallback::GamingFallbackSnapshot, String> {
+    Ok(vpn.set_gaming_fallback_tier_lock(locked_tier).await)
+}
+
+#[tauri::command]
+pub async fn get_control_plane_status() -> Result<crate::api_endpoint_resolver::ControlPlaneStatus, String>
+{
+    Ok(crate::api_endpoint_resolver::ApiEndpointResolver::get_control_plane_status())
 }
 
 #[cfg(test)]

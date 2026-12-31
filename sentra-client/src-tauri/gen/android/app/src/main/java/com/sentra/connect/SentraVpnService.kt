@@ -105,6 +105,7 @@ class SentraVpnService : VpnService() {
         const val EXTRA_TUN2SOCKS_LOGLEVEL = "EXTRA_TUN2SOCKS_LOGLEVEL"
         const val EXTRA_CLASH_API_PORT = "EXTRA_CLASH_API_PORT"
         const val EXTRA_ALLOWED_PACKAGES = "EXTRA_ALLOWED_PACKAGES"
+        const val EXTRA_ALLOWED_GAME_PACKAGES = "EXTRA_ALLOWED_GAME_PACKAGES"
 
         private const val DEFAULT_MIXED_PORT = 20808
         private const val DEFAULT_MTU = 1500
@@ -213,7 +214,11 @@ class SentraVpnService : VpnService() {
                 configuredTun2socksLogLevel =
                     if (rawLogLevel in VALID_TUN2SOCKS_LOGLEVELS) rawLogLevel else DEFAULT_TUN2SOCKS_LOGLEVEL
                 configuredClashApiPort = if (rawClashPort in 1024..65535) rawClashPort else DEFAULT_CLASH_API_PORT
-                activeAllowedPackages = (intent.getStringArrayListExtra(EXTRA_ALLOWED_PACKAGES) ?: arrayListOf())
+                val rawAllowedPackages = intent.getStringArrayListExtra(EXTRA_ALLOWED_GAME_PACKAGES)
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: intent.getStringArrayListExtra(EXTRA_ALLOWED_PACKAGES)
+                    ?: arrayListOf()
+                activeAllowedPackages = rawAllowedPackages
                     .map { it.trim() }
                     .filter { it.isNotEmpty() && it != packageName }
                     .distinct()

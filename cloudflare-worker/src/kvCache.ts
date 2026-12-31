@@ -330,9 +330,20 @@ export async function getOrLoadActiveNodesCache(
   kv: KVNamespace | undefined,
   loader: () => Promise<Omit<ActiveNodesPoolSnapshot, 'fetchedAtMs'>>,
   nowMs: number = Date.now(),
-  expectedSubEpoch?: string
+  expectedSubEpoch?: string,
+  options?: {
+    skipKvWrite?: boolean;
+    l1TtlMs?: number;
+    edgeReader?: () => Promise<ActiveNodesPoolSnapshot | null>;
+    edgeWriter?: (snapshot: ActiveNodesPoolSnapshot) => Promise<boolean>;
+  }
 ): Promise<{ snapshot: ActiveNodesPoolSnapshot; source: 'l1' | 'l2' | 'l3' }> {
   const l1 = getL1Store(db);
+  const effectiveL1TtlMs =
+    typeof options?.l1TtlMs === 'number' && options.l1TtlMs > 0
+      ? options.l1TtlMs
+      : L1_ACTIVE_NODES_TTL_MS;
+  const skipKvWrite = Boolean(options?.skipKvWrite);
   const epochMatches = (cachedEpoch?: string): boolean => {
     if (!expectedSubEpoch) return true;
     return cachedEpoch === expectedSubEpoch;
@@ -341,34 +352,53 @@ export async function getOrLoadActiveNodesCache(
   // 1. L1 Isolate RAM check (0 KV reads, 0 D1 reads) — never return a poisoned empty or stale-epoch snapshot
   if (
     l1.activeNodes &&
-    nowMs - l1.activeNodes.fetchedAtMs < L1_ACTIVE_NODES_TTL_MS &&
+    nowMs - l1.activeNodes.fetchedAtMs < effectiveL1TtlMs &&
     hasRealNodesInSnapshot(l1.activeNodes.donated, l1.activeNodes.core) &&
     epochMatches(l1.activeNodes.subEpoch)
   ) {
     return { snapshot: l1.activeNodes, source: 'l1' };
   }
 
-  // 2. L2 Cloudflare KV check (0 D1 reads, 0 KV writes) — ignore poisoned empty or stale-epoch snapshots
-  const kvPayload = await safeKvGetJson<ActiveNodesKvPayload>(kv, KV_KEY_ACTIVE_NODES);
-  if (
-    isValidActiveNodesKvPayload(kvPayload) &&
-    hasRealNodesInSnapshot(kvPayload.donated, kvPayload.core) &&
-    epochMatches(kvPayload.subEpoch)
-  ) {
-    const snapshot: ActiveNodesPoolSnapshot = {
-      version: kvPayload.version,
-      subEpoch: kvPayload.subEpoch,
-      fetchedAtMs: nowMs,
-      donated: kvPayload.donated,
-      core: kvPayload.core,
-      hasActiveGaming: kvPayload.hasActiveGaming,
-      locations: kvPayload.locations,
-    };
-    l1.activeNodes = snapshot;
-    return { snapshot, source: 'l2' };
+  // 1b. Optional Cloudflare Edge Cache (`caches.default`) check (0 KV writes, 0 D1 reads)
+  if (typeof options?.edgeReader === 'function') {
+    const edgeSnap = await options.edgeReader().catch(() => null);
+    if (
+      edgeSnap &&
+      hasRealNodesInSnapshot(edgeSnap.donated, edgeSnap.core) &&
+      epochMatches(edgeSnap.subEpoch)
+    ) {
+      const hydrated: ActiveNodesPoolSnapshot = {
+        ...edgeSnap,
+        fetchedAtMs: nowMs,
+      };
+      l1.activeNodes = hydrated;
+      return { snapshot: hydrated, source: 'l2' };
+    }
   }
 
-  // 3. L3 D1 fallback -> populate L1 RAM + L2 KV ONLY when real active nodes exist
+  // 2. L2 Cloudflare KV check (0 D1 reads, 0 KV writes) — ignore poisoned empty or stale-epoch snapshots
+  if (!skipKvWrite) {
+    const kvPayload = await safeKvGetJson<ActiveNodesKvPayload>(kv, KV_KEY_ACTIVE_NODES);
+    if (
+      isValidActiveNodesKvPayload(kvPayload) &&
+      hasRealNodesInSnapshot(kvPayload.donated, kvPayload.core) &&
+      epochMatches(kvPayload.subEpoch)
+    ) {
+      const snapshot: ActiveNodesPoolSnapshot = {
+        version: kvPayload.version,
+        subEpoch: kvPayload.subEpoch,
+        fetchedAtMs: nowMs,
+        donated: kvPayload.donated,
+        core: kvPayload.core,
+        hasActiveGaming: kvPayload.hasActiveGaming,
+        locations: kvPayload.locations,
+      };
+      l1.activeNodes = snapshot;
+      return { snapshot, source: 'l2' };
+    }
+  }
+
+  // 3. L3 D1/Turso loader -> populate L1 RAM + Edge Cache (and L2 KV ONLY when skipKvWrite is false)
   const loaded = await loader();
   const snapshot: ActiveNodesPoolSnapshot = {
     ...loaded,
@@ -378,17 +408,22 @@ export async function getOrLoadActiveNodesCache(
 
   if (hasRealNodesInSnapshot(snapshot.donated, snapshot.core)) {
     l1.activeNodes = snapshot;
-    const toStore: ActiveNodesKvPayload = {
-      v: 1,
-      version: snapshot.version,
-      ...(snapshot.subEpoch ? { subEpoch: snapshot.subEpoch } : {}),
-      cachedAt: nowMs,
-      donated: snapshot.donated,
-      core: snapshot.core,
-      hasActiveGaming: snapshot.hasActiveGaming,
-      locations: snapshot.locations,
-    };
-    await safeKvPutJson(kv, KV_KEY_ACTIVE_NODES, toStore, L2_ACTIVE_NODES_TTL_SEC);
+    if (typeof options?.edgeWriter === 'function') {
+      await options.edgeWriter(snapshot).catch(() => false);
+    }
+    if (!skipKvWrite) {
+      const toStore: ActiveNodesKvPayload = {
+        v: 1,
+        version: snapshot.version,
+        ...(snapshot.subEpoch ? { subEpoch: snapshot.subEpoch } : {}),
+        cachedAt: nowMs,
+        donated: snapshot.donated,
+        core: snapshot.core,
+        hasActiveGaming: snapshot.hasActiveGaming,
+        locations: snapshot.locations,
+      };
+      await safeKvPutJson(kv, KV_KEY_ACTIVE_NODES, toStore, L2_ACTIVE_NODES_TTL_SEC);
+    }
   } else {
     l1.activeNodes = null;
   }

@@ -908,7 +908,15 @@ export async function startPerGameGamingSession(params: {
   antiSanctionDns: string;
   secondaryDns?: string;
   platform: 'desktop' | 'android';
+  perGameTunnel?: boolean;
+  customMtu?: number | null;
 }): Promise<{ ok: boolean; mode: string; message: string; configJson: string }> {
+  const perGameTunnel = params.perGameTunnel ?? true;
+  const customMtu =
+    typeof params.customMtu === 'number' && Number.isFinite(params.customMtu)
+      ? Math.max(1280, Math.min(1420, Math.round(params.customMtu)))
+      : null;
+
   const authDomains =
     Array.isArray(params.gameProfile.authDomains) && params.gameProfile.authDomains.length > 0
       ? params.gameProfile.authDomains
@@ -919,7 +927,7 @@ export async function startPerGameGamingSession(params: {
     ? params.gameProfile.processNames
     : [];
   const allowedPackages =
-    params.platform === 'android' && Array.isArray(params.gameProfile.packageNames)
+    perGameTunnel && params.platform === 'android' && Array.isArray(params.gameProfile.packageNames)
       ? params.gameProfile.packageNames
       : [];
 
@@ -937,6 +945,8 @@ export async function startPerGameGamingSession(params: {
           processNames,
           authDomains,
           platform: params.platform,
+          perGameTunnel,
+          customMtu,
         });
 
   const configJson = JSON.stringify(localConfig);
@@ -946,15 +956,26 @@ export async function startPerGameGamingSession(params: {
       const { invoke } = await import('@tauri-apps/api/core');
       let finalConfigJson = configJson;
       try {
-        const rustConfig = await invoke<string>('build_per_game_gaming_config', {
-          mode: params.mode === 'auth_only_dns' ? 'auth_only' : 'wireguard',
-          processNames,
-          authDomains,
-          antiSanctionDns: params.antiSanctionDns,
-          gamingOutboundJson: params.gamingOutbound ? JSON.stringify(params.gamingOutbound) : null,
-        });
+        const rustConfig = await invoke<Record<string, unknown> | string>(
+          'build_per_game_gaming_config',
+          {
+            mode: params.mode === 'auth_only_dns' ? 'auth_only' : 'wireguard',
+            gameId: params.gameProfile.id,
+            processNames,
+            authDomains,
+            antiSanctionDns: params.antiSanctionDns,
+            gamingOutbound: params.gamingOutbound || null,
+            gamingOutboundJson: params.gamingOutbound
+              ? JSON.stringify(params.gamingOutbound)
+              : null,
+            perGameTunnel,
+            customMtu,
+          }
+        );
         if (typeof rustConfig === 'string' && rustConfig.trim().startsWith('{')) {
           finalConfigJson = rustConfig;
+        } else if (rustConfig && typeof rustConfig === 'object') {
+          finalConfigJson = JSON.stringify(rustConfig);
         }
       } catch {
         // Keep validated JS config JSON if native builder declines
@@ -962,9 +983,12 @@ export async function startPerGameGamingSession(params: {
 
       await invoke('start_per_game_tunnel', {
         configJson: finalConfigJson,
-        allowedPackages,
+        modeLabel: params.mode === 'auth_only_dns' ? 'gaming_dns' : 'gaming_wireguard',
+        serverLabel: params.gameProfile.shortName || 'Sentra Gaming',
         gameId: params.gameProfile.id,
-        mode: params.mode === 'auth_only_dns' ? 'gaming_dns' : 'gaming_wireguard',
+        perGameTunnel,
+        allowedPackages,
+        allowedGamePackages: allowedPackages,
       });
 
       return {
@@ -973,7 +997,9 @@ export async function startPerGameGamingSession(params: {
         message:
           params.mode === 'auth_only_dns'
             ? 'رفع تحریم Auth-Only بدون تغییر پینگ بازی فعال شد.'
-            : 'تونل اختصاصی بازی (بدون ترافیک پس‌زمینه) متصل شد.',
+            : perGameTunnel
+            ? 'تونل اختصاصی بازی (بدون ترافیک پس‌زمینه) متصل شد.'
+            : 'تونل کامل وایرگارد گیمینگ متصل شد.',
         configJson: finalConfigJson,
       };
     } catch (err) {
@@ -992,7 +1018,207 @@ export async function startPerGameGamingSession(params: {
     message:
       params.mode === 'auth_only_dns'
         ? 'پیکربندی رفع تحریم Auth-Only آماده شد (پیش‌نمایش وب).'
-        : 'پیکربندی تونل اختصاصی بازی آماده شد (پیش‌نمایش وب).',
+        : perGameTunnel
+        ? 'پیکربندی تونل اختصاصی بازی آماده شد (پیش‌نمایش وب).'
+        : 'پیکربندی تونل کامل وایرگارد گیمینگ آماده شد (پیش‌نمایش وب).',
     configJson,
   };
 }
+
+// =============================================================================
+// Phase 3 & Phase 4 Native Engine Wrappers
+// (Line MTU Discovery, Reversible Windows QoS/MMCSS Booster, Fallback Ladder, Blackout Status)
+// =============================================================================
+
+export interface LineMtuDiscoveryReport {
+  discovered_ip_mtu: number;
+  recommended_wg_mtu: number;
+  target_host: string;
+  steps_executed: number;
+  probe_supported: boolean;
+}
+
+export interface WindowsNetBoostStatus {
+  supported: boolean;
+  is_admin: boolean;
+  applied: boolean;
+  requires_admin: boolean;
+  has_backup: boolean;
+  active_qos_policies: string[];
+  message: string;
+}
+
+export type GamingFallbackTier =
+  | 'smart_dns_zero_ping'
+  | 'warp_wireguard'
+  | 'resilient_udp'
+  | 'tcp_reality_rescue';
+
+export interface GamingFallbackTransitionEvent {
+  from_tier: GamingFallbackTier;
+  to_tier: GamingFallbackTier;
+  reason: string;
+  latency_ms: number | null;
+  timestamp_ms: number;
+  message_fa: string;
+}
+
+export interface GamingFallbackSnapshot {
+  active_tier: GamingFallbackTier;
+  locked_tier: GamingFallbackTier | null;
+  escalation_count: number;
+  cooldown_until_secs: number;
+  last_transition: GamingFallbackTransitionEvent | null;
+}
+
+export interface ControlPlaneStatus {
+  source: 'primary' | 'fallback_mirror' | 'jsdelivr_mirror' | 'local_cache' | 'sentra_bridge' | string;
+  active_url: string;
+  is_fallback: boolean;
+}
+
+export async function discoverOptimalLineMtuNativeOrFallback(
+  targetHost?: string
+): Promise<LineMtuDiscoveryReport> {
+  if (isTauriRuntime()) {
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      return await invoke<LineMtuDiscoveryReport>('discover_optimal_line_mtu', {
+        targetHost: targetHost || null,
+        applyToState: true,
+      });
+    } catch {
+      // Fall through cleanly to safe 1280 fallback
+    }
+  }
+  return {
+    discovered_ip_mtu: 1492,
+    recommended_wg_mtu: 1412,
+    target_host: targetHost || '1.1.1.1',
+    steps_executed: 1,
+    probe_supported: false,
+  };
+}
+
+export async function getWindowsNetBoostStatusNative(): Promise<WindowsNetBoostStatus | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    return await invoke<WindowsNetBoostStatus>('get_windows_net_boost_status');
+  } catch {
+    return null;
+  }
+}
+
+export async function applyWindowsNetBoostNative(
+  gameExeNames: string[]
+): Promise<WindowsNetBoostStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      supported: false,
+      is_admin: false,
+      applied: false,
+      requires_admin: false,
+      has_backup: false,
+      active_qos_policies: [],
+      message: 'این قابلیت فقط در نسخه دسکتاپ ویندوز در دسترس است.',
+    };
+  }
+  const { invoke } = await import('@tauri-apps/api/core');
+  return invoke<WindowsNetBoostStatus>('apply_windows_net_boost', {
+    gameExeNames,
+  });
+}
+
+export async function restoreWindowsNetBoostNative(): Promise<WindowsNetBoostStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      supported: false,
+      is_admin: false,
+      applied: false,
+      requires_admin: false,
+      has_backup: false,
+      active_qos_policies: [],
+      message: 'این قابلیت فقط در نسخه دسکتاپ ویندوز در دسترس است.',
+    };
+  }
+  const { invoke } = await import('@tauri-apps/api/core');
+  return invoke<WindowsNetBoostStatus>('restore_windows_net_boost');
+}
+
+export async function getGamingFallbackStateNative(): Promise<GamingFallbackSnapshot | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    return await invoke<GamingFallbackSnapshot>('get_gaming_fallback_state');
+  } catch {
+    return null;
+  }
+}
+
+export async function setGamingFallbackTierLockNative(
+  lockedTier: GamingFallbackTier | null
+): Promise<GamingFallbackSnapshot | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    return await invoke<GamingFallbackSnapshot>('set_gaming_fallback_tier_lock', {
+      lockedTier,
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function getControlPlaneStatusNative(): Promise<ControlPlaneStatus | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    return await invoke<ControlPlaneStatus>('get_control_plane_status');
+  } catch {
+    return null;
+  }
+}
+
+export function formatFallbackTransitionText(
+  event: Pick<GamingFallbackTransitionEvent, 'to_tier' | 'message_fa'>,
+  lang: 'fa' | 'en' = 'fa'
+): string {
+  if (lang === 'fa') {
+    if (event.message_fa && event.message_fa.trim()) return event.message_fa.trim();
+    const tierLabelFa: Record<GamingFallbackTier, string> = {
+      smart_dns_zero_ping: 'Smart DNS (۰ پینگ)',
+      warp_wireguard: 'WARP WireGuard',
+      resilient_udp: 'Hysteria2 / TUIC',
+      tcp_reality_rescue: 'Reality TCP پایدار',
+    };
+    return `اختلال UDP شناسایی شد ← انتقال خودکار به مسیر پایدار ${tierLabelFa[event.to_tier] || 'Reality'}`;
+  }
+  const tierLabelEn: Record<GamingFallbackTier, string> = {
+    smart_dns_zero_ping: 'Smart DNS (0ms)',
+    warp_wireguard: 'WARP WireGuard',
+    resilient_udp: 'Hysteria2 / TUIC',
+    tcp_reality_rescue: 'TCP Reality Rescue',
+  };
+  return `UDP disruption detected → auto-switched to ${tierLabelEn[event.to_tier] || 'Reality'}`;
+}
+
+export function formatControlPlaneSourceBadge(
+  status: ControlPlaneStatus | null | undefined,
+  lang: 'fa' | 'en' = 'fa'
+): string | null {
+  if (!status || !status.is_fallback || status.source === 'primary') {
+    return null;
+  }
+  if (status.source === 'sentra_bridge') {
+    return lang === 'fa' ? 'مسیر اضطراری پل آفلاین (Sentra Bridge)' : 'Offline Relay (Sentra Bridge)';
+  }
+  if (status.source === 'jsdelivr_mirror') {
+    return lang === 'fa' ? 'مسیر پشتیبان (jsDelivr Mirror)' : 'Backup Mirror (jsDelivr)';
+  }
+  if (status.source === 'local_cache') {
+    return lang === 'fa' ? 'پروفایل کش آفلاین محلی' : 'Local Cached Profile';
+  }
+  return lang === 'fa' ? 'سرور کنترلی پشتیبان (Mirror)' : 'Backup Control Plane';
+}
+

@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="referrer" content="no-referrer" />
+  <title>افزودن خودکار اشتراک SentraVPN Free</title>
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Tahoma, sans-serif;
+      background: radial-gradient(circle at top, #132145 0%, #090e1c 68%);
+      color: #f8fafc;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    .card {
+      width: 100%;
+      max-width: 460px;
+      background: rgba(17, 25, 45, 0.96);
+      border: 1px solid rgba(148, 163, 184, 0.22);
+      border-radius: 20px;
+      padding: 24px 20px;
+      box-shadow: 0 24px 48px rgba(0, 0, 0, 0.45);
+      text-align: center;
+    }
+    .badge {
+      display: inline-block;
+      font-size: 12px;
+      font-weight: 700;
+      color: #7dd3fc;
+      background: rgba(14, 165, 233, 0.14);
+      border: 1px solid rgba(56, 189, 248, 0.28);
+      border-radius: 10px;
+      padding: 4px 12px;
+      margin-bottom: 14px;
+    }
+    .badge-error {
+      color: #fca5a5;
+      background: rgba(239, 68, 68, 0.14);
+      border-color: rgba(248, 113, 113, 0.35);
+    }
+    h1 { font-size: 20px; margin: 0 0 10px; line-height: 1.45; }
+    p { font-size: 13.5px; line-height: 1.75; color: #cbd5e1; margin: 0 0 18px; }
+    .btn {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      width: 100%;
+      min-height: 46px;
+      border-radius: 12px;
+      font-size: 14.5px;
+      font-weight: 700;
+      text-decoration: none;
+      cursor: pointer;
+      border: none;
+      margin-bottom: 10px;
+      transition: opacity 0.15s ease;
+    }
+    .btn:active { opacity: 0.85; }
+    .btn-primary {
+      background: linear-gradient(135deg, #0284c7, #2563eb);
+      color: #ffffff;
+    }
+    .btn-secondary {
+      background: rgba(30, 41, 59, 0.92);
+      color: #e2e8f0;
+      border: 1px solid rgba(148, 163, 184, 0.28);
+    }
+    .sub-box {
+      margin: 14px 0 16px;
+      padding: 10px 12px;
+      background: rgba(9, 14, 28, 0.85);
+      border: 1px solid rgba(148, 163, 184, 0.2);
+      border-radius: 10px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      color: #93c5fd;
+      word-break: break-all;
+      direction: ltr;
+      text-align: left;
+    }
+    .downloads {
+      display: flex;
+      gap: 8px;
+      margin-top: 12px;
+    }
+    .downloads a {
+      flex: 1;
+      padding: 10px 8px;
+      border-radius: 10px;
+      background: rgba(15, 23, 42, 0.8);
+      border: 1px solid rgba(148, 163, 184, 0.2);
+      color: #94a3b8;
+      text-decoration: none;
+      font-size: 12.5px;
+      font-weight: 600;
+    }
+    .hint {
+      font-size: 12px;
+      color: #94a3b8;
+      margin-top: 14px;
+      margin-bottom: 0;
+    }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <main class="card" id="valid-card">
+    <div class="badge" id="profile-badge">SentraVPN Free · آپدیت خودکار</div>
+    <h1 id="heading">در حال باز کردن برنامه...</h1>
+    <p id="description">لینک اشتراک نامحدود و خودآپدیت شما در حال انتقال به برنامه است. اگر برنامه به‌صورت خودکار باز نشد، دکمه زیر را لمس کنید.</p>
+    <a class="btn btn-primary" id="open-app-btn" href="#" rel="noopener noreferrer">باز کردن در برنامه</a>
+    <button type="button" class="btn btn-secondary" id="copy-sub-btn">کپی لینک اشتراک خودآپدیت</button>
+    <div class="sub-box" id="sub-url-box"></div>
+    <div class="downloads">
+      <a id="store-ios-link" href="https://apps.apple.com/app/hiddify-proxy-vpn/id6596777532" target="_blank" rel="noopener noreferrer">دانلود آیفون (App Store)</a>
+      <a id="store-other-link" href="https://github.com/hiddify/hiddify-app/releases/latest" target="_blank" rel="noopener noreferrer">دانلود اندروید / دسکتاپ</a>
+    </div>
+    <p class="hint">پشتیبانی و بروزرسانی: @sentraconnect_bot</p>
+  </main>
+
+  <main class="card hidden" id="error-card">
+    <div class="badge badge-error">درخواست نامعتبر</div>
+    <h1>لینک اشتراک معتبر نیست</h1>
+    <p id="error-message">آدرس اشتراک باید از دامنه‌های رسمی SentraVPN با پروتکل HTTPS ارسال شده باشد. لطفاً لینک جدید را از ربات تلگرام دریافت کنید.</p>
+    <a class="btn btn-primary" href="https://t.me/sentraconnect_bot" rel="noopener noreferrer">بازگشت به ربات SentraVPN</a>
+  </main>
+
+  <script>
+    (function () {
+      'use strict';
+
+      // Strict allowlist of trusted SentraVPN & Cloudflare Pages/CDN subscription hosts.
+      var ALLOWED_SUB_DOMAIN_SUFFIXES = [
+        'sentravpn.sbs',
+        'cyberservice.sbs',
+        'pages.dev',
+        'cdn.jsdelivr.net'
+      ];
+
+      var APP_META = {
+        hiddify: {
+          label: 'Hiddify',
+          iosStore: 'https://apps.apple.com/app/hiddify-proxy-vpn/id6596777532',
+          otherStore: 'https://github.com/hiddify/hiddify-app/releases/latest'
+        },
+        singbox: {
+          label: 'sing-box',
+          iosStore: 'https://apps.apple.com/app/sing-box-vt/id6673731168',
+          otherStore: 'https://github.com/SagerNet/sing-box/releases/latest'
+        }
+      };
+
+      function showError(message) {
+        var validCard = document.getElementById('valid-card');
+        var errorCard = document.getElementById('error-card');
+        var errorMsg = document.getElementById('error-message');
+        if (validCard) validCard.classList.add('hidden');
+        if (errorCard) errorCard.classList.remove('hidden');
+        if (errorMsg && message) errorMsg.textContent = message;
+      }
+
+      function isAllowedHost(hostname) {
+        var clean = String(hostname || '').trim().toLowerCase().replace(/\.+$/, '');
+        if (!clean || clean.indexOf('..') !== -1) return false;
+        for (var i = 0; i < ALLOWED_SUB_DOMAIN_SUFFIXES.length; i++) {
+          var suffix = ALLOWED_SUB_DOMAIN_SUFFIXES[i];
+          if (clean === suffix || clean.endsWith('.' + suffix)) {
+            return true;
+          }
+        }
+        return false;
+      }
+
+      function validateSubUrl(rawSub) {
+        if (!rawSub || rawSub.length > 2048) return null;
+        try {
+          var parsed = new URL(rawSub);
+          if (parsed.protocol !== 'https:') return null;
+          if (parsed.username || parsed.password) return null;
+          if (!isAllowedHost(parsed.hostname)) return null;
+          return parsed.toString();
+        } catch (_) {
+          return null;
+        }
+      }
+
+      function sanitizeProfileName(rawName) {
+        var cleaned = String(rawName || '')
+          .replace(/[\u0000-\u001F\u007F]/g, '')
+          .trim()
+          .slice(0, 48);
+        return cleaned || 'SentraVPN Free';
+      }
+
+      function fallbackCopy(text, done) {
+        var el = document.createElement('textarea');
+        el.value = text;
+        el.setAttribute('readonly', '');
+        el.style.position = 'fixed';
+        el.style.opacity = '0';
+        document.body.appendChild(el);
+        el.select();
+        try { document.execCommand('copy'); } catch (_) {}
+        document.body.removeChild(el);
+        done();
+      }
+
+      var params = new URLSearchParams(window.location.search);
+      var appKey = String(params.get('app') || '').trim().toLowerCase();
+      var appInfo = Object.prototype.hasOwnProperty.call(APP_META, appKey) ? APP_META[appKey] : null;
+      var validatedSub = validateSubUrl(params.get('sub') || '');
+
+      if (!appInfo || !validatedSub) {
+        showError('پارامتر برنامه یا دامنه لینک اشتراک مجاز نیست. برای جلوگیری از انتقال ناامن، عملیات متوقف شد.');
+        return;
+      }
+
+      var profileName = sanitizeProfileName(params.get('name'));
+      var encodedName = encodeURIComponent(profileName);
+      var deepLink = appKey === 'hiddify'
+        ? ('hiddify://import/' + validatedSub + '#' + encodedName)
+        : ('sing-box://import-remote-profile?url=' + encodeURIComponent(validatedSub) + '#' + encodedName);
+
+      document.title = 'افزودن خودکار ' + profileName + ' به ' + appInfo.label;
+
+      var badgeEl = document.getElementById('profile-badge');
+      var headingEl = document.getElementById('heading');
+      var descEl = document.getElementById('description');
+      var openBtn = document.getElementById('open-app-btn');
+      var copyBtn = document.getElementById('copy-sub-btn');
+      var subBox = document.getElementById('sub-url-box');
+      var iosLink = document.getElementById('store-ios-link');
+      var otherLink = document.getElementById('store-other-link');
+
+      if (badgeEl) badgeEl.textContent = profileName + ' · آپدیت خودکار ۶ ساعته';
+      if (headingEl) headingEl.textContent = 'در حال باز کردن ' + appInfo.label + '...';
+      if (descEl) {
+        descEl.textContent = 'لینک اشتراک نامحدود و خودآپدیت شما در حال انتقال به برنامه ' + appInfo.label + ' است. اگر برنامه به‌صورت خودکار باز نشد، دکمه زیر را لمس کنید.';
+      }
+      if (openBtn) {
+        openBtn.textContent = 'باز کردن در ' + appInfo.label;
+        openBtn.setAttribute('href', deepLink);
+      }
+      if (subBox) subBox.textContent = validatedSub;
+      if (iosLink) iosLink.setAttribute('href', appInfo.iosStore);
+      if (otherLink) otherLink.setAttribute('href', appInfo.otherStore);
+
+      if (copyBtn) {
+        copyBtn.addEventListener('click', function () {
+          var markCopied = function () {
+            copyBtn.textContent = 'لینک اشتراک کپی شد';
+            setTimeout(function () {
+              copyBtn.textContent = 'کپی لینک اشتراک خودآپدیت';
+            }, 2200);
+          };
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(validatedSub).then(markCopied).catch(function () {
+              fallbackCopy(validatedSub, markCopied);
+            });
+          } else {
+            fallbackCopy(validatedSub, markCopied);
+          }
+        });
+      }
+
+      window.location.replace(deepLink);
+    })();
+  </script>
+</body>
+</html>

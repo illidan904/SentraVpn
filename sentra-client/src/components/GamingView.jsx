@@ -2,15 +2,20 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   Check,
+  ChevronDown,
   Copy,
   Cpu,
   Gamepad2,
+  Gauge,
   Loader2,
+  Lock,
   Power,
   Radar,
   RefreshCw,
+  RotateCcw,
   Search,
   ShieldCheck,
+  SlidersHorizontal,
   Smartphone,
   Sparkles,
   Wifi,
@@ -33,12 +38,21 @@ import {
 } from '../services/gamingAnalyzer.js';
 import {
   analyzeGameRoutesNativeOrFallback,
+  applyWindowsNetBoostNative,
   buildDefaultDnsRaceCandidates,
+  discoverOptimalLineMtuNativeOrFallback,
   fetchGamingRecommendations,
   fetchGamingUdpPool,
+  formatControlPlaneSourceBadge,
+  formatFallbackTransitionText,
+  getControlPlaneStatusNative,
+  getGamingFallbackStateNative,
+  getWindowsNetBoostStatusNative,
   postGamingTelemetry,
   raceGamingDnsNativeOrFallback,
+  restoreWindowsNetBoostNative,
   scanGamingWarpEndpointsNativeOrFallback,
+  setGamingFallbackTierLockNative,
   setPreferredGamingRouteNative,
   startPerGameGamingSession,
 } from '../services/gamingEngineApi';
@@ -141,6 +155,23 @@ export const GamingView = ({
   const [connectingWg, setConnectingWg] = useState(false);
   const [copiedConfId, setCopiedConfId] = useState(null);
 
+  // Phase 3: Per-Game Isolation Toggle, Auto Line MTU Discovery, Reversible Windows QoS/MMCSS Booster
+  const [perGameTunnel, setPerGameTunnel] = useState(true);
+  const [mtuProbing, setMtuProbing] = useState(false);
+  const [mtuReport, setMtuReport] = useState(null);
+  const [winBoostOpen, setWinBoostOpen] = useState(false);
+  const [winBoostStatus, setWinBoostStatus] = useState(null);
+  const [winBoostBusy, setWinBoostBusy] = useState(false);
+
+  // Phase 4: Automatic 4-Tier Fallback Ladder + Control-Plane Blackout Mirror Status
+  const [fallbackState, setFallbackState] = useState(null);
+  const [fallbackBanner, setFallbackBanner] = useState(null);
+  const [fallbackLockBusy, setFallbackLockBusy] = useState(false);
+  const [controlPlaneStatus, setControlPlaneStatus] = useState(null);
+
+  const effectiveMtu = mtuReport?.recommended_wg_mtu || 1280;
+  const mirrorBadgeLabel = formatControlPlaneSourceBadge(controlPlaneStatus, lang);
+
   const dualQuota = resolveDualQuotaSummary(subscription);
   const effectiveGamingUsedBytes =
     typeof udpPool?.gaming_quota?.used_bytes === 'number'
@@ -167,10 +198,55 @@ export const GamingView = ({
         setIspInfo({ id, labelFa, labelEn });
       })
       .catch(() => {});
+    void getControlPlaneStatusNative().then((st) => {
+      if (!cancelled && st) setControlPlaneStatus(st);
+    });
+    void getGamingFallbackStateNative().then((fb) => {
+      if (!cancelled && fb) setFallbackState(fb);
+    });
+    if (!isAndroid) {
+      void getWindowsNetBoostStatusNative().then((wb) => {
+        if (!cancelled && wb) setWinBoostStatus(wb);
+      });
+    }
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [isAndroid]);
+
+  // Listen for live Phase 4 gaming fallback ladder transitions emitted by Rust stale-UDP watchdog
+  useEffect(() => {
+    if (!isTauri) return undefined;
+    let unlisten = null;
+    let cancelled = false;
+    void import('@tauri-apps/api/event')
+      .then(({ listen }) =>
+        listen('gaming-fallback-transition', (event) => {
+          if (cancelled || !event?.payload) return;
+          const payload = event.payload;
+          const msg = formatFallbackTransitionText(payload, lang);
+          setFallbackBanner(msg);
+          setFallbackState((prev) => ({
+            active_tier: payload.to_tier,
+            locked_tier: prev?.locked_tier ?? null,
+            escalation_count: (prev?.escalation_count || 0) + 1,
+            cooldown_until_secs: prev?.cooldown_until_secs || 0,
+            last_transition: payload,
+          }));
+          onShowToast?.('info', msg);
+          onPushLog?.('WARN', `[GamingFallback] ${msg}`);
+        })
+      )
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      if (typeof unlisten === 'function') unlisten();
+    };
+  }, [isTauri, lang, onPushLog, onShowToast]);
 
   // 2. Fetch "Waze of Gaming" 30-min live ISP/game recommendations (DNS + WireGuard)
   useEffect(() => {
@@ -467,7 +543,7 @@ export const GamingView = ({
           private_key: udpPool.warp_account.private_key,
           peer_public_key: udpPool.warp_account.peer_public_key,
           reserved: udpPool.warp_account.reserved || [0, 0, 0],
-          mtu: 1280,
+          mtu: effectiveMtu,
           udp_timeout: '5m',
         };
         const res = await startPerGameGamingSession({
@@ -476,6 +552,8 @@ export const GamingView = ({
           gamingOutbound,
           antiSanctionDns: activeSelectedDnsProvider.primary,
           platform: runtimePlatform,
+          perGameTunnel,
+          customMtu: effectiveMtu,
         });
         if (!res.ok) throw new Error(res.message);
 
@@ -526,7 +604,7 @@ export const GamingView = ({
                 local_address: ['10.7.0.2/32'],
               }
             : {}),
-          mtu: Number(targetWgNode.mtu || 1280),
+          mtu: mtuReport?.recommended_wg_mtu || Number(targetWgNode.mtu || 1280),
           udp_timeout: '5m',
         };
         const res = await startPerGameGamingSession({
@@ -535,6 +613,8 @@ export const GamingView = ({
           gamingOutbound,
           antiSanctionDns: activeSelectedDnsProvider.primary,
           platform: runtimePlatform,
+          perGameTunnel,
+          customMtu: mtuReport?.recommended_wg_mtu || Number(targetWgNode.mtu || 1280),
         });
         if (!res.ok) {
           await connectWireguardGamingNode(targetWgNode, selectedGame, { platform: runtimePlatform });
@@ -564,6 +644,8 @@ export const GamingView = ({
           gamingOutbound: null,
           antiSanctionDns: activeSelectedDnsProvider.primary,
           platform: runtimePlatform,
+          perGameTunnel,
+          customMtu: effectiveMtu,
         });
         if (!res.ok) throw new Error(res.message);
         setActiveWgNode({ id: 'auto', name: routeReport?.node_best?.label || 'Sentra Gaming Auto', region: 'EU' });
@@ -573,6 +655,78 @@ export const GamingView = ({
       onShowToast?.('error', err instanceof Error ? err.message : String(err));
     } finally {
       setConnectingWg(false);
+    }
+  };
+
+  // Phase 3: Automatic Line MTU Discovery
+  const handleDiscoverLineMtu = async () => {
+    setMtuProbing(true);
+    try {
+      const report = await discoverOptimalLineMtuNativeOrFallback();
+      setMtuReport(report);
+      onPushLog?.(
+        'INFO',
+        `[MTU] Line IP MTU=${report.discovered_ip_mtu}, WireGuard MTU=${report.recommended_wg_mtu} (${report.target_host})`
+      );
+      onShowToast?.(
+        'success',
+        lang === 'fa'
+          ? `MTU بهینه خط کشف شد: ${report.recommended_wg_mtu} (IP ${report.discovered_ip_mtu})`
+          : `Optimal WireGuard MTU discovered: ${report.recommended_wg_mtu} (IP ${report.discovered_ip_mtu})`
+      );
+    } catch (err) {
+      onShowToast?.('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setMtuProbing(false);
+    }
+  };
+
+  // Phase 3: Reversible Windows QoS / MMCSS Network Booster
+  const handleApplyWindowsNetBoost = async () => {
+    setWinBoostBusy(true);
+    try {
+      const exeList = Array.isArray(selectedGame?.processNames) ? selectedGame.processNames : [];
+      const next = await applyWindowsNetBoostNative(exeList);
+      setWinBoostStatus(next);
+      onShowToast?.(next.requires_admin ? 'info' : 'success', next.message);
+    } catch (err) {
+      onShowToast?.('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setWinBoostBusy(false);
+    }
+  };
+
+  const handleRestoreWindowsNetBoost = async () => {
+    setWinBoostBusy(true);
+    try {
+      const next = await restoreWindowsNetBoostNative();
+      setWinBoostStatus(next);
+      onShowToast?.(next.requires_admin ? 'info' : 'success', next.message);
+    } catch (err) {
+      onShowToast?.('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setWinBoostBusy(false);
+    }
+  };
+
+  // Phase 4: Manual Fallback Tier Lock
+  const handleChangeFallbackTierLock = async (tierValue) => {
+    setFallbackLockBusy(true);
+    try {
+      const locked = tierValue === 'auto' ? null : tierValue;
+      const updated = await setGamingFallbackTierLockNative(locked);
+      if (updated) setFallbackState(updated);
+      else {
+        setFallbackState((prev) => ({
+          active_tier: locked || prev?.active_tier || 'warp_wireguard',
+          locked_tier: locked,
+          escalation_count: prev?.escalation_count || 0,
+          cooldown_until_secs: prev?.cooldown_until_secs || 0,
+          last_transition: prev?.last_transition || null,
+        }));
+      }
+    } finally {
+      setFallbackLockBusy(false);
     }
   };
 
@@ -588,6 +742,8 @@ export const GamingView = ({
       gamingOutbound: tcpCandidate?.outbound || null,
       antiSanctionDns: activeSelectedDnsProvider.primary,
       platform: runtimePlatform,
+      perGameTunnel,
+      customMtu: effectiveMtu,
     });
     if (res.ok) {
       setActiveWgNode({
@@ -608,7 +764,7 @@ export const GamingView = ({
 
   const handleCopyWgConf = async (node) => {
     try {
-      const conf = buildWireguardConfText(node, 1280);
+      const conf = buildWireguardConfText(node, effectiveMtu);
       await navigator.clipboard.writeText(conf);
       setCopiedConfId(node.id);
       onShowToast?.('success', lang === 'fa' ? 'کانفیگ WireGuard کپی شد.' : 'WireGuard config copied.');
@@ -669,6 +825,17 @@ export const GamingView = ({
                   ? `بازی انتخابی: ${selectedGame?.displayTitleFa}`
                   : `Selected: ${selectedGame?.displayTitleEn}`}
               </span>
+              {mirrorBadgeLabel && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span
+                    data-testid="gaming-control-plane-mirror-badge"
+                    className="inline-flex items-center rounded-md border border-amber-500/35 bg-amber-500/[0.08] px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300"
+                  >
+                    {mirrorBadgeLabel}
+                  </span>
+                </>
+              )}
             </div>
           </div>
 
@@ -1010,20 +1177,66 @@ export const GamingView = ({
               </span>
             </div>
 
-            {/* Per-Game Process / Package Isolation Preview */}
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-500 dark:text-slate-400">
-              <span className="inline-flex items-center gap-1 font-medium text-slate-700 dark:text-slate-300">
-                {isAndroid ? <Smartphone size={13} /> : <Cpu size={13} />}
-                <span>{lang === 'fa' ? 'ایزوله‌سازی فرآیند بازی:' : 'Isolated target:'}</span>
-              </span>
-              <span dir="ltr" className="font-mono text-slate-600 dark:text-slate-300">
-                {isAndroid
-                  ? (selectedGame?.packageNames || []).join(', ') || 'Android Game App'
-                  : (selectedGame?.processNames || []).join(', ') || 'Game Process'}
-              </span>
-              <span aria-hidden="true">·</span>
-              <span dir="ltr">MTU 1280 · NAT Independent · UDP 5m</span>
+            {/* Phase 3: Per-Game Process / Package Isolation Toggle + Live MTU Strip */}
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200/70 dark:border-white/[0.07] bg-slate-50/50 dark:bg-[#181B22]/70 px-3.5 py-2.5 text-[11px]">
+              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-slate-500 dark:text-slate-400 min-w-0">
+                <span className="inline-flex items-center gap-1 font-medium text-slate-700 dark:text-slate-200">
+                  {isAndroid ? <Smartphone size={13} /> : <Cpu size={13} />}
+                  <span>
+                    {lang === 'fa' ? 'تونل اختصاصی فقط برای همین بازی' : 'Game-Only Isolated Tunnel'}
+                  </span>
+                </span>
+                <span dir="ltr" className="font-mono text-slate-600 dark:text-slate-300">
+                  {perGameTunnel
+                    ? isAndroid
+                      ? (selectedGame?.packageNames || []).join(', ') || 'Android Game App'
+                      : (selectedGame?.processNames || []).join(', ') || 'Game Process'
+                    : lang === 'fa'
+                      ? 'کل ترافیک سیستم'
+                      : 'Full Device TUN'}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span data-testid="gaming-effective-mtu-label" className="tabular-nums" dir="ltr">
+                  MTU {effectiveMtu} · NAT Independent · UDP 5m
+                </span>
+              </div>
+
+              <button
+                type="button"
+                role="switch"
+                aria-checked={perGameTunnel}
+                data-testid="gaming-per-game-tunnel-toggle"
+                onClick={() => setPerGameTunnel((prev) => !prev)}
+                className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                  perGameTunnel ? 'bg-emerald-600' : 'bg-slate-300 dark:bg-slate-700'
+                }`}
+              >
+                <span
+                  className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
+                    perGameTunnel ? 'translate-x-4 rtl:-translate-x-4' : 'translate-x-1 rtl:-translate-x-1'
+                  }`}
+                />
+              </button>
             </div>
+
+            {/* Phase 4: Live Anti-Outage Fallback Transition Pill + Manual Tier Lock */}
+            {(fallbackBanner || fallbackState?.last_transition) && (
+              <div
+                data-testid="gaming-fallback-transition-banner"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/[0.08] px-3.5 py-2 text-xs text-amber-800 dark:text-amber-200"
+              >
+                <span className="font-medium">
+                  {fallbackBanner || formatFallbackTransitionText(fallbackState.last_transition, lang)}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setFallbackBanner(null)}
+                  className="text-[11px] font-semibold opacity-75 hover:opacity-100"
+                >
+                  {lang === 'fa' ? 'بستن' : 'Dismiss'}
+                </button>
+              </div>
+            )}
 
             {/* UDP Disrupted / Blocked Smart Notice with 1-Click Fallback */}
             {warpScanReport?.udp_blocked && (
@@ -1104,6 +1317,33 @@ export const GamingView = ({
                         : lang === 'fa'
                           ? 'اسکن خط و انتخاب کم‌جیترترین نود UDP'
                           : 'Scan Line & Pick Lowest-Jitter UDP'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid="gaming-mtu-probe-btn"
+                    disabled={mtuProbing}
+                    onClick={() => void handleDiscoverLineMtu()}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200/80 dark:border-white/[0.1] bg-white dark:bg-[#121419] px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:border-emerald-500/40 disabled:opacity-60 transition-colors tabular-nums"
+                  >
+                    {mtuProbing ? (
+                      <Loader2 size={13} className="animate-spin text-emerald-500" />
+                    ) : (
+                      <Gauge size={13} className="text-emerald-500" />
+                    )}
+                    <span>
+                      {mtuProbing
+                        ? lang === 'fa'
+                          ? 'تست MTU...'
+                          : 'Probing MTU...'
+                        : mtuReport
+                          ? lang === 'fa'
+                            ? `MTU خط: ${mtuReport.recommended_wg_mtu}`
+                            : `Line MTU: ${mtuReport.recommended_wg_mtu}`
+                          : lang === 'fa'
+                            ? 'تست MTU خط'
+                            : 'Test Line MTU'}
                     </span>
                   </button>
 
@@ -1329,6 +1569,122 @@ export const GamingView = ({
                   <RefreshCw size={12} />
                   <span>{lang === 'fa' ? 'بروزرسانی' : 'Refresh'}</span>
                 </button>
+              </div>
+            )}
+
+            {/* Phase 4: Compact Anti-Outage Fallback Tier Lock Selector */}
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200/70 dark:border-white/[0.06] bg-slate-50/40 dark:bg-[#181B22]/50 px-3.5 py-2 text-[11px]">
+              <span className="inline-flex items-center gap-1.5 font-medium text-slate-600 dark:text-slate-300">
+                <Lock size={12} className="text-slate-400" />
+                <span>
+                  {lang === 'fa'
+                    ? 'سپر ضدقطعی ۴ لایه (قفل مسیر دلخواه):'
+                    : '4-Tier Anti-Outage Ladder (Tier Lock):'}
+                </span>
+              </span>
+              <select
+                data-testid="gaming-fallback-tier-lock-select"
+                disabled={fallbackLockBusy}
+                value={fallbackState?.locked_tier || 'auto'}
+                onChange={(e) => void handleChangeFallbackTierLock(e.target.value)}
+                className="rounded-lg border border-slate-200/80 dark:border-white/[0.1] bg-white dark:bg-[#121419] px-2.5 py-1 text-[11px] font-medium text-slate-800 dark:text-slate-200 focus:border-emerald-500 focus:outline-none"
+              >
+                <option value="auto">
+                  {lang === 'fa' ? 'خودکار (پله‌ای هوشمند)' : 'Auto (Smart Ladder)'}
+                </option>
+                <option value="smart_dns_zero_ping">
+                  {lang === 'fa' ? 'لایه ۱: Smart DNS (۰ پینگ)' : 'Tier 1: Smart DNS (0ms)'}
+                </option>
+                <option value="warp_wireguard">
+                  {lang === 'fa' ? 'لایه ۲: WARP WireGuard' : 'Tier 2: WARP WireGuard'}
+                </option>
+                <option value="resilient_udp">
+                  {lang === 'fa' ? 'لایه ۳: Hysteria2 / TUIC' : 'Tier 3: Hysteria2 / TUIC'}
+                </option>
+                <option value="tcp_reality_rescue">
+                  {lang === 'fa' ? 'لایه ۴: Reality TCP پایدار' : 'Tier 4: TCP Reality Rescue'}
+                </option>
+              </select>
+            </div>
+
+            {/* Phase 3 (Windows Desktop Only): Collapsible Reversible Network Booster (QoS / MMCSS) */}
+            {!isAndroid && (
+              <div
+                data-testid="windows-net-booster-panel"
+                className="rounded-xl border border-slate-200/70 dark:border-white/[0.07] bg-slate-50/40 dark:bg-[#181B22]/50 overflow-hidden"
+              >
+                <button
+                  type="button"
+                  data-testid="windows-net-booster-toggle"
+                  onClick={() => setWinBoostOpen((v) => !v)}
+                  className="flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-xs font-semibold text-slate-800 dark:text-slate-200 hover:bg-slate-100/60 dark:hover:bg-white/[0.03] transition-colors"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <SlidersHorizontal size={13} className="text-emerald-500" />
+                    <span>
+                      {lang === 'fa'
+                        ? 'بهینه‌ساز شبکه ویندوز (QoS / MMCSS)'
+                        : 'Windows Network Booster (QoS / MMCSS)'}
+                    </span>
+                    {winBoostStatus?.applied && (
+                      <span className="rounded-md bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
+                        {lang === 'fa' ? 'فعال' : 'Active'}
+                      </span>
+                    )}
+                  </span>
+                  <ChevronDown
+                    size={14}
+                    className={`text-slate-400 transition-transform ${winBoostOpen ? 'rotate-180' : ''}`}
+                  />
+                </button>
+
+                {winBoostOpen && (
+                  <div className="border-t border-slate-200/70 dark:border-white/[0.06] px-3.5 py-3 space-y-2.5 text-[11px]">
+                    <p className="text-slate-500 dark:text-slate-400 leading-relaxed">
+                      {lang === 'fa'
+                        ? 'اولویت‌بندی بسته‌های UDP بازی (DSCP 46) و حذف محدودیت MMCSS ویندوز با پشتیبان‌گیری خودکار و قابلیت بازگشت کامل به حالت پیش‌فرض.'
+                        : 'Applies MMCSS gaming priority and DSCP 46 QoS policy for the selected game executable with full automatic registry backup.'}
+                    </p>
+                    {winBoostStatus?.requires_admin && (
+                      <div className="rounded-lg border border-amber-500/35 bg-amber-500/[0.08] px-3 py-2 text-amber-800 dark:text-amber-300">
+                        {lang === 'fa'
+                          ? 'برای اعمال یا بازگردانی تغییرات رجیستری و QoS، سنترا را با دسترسی Administrator اجرا کنید.'
+                          : 'Run Sentra as Windows Administrator to apply or restore MMCSS and QoS settings.'}
+                      </div>
+                    )}
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        data-testid="windows-net-booster-apply-btn"
+                        disabled={winBoostBusy}
+                        onClick={() => void handleApplyWindowsNetBoost()}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-60 transition-colors"
+                      >
+                        {winBoostBusy ? (
+                          <Loader2 size={12} className="animate-spin" />
+                        ) : (
+                          <Zap size={12} />
+                        )}
+                        <span>
+                          {lang === 'fa' ? 'اعمال بهینه‌سازی بازی' : 'Apply Game Boost'}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        data-testid="windows-net-booster-restore-btn"
+                        disabled={winBoostBusy}
+                        onClick={() => void handleRestoreWindowsNetBoost()}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200/80 dark:border-white/[0.1] bg-white dark:bg-[#121419] px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:border-slate-300 dark:hover:border-white/[0.2] disabled:opacity-60 transition-colors"
+                      >
+                        <RotateCcw size={12} />
+                        <span>
+                          {lang === 'fa' ? 'بازگشت به حالت پیش‌فرض' : 'Restore Defaults'}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
           </div>

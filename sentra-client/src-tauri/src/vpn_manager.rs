@@ -159,6 +159,9 @@ pub struct VpnManager {
     local_proxy: Arc<Mutex<Option<LocalProxyService>>>,
     usage_tracker: Arc<Mutex<Option<UsageSyncTracker>>>,
     active_singbox_config: Arc<Mutex<Option<Value>>>,
+    active_session_mode: Arc<Mutex<String>>,
+    active_session_server: Arc<Mutex<String>>,
+    gaming_ladder: Arc<Mutex<crate::gaming_fallback::GamingFallbackLadder>>,
     volunteer_bridge: Arc<Mutex<Option<crate::bridge::BridgeRuntimeHandle>>>,
     peer_bridge: Arc<Mutex<Option<crate::bridge::BridgeRuntimeHandle>>>,
 }
@@ -185,9 +188,236 @@ impl VpnManager {
             local_proxy: Arc::new(Mutex::new(None)),
             usage_tracker: Arc::new(Mutex::new(None)),
             active_singbox_config: Arc::new(Mutex::new(None)),
+            active_session_mode: Arc::new(Mutex::new(String::new())),
+            active_session_server: Arc::new(Mutex::new(String::new())),
+            gaming_ladder: Arc::new(Mutex::new(
+                crate::gaming_fallback::GamingFallbackLadder::default(),
+            )),
             volunteer_bridge: Arc::new(Mutex::new(None)),
             peer_bridge: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub async fn get_gaming_fallback_snapshot(
+        &self,
+    ) -> crate::gaming_fallback::GamingFallbackSnapshot {
+        self.gaming_ladder.lock().await.snapshot()
+    }
+
+    pub async fn set_gaming_fallback_tier_lock(
+        &self,
+        locked: Option<crate::gaming_fallback::GamingFallbackTier>,
+    ) -> crate::gaming_fallback::GamingFallbackSnapshot {
+        let mut ladder = self.gaming_ladder.lock().await;
+        ladder.set_locked_tier(locked);
+        ladder.snapshot()
+    }
+
+    /// Performs a clean soft-restart of the currently active sing-box session to flush
+    /// stale QUIC / WireGuard / Hysteria2 / TUIC UDP sockets immediately.
+    pub async fn soft_restart_active_session(
+        &self,
+        app_handle: AppHandle,
+        app_state: AppState,
+    ) -> Result<bool, String> {
+        let existing_cfg = self.active_singbox_config.lock().await.clone();
+        let Some(cfg) = existing_cfg else {
+            return Ok(false);
+        };
+        let mode_label = {
+            let m = self.active_session_mode.lock().await;
+            if m.is_empty() {
+                "gaming_wireguard".to_string()
+            } else {
+                m.clone()
+            }
+        };
+        let server_label = {
+            let s = self.active_session_server.lock().await;
+            if s.is_empty() {
+                "Sentra Gaming".to_string()
+            } else {
+                s.clone()
+            }
+        };
+
+        self.start_custom_singbox_config_with_apps(
+            app_handle,
+            app_state,
+            cfg,
+            &mode_label,
+            &server_label,
+            Vec::new(),
+        )
+        .await?;
+        Ok(true)
+    }
+
+    #[cfg(desktop)]
+    async fn is_os_network_reachable() -> bool {
+        for addr in ["1.1.1.1:443", "8.8.8.8:53"] {
+            if let Ok(Ok(_)) = tokio::time::timeout(
+                std::time::Duration::from_millis(1200),
+                tokio::net::TcpStream::connect(addr),
+            )
+            .await
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg(desktop)]
+    async fn probe_gaming_udp_health(proxy_port: u16, clash_port: u16) -> (bool, Option<u32>) {
+        let started = std::time::Instant::now();
+        let clash_ok = match reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(1500))
+            .build()
+        {
+            Ok(client) => matches!(
+                client
+                    .get(format!("http://127.0.0.1:{}/version", clash_port))
+                    .send()
+                    .await,
+                Ok(resp) if resp.status().is_success()
+            ),
+            Err(_) => false,
+        };
+        if !clash_ok {
+            return (false, None);
+        }
+
+        let proxy_url = format!("http://127.0.0.1:{}", proxy_port);
+        let Ok(proxy) = reqwest::Proxy::all(&proxy_url) else {
+            return (false, None);
+        };
+        let Ok(client) = reqwest::Client::builder()
+            .proxy(proxy)
+            .timeout(std::time::Duration::from_millis(2200))
+            .build()
+        else {
+            return (false, None);
+        };
+        if let Ok(resp) = client
+            .get("https://cp.cloudflare.com/generate_204")
+            .send()
+            .await
+        {
+            let status = resp.status().as_u16();
+            if status == 204 || (200..400).contains(&status) {
+                let elapsed = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                return (true, Some(elapsed));
+            }
+        }
+        (false, None)
+    }
+
+    /// Spawns a lightweight 8-second stale-UDP / QUIC watchdog for active gaming sessions
+    /// (`gaming_wireguard`, `hysteria2`, `tuic`, `warp`). On 2 consecutive misses while OS
+    /// network is up: first performs a soft-restart to flush stale UDP sockets; if the same
+    /// tier fails again within 45s, escalates one rung down `GamingFallbackLadder` and emits
+    /// the `gaming-fallback-transition` Tauri event.
+    #[cfg(desktop)]
+    pub fn spawn_gaming_stale_udp_watchdog(
+        self: Arc<Self>,
+        app_handle: AppHandle,
+        app_state: AppState,
+    ) {
+        tauri::async_runtime::spawn(async move {
+            let mut tracker = crate::gaming_fallback::StaleUdpWatchdogTracker::default();
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(
+                crate::gaming_fallback::STALE_UDP_PROBE_INTERVAL_SECS,
+            ));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+            loop {
+                interval.tick().await;
+
+                let (is_connected, proxy_port, clash_port) = {
+                    let s = app_state.lock().await;
+                    (
+                        matches!(s.status, ConnectionStatus::Connected),
+                        s.active_proxy_port,
+                        s.active_clash_port,
+                    )
+                };
+                if !is_connected {
+                    tracker.reset();
+                    continue;
+                }
+
+                let active_mode = self.active_session_mode.lock().await.clone();
+                if !crate::gaming_fallback::is_udp_gaming_mode(&active_mode) {
+                    tracker.reset();
+                    continue;
+                }
+
+                let (probe_ok, latency_ms) =
+                    Self::probe_gaming_udp_health(proxy_port, clash_port).await;
+                if !probe_ok && !Self::is_os_network_reachable().await {
+                    // Underlying OS network is down — wait for network recovery instead of thrashing tiers.
+                    continue;
+                }
+
+                let now_secs = crate::gaming_fallback::now_unix_secs();
+                let action = {
+                    let mut ladder = self.gaming_ladder.lock().await;
+                    tracker.record_probe(probe_ok, now_secs, &mut ladder, latency_ms)
+                };
+
+                match action {
+                    crate::gaming_fallback::StaleUdpWatchdogAction::Healthy
+                    | crate::gaming_fallback::StaleUdpWatchdogAction::WarningFirstMiss { .. }
+                    | crate::gaming_fallback::StaleUdpWatchdogAction::HoldAtMaxTier { .. } => {}
+                    crate::gaming_fallback::StaleUdpWatchdogAction::SoftRestartSession { tier } => {
+                        warn!(
+                            "[GamingWatchdog] 2 consecutive stale-UDP probes failed on {:?}; soft-restarting gaming core...",
+                            tier
+                        );
+                        {
+                            let mut s = app_state.lock().await;
+                            s.logs.push(format!(
+                                "[WARN] [GamingWatchdog] Stale UDP detected on {:?}; performing soft-restart.",
+                                tier
+                            ));
+                        }
+                        let _ = self
+                            .soft_restart_active_session(app_handle.clone(), app_state.clone())
+                            .await;
+                    }
+                    crate::gaming_fallback::StaleUdpWatchdogAction::EscalateTier(event) => {
+                        warn!(
+                            "[GamingWatchdog] Escalating gaming fallback ladder: {:?} -> {:?} ({})",
+                            event.from_tier, event.to_tier, event.reason
+                        );
+                        {
+                            let mut s = app_state.lock().await;
+                            s.logs.push(format!(
+                                "[INFO] [GamingFallback] {} ({:?} -> {:?})",
+                                event.message_fa, event.from_tier, event.to_tier
+                            ));
+                        }
+                        let _ = app_handle.emit("gaming-fallback-transition", &event);
+
+                        if event.to_tier == crate::gaming_fallback::GamingFallbackTier::TcpRealityRescue {
+                            *self.active_session_mode.lock().await =
+                                "gaming_tcp_rescue".to_string();
+                            let _ = self
+                                .stop_vpn(app_handle.clone(), app_state.clone())
+                                .await;
+                            let _ = self
+                                .start_vpn(app_handle.clone(), app_state.clone())
+                                .await;
+                        } else {
+                            let _ = self
+                                .soft_restart_active_session(app_handle.clone(), app_state.clone())
+                                .await;
+                        }
+                    }
+                }
+            }
+        });
     }
 
     pub async fn start_volunteer_bridge(
@@ -445,6 +675,14 @@ impl VpnManager {
         }
 
         *self.active_singbox_config.lock().await = Some(base_cfg.clone());
+        *self.active_session_mode.lock().await = mode_label.to_string();
+        *self.active_session_server.lock().await = server_label.to_string();
+        {
+            let mut ladder = self.gaming_ladder.lock().await;
+            ladder.reset_for_session(
+                crate::gaming_fallback::GamingFallbackTier::from_mode_label(mode_label),
+            );
+        }
         TelemetryService::emit_status_change(&app_handle, "Connecting", mode_label, None);
 
         #[cfg(target_os = "android")]
@@ -453,7 +691,17 @@ impl VpnManager {
             let mut android_cfg = base_cfg.clone();
             crate::config_manager::ConfigManager::strip_android_netlink_fields(&mut android_cfg);
             let config_str = serde_json::to_string(&android_cfg).unwrap_or_default();
-            let tun_mtu = if mode_label.starts_with("gaming") { 1280 } else { 1500 };
+            let custom_mtu_opt = {
+                let s = app_state.lock().await;
+                s.custom_mtu
+            };
+            let tun_mtu = if mode_label.starts_with("gaming") {
+                custom_mtu_opt
+                    .map(|m| m.clamp(1280, 1420) as i32)
+                    .unwrap_or(1280)
+            } else {
+                1500
+            };
             match app_handle.sentra_vpn().connect_with_runtime_params_and_apps(
                 config_str,
                 split,

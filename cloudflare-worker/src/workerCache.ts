@@ -20,6 +20,13 @@ import {
 } from './kvCache.ts';
 import { invalidateEdgeNodesCache } from './edgeCache.ts';
 import {
+  FREE_POOL_EDGE_TTL_SECONDS,
+  FREE_POOL_ISOLATE_TTL_MS,
+  getCachedHealthyPoolFromEdge,
+  putCachedHealthyPoolInEdge,
+  resetFreeTierOptimizationForTests,
+} from './freeTierOptimization.ts';
+import {
   FALLBACK_MAX_STALE_MS,
   filterEligibleActiveDonatedNodesWithDiagnostics,
   getNodeCheckTimestampMs,
@@ -135,6 +142,7 @@ export function resetAllWorkerCachesForTests(): void {
   resetKvL1CachesForTests();
   resetUpstashFallbackForTests();
   resetEdgeProbeStateForTests();
+  resetFreeTierOptimizationForTests();
 }
 
 /**
@@ -571,10 +579,18 @@ export async function getCachedActiveNodesPool(
   kv?: KVNamespace,
   nowMs: number = Date.now(),
   upstashEnv?: UpstashEnvLike | null,
-  options: { forceRefresh?: boolean } = {}
+  options: {
+    forceRefresh?: boolean;
+    skipKvWrite?: boolean;
+    isolateTtlMs?: number;
+    edgeCacheTtlSec?: number;
+    edgeOrigin?: string | Request | null;
+    ctx?: ExecutionContext;
+  } = {}
 ): Promise<ActiveNodesPoolSnapshot> {
   const store = getStore(db);
   const forceRefresh = Boolean(options.forceRefresh);
+  const skipKvWrite = Boolean(options.skipKvWrite);
   const hasRedis = Boolean(
     upstashEnv?.UPSTASH_REDIS_REST_URL && upstashEnv?.UPSTASH_REDIS_REST_TOKEN
   );
@@ -582,32 +598,38 @@ export async function getCachedActiveNodesPool(
   let previousRedisSnap: ActiveNodesPoolSnapshot | null = null;
   let currentSubEpoch: string | undefined = undefined;
   if (hasRedis) {
-    const [redisSnap, epoch] = await Promise.all([
-      upstashGetJson<ActiveNodesPoolSnapshot>(upstashEnv, UPSTASH_CACHE_KEY_ACTIVE_NODES),
-      getSubCacheEpochRedis(upstashEnv),
-    ]);
-    previousRedisSnap = redisSnap;
-    currentSubEpoch = epoch;
-    const redisEpochMatches =
-      !previousRedisSnap?.subEpoch || previousRedisSnap.subEpoch === currentSubEpoch;
-    // Never trust or serve a poisoned empty or stale-epoch snapshot from Upstash Redis
-    if (
-      !forceRefresh &&
-      previousRedisSnap &&
-      redisEpochMatches &&
-      typeof previousRedisSnap.version === 'string' &&
-      Array.isArray(previousRedisSnap.donated) &&
-      Array.isArray(previousRedisSnap.core) &&
-      hasAnyRealActiveNode(previousRedisSnap.donated, previousRedisSnap.core)
-    ) {
-      if (store.lastPoolVersion !== previousRedisSnap.version) {
-        store.lastPoolVersion = previousRedisSnap.version;
-        store.compiledSingbox.clear();
-        store.compiledV2Ray.clear();
+    if (skipKvWrite && !forceRefresh) {
+      // Free/public hot path: fetch only sub_v so L1 RAM (3m) + Edge Cache (5m)
+      // serve repeat requests with zero Upstash payload reads and zero KV.put writes.
+      currentSubEpoch = await getSubCacheEpochRedis(upstashEnv);
+    } else {
+      const [redisSnap, epoch] = await Promise.all([
+        upstashGetJson<ActiveNodesPoolSnapshot>(upstashEnv, UPSTASH_CACHE_KEY_ACTIVE_NODES),
+        getSubCacheEpochRedis(upstashEnv),
+      ]);
+      previousRedisSnap = redisSnap;
+      currentSubEpoch = epoch;
+      const redisEpochMatches =
+        !previousRedisSnap?.subEpoch || previousRedisSnap.subEpoch === currentSubEpoch;
+      // Never trust or serve a poisoned empty or stale-epoch snapshot from Upstash Redis
+      if (
+        !forceRefresh &&
+        previousRedisSnap &&
+        redisEpochMatches &&
+        typeof previousRedisSnap.version === 'string' &&
+        Array.isArray(previousRedisSnap.donated) &&
+        Array.isArray(previousRedisSnap.core) &&
+        hasAnyRealActiveNode(previousRedisSnap.donated, previousRedisSnap.core)
+      ) {
+        if (store.lastPoolVersion !== previousRedisSnap.version) {
+          store.lastPoolVersion = previousRedisSnap.version;
+          store.compiledSingbox.clear();
+          store.compiledV2Ray.clear();
+        }
+        return previousRedisSnap.subEpoch
+          ? previousRedisSnap
+          : { ...previousRedisSnap, subEpoch: currentSubEpoch };
       }
-      return previousRedisSnap.subEpoch
-        ? previousRedisSnap
-        : { ...previousRedisSnap, subEpoch: currentSubEpoch };
     }
   }
 
@@ -615,9 +637,16 @@ export async function getCachedActiveNodesPool(
     await invalidateActiveNodesKvCache(db, kv).catch(() => undefined);
   }
 
+  const useEdgePoolCache =
+    !forceRefresh &&
+    ((typeof options.edgeCacheTtlSec === 'number' && options.edgeCacheTtlSec > 0) || skipKvWrite);
+  const edgeTtlSec = options.edgeCacheTtlSec ?? FREE_POOL_EDGE_TTL_SECONDS;
+  const isolateTtlMs =
+    options.isolateTtlMs ?? (skipKvWrite ? FREE_POOL_ISOLATE_TTL_MS : undefined);
+
   const { snapshot, source } = await getOrLoadActiveNodesCache(
     db,
-    kv,
+    skipKvWrite ? undefined : kv,
     async () => {
       let { donated, core } = await queryAndMergeActivePoolFromL3(db, nowMs, upstashEnv);
 
@@ -650,7 +679,25 @@ export async function getCachedActiveNodesPool(
       };
     },
     nowMs,
-    currentSubEpoch
+    currentSubEpoch,
+    {
+      skipKvWrite,
+      l1TtlMs: isolateTtlMs,
+      ...(useEdgePoolCache
+        ? {
+            edgeReader: () =>
+              getCachedHealthyPoolFromEdge(currentSubEpoch, options.edgeOrigin, nowMs),
+            edgeWriter: (snap) =>
+              putCachedHealthyPoolInEdge(
+                currentSubEpoch,
+                snap,
+                options.edgeOrigin,
+                options.ctx,
+                edgeTtlSec
+              ),
+          }
+        : {}),
+    }
   );
 
   if (store.lastPoolVersion !== snapshot.version) {
@@ -663,6 +710,7 @@ export async function getCachedActiveNodesPool(
   // previously cached snapshot, refresh Redis AND bump `sub_v` so subscription caches update.
   if (
     hasRedis &&
+    !skipKvWrite &&
     (forceRefresh || source === 'l3' || source === 'l2') &&
     hasAnyRealActiveNode(snapshot.donated, snapshot.core)
   ) {

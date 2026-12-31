@@ -57,8 +57,15 @@ const ENV_API_BASE_URL =
     ? (import.meta.env.VITE_API_BASE_URL as string | undefined)
     : undefined;
 
+const ENV_STATIC_EDGE_BASE_URL =
+  typeof import.meta !== 'undefined' && import.meta.env
+    ? (import.meta.env.VITE_STATIC_EDGE_BASE_URL as string | undefined)
+    : undefined;
+
 export const API_BASE_URL =
   normalizeBaseUrl(ENV_API_BASE_URL) || DEFAULT_API_BASE_URL;
+
+export const STATIC_EDGE_BASE_URL = normalizeBaseUrl(ENV_STATIC_EDGE_BASE_URL);
 
 /**
  * Normalizes a Telegram bot handle by trimming whitespace and removing any

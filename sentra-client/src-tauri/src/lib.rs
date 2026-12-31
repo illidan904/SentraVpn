@@ -10,11 +10,14 @@ pub mod diagnostics;
 pub mod dns_racer;
 pub mod error;
 pub mod error_reporter;
+pub mod game_profiles;
 pub mod game_scanner;
 pub mod gaming_dns;
+pub mod gaming_fallback;
 pub mod gaming_routes;
 pub mod hiddify_parity;
 pub mod local_proxy;
+pub mod mtu_probe;
 pub mod process_util;
 pub mod sandbox;
 pub mod state;
@@ -23,6 +26,7 @@ pub mod telemetry;
 pub mod vpn_manager;
 pub mod warp_scanner;
 pub mod watchdog;
+pub mod windows_net_opt;
 
 use auth::AuthManager;
 use gaming_dns::GamingDnsManager;
@@ -248,6 +252,10 @@ pub fn run() {
                     app.handle().clone(),
                     Arc::clone(&state_for_watchdog),
                 );
+                Arc::clone(&vpn_for_watchdog).spawn_gaming_stale_udp_watchdog(
+                    app.handle().clone(),
+                    Arc::clone(&state_for_watchdog),
+                );
                 watchdog::spawn_tunnel_failover_watchdog(
                     app.handle().clone(),
                     state_for_watchdog,
@@ -373,7 +381,15 @@ pub fn run() {
             commands::build_per_game_gaming_config,
             commands::start_per_game_tunnel,
             commands::scan_gaming_warp_endpoints,
-            commands::set_preferred_gaming_route
+            commands::set_preferred_gaming_route,
+            commands::discover_optimal_line_mtu,
+            commands::get_windows_net_boost_status,
+            commands::apply_windows_net_boost,
+            commands::restore_windows_net_boost,
+            commands::get_curated_game_profiles,
+            commands::get_gaming_fallback_state,
+            commands::set_gaming_fallback_tier_lock,
+            commands::get_control_plane_status
         ])
         .on_window_event(move |window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {

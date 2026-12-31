@@ -2568,19 +2568,21 @@ impl ConfigManager {
         cfg
     }
 
-    /// Builds a Windows per-game process tunneling sing-box 1.14+ configuration (ExitLag/PacketRaft parity):
-    /// routes ONLY the selected game's `process_name` list (plus its launcher/auth domains) through
-    /// the dedicated gaming outbound (`endpoint_independent_nat: true`, `mtu: 1280`, `udp_timeout: "5m"`),
-    /// while setting `route.final = "direct"` so Windows Updates, browsers, and background downloads
-    /// never touch or congest the game tunnel.
-    pub fn build_per_game_wireguard_config(
+    /// Builds a Windows/Android gaming sing-box 1.14+ configuration with configurable
+    /// per-game process tunneling (`per_game_tunnel = true` routes ONLY game processes +
+    /// auth domains through `game_tag` and sets `route.final = "direct"`; `per_game_tunnel = false`
+    /// sets `route.final = game_tag`) and dynamic discovered line MTU (`custom_mtu`).
+    pub fn build_per_game_wireguard_config_with_options(
         gaming_outbound: Value,
         process_names: &[String],
         auth_domains: &[String],
         anti_sanction_dns_ip: Option<&str>,
-        proxy_port: u16,
-        clash_port: u16,
+        per_game_tunnel: bool,
+        custom_mtu: Option<u16>,
+        ports: (u16, u16),
     ) -> Value {
+        let (proxy_port, clash_port) = ports;
+        let effective_mtu = custom_mtu.map(|m| m.clamp(1280, 1420)).unwrap_or(1280);
         let mut game_ob = gaming_outbound;
         let game_tag = game_ob
             .get("tag")
@@ -2591,7 +2593,7 @@ impl ConfigManager {
         if let Some(obj) = game_ob.as_object_mut() {
             obj.insert("tag".to_string(), json!(game_tag));
             if obj.get("type").and_then(|v| v.as_str()) == Some("wireguard") {
-                obj.insert("mtu".to_string(), json!(1280));
+                obj.insert("mtu".to_string(), json!(effective_mtu));
             }
         }
 
@@ -2615,17 +2617,22 @@ impl ConfigManager {
             json!({ "ip_is_private": true, "outbound": "direct" }),
         ];
 
-        if !clean_processes.is_empty() {
-            route_rules.push(json!({
-                "process_name": clean_processes,
-                "outbound": game_tag
-            }));
-        }
-        if !clean_domains.is_empty() {
-            route_rules.push(json!({
-                "domain_suffix": clean_domains,
-                "outbound": game_tag
-            }));
+        let use_per_game_split =
+            per_game_tunnel && (!clean_processes.is_empty() || !clean_domains.is_empty());
+
+        if use_per_game_split {
+            if !clean_processes.is_empty() {
+                route_rules.push(json!({
+                    "process_name": clean_processes,
+                    "outbound": game_tag
+                }));
+            }
+            if !clean_domains.is_empty() {
+                route_rules.push(json!({
+                    "domain_suffix": clean_domains,
+                    "outbound": game_tag
+                }));
+            }
         }
 
         let mut dns_rules: Vec<Value> = Vec::new();
@@ -2635,6 +2642,12 @@ impl ConfigManager {
                 "server": "dns-gaming"
             }));
         }
+
+        let route_final = if use_per_game_split {
+            "direct"
+        } else {
+            game_tag.as_str()
+        };
 
         let mut cfg = json!({
             "log": { "level": "warn", "timestamp": true },
@@ -2661,7 +2674,7 @@ impl ConfigManager {
                     "tag": "tun-in",
                     "interface_name": "sentra-game-tun",
                     "address": ["172.19.0.1/30"],
-                    "mtu": 1280,
+                    "mtu": effective_mtu,
                     "auto_route": true,
                     "strict_route": true,
                     "stack": "system",
@@ -2684,7 +2697,7 @@ impl ConfigManager {
                 "auto_detect_interface": true,
                 "default_domain_resolver": "dns-direct",
                 "rules": route_rules,
-                "final": "direct"
+                "final": route_final
             },
             "experimental": {
                 "clash_api": {
@@ -2697,6 +2710,27 @@ impl ConfigManager {
         Self::strip_android_netlink_fields(&mut cfg);
         Self::sanitize_singbox_config(&mut cfg);
         cfg
+    }
+
+    /// Backwards-compatible per-game process tunneling builder (defaults to `per_game_tunnel = true`
+    /// and default MTU `1280`).
+    pub fn build_per_game_wireguard_config(
+        gaming_outbound: Value,
+        process_names: &[String],
+        auth_domains: &[String],
+        anti_sanction_dns_ip: Option<&str>,
+        proxy_port: u16,
+        clash_port: u16,
+    ) -> Value {
+        Self::build_per_game_wireguard_config_with_options(
+            gaming_outbound,
+            process_names,
+            auth_domains,
+            anti_sanction_dns_ip,
+            true,
+            None,
+            (proxy_port, clash_port),
+        )
     }
 
     /// Builds a Zero-Ping Auth-Only Anti-Sanction sing-box 1.14+ configuration:
@@ -3563,6 +3597,53 @@ mod tests {
             .unwrap()
             .contains(&json!("auth.riotgames.com")));
         assert_eq!(cfg["dns"]["final"], json!("dns-direct"));
+    }
+
+    #[test]
+    fn per_game_wireguard_options_apply_custom_mtu_and_full_tunnel_toggle() {
+        let wg_outbound = json!({
+            "type": "wireguard",
+            "tag": "sentra-gaming-wg",
+            "server": "162.159.192.1",
+            "server_port": 2408,
+            "local_address": ["172.16.0.2/32"],
+            "private_key": "test-private-key",
+            "peer_public_key": "test-peer-pub-key"
+        });
+
+        let split_cfg = ConfigManager::build_per_game_wireguard_config_with_options(
+            wg_outbound.clone(),
+            &["cs2.exe".to_string()],
+            &["api.steampowered.com".to_string()],
+            Some("10.202.10.10"),
+            true,
+            Some(1412),
+            (2080, 9090),
+        );
+        assert_eq!(split_cfg["route"]["final"], json!("direct"));
+        assert_eq!(split_cfg["outbounds"][0]["mtu"], json!(1412));
+        #[cfg(not(target_os = "android"))]
+        {
+            let tun = split_cfg["inbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|i| i["type"] == json!("tun"))
+                .expect("tun inbound");
+            assert_eq!(tun["mtu"], json!(1412));
+        }
+
+        let full_cfg = ConfigManager::build_per_game_wireguard_config_with_options(
+            wg_outbound,
+            &["cs2.exe".to_string()],
+            &["api.steampowered.com".to_string()],
+            Some("10.202.10.10"),
+            false,
+            Some(1360),
+            (2080, 9090),
+        );
+        assert_eq!(full_cfg["route"]["final"], json!("sentra-gaming-wg"));
+        assert_eq!(full_cfg["outbounds"][0]["mtu"], json!(1360));
     }
 }
 

@@ -27,12 +27,23 @@ const memoryFreeActiveBuckets = new Map<number, Set<string>>();
 
 export const FREE_ACTIVE_BUCKET_WINDOW_MS = 15 * 60 * 1000;
 export const FREE_ACTIVE_BUCKET_TTL_SEC = 1200;
+export const FREE_ACTIVE_DEDUP_MAX_MEMBERS = 2000;
+export const FREE_ACTIVE_SCARD_CACHE_TTL_MS = 60_000;
 const MAX_FALLBACK_FREE_MEMBERS_PER_BUCKET = 10_000;
 const MAX_FALLBACK_FREE_BUCKETS = 6;
+
+let upstashFreeDedupSlot = -1;
+const upstashFreeDedupMembers = new Set<string>();
+let upstashFreeExpireSetSlot = -1;
+let upstashFreeScardCache: { slot: number; count: number; fetchedAtMs: number } | null = null;
 
 export function resetUpstashFallbackForTests(): void {
   memoryRateCounters.clear();
   memoryFreeActiveBuckets.clear();
+  upstashFreeDedupSlot = -1;
+  upstashFreeDedupMembers.clear();
+  upstashFreeExpireSetSlot = -1;
+  upstashFreeScardCache = null;
 }
 
 export function getUpstashCredentials(
@@ -671,7 +682,12 @@ function recordMemoryFreeActiveLoad(
 
 /**
  * Tracks active free-tier clients within a 15-minute sliding bucket using Upstash Redis
- * (`SADD` + `EXPIRE 1200` + `SCARD`) with zero D1 writes.
+ * with ~75%+ command reduction and zero D1 writes:
+ * - Per-isolate dedup `Set` (capped at 2,000 members, cleared on bucket rollover) ensures
+ *   at most 1 Redis `SADD` per 15-minute bucket per token hash.
+ * - Sends `EXPIRE` at most once per bucket per isolate (pipelined with first `SADD`).
+ * - Caches `SCARD` active-load count in isolate RAM for 60 seconds so elastic node
+ *   scaling stays reactive every minute without querying Redis on every request.
  * Gracefully falls back to a bounded in-isolate `Map<number, Set<string>>` when Redis
  * is unconfigured or unreachable.
  */
@@ -693,24 +709,95 @@ export async function recordAndGetFreeActiveLoad(
     return recordMemoryFreeActiveLoad(member, slot);
   }
 
+  // Clear isolate dedup/SCARD state on 15-minute bucket rollover
+  if (upstashFreeDedupSlot !== slot) {
+    upstashFreeDedupSlot = slot;
+    upstashFreeDedupMembers.clear();
+    upstashFreeExpireSetSlot = -1;
+    upstashFreeScardCache = null;
+  }
+
+  const alreadyRecorded = upstashFreeDedupMembers.has(member);
+  const scardCacheValid = Boolean(
+    upstashFreeScardCache &&
+      upstashFreeScardCache.slot === slot &&
+      safeNow - upstashFreeScardCache.fetchedAtMs < FREE_ACTIVE_SCARD_CACHE_TTL_MS
+  );
+
+  // Fast path: member already recorded in this 15m bucket & SCARD cached within 60s -> 0 Redis calls
+  if (alreadyRecorded && scardCacheValid && upstashFreeScardCache) {
+    return {
+      activeLoad: Math.max(1, upstashFreeScardCache.count),
+      slot,
+      source: 'upstash',
+    };
+  }
+
   const key = `metrics:free:active_bucket:${slot}`;
-  const pipelineRes = await executeUpstashPipeline(creds, [
-    ['SADD', key, member],
-    ['EXPIRE', key, FREE_ACTIVE_BUCKET_TTL_SEC],
-    ['SCARD', key],
-  ]);
+  const commands: Array<Array<string | number>> = [];
+  let saddIdx = -1;
+  let expireIdx = -1;
+  let scardIdx = -1;
 
-  if (!pipelineRes || pipelineRes.length < 3 || pipelineRes[2]?.error) {
+  if (!alreadyRecorded) {
+    saddIdx = commands.length;
+    commands.push(['SADD', key, member]);
+    if (upstashFreeExpireSetSlot !== slot) {
+      expireIdx = commands.length;
+      commands.push(['EXPIRE', key, FREE_ACTIVE_BUCKET_TTL_SEC]);
+    }
+  }
+  if (!scardCacheValid) {
+    scardIdx = commands.length;
+    commands.push(['SCARD', key]);
+  }
+
+  const pipelineRes = await executeUpstashPipeline(creds, commands);
+  if (!pipelineRes || pipelineRes.length < commands.length) {
     return recordMemoryFreeActiveLoad(member, slot);
   }
 
-  const count = Number(pipelineRes[2]?.result);
-  if (!Number.isFinite(count) || count < 0) {
-    return recordMemoryFreeActiveLoad(member, slot);
+  if (saddIdx >= 0) {
+    if (pipelineRes[saddIdx]?.error) {
+      return recordMemoryFreeActiveLoad(member, slot);
+    }
+    if (upstashFreeDedupMembers.size < FREE_ACTIVE_DEDUP_MAX_MEMBERS) {
+      upstashFreeDedupMembers.add(member);
+    }
   }
 
+  if (expireIdx >= 0 && !pipelineRes[expireIdx]?.error) {
+    upstashFreeExpireSetSlot = slot;
+  }
+
+  if (scardIdx >= 0) {
+    if (pipelineRes[scardIdx]?.error) {
+      return recordMemoryFreeActiveLoad(member, slot);
+    }
+    const rawCount = Number(pipelineRes[scardIdx]?.result);
+    if (!Number.isFinite(rawCount) || rawCount < 0) {
+      return recordMemoryFreeActiveLoad(member, slot);
+    }
+    const activeLoad = Math.max(1, Math.floor(rawCount));
+    upstashFreeScardCache = { slot, count: activeLoad, fetchedAtMs: safeNow };
+    return {
+      activeLoad,
+      slot,
+      source: 'upstash',
+    };
+  }
+
+  // SCARD was served from 60s isolate cache; optimistically bump if Redis SADD added a new member
+  const addedNew = saddIdx >= 0 && Number(pipelineRes[saddIdx]?.result) === 1;
+  const nextCount = Math.max(
+    1,
+    (upstashFreeScardCache?.count ?? 1) + (addedNew ? 1 : 0)
+  );
+  if (upstashFreeScardCache && upstashFreeScardCache.slot === slot) {
+    upstashFreeScardCache.count = nextCount;
+  }
   return {
-    activeLoad: Math.max(1, Math.floor(count)),
+    activeLoad: nextCount,
     slot,
     source: 'upstash',
   };

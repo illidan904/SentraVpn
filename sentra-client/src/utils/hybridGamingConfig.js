@@ -618,6 +618,8 @@ export function buildAuthOnlyAntiSanctionSingboxConfig({
  *   authDomains?: string[];
  *   platform?: 'desktop' | 'android';
  *   mixedPort?: number;
+ *   perGameTunnel?: boolean;
+ *   customMtu?: number | null;
  * }} params
  */
 export function buildPerGameWireguardSingboxConfig({
@@ -627,8 +629,14 @@ export function buildPerGameWireguardSingboxConfig({
   authDomains = ['auth.riotgames.com'],
   platform = 'desktop',
   mixedPort = 2080,
+  perGameTunnel = true,
+  customMtu = null,
 }) {
   const safeDns = isValidDnsIpv4(primaryDns) ? String(primaryDns).trim() : '10.202.10.10';
+  const rawMtu = Number(customMtu ?? gamingOutbound?.mtu ?? 1280);
+  const effectiveMtu = Number.isFinite(rawMtu)
+    ? Math.max(1280, Math.min(1420, Math.round(rawMtu)))
+    : 1280;
   const cleanProcesses = Array.from(
     new Set(
       (Array.isArray(processNames) ? processNames : [])
@@ -649,7 +657,7 @@ export function buildPerGameWireguardSingboxConfig({
     ? {
         ...gamingOutbound,
         tag: 'wg-gaming',
-        mtu: Number(gamingOutbound.mtu || 1280),
+        mtu: effectiveMtu,
         udp_timeout: '5m',
       }
     : null;
@@ -667,17 +675,22 @@ export function buildPerGameWireguardSingboxConfig({
     { ip_is_private: true, outbound: 'direct' },
   ];
 
-  if (!isAndroid && cleanProcesses.length > 0) {
-    routeRules.push({
-      process_name: cleanProcesses,
-      outbound: targetOutbound,
-    });
-  }
-  if (cleanDomains.length > 0) {
-    routeRules.push({
-      domain_suffix: cleanDomains,
-      outbound: targetOutbound,
-    });
+  const usePerGameSplit =
+    Boolean(perGameTunnel) && (!isAndroid ? cleanProcesses.length > 0 || cleanDomains.length > 0 : false);
+
+  if (usePerGameSplit) {
+    if (!isAndroid && cleanProcesses.length > 0) {
+      routeRules.push({
+        process_name: cleanProcesses,
+        outbound: targetOutbound,
+      });
+    }
+    if (cleanDomains.length > 0) {
+      routeRules.push({
+        domain_suffix: cleanDomains,
+        outbound: targetOutbound,
+      });
+    }
   }
 
   return {
@@ -710,7 +723,7 @@ export function buildPerGameWireguardSingboxConfig({
             tag: 'tun-gaming-wg',
             interface_name: 'sentra-game-wg',
             address: ['172.19.0.1/30'],
-            mtu: 1280,
+            mtu: effectiveMtu,
             auto_route: true,
             strict_route: true,
             stack: 'gvisor',
@@ -722,9 +735,9 @@ export function buildPerGameWireguardSingboxConfig({
     route: {
       ...(isAndroid ? {} : { auto_detect_interface: true }),
       default_domain_resolver: 'dns-gaming',
-      final: isAndroid ? targetOutbound : 'direct',
+      final: usePerGameSplit ? 'direct' : targetOutbound,
       rules: routeRules,
     },
-    mode: 'per_game_wireguard',
+    mode: usePerGameSplit ? 'per_game_wireguard' : 'full_gaming_wireguard',
   };
 }

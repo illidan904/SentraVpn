@@ -52,8 +52,10 @@ import {
   type DeviceSessionSummary,
 } from './deviceSessions.ts';
 import { invalidateEdgeVersionCache } from './edgeCache.ts';
+import { buildStaticFreeShardUrls } from './openBridge.ts';
 import { rebuildNodesSnapshot } from './snapshot.ts';
 import { flushNodeAndSubCachesUpstash } from './upstash.ts';
+import { provisionFreeWarpAccount } from './warpProvisioner.ts';
 import {
   GAMING_DNS_PLAN_DURATION_DAYS,
   GAMING_DNS_PLAN_PRICE_TOMAN,
@@ -2082,6 +2084,12 @@ function buildAdminPanelHomeView(
     ]);
     rows.push([
       {
+        text: '🌀 تولید خودکار اکانت WARP رایگان',
+        callback_data: 'admin_provision_warp',
+      },
+    ]);
+    rows.push([
+      {
         text: firefoxSubEnabled
           ? '🦊 فایرفاکس در سابسکریپشن: 🟢 فعال'
           : '🦊 فایرفاکس در سابسکریپشن: 🔴 غیرفعال',
@@ -3965,14 +3973,36 @@ async function buildUserDownloadAppView(
 
 function buildFreeConnectGuideView(
   env?: Env,
-  connectCode?: string | null
+  connectCode?: string | null,
+  telegramUserId?: number | string | null
 ): { text: string; replyMarkup: Record<string, unknown> } {
   const apiBase = env ? resolveIosPublicOrigin(env) : DEFAULT_IOS_PUBLIC_ORIGIN;
   const cleanCode = (connectCode || '').trim();
   const encodedToken = cleanCode ? encodeURIComponent(cleanCode) : '';
-  const autoSubUrl = encodedToken ? `${apiBase}/sub/${encodedToken}` : '';
-  const hiddifyOpenUrl = encodedToken ? `${apiBase}/open/hiddify/${encodedToken}` : '';
-  const singboxOpenUrl = encodedToken ? `${apiBase}/open/singbox/${encodedToken}` : '';
+  const shardSeed =
+    telegramUserId !== undefined && telegramUserId !== null && String(telegramUserId).trim() !== ''
+      ? String(telegramUserId).trim()
+      : cleanCode || '0';
+  const staticShardUrls = env?.STATIC_EDGE_BASE_URL
+    ? buildStaticFreeShardUrls(env.STATIC_EDGE_BASE_URL, shardSeed)
+    : null;
+
+  const autoSubUrl = staticShardUrls
+    ? staticShardUrls.hiddifySubUrl
+    : encodedToken
+      ? `${apiBase}/sub/${encodedToken}`
+      : '';
+  const singboxAutoSubUrl = staticShardUrls ? staticShardUrls.singboxSubUrl : '';
+  const hiddifyOpenUrl = staticShardUrls
+    ? staticShardUrls.hiddifyOpenUrl
+    : encodedToken
+      ? `${apiBase}/open/hiddify/${encodedToken}`
+      : '';
+  const singboxOpenUrl = staticShardUrls
+    ? staticShardUrls.singboxOpenUrl
+    : encodedToken
+      ? `${apiBase}/open/singbox/${encodedToken}`
+      : '';
 
   const inlineKeyboard: Array<Array<{ text: string; url?: string; callback_data?: string }>> = [];
   if (hiddifyOpenUrl && singboxOpenUrl) {
@@ -3992,7 +4022,10 @@ function buildFreeConnectGuideView(
   inlineKeyboard.push([{ text: '🔙 منوی اصلی', callback_data: 'user_menu_home' }]);
 
   const manualLinkSection = autoSubUrl
-    ? `\n\n🔗 <b>لینک اشتراک خودآپدیت (برای افزودن دستی):</b>\n<code>${escapeHtml(autoSubUrl)}</code>`
+    ? singboxAutoSubUrl
+      ? `\n\n🔗 <b>لینک اشتراک خودآپدیت Hiddify (افزودن دستی):</b>\n<code>${escapeHtml(autoSubUrl)}</code>` +
+        `\n⚡ <b>لینک اشتراک خودآپدیت sing-box:</b>\n<code>${escapeHtml(singboxAutoSubUrl)}</code>`
+      : `\n\n🔗 <b>لینک اشتراک خودآپدیت (برای افزودن دستی):</b>\n<code>${escapeHtml(autoSubUrl)}</code>`
     : '';
 
   return {
@@ -5030,7 +5063,7 @@ async function handleCallbackQuery(
         env,
         chatId,
         editableMessageId,
-        buildFreeConnectGuideView(env, sub.connect_code)
+        buildFreeConnectGuideView(env, sub.connect_code, telegramId)
       );
       return;
     }
@@ -5773,6 +5806,44 @@ async function handleCallbackQuery(
         await clearBotState(env.DB, telegramId);
         const panel = await buildAdminPanelHomeViewWithFlags(env, adminAccess);
         await sendOrEditView(env, chatId, editableMessageId, panel);
+        return;
+      }
+
+      if (data === 'admin_provision_warp') {
+        if (!isEnvSuperAdmin(env, telegramId)) {
+          await tgSendMessage(env, chatId, '⛔ دسترسی محدود به مدیر اصلی سیستم (ADMIN_TELEGRAM_ID) است.');
+          return;
+        }
+        try {
+          const provisioned = await provisionFreeWarpAccount(env.DB);
+          const reservedStr = JSON.stringify(provisioned.reserved);
+          const msg =
+            `✅ <b>اکانت رایگان Cloudflare WARP با موفقیت ثبت و فعال شد</b>\n\n` +
+            `🆔 شناسه اکانت: <code>${escapeHtml(provisioned.accountId)}</code>\n` +
+            `🌐 آدرس IPv4: <code>${escapeHtml(provisioned.ipv4Address)}</code>\n` +
+            `🧩 Reserved: <code>${escapeHtml(reservedStr)}</code>\n` +
+            `📊 تعداد کل اکانت‌های فعال WARP در D1: <b>${provisioned.activeCount}</b>`;
+          await sendOrEditView(env, chatId, editableMessageId, {
+            text: msg,
+            replyMarkup: {
+              inline_keyboard: [
+                [{ text: '🌀 تولید اکانت WARP جدید دیگر', callback_data: 'admin_provision_warp' }],
+                [{ text: '⬅️ بازگشت به پنل مدیریت', callback_data: 'adm_panel_home' }],
+              ],
+            },
+          });
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          await sendOrEditView(env, chatId, editableMessageId, {
+            text: `❌ <b>خطا در ثبت خودکار اکانت WARP رایگان</b>\n<code>${escapeHtml(errMsg.slice(0, 220))}</code>`,
+            replyMarkup: {
+              inline_keyboard: [
+                [{ text: '🔄 تلاش مجدد', callback_data: 'admin_provision_warp' }],
+                [{ text: '⬅️ بازگشت به پنل مدیریت', callback_data: 'adm_panel_home' }],
+              ],
+            },
+          });
+        }
         return;
       }
 
@@ -9816,7 +9887,7 @@ async function handleTextMessage(
       case 'ios_menu': {
         const { sub } = await ensureTelegramUserAndSubscription(env.DB, from, envAdmin);
         if (!isActivePaidSubscription(sub)) {
-          const freeView = buildFreeConnectGuideView(env, sub.connect_code);
+          const freeView = buildFreeConnectGuideView(env, sub.connect_code, from.id);
           await tgSendMessage(
             env,
             chatId,

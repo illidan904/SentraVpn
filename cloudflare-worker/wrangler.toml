@@ -26,6 +26,9 @@ id = "REPLACE_WITH_KV_NAMESPACE_ID"
 BOT_USERNAME = "sentraconnect_bot"
 PRO_SUBSCRIPTION_PRICE = "150000"
 PUBLIC_BASE_URL = "https://pol.cyberservice.sbs"
+# Optional Cloudflare Pages static edge origin (e.g. https://edge.sentravpn.sbs or https://sentra-edge.pages.dev).
+# When set, Free-tier Telegram buttons & links offload subscriptions + open.html to zero-Worker static shards.
+STATIC_EDGE_BASE_URL = ""
 ALLOWED_ORIGINS = ""
 WIREGUARD_PORT = "51820"
 

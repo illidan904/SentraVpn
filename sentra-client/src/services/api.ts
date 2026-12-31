@@ -125,11 +125,13 @@ import {
   getOrderedBackendUrls,
   getOrderedNodeFailoverUrls,
   getSecondaryFallbackUrls,
+  getStaticEdgeBaseUrl,
   getStaticNodesSnapshotUrls,
   markBackendUrlWorking,
   refreshEndpointsFromGitHub,
   resolveActiveApiBaseUrl,
   shouldFailoverHttpStatus,
+  validateSafeApiOrigin,
 } from '../utils/endpointFallback';
 
 export { API_BASE_URL, DEFAULT_API_BASE_URL, SENTRA_CLIENT_HEADER_VALUE };
@@ -3726,6 +3728,83 @@ export async function pollVolunteerAnswer(
   }
   return { matched: false, answer_sdp: null };
 }
+
+export interface IntelligenceSnapshotFetchResult {
+  source: 'static_edge' | 'worker';
+  url: string;
+  data: Record<string, unknown>;
+}
+
+/**
+ * Fetches the versioned Iranian ISP / Smart DNS / Gaming intelligence snapshot.
+ * Prefers Cloudflare Pages static asset `<static_edge_url>/v1/intelligence.json`
+ * (zero Worker invocations) and seamlessly falls back to Worker `GET /v1/intelligence`.
+ */
+export async function fetchIntelligenceSnapshot(options?: {
+  staticEdgeBaseUrl?: string | null;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+}): Promise<IntelligenceSnapshotFetchResult | null> {
+  const fetchFn = options?.fetchImpl || globalThis.fetch;
+  if (typeof fetchFn !== 'function') return null;
+
+  const timeoutMs = Math.max(1000, options?.timeoutMs ?? 5000);
+  const staticBase =
+    (options?.staticEdgeBaseUrl ? validateSafeApiOrigin(options.staticEdgeBaseUrl) : null) ||
+    getStaticEdgeBaseUrl();
+
+  const tryFetchJson = async (url: string): Promise<Record<string, unknown> | null> => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const resp = await fetchFn(url, {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+        },
+        signal: controller.signal,
+      });
+      if (!resp.ok) return null;
+      const parsed = (await resp.json().catch(() => null)) as Record<string, unknown> | null;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+      if (!parsed.version || (!parsed.dns && !parsed.smart_dns)) return null;
+      return parsed;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  if (staticBase) {
+    const staticUrl = `${staticBase}/v1/intelligence.json`;
+    const staticData = await tryFetchJson(staticUrl);
+    if (staticData) {
+      return {
+        source: 'static_edge',
+        url: staticUrl,
+        data: staticData,
+      };
+    }
+  }
+
+  for (const workerBase of getOrderedNodeFailoverUrls()) {
+    const cleanBase = workerBase.replace(/\/+$/, '');
+    const workerUrl = `${cleanBase}/v1/intelligence`;
+    const workerData = await tryFetchJson(workerUrl);
+    if (workerData) {
+      markBackendUrlWorking(cleanBase);
+      return {
+        source: 'worker',
+        url: workerUrl,
+        data: workerData,
+      };
+    }
+  }
+
+  return null;
+}
+
 
 
 
