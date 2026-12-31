@@ -7,10 +7,12 @@ pub mod commands;
 pub mod config_manager;
 pub mod device_id;
 pub mod diagnostics;
+pub mod dns_racer;
 pub mod error;
 pub mod error_reporter;
 pub mod game_scanner;
 pub mod gaming_dns;
+pub mod gaming_routes;
 pub mod hiddify_parity;
 pub mod local_proxy;
 pub mod process_util;
@@ -366,7 +368,11 @@ pub fn run() {
             commands::start_webrtc_peer_forwarder,
             commands::start_volunteer_relay_bridge,
             commands::stop_volunteer_relay_bridge,
-            commands::get_volunteer_bridge_stats
+            commands::get_volunteer_bridge_stats,
+            commands::race_gaming_dns,
+            commands::analyze_game_routes,
+            commands::build_per_game_gaming_config,
+            commands::start_per_game_tunnel
         ])
         .on_window_event(move |window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {

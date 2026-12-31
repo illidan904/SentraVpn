@@ -5,6 +5,8 @@ use std::fs;
 use std::path::PathBuf;
 use tracing::{info, warn};
 
+pub use crate::api_endpoint_resolver::ENDPOINTS_MANIFEST_URLS;
+
 pub const BACKEND_FALLBACK_URLS: &[&str] = &[
     crate::api_endpoint_resolver::DEFAULT_PRIMARY_API_BASE,
 ];

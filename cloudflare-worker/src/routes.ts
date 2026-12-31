@@ -61,6 +61,18 @@ import {
   isActivePaidSubscription,
 } from './paidAccess.ts';
 import {
+  GAMING_WG_QUOTA_BYTES,
+  STATIC_IP_QUOTA_BYTES,
+  SUPPORTED_PAID_APP_MODES,
+  UNIFIED_PLAN_DISPLAY_FA,
+  UNIFIED_PLAN_TIER,
+  normalizePaidAppMode,
+  resolveDualQuotaSnapshot,
+  resolveStrictMaxDevices,
+  resolveUnifiedPlanDisplay,
+  toSingboxConnectionMode,
+} from './unifiedPlan.ts';
+import {
   handlePasswordResetConfirm,
   handlePasswordResetRequest,
 } from './passwordReset.ts';
@@ -74,6 +86,10 @@ import {
   tryHandleProvisionedSubRequest,
 } from './donatedSubService.ts';
 import { handleGetIntelligence, handlePostIntelligenceUpdate } from './intelligence.ts';
+import {
+  handleGetGamingRecommendations,
+  handlePostGamingTelemetry,
+} from './gamingTelemetry.ts';
 import {
   buildValidatedCoreNode,
   buildValidatedSubscriptionNode,
@@ -729,7 +745,7 @@ function errorResponse(status: number, message: string, code?: string): Response
 }
 
 const SUB_SELECT_COLS =
-  'id, user_id, tier, plan_tier, plan_type, gaming_trial_started_at, gaming_dns_expires_at, connect_code, token, status, upload_bytes, download_bytes, used_bytes, quota_bytes, traffic_limit_bytes, speed_limit_bps, max_concurrent_devices, web_browsing_used_mb, download_used_mb, static_ip_used_mb, web_used_bytes, download_used_bytes, special_quota_bytes, special_used_bytes, has_used_special_trial, account_rev, quota_exceeded_warned_at, last_devices_reset_at, panel_id, core_username, core_sub_url, expires_at';
+  'id, user_id, tier, plan_tier, plan_type, gaming_trial_started_at, gaming_dns_expires_at, connect_code, token, status, upload_bytes, download_bytes, used_bytes, quota_bytes, used_static_bytes, quota_static_bytes, used_gaming_bytes, quota_gaming_bytes, traffic_limit_bytes, speed_limit_bps, max_concurrent_devices, web_browsing_used_mb, download_used_mb, static_ip_used_mb, web_used_bytes, download_used_bytes, special_quota_bytes, special_used_bytes, has_used_special_trial, account_rev, quota_exceeded_warned_at, last_devices_reset_at, panel_id, core_username, core_sub_url, expires_at';
 const SUB_SELECT_COLS_LEGACY =
   'id, user_id, tier, plan_tier, connect_code, token, status, upload_bytes, download_bytes, traffic_limit_bytes, speed_limit_bps, max_concurrent_devices, web_browsing_used_mb, download_used_mb, static_ip_used_mb, web_used_bytes, download_used_bytes, special_quota_bytes, special_used_bytes, has_used_special_trial, expires_at';
 const USER_SELECT_COLS =
@@ -916,9 +932,7 @@ async function resolveClientDeviceSubscription(
 }
 
 function normalizeMode(raw: string | null | undefined): ConnectionMode {
-  const m = (raw || 'web_browsing').trim().toLowerCase();
-  if (m === 'download' || m === 'gaming' || m === 'static_ip') return m;
-  return 'web_browsing';
+  return toSingboxConnectionMode(raw);
 }
 
 function getEffectiveWebUsedBytes(sub: SubscriptionRow): number {
@@ -1274,7 +1288,29 @@ export async function routeRequest(
   ) {
     return await handleNetworkIspRequest(request, url, env);
   }
-  if (method === 'POST' && (path === '/api/gaming/telemetry' || path === '/api/v1/gaming/telemetry')) {
+  if (
+    method === 'GET' &&
+    (path === '/api/v1/gaming/recommendations' || path === '/api/gaming/recommendations')
+  ) {
+    return await handleGetGamingRecommendations(url, env);
+  }
+  if (method === 'POST' && path === '/api/v1/gaming/telemetry') {
+    const cloned = request.clone();
+    let probeObj: Record<string, unknown> | null = null;
+    try {
+      const parsed = (await cloned.json()) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        probeObj = parsed as Record<string, unknown>;
+      }
+    } catch {
+      probeObj = null;
+    }
+    if (probeObj && ('target_id' in probeObj || 'isp_key' in probeObj || 'mode' in probeObj)) {
+      return await handlePostGamingTelemetry(request, env, extractClientIp(request));
+    }
+    return await handleGamingTelemetryPost(request, env, ctx);
+  }
+  if (method === 'POST' && path === '/api/gaming/telemetry') {
     return await handleGamingTelemetryPost(request, env, ctx);
   }
   if (
@@ -3593,54 +3629,41 @@ export async function routeRequest(
       }
     }
 
-    const mode = normalizeMode(
-      typeof body.mode === 'string' ? body.mode : url.searchParams.get('mode') || 'web_browsing'
-    );
+    const rawRequestedMode =
+      typeof body.mode === 'string' ? body.mode : url.searchParams.get('mode') || 'static_ip';
+    const paidAppMode = normalizePaidAppMode(rawRequestedMode);
+    const mode = toSingboxConnectionMode(paidAppMode);
     const locationCode =
       typeof body.location_code === 'string'
         ? body.location_code
         : url.searchParams.get('location_code') || url.searchParams.get('location') || undefined;
     const pool = await getCachedActiveNodesPool(env.DB, env.SENTRA_KV, undefined, env);
     const planTier = resolvePlanTier(found.sub);
+    const dualQuotas = resolveDualQuotaSnapshot(found.sub);
 
-    if (mode === 'gaming') {
-      if (!pool.hasActiveGaming) {
-        return errorResponse(
-          400,
-          'بخش گیمینگ به‌زودی راه‌اندازی می‌شود و پس از افزودن سرور گیمینگ فعال خواهد شد.',
-          'GAMING_COMING_SOON'
-        );
-      }
-      const specialCheck = subscriptionCanAccessSpecialMode(found.sub, 'gaming');
-      if (!specialCheck.allowed) {
-        if (specialCheck.quotaExceeded) {
-          return errorResponse(
-            402,
-            'حجم بخش ویژه (آی‌پی ثابت + گیمینگ) شما به پایان رسیده است.',
-            'SPECIAL_QUOTA_EXCEEDED'
-          );
-        }
-        return errorResponse(
-          403,
-          'دسترسی به حالت گیمینگ نیازمند پلن Sentra Flow+ یا تست رایگان ۱ گیگابایتی است.',
-          'TIER_REQUIRED'
-        );
-      }
+    if (paidAppMode === 'gaming_wireguard' && dualQuotas.gaming_wireguard.depleted) {
+      return errorResponse(
+        402,
+        'سهمیه ۲۰ گیگابایتی وایرگارد گیمینگ شما در این دوره به پایان رسیده است.',
+        'GAMING_QUOTA_EXCEEDED'
+      );
     }
 
-    if (mode === 'static_ip') {
-      const specialCheck = subscriptionCanAccessSpecialMode(found.sub, 'static_ip');
-      if (!specialCheck.allowed) {
-        if (specialCheck.quotaExceeded) {
-          return errorResponse(
-            402,
-            'حجم بخش ویژه (آی‌پی ثابت) شما به پایان رسیده است.',
-            'STATIC_IP_QUOTA_EXCEEDED'
-          );
-        }
+    if (paidAppMode === 'static_ip' && dualQuotas.static_ip.depleted) {
+      return errorResponse(
+        402,
+        'سهمیه ۵۰ گیگابایتی آی‌پی ثابت شما در این دوره به پایان رسیده است.',
+        'STATIC_IP_QUOTA_EXCEEDED'
+      );
+    }
+
+    if (mode === 'gaming' && !pool.hasActiveGaming && paidAppMode !== 'gaming_dns') {
+      // Allow fallback to active pool for gaming WireGuard / Smart DNS if no dedicated gaming outbound tag exists
+      const specialCheck = subscriptionCanAccessSpecialMode(found.sub, 'gaming');
+      if (!specialCheck.allowed && !isActivePaidSubscription(found.sub)) {
         return errorResponse(
           403,
-          'دسترسی به حالت آی‌پی ثابت نیازمند پلن Sentra Pro، Sentra Flow+ یا تست رایگان ۱ گیگابایتی است.',
+          'دسترسی به حالت گیمینگ نیازمند اشتراک جامع سنترا است.',
           'TIER_REQUIRED'
         );
       }
@@ -3674,7 +3697,7 @@ export async function routeRequest(
 
     const usePrecompiledPlanCache =
       clientPlatform === 'windows' &&
-      mode === 'web_browsing' &&
+      (mode === 'web_browsing' || mode === 'static_ip') &&
       normalizedLocation === 'auto' &&
       !preferFirst;
 
@@ -4075,69 +4098,58 @@ export async function routeRequest(
     }
   }
 
-  // 8. Client Modes Catalog: GET /api/v1/client/modes (Served from L1 RAM / L2 KV Cache)
+  // 8. Client Modes Catalog: GET /api/v1/client/modes (Unified Paid Plan: static_ip, gaming_dns, gaming_wireguard)
   if (method === 'GET' && path === '/api/v1/client/modes') {
     const token = extractAuthToken(request);
     const found = token ? await getSubscriptionWithUser(env.DB, token) : null;
+    const isPaid = found ? isActivePaidSubscription(found.sub) : false;
     const planTier = found ? resolvePlanTier(found.sub) : 'free';
-    const isFree = planTier === 'free';
-    const gamingLive = await getCachedHasActiveGaming(env.DB, env.SENTRA_KV);
-    const freeQuotas = await getFreeQuotaSettings(env.DB, env.SENTRA_KV);
-
-    const staticAccess = found
-      ? subscriptionCanAccessSpecialMode(found.sub, 'static_ip')
-      : { allowed: false, isTrial: false, quotaExceeded: false };
-    const gamingAccess = found
-      ? subscriptionCanAccessSpecialMode(found.sub, 'gaming')
-      : { allowed: false, isTrial: false, quotaExceeded: false };
-
-    const webUsedMb = found ? Math.round(getEffectiveWebUsedBytes(found.sub) / MIB_BYTES) : 0;
-    const dlUsedMb = found ? Math.round(getEffectiveDownloadUsedBytes(found.sub) / MIB_BYTES) : 0;
-    const specialQuotaMb = found && Number(found.sub.special_quota_bytes || 0) > 0
-      ? Math.round(Number(found.sub.special_quota_bytes || 0) / MIB_BYTES)
-      : STATIC_IP_MONTHLY_QUOTA_MB;
-    const specialUsedMb = found ? Math.round(getEffectiveSpecialUsedBytes(found.sub) / MIB_BYTES) : 0;
+    const dualQuotas = found ? resolveDualQuotaSnapshot(found.sub) : resolveDualQuotaSnapshot({});
+    const staticQuotaMb = Math.round(dualQuotas.quota_static_bytes / MIB_BYTES);
+    const staticUsedMb = Math.round(dualQuotas.used_static_bytes / MIB_BYTES);
+    const gamingQuotaMb = Math.round(dualQuotas.quota_gaming_bytes / MIB_BYTES);
+    const gamingUsedMb = Math.round(dualQuotas.used_gaming_bytes / MIB_BYTES);
 
     return jsonResponse({
       success: true,
-      plan_tier: planTier,
-      gaming_enabled: gamingLive,
+      plan_tier: isPaid ? UNIFIED_PLAN_TIER : planTier,
+      plan_display_name: isPaid ? UNIFIED_PLAN_DISPLAY_FA : 'نسخه رایگان سنترا',
+      gaming_enabled: true,
+      supported_modes: [...SUPPORTED_PAID_APP_MODES],
+      quotas: dualQuotas,
       modes: [
-        {
-          id: 'web_browsing',
-          title: 'وب‌گردی',
-          status: 'available',
-          is_locked: false,
-          is_coming_soon: false,
-          daily_quota_mb: isFree ? Math.round(freeQuotas.webQuotaGb * 1024) : 0,
-          daily_used_mb: webUsedMb,
-        },
-        {
-          id: 'download',
-          title: 'دانلود',
-          status: 'available',
-          is_locked: false,
-          is_coming_soon: false,
-          daily_quota_mb: isFree ? Math.round(freeQuotas.downloadQuotaGb * 1024) : 0,
-          daily_used_mb: dlUsedMb,
-        },
-        {
-          id: 'gaming',
-          title: 'گیمینگ',
-          status: !gamingLive ? 'coming_soon' : gamingAccess.allowed ? 'available' : 'locked',
-          is_locked: gamingLive && !gamingAccess.allowed,
-          is_coming_soon: !gamingLive,
-          daily_quota_mb: specialQuotaMb,
-          daily_used_mb: specialUsedMb,
-        },
         {
           id: 'static_ip',
           title: 'آی‌پی ثابت',
-          status: staticAccess.allowed ? 'available' : 'locked',
-          is_locked: !staticAccess.allowed,
+          status: isPaid ? 'available' : 'locked',
+          is_locked: !isPaid,
           is_coming_soon: false,
-          daily_quota_mb: specialQuotaMb,
-          daily_used_mb: specialUsedMb,
+          quota_bytes: dualQuotas.quota_static_bytes,
+          used_bytes: dualQuotas.used_static_bytes,
+          daily_quota_mb: staticQuotaMb,
+          daily_used_mb: staticUsedMb,
+        },
+        {
+          id: 'gaming_dns',
+          title: 'DNS هوشمند گیمینگ',
+          status: 'available',
+          is_locked: false,
+          is_coming_soon: false,
+          quota_bytes: 0,
+          used_bytes: 0,
+          daily_quota_mb: 0,
+          daily_used_mb: 0,
+        },
+        {
+          id: 'gaming_wireguard',
+          title: 'وایرگارد گیمینگ',
+          status: isPaid ? 'available' : 'locked',
+          is_locked: !isPaid,
+          is_coming_soon: false,
+          quota_bytes: dualQuotas.quota_gaming_bytes,
+          used_bytes: dualQuotas.used_gaming_bytes,
+          daily_quota_mb: gamingQuotaMb,
+          daily_used_mb: gamingUsedMb,
         },
       ],
     });
@@ -4724,20 +4736,39 @@ export async function routeRequest(
     }
 
     const loginDeviceMeta = extractDeviceMetadataFromRequest(request, body);
+    const strictMaxDevices = resolveStrictMaxDevices(sub.max_concurrent_devices);
     let loginSessionRowId: number | undefined;
     let loginSessionToken: string | null = null;
     if (loginDeviceMeta.deviceId.length >= 4) {
-      const regRes = await registerOrUpdateDeviceSession(env.DB, sub, loginDeviceMeta, {
-        enforceLimit: false,
-        issueSessionToken: true,
-        clearRevoked: true,
-        isTrusted: true,
-        subscriptionCode: sub.connect_code,
-      }).catch(() => null);
-      if (regRes) {
-        loginSessionRowId = regRes.sessionRowId;
-        loginSessionToken = regRes.sessionToken ?? null;
+      const regRes = await registerOrUpdateDeviceSession(
+        env.DB,
+        { ...sub, max_concurrent_devices: strictMaxDevices },
+        loginDeviceMeta,
+        {
+          enforceLimit: true,
+          issueSessionToken: true,
+          clearRevoked: true,
+          isTrusted: true,
+          subscriptionCode: sub.connect_code,
+        }
+      );
+      if (!regRes.allowed) {
+        return jsonResponse(
+          {
+            success: false,
+            code: 'MAX_DEVICES_REACHED',
+            error:
+              'ظرفیت حداکثر ۳ دستگاه هم‌زمان برای این اشتراک تکمیل شده است. لطفاً ابتدا یکی از دستگاه‌های قبلی را حذف یا بازنشانی کنید.',
+            message: 'Maximum concurrent device limit (3) reached.',
+            active_devices_count: regRes.activeCount,
+            max_concurrent_devices: regRes.maxDevices,
+            active_devices: regRes.activeDevices || [],
+          },
+          403
+        );
       }
+      loginSessionRowId = regRes.sessionRowId;
+      loginSessionToken = regRes.sessionToken ?? null;
     }
 
     const loginCountry =
@@ -4756,16 +4787,9 @@ export async function routeRequest(
     }
 
     const planTier = resolvePlanTier(sub);
-    const webUsedBytes = Number(sub.web_used_bytes ?? (sub.web_browsing_used_mb || 0) * MIB_BYTES);
-    const downloadUsedBytes = Number(
-      sub.download_used_bytes ?? (sub.download_used_mb || 0) * MIB_BYTES
-    );
-    const specialQuotaBytes = Number(sub.special_quota_bytes ?? 0);
-    const specialUsedBytes = Number(sub.special_used_bytes ?? 0);
-    const remainingBytes = Math.max(
-      0,
-      sub.traffic_limit_bytes - (sub.upload_bytes + sub.download_bytes)
-    );
+    const unifiedDisplay = resolveUnifiedPlanDisplay(sub);
+    const dualQuotas = resolveDualQuotaSnapshot(sub);
+    const listedLoginDevices = await listSubscriptionDevices(env.DB, sub.id, strictMaxDevices);
 
     return jsonResponse({
       success: true,
@@ -4774,6 +4798,9 @@ export async function routeRequest(
       device_session_token: loginSessionToken,
       connect_code: sub.connect_code,
       plan_tier: planTier,
+      unified_tier: unifiedDisplay.unified_tier,
+      plan_display_name: unifiedDisplay.display_name_fa,
+      wg_gaming_enabled: true,
       user: {
         id: user.id,
         user_uuid: user.user_uuid,
@@ -4784,24 +4811,96 @@ export async function routeRequest(
         role: user.role,
       },
       subscription: {
-        tier: sub.tier,
+        tier: unifiedDisplay.display_name_fa,
         plan_tier: planTier,
+        unified_tier: unifiedDisplay.unified_tier,
+        plan_display_name: unifiedDisplay.display_name_fa,
         connect_code: sub.connect_code,
         token: sub.token,
         status: sub.status,
-        traffic_limit_bytes: sub.traffic_limit_bytes,
-        used_bytes: sub.upload_bytes + sub.download_bytes,
-        remaining_bytes: remainingBytes,
-        web_used_bytes: webUsedBytes,
-        download_used_bytes: downloadUsedBytes,
-        special_quota_bytes: specialQuotaBytes,
-        special_used_bytes: specialUsedBytes,
-        has_used_special_trial: Boolean(sub.has_used_special_trial),
-        free_web_quota_gb: freeQuotas.webQuotaGb,
-        free_download_quota_gb: freeQuotas.downloadQuotaGb,
-        max_concurrent_devices: sub.max_concurrent_devices,
+        traffic_limit_bytes: dualQuotas.quota_static_bytes,
+        used_bytes: dualQuotas.used_static_bytes,
+        remaining_bytes: dualQuotas.static_ip.remaining_bytes,
+        used_static_bytes: dualQuotas.used_static_bytes,
+        quota_static_bytes: dualQuotas.quota_static_bytes,
+        used_gaming_bytes: dualQuotas.used_gaming_bytes,
+        quota_gaming_bytes: dualQuotas.quota_gaming_bytes,
+        quotas: dualQuotas,
+        active_devices_count: listedLoginDevices.length,
+        max_concurrent_devices: strictMaxDevices,
         expires_at: sub.expires_at,
       },
+      devices: listedLoginDevices,
+    });
+  }
+
+  // 11a. Auth: Current Authenticated Account & Dual-Quota Profile (GET /api/v1/auth/me)
+  if (method === 'GET' && (path === '/api/v1/auth/me' || path === '/api/auth/me')) {
+    const token = extractAuthToken(request);
+    if (!token) return errorResponse(401, 'توکن احراز هویت ارسال نشده است.', 'MISSING_TOKEN');
+    const found = await getSubscriptionWithUser(env.DB, token);
+    if (!found) return errorResponse(401, 'توکن اشتراک معتبر نیست.', 'INVALID_TOKEN');
+    if (found.user.status !== 'active' || found.sub.status !== 'active') {
+      return errorResponse(403, 'حساب کاربری یا اشتراک شما غیرفعال شده است.', 'ACCOUNT_SUSPENDED');
+    }
+    if (!isActivePaidSubscription(found.sub)) {
+      return errorResponse(403, SUBSCRIPTION_REQUIRED_MESSAGE_FA, SUBSCRIPTION_REQUIRED_CODE);
+    }
+
+    const revCheck = await assertDeviceSessionNotRevoked(env.DB, found.sub.id, request);
+    if (!revCheck.ok) {
+      return errorResponse(revCheck.status, revCheck.error, revCheck.code);
+    }
+
+    const strictMaxDevices = resolveStrictMaxDevices(found.sub.max_concurrent_devices);
+    const activeDevices = await listSubscriptionDevices(env.DB, found.sub.id, strictMaxDevices);
+    const dualQuotas = resolveDualQuotaSnapshot(found.sub);
+    const unifiedDisplay = resolveUnifiedPlanDisplay(found.sub);
+    const wgGamingEnabled = await isWgGamingEnabled(env.DB, env.SENTRA_KV);
+    const gamingEntitlement = evaluateGamingDnsAccess(found.sub);
+    const expiresMs = Date.parse(found.sub.expires_at);
+    const remainingDays = Number.isFinite(expiresMs)
+      ? Math.max(0, Math.ceil((expiresMs - Date.now()) / (24 * 60 * 60 * 1000)))
+      : 30;
+
+    return jsonResponse({
+      success: true,
+      wg_gaming_enabled: wgGamingEnabled,
+      gaming_access: gamingEntitlement,
+      supported_modes: [...SUPPORTED_PAID_APP_MODES],
+      user: {
+        id: found.user.id,
+        user_uuid: found.user.user_uuid,
+        username: found.user.username,
+        email: found.user.email,
+        first_name: found.user.first_name,
+        telegram_id: found.user.telegram_id,
+        role: found.user.role,
+        status: found.user.status,
+      },
+      subscription: {
+        tier: unifiedDisplay.display_name_fa,
+        plan_tier: resolvePlanTier(found.sub),
+        unified_tier: unifiedDisplay.unified_tier,
+        plan_type: unifiedDisplay.plan_type,
+        plan_display_name: unifiedDisplay.display_name_fa,
+        connect_code: found.sub.connect_code || null,
+        status: found.sub.status,
+        used_static_bytes: dualQuotas.used_static_bytes,
+        quota_static_bytes: dualQuotas.quota_static_bytes,
+        used_gaming_bytes: dualQuotas.used_gaming_bytes,
+        quota_gaming_bytes: dualQuotas.quota_gaming_bytes,
+        quotas: dualQuotas,
+        used_bytes: dualQuotas.used_static_bytes,
+        quota_bytes: dualQuotas.quota_static_bytes,
+        traffic_limit_bytes: dualQuotas.quota_static_bytes,
+        remaining_bytes: dualQuotas.static_ip.remaining_bytes,
+        active_devices_count: activeDevices.length,
+        max_concurrent_devices: strictMaxDevices,
+        remaining_days: remainingDays,
+        expires_at: found.sub.expires_at,
+      },
+      devices: activeDevices,
     });
   }
 
@@ -5038,82 +5137,87 @@ export async function routeRequest(
     const deltaDown = Math.max(0, Math.round(Number(body.delta_download_bytes) || 0));
     const deltaBytes = deltaUp + deltaDown;
     const deltaMb = Math.floor(deltaBytes / MIB_BYTES);
-    const mode = normalizeMode(typeof body.mode === 'string' ? body.mode : 'web_browsing');
+    const paidAppMode = normalizePaidAppMode(typeof body.mode === 'string' ? body.mode : 'static_ip');
     const planTier = resolvePlanTier(found.sub);
 
-    const webAddMb = mode === 'web_browsing' ? deltaMb : 0;
-    const dlAddMb = mode === 'download' ? deltaMb : 0;
-    const staticAddMb = mode === 'static_ip' || mode === 'gaming' ? deltaMb : 0;
-    const webAddBytes = mode === 'web_browsing' ? deltaBytes : 0;
-    const dlAddBytes = mode === 'download' ? deltaBytes : 0;
-    const specialAddBytes = mode === 'static_ip' || mode === 'gaming' ? deltaBytes : 0;
+    const staticAddBytes = paidAppMode === 'static_ip' ? deltaBytes : 0;
+    const gamingAddBytes = paidAppMode === 'gaming_wireguard' ? deltaBytes : 0;
+    const staticAddMb = paidAppMode === 'static_ip' ? deltaMb : 0;
 
-    await env.DB.prepare(
-      `UPDATE subscriptions
-       SET upload_bytes = upload_bytes + ?,
-           download_bytes = download_bytes + ?,
-           web_browsing_used_mb = web_browsing_used_mb + ?,
-           download_used_mb = download_used_mb + ?,
-           static_ip_used_mb = static_ip_used_mb + ?,
-           web_used_bytes = web_used_bytes + ?,
-           download_used_bytes = download_used_bytes + ?,
-           special_used_bytes = special_used_bytes + ?,
-           updated_at = CURRENT_TIMESTAMP
-       WHERE id = ?`
-    )
-      .bind(
-        deltaUp,
-        deltaDown,
-        webAddMb,
-        dlAddMb,
-        staticAddMb,
-        webAddBytes,
-        dlAddBytes,
-        specialAddBytes,
-        found.sub.id
+    const updateHeartbeatStmt = () =>
+      env.DB.prepare(
+        `UPDATE subscriptions
+         SET upload_bytes = upload_bytes + ?,
+             download_bytes = download_bytes + ?,
+             static_ip_used_mb = static_ip_used_mb + ?,
+             used_static_bytes = COALESCE(used_static_bytes, 0) + ?,
+             used_gaming_bytes = COALESCE(used_gaming_bytes, 0) + ?,
+             special_used_bytes = special_used_bytes + ?,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = ?`
       )
-      .run();
+        .bind(
+          deltaUp,
+          deltaDown,
+          staticAddMb,
+          staticAddBytes,
+          gamingAddBytes,
+          staticAddBytes + gamingAddBytes,
+          found.sub.id
+        )
+        .run();
 
-    const nextWebBytes = getEffectiveWebUsedBytes(found.sub) + webAddBytes;
-    const nextDlBytes = getEffectiveDownloadUsedBytes(found.sub) + dlAddBytes;
-    const nextSpecialBytes = getEffectiveSpecialUsedBytes(found.sub) + specialAddBytes;
-    const specialQuotaBytes = Number(found.sub.special_quota_bytes || 0);
+    try {
+      await updateHeartbeatStmt();
+    } catch (err) {
+      if (!isMissingSchemaElementError(err)) throw err;
+      await ensureSchemaColumns(env.DB);
+      await updateHeartbeatStmt();
+    }
 
-    // Free tier has zero data limits — never disconnect on QUOTA_EXCEEDED for free users.
+    const updatedDualQuotas = resolveDualQuotaSnapshot({
+      ...found.sub,
+      used_static_bytes: Number(found.sub.used_static_bytes ?? 0) + staticAddBytes,
+      used_gaming_bytes: Number(found.sub.used_gaming_bytes ?? 0) + gamingAddBytes,
+    });
 
-    if (
-      (mode === 'static_ip' || mode === 'gaming') &&
-      specialQuotaBytes > 0 &&
-      nextSpecialBytes >= specialQuotaBytes
-    ) {
+    if (planTier !== 'free' && paidAppMode === 'gaming_wireguard' && updatedDualQuotas.gaming_wireguard.depleted) {
       return jsonResponse({
         action: 'disconnect',
-        code: 'SPECIAL_QUOTA_EXCEEDED',
-        message: 'حجم بخش ویژه (آی‌پی ثابت / گیمینگ) شما به پایان رسیده است.',
+        code: 'GAMING_QUOTA_EXCEEDED',
+        message: 'سهمیه ۲۰ گیگابایتی وایرگارد گیمینگ شما در این دوره به پایان رسیده است.',
+        quotas: updatedDualQuotas,
+      });
+    }
+
+    if (planTier !== 'free' && paidAppMode === 'static_ip' && updatedDualQuotas.static_ip.depleted) {
+      return jsonResponse({
+        action: 'disconnect',
+        code: 'STATIC_IP_QUOTA_EXCEEDED',
+        message: 'سهمیه ۵۰ گیگابایتی آی‌پی ثابت شما در این دوره به پایان رسیده است.',
+        quotas: updatedDualQuotas,
       });
     }
 
     const remaining =
       planTier === 'free'
         ? 0
-        : Math.max(0, specialQuotaBytes - nextSpecialBytes);
+        : paidAppMode === 'gaming_wireguard'
+          ? updatedDualQuotas.gaming_wireguard.remaining_bytes
+          : updatedDualQuotas.static_ip.remaining_bytes;
 
     return jsonResponse({
       action: 'continue',
+      mode: paidAppMode,
       plan_tier: planTier,
       remaining_bytes: remaining,
-      web_used_bytes: nextWebBytes,
-      download_used_bytes: nextDlBytes,
-      special_quota_bytes: specialQuotaBytes,
-      special_used_bytes: nextSpecialBytes,
-      web_browsing_used_mb: found.sub.web_browsing_used_mb + webAddMb,
-      download_used_mb: found.sub.download_used_mb + dlAddMb,
-      static_ip_used_mb: found.sub.static_ip_used_mb + staticAddMb,
-      static_ip_remaining_mb: Math.max(
-        0,
-        (specialQuotaBytes > 0 ? Math.round(specialQuotaBytes / MIB_BYTES) : STATIC_IP_MONTHLY_QUOTA_MB) -
-          Math.round(nextSpecialBytes / MIB_BYTES)
-      ),
+      used_static_bytes: updatedDualQuotas.used_static_bytes,
+      quota_static_bytes: updatedDualQuotas.quota_static_bytes,
+      used_gaming_bytes: updatedDualQuotas.used_gaming_bytes,
+      quota_gaming_bytes: updatedDualQuotas.quota_gaming_bytes,
+      quotas: updatedDualQuotas,
+      static_ip_used_mb: Math.round(updatedDualQuotas.used_static_bytes / MIB_BYTES),
+      static_ip_remaining_mb: Math.round(updatedDualQuotas.static_ip.remaining_bytes / MIB_BYTES),
     });
   }
 
@@ -5169,6 +5273,10 @@ export async function routeRequest(
       return errorResponse(403, 'حساب کاربری یا اشتراک شما غیرفعال شده است.', 'ACCOUNT_SUSPENDED');
     }
 
+    const telemetryMode = normalizePaidAppMode(typeof body.mode === 'string' ? body.mode : 'static_ip');
+    const telemetryStaticDelta = telemetryMode === 'static_ip' ? deltaBytes : 0;
+    const telemetryGamingDelta = telemetryMode === 'gaming_wireguard' ? deltaBytes : 0;
+
     let inserted = false;
     if (deltaBytes > 0) {
       const insertReceiptStmt = () =>
@@ -5194,11 +5302,13 @@ export async function routeRequest(
           env.DB.prepare(
             `UPDATE subscriptions
              SET used_bytes = MAX(COALESCE(used_bytes, 0), COALESCE(upload_bytes, 0) + COALESCE(download_bytes, 0)) + ?,
+                 used_static_bytes = COALESCE(used_static_bytes, 0) + ?,
+                 used_gaming_bytes = COALESCE(used_gaming_bytes, 0) + ?,
                  account_rev = COALESCE(account_rev, 1) + 1,
                  updated_at = CURRENT_TIMESTAMP
              WHERE id = ?`
           )
-            .bind(deltaBytes, found.sub.id)
+            .bind(deltaBytes, telemetryStaticDelta, telemetryGamingDelta, found.sub.id)
             .run();
 
         try {
@@ -5215,8 +5325,15 @@ export async function routeRequest(
       (await selectSubscriptionSafe(env.DB, 'connect_code', rawCode)) || found.sub;
     const freeQuotas = await getFreeQuotaSettings(env.DB, env.SENTRA_KV);
     const snapshot = resolveUnifiedQuotaSnapshot(latestSub, freeQuotas);
+    const dualQuotas = resolveDualQuotaSnapshot(latestSub);
+    const isFreeSub = resolvePlanTier(latestSub) === 'free';
+    const modeQuotaExceeded =
+      !isFreeSub &&
+      (snapshot.quotaExceeded ||
+        (telemetryMode === 'gaming_wireguard' && dualQuotas.gaming_wireguard.depleted) ||
+        (telemetryMode === 'static_ip' && dualQuotas.static_ip.depleted));
 
-    if (snapshot.quotaExceeded && !latestSub.quota_exceeded_warned_at) {
+    if (modeQuotaExceeded && !latestSub.quota_exceeded_warned_at) {
       let claimedNotification = false;
       try {
         const claimRes = await env.DB.prepare(
@@ -5264,10 +5381,16 @@ export async function routeRequest(
       ok: true,
       success: true,
       duplicate: deltaBytes > 0 ? !inserted : false,
+      mode: telemetryMode,
       used_bytes: snapshot.usedBytes,
       quota_bytes: snapshot.quotaBytes,
       remaining_bytes: snapshot.remainingBytes,
-      quota_exceeded: snapshot.quotaExceeded,
+      used_static_bytes: dualQuotas.used_static_bytes,
+      quota_static_bytes: dualQuotas.quota_static_bytes,
+      used_gaming_bytes: dualQuotas.used_gaming_bytes,
+      quota_gaming_bytes: dualQuotas.quota_gaming_bytes,
+      quotas: dualQuotas,
+      quota_exceeded: modeQuotaExceeded,
       account_rev: Number(latestSub.account_rev ?? 1),
     });
   }
@@ -5313,16 +5436,22 @@ export async function routeRequest(
       return buildNotModifiedResponse(clientBootstrapEtag, 'private, max-age=60, must-revalidate');
     }
 
+    const strictMaxDevices = resolveStrictMaxDevices(found.sub.max_concurrent_devices);
     const bootstrapDeviceMeta = extractDeviceMetadataFromRequest(request);
     if (bootstrapDeviceMeta.deviceId.length >= 4) {
-      await registerOrUpdateDeviceSession(env.DB, found.sub, bootstrapDeviceMeta, {
-        enforceLimit: false,
-        minTouchIntervalMs: 6 * 60 * 60 * 1000,
-      }).catch(() => undefined);
+      await registerOrUpdateDeviceSession(
+        env.DB,
+        { ...found.sub, max_concurrent_devices: strictMaxDevices },
+        bootstrapDeviceMeta,
+        {
+          enforceLimit: true,
+          minTouchIntervalMs: 6 * 60 * 60 * 1000,
+        }
+      ).catch(() => undefined);
     }
 
-    const listedDevices = await listSubscriptionDevices(env.DB, found.sub.id);
-    const activeDevices = listedDevices.slice(0, 20).map((d) => ({
+    const listedDevices = await listSubscriptionDevices(env.DB, found.sub.id, strictMaxDevices);
+    const activeDevices = listedDevices.slice(0, strictMaxDevices).map((d) => ({
       id: d.id,
       device_id: d.device_id,
       device_name: d.device_name,
@@ -5364,36 +5493,20 @@ export async function routeRequest(
       }
     }
 
-    const freeQuotas = await getFreeQuotaSettings(env.DB, env.SENTRA_KV);
-    const unifiedUsage = resolveUnifiedQuotaSnapshot(found.sub, freeQuotas);
-    const usedBytes = unifiedUsage.usedBytes;
-    const effectiveQuotaBytes =
-      unifiedUsage.quotaBytes > 0 ? unifiedUsage.quotaBytes : Number(found.sub.traffic_limit_bytes || 0);
-    const remainingBytes =
-      unifiedUsage.quotaBytes > 0
-        ? unifiedUsage.remainingBytes
-        : Math.max(0, Number(found.sub.traffic_limit_bytes || 0) - usedBytes);
+    const dualQuotas = resolveDualQuotaSnapshot(found.sub);
+    const unifiedDisplay = resolveUnifiedPlanDisplay(found.sub);
+    const usedBytes = dualQuotas.used_static_bytes;
+    const effectiveQuotaBytes = dualQuotas.quota_static_bytes;
+    const remainingBytes = dualQuotas.static_ip.remaining_bytes;
     const expiresMs = Date.parse(found.sub.expires_at);
     const remainingDays = Number.isFinite(expiresMs)
       ? Math.max(0, Math.ceil((expiresMs - Date.now()) / (24 * 60 * 60 * 1000)))
       : 30;
     const planTier = resolvePlanTier(found.sub);
-    const isFree = planTier === 'free';
-    const gamingLive = pool.hasActiveGaming;
-    const webUsedBytes = getEffectiveWebUsedBytes(found.sub);
-    const dlUsedBytes = getEffectiveDownloadUsedBytes(found.sub);
-    const specialQuotaBytes = Number(found.sub.special_quota_bytes || 0);
-    const specialUsedBytes = getEffectiveSpecialUsedBytes(found.sub);
-    const staticAccess = subscriptionCanAccessSpecialMode(found.sub, 'static_ip');
-    const gamingAccess = subscriptionCanAccessSpecialMode(found.sub, 'gaming');
-
-    const freeWebMb = Math.round(freeQuotas.webQuotaGb * 1024);
-    const freeDlMb = Math.round(freeQuotas.downloadQuotaGb * 1024);
-    const webUsedMb = Math.round(webUsedBytes / MIB_BYTES);
-    const dlUsedMb = Math.round(dlUsedBytes / MIB_BYTES);
-    const specialQuotaMb =
-      specialQuotaBytes > 0 ? Math.round(specialQuotaBytes / MIB_BYTES) : STATIC_IP_MONTHLY_QUOTA_MB;
-    const specialUsedMb = Math.round(specialUsedBytes / MIB_BYTES);
+    const staticQuotaMb = Math.round(dualQuotas.quota_static_bytes / MIB_BYTES);
+    const staticUsedMb = Math.round(dualQuotas.used_static_bytes / MIB_BYTES);
+    const gamingQuotaMb = Math.round(dualQuotas.quota_gaming_bytes / MIB_BYTES);
+    const gamingUsedMb = Math.round(dualQuotas.used_gaming_bytes / MIB_BYTES);
 
     const wgGamingEnabled = await isWgGamingEnabled(env.DB, env.SENTRA_KV);
     const gamingEntitlement = evaluateGamingDnsAccess(found.sub);
@@ -5404,6 +5517,7 @@ export async function routeRequest(
       bot_username: (env.BOT_USERNAME || 'sentraconnect_bot').replace(/^@/, ''),
       wg_gaming_enabled: wgGamingEnabled,
       gaming_access: gamingEntitlement,
+      supported_modes: [...SUPPORTED_PAID_APP_MODES],
       user: {
         id: found.user.id,
         user_uuid: found.user.user_uuid,
@@ -5414,9 +5528,11 @@ export async function routeRequest(
         status: found.user.status,
       },
       subscription: {
-        tier: found.sub.tier,
+        tier: unifiedDisplay.display_name_fa,
         plan_tier: planTier,
-        plan_type: gamingEntitlement.plan_type,
+        unified_tier: unifiedDisplay.unified_tier,
+        plan_type: unifiedDisplay.plan_type,
+        plan_display_name: unifiedDisplay.display_name_fa,
         gaming_trial_started_at: gamingEntitlement.gaming_trial_started_at,
         gaming_dns_expires_at: gamingEntitlement.gaming_dns_expires_at,
         connect_code: found.sub.connect_code || null,
@@ -5425,22 +5541,20 @@ export async function routeRequest(
         upload_bytes: found.sub.upload_bytes,
         download_bytes: found.sub.download_bytes,
         used_bytes: usedBytes,
-        quota_bytes: unifiedUsage.quotaBytes,
-        quota_exceeded: unifiedUsage.quotaExceeded,
+        quota_bytes: effectiveQuotaBytes,
+        used_static_bytes: dualQuotas.used_static_bytes,
+        quota_static_bytes: dualQuotas.quota_static_bytes,
+        used_gaming_bytes: dualQuotas.used_gaming_bytes,
+        quota_gaming_bytes: dualQuotas.quota_gaming_bytes,
+        quotas: dualQuotas,
+        quota_exceeded: dualQuotas.static_ip.depleted,
         traffic_limit_bytes: effectiveQuotaBytes,
         used_gb: Number((usedBytes / (1024 * 1024 * 1024)).toFixed(2)),
         total_gb: Number((effectiveQuotaBytes / (1024 * 1024 * 1024)).toFixed(2)),
         remaining_bytes: remainingBytes,
-        web_used_bytes: webUsedBytes,
-        download_used_bytes: dlUsedBytes,
-        special_quota_bytes: specialQuotaBytes,
-        special_used_bytes: specialUsedBytes,
-        has_used_special_trial: Number(found.sub.has_used_special_trial || 0) === 1,
-        web_browsing_used_mb: webUsedMb,
-        download_used_mb: dlUsedMb,
-        static_ip_used_mb: specialUsedMb,
+        static_ip_used_mb: staticUsedMb,
         active_devices_count: activeDevices.length,
-        max_concurrent_devices: found.sub.max_concurrent_devices,
+        max_concurrent_devices: strictMaxDevices,
         panel_id: found.sub.panel_id ?? found.user.panel_id ?? null,
         core_username: found.sub.core_username || found.user.core_username || null,
         core_sub_url: found.sub.core_sub_url || found.user.core_sub_url || null,
@@ -5450,40 +5564,37 @@ export async function routeRequest(
       devices: activeDevices,
       modes: [
         {
-          id: 'web_browsing',
-          name: 'وب‌گردی',
-          status: 'active',
-          daily_limit_mb: 0,
-          used_today_mb: webUsedMb,
-          remaining_today_mb: 0,
-          description: 'مناسب وب‌گردی، تلگرام، اینستاگرام و شبکه‌های اجتماعی',
-        },
-        {
-          id: 'download',
-          name: 'دانلود و استریم',
-          status: 'active',
-          daily_limit_mb: 0,
-          used_today_mb: dlUsedMb,
-          remaining_today_mb: 0,
-          description: 'پهنای باند بهینه برای دانلود فایل و تماشای ویدیو',
-        },
-        {
-          id: 'gaming',
-          name: 'گیمینگ',
-          status: !gamingLive ? 'locked' : gamingAccess.allowed ? 'active' : 'locked',
-          daily_limit_mb: specialQuotaMb,
-          used_today_mb: specialUsedMb,
-          remaining_today_mb: Math.max(0, specialQuotaMb - specialUsedMb),
-          description: 'پینگ پایدار و بهینه برای بازی‌های آنلاین',
-        },
-        {
           id: 'static_ip',
           name: 'آی‌پی ثابت',
-          status: staticAccess.allowed ? 'active' : 'locked',
-          daily_limit_mb: specialQuotaMb,
-          used_today_mb: specialUsedMb,
-          remaining_today_mb: Math.max(0, specialQuotaMb - specialUsedMb),
-          description: 'آی‌پی ثابت و ایمن مناسب ترید و حساب‌های بین‌المللی',
+          status: 'active',
+          quota_bytes: dualQuotas.quota_static_bytes,
+          used_bytes: dualQuotas.used_static_bytes,
+          daily_limit_mb: staticQuotaMb,
+          used_today_mb: staticUsedMb,
+          remaining_today_mb: Math.max(0, staticQuotaMb - staticUsedMb),
+          description: 'آی‌پی ثابت و ایمن مناسب ترید، هوش مصنوعی و حساب‌های بین‌المللی (۵۰ گیگابایت)',
+        },
+        {
+          id: 'gaming_dns',
+          name: 'DNS هوشمند گیمینگ',
+          status: 'active',
+          quota_bytes: 0,
+          used_bytes: 0,
+          daily_limit_mb: 0,
+          used_today_mb: 0,
+          remaining_today_mb: 0,
+          description: 'کاهش پینگ و رفع تحریم بازی‌ها بدون سربار VPN',
+        },
+        {
+          id: 'gaming_wireguard',
+          name: 'وایرگارد گیمینگ',
+          status: wgGamingEnabled ? 'active' : 'locked',
+          quota_bytes: dualQuotas.quota_gaming_bytes,
+          used_bytes: dualQuotas.used_gaming_bytes,
+          daily_limit_mb: gamingQuotaMb,
+          used_today_mb: gamingUsedMb,
+          remaining_today_mb: Math.max(0, gamingQuotaMb - gamingUsedMb),
+          description: 'تونل اختصاصی UDP وایرگارد برای هر بازی با کاهش پکت‌لاس (۲۰ گیگابایت)',
         },
       ],
       outbounds,

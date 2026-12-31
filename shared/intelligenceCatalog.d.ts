@@ -58,6 +58,23 @@ export interface IntelligenceIspEntry {
   tuning: IranIspTuning;
 }
 
+export interface GamingAntiSanctionDnsEntry {
+  id: string;
+  name: string;
+  primary: string;
+  secondary: string;
+  anti_sanction: boolean;
+  is_iranian_proxy: boolean;
+  recommended_isps: string[];
+}
+
+export interface CuratedGamingAuthEntry {
+  id: string;
+  platform: 'windows' | 'android';
+  auth_domains: string[];
+  region_probe_hosts: Record<string, string>;
+}
+
 export interface IntelligenceSnapshot {
   schema_version: number;
   version: string;
@@ -66,18 +83,22 @@ export interface IntelligenceSnapshot {
   dns: {
     domestic: SmartDnsDomesticResolver[];
     global_encrypted: SmartDnsGlobalResolver[];
+    anti_sanction_registry?: GamingAntiSanctionDnsEntry[];
     race_interval_sec: number;
     probe_timeout_ms: number;
   };
   isps: IntelligenceIspEntry[];
   iran_cidrs: string[];
   games: DedicatedGameRoutingProfile[];
+  game_auth_registry?: CuratedGamingAuthEntry[];
 }
 
 export declare const INTELLIGENCE_SCHEMA_VERSION: number;
 export declare const INTELLIGENCE_STATIC_VERSION: string;
 export declare const SMART_DNS_DOMESTIC_RESOLVERS: SmartDnsDomesticResolver[];
 export declare const SMART_DNS_GLOBAL_ENCRYPTED_RESOLVERS: SmartDnsGlobalResolver[];
+export declare const GAMING_ANTI_SANCTION_DNS_REGISTRY: GamingAntiSanctionDnsEntry[];
+export declare const CURATED_GAMING_AUTH_REGISTRY: CuratedGamingAuthEntry[];
 export declare const DEDICATED_GAME_ROUTING_PROFILES: DedicatedGameRoutingProfile[];
 export declare const IRAN_DIRECT_CIDRS: string[];
 

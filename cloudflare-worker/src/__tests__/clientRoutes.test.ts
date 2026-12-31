@@ -212,11 +212,11 @@ test('GET /api/v1/client/bootstrap returns user, subscription, devices, modes, o
   assert.equal(body.success, true);
   assert.equal(body.bot_username, 'sentraconnect_bot');
   assert.equal(body.user.username, 'ali_sentra');
-  assert.equal(body.subscription.tier, 'Sentra Pro');
+  assert.equal(body.subscription.tier, 'اشتراک جامع سنترا');
   assert.equal(body.devices.length, 1);
   assert.equal(body.devices[0].device_id, 'win-pc-001');
   assert.equal(body.outbounds.length, 1);
-  assert.equal(body.modes.length, 4);
+  assert.equal(body.modes.length, 3);
 });
 
 test('PUT & GET /api/v1/client/sync-state persists personal configs and preferences', async () => {

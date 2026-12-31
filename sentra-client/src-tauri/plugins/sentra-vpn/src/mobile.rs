@@ -75,6 +75,34 @@ impl<R: Runtime> SentraVpn<R> {
         tun2socks_loglevel: String,
         clash_api_port: u16,
     ) -> Result<ConnectResponse, String> {
+        self.connect_with_runtime_params_and_apps(
+            config_json,
+            split_tunnel_ir,
+            mode,
+            server_name,
+            auto_reconnect,
+            mixed_port,
+            mtu,
+            tun2socks_loglevel,
+            clash_api_port,
+            Vec::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_with_runtime_params_and_apps(
+        &self,
+        config_json: String,
+        split_tunnel_ir: bool,
+        mode: String,
+        server_name: String,
+        auto_reconnect: bool,
+        mixed_port: u16,
+        mtu: u16,
+        tun2socks_loglevel: String,
+        clash_api_port: u16,
+        allowed_packages: Vec<String>,
+    ) -> Result<ConnectResponse, String> {
         #[cfg(target_os = "android")]
         {
             self.0
@@ -90,6 +118,7 @@ impl<R: Runtime> SentraVpn<R> {
                         mtu,
                         tun2socks_loglevel,
                         clash_api_port,
+                        allowed_packages,
                     },
                 )
                 .map_err(|e| e.to_string())
@@ -106,6 +135,7 @@ impl<R: Runtime> SentraVpn<R> {
                 mtu,
                 tun2socks_loglevel,
                 clash_api_port,
+                allowed_packages,
             );
             Err("Mobile VPN plugin is only supported on Android".to_string())
         }

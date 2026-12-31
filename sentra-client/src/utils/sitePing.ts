@@ -10,7 +10,7 @@ export interface SitePingResult {
 }
 
 export interface PresetPingSite {
-  id: 'gemini' | 'tradingview' | 'binance' | 'youtube';
+  id: 'gemini' | 'tradingview' | 'binance' | 'youtube' | 'bybit' | 'chatgpt';
   label: string;
   url: string;
 }
@@ -20,6 +20,14 @@ export const PRESET_PING_SITES: readonly PresetPingSite[] = [
   { id: 'tradingview', label: 'TradingView', url: 'https://www.tradingview.com' },
   { id: 'binance', label: 'Binance', url: 'https://www.binance.com' },
   { id: 'youtube', label: 'YouTube', url: 'https://www.youtube.com' },
+] as const;
+
+export const HOME_PING_SITES: readonly PresetPingSite[] = [
+  { id: 'gemini', label: 'Gemini', url: 'https://gemini.google.com' },
+  { id: 'tradingview', label: 'TradingView', url: 'https://www.tradingview.com' },
+  { id: 'binance', label: 'Binance', url: 'https://www.binance.com' },
+  { id: 'bybit', label: 'Bybit', url: 'https://www.bybit.com' },
+  { id: 'chatgpt', label: 'ChatGPT', url: 'https://chatgpt.com' },
 ] as const;
 
 const PRIVATE_IPV4_PATTERNS = [

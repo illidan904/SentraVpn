@@ -510,3 +510,221 @@ export function buildHybridGamingSingboxConfig({
     optimizationType: gameProfile?.optimizationType || 'anti_sanction_dns',
   };
 }
+
+/**
+ * Generates a Zero-Ping Auth-Only Anti-Sanction sing-box 1.14+ config:
+ * ONLY authentication / lobby domains resolve via the Iranian anti-sanction DNS;
+ * all other domains resolve via low-latency local/anycast DNS and `route.final = 'direct'`
+ * keeps gameplay UDP packets 100% direct with zero tunnel overhead.
+ *
+ * @param {{
+ *   antiSanctionDns: string;
+ *   secondaryDns?: string;
+ *   authDomains?: string[];
+ *   platform?: 'desktop' | 'android';
+ *   mixedPort?: number;
+ * }} params
+ */
+export function buildAuthOnlyAntiSanctionSingboxConfig({
+  antiSanctionDns,
+  secondaryDns,
+  authDomains = ['auth.riotgames.com'],
+  platform = 'desktop',
+  mixedPort = 2080,
+}) {
+  const safeAntiSanction = isValidDnsIpv4(antiSanctionDns)
+    ? String(antiSanctionDns).trim()
+    : '10.202.10.10';
+  const safeDirectDns =
+    secondaryDns && isValidDnsIpv4(secondaryDns) && String(secondaryDns).trim() !== safeAntiSanction
+      ? String(secondaryDns).trim()
+      : '1.1.1.1';
+  const cleanDomains = Array.from(
+    new Set(
+      (Array.isArray(authDomains) ? authDomains : [])
+        .map((d) => String(d || '').trim().toLowerCase())
+        .filter((d) => d.includes('.'))
+    )
+  );
+  const targetDomains = cleanDomains.length > 0 ? cleanDomains : ['auth.riotgames.com'];
+  const isAndroid = platform === 'android';
+
+  const rawConfig = {
+    log: { level: 'warn', timestamp: true },
+    dns: {
+      servers: [
+        { type: 'udp', tag: 'dns-anti-sanction', server: safeAntiSanction, server_port: 53 },
+        { type: 'udp', tag: 'dns-direct-fast', server: safeDirectDns, server_port: 53 },
+      ],
+      rules: [
+        { domain_suffix: targetDomains, server: 'dns-anti-sanction' },
+      ],
+      final: 'dns-direct-fast',
+      strategy: 'prefer_ipv4',
+    },
+    inbounds: isAndroid
+      ? [
+          {
+            type: 'mixed',
+            tag: 'mixed-in',
+            listen: '127.0.0.1',
+            listen_port: mixedPort,
+            set_system_proxy: false,
+          },
+        ]
+      : [
+          {
+            type: 'tun',
+            tag: 'tun-auth-only',
+            interface_name: 'sentra-auth-tun',
+            address: ['172.19.0.1/30'],
+            mtu: 1400,
+            auto_route: true,
+            strict_route: true,
+            stack: 'gvisor',
+          },
+        ],
+    outbounds: [{ type: 'direct', tag: 'direct' }],
+    route: {
+      ...(isAndroid ? {} : { auto_detect_interface: true }),
+      default_domain_resolver: 'dns-direct-fast',
+      final: 'direct',
+      rules: [
+        { action: 'sniff', timeout: '300ms' },
+        { protocol: 'dns', action: 'hijack-dns' },
+        { ip_is_private: true, outbound: 'direct' },
+      ],
+    },
+  };
+
+  return {
+    ...rawConfig,
+    mode: 'auth_only_anti_sanction',
+    authDomains: targetDomains,
+  };
+}
+
+/**
+ * Generates an ExitLag-style Per-Game Process WireGuard sing-box 1.14+ config:
+ * On Windows, ONLY the active game's `process_name` list (and its auth domains) route through
+ * the dedicated WireGuard gaming outbound (`endpoint_independent_nat: true`, `mtu: 1280`,
+ * `udp_timeout: "5m"`), while `route.final = "direct"` keeps browsers and OS updates out of
+ * the gaming tunnel to prevent bufferbloat.
+ *
+ * @param {{
+ *   gamingOutbound?: Record<string, unknown>;
+ *   primaryDns?: string;
+ *   processNames?: string[];
+ *   authDomains?: string[];
+ *   platform?: 'desktop' | 'android';
+ *   mixedPort?: number;
+ * }} params
+ */
+export function buildPerGameWireguardSingboxConfig({
+  gamingOutbound,
+  primaryDns = '10.202.10.10',
+  processNames = [],
+  authDomains = ['auth.riotgames.com'],
+  platform = 'desktop',
+  mixedPort = 2080,
+}) {
+  const safeDns = isValidDnsIpv4(primaryDns) ? String(primaryDns).trim() : '10.202.10.10';
+  const cleanProcesses = Array.from(
+    new Set(
+      (Array.isArray(processNames) ? processNames : [])
+        .map((p) => String(p || '').trim())
+        .filter((p) => p.length > 0 && p.length <= 128)
+    )
+  );
+  const cleanDomains = Array.from(
+    new Set(
+      (Array.isArray(authDomains) ? authDomains : [])
+        .map((d) => String(d || '').trim().toLowerCase())
+        .filter((d) => d.includes('.'))
+    )
+  );
+  const isAndroid = platform === 'android';
+
+  const wgOutbound = gamingOutbound
+    ? {
+        ...gamingOutbound,
+        tag: 'wg-gaming',
+        mtu: Number(gamingOutbound.mtu || 1280),
+        udp_timeout: '5m',
+      }
+    : null;
+
+  const outbounds = wgOutbound
+    ? [wgOutbound, { type: 'direct', tag: 'direct' }]
+    : [{ type: 'direct', tag: 'direct' }];
+
+  const targetOutbound = wgOutbound ? 'wg-gaming' : 'direct';
+
+  /** @type {Record<string, unknown>[]} */
+  const routeRules = [
+    { action: 'sniff', timeout: '300ms' },
+    { protocol: 'dns', action: 'hijack-dns' },
+    { ip_is_private: true, outbound: 'direct' },
+  ];
+
+  if (!isAndroid && cleanProcesses.length > 0) {
+    routeRules.push({
+      process_name: cleanProcesses,
+      outbound: targetOutbound,
+    });
+  }
+  if (cleanDomains.length > 0) {
+    routeRules.push({
+      domain_suffix: cleanDomains,
+      outbound: targetOutbound,
+    });
+  }
+
+  return {
+    log: { level: 'warn', timestamp: true },
+    dns: {
+      servers: [
+        { type: 'udp', tag: 'dns-gaming', server: safeDns, server_port: 53 },
+        { type: 'udp', tag: 'dns-local', server: '1.1.1.1', server_port: 53 },
+      ],
+      rules:
+        cleanDomains.length > 0
+          ? [{ domain_suffix: cleanDomains, server: 'dns-gaming' }]
+          : [],
+      final: 'dns-local',
+      strategy: 'prefer_ipv4',
+    },
+    inbounds: isAndroid
+      ? [
+          {
+            type: 'mixed',
+            tag: 'mixed-in',
+            listen: '127.0.0.1',
+            listen_port: mixedPort,
+            set_system_proxy: false,
+          },
+        ]
+      : [
+          {
+            type: 'tun',
+            tag: 'tun-gaming-wg',
+            interface_name: 'sentra-game-wg',
+            address: ['172.19.0.1/30'],
+            mtu: 1280,
+            auto_route: true,
+            strict_route: true,
+            stack: 'gvisor',
+            endpoint_independent_nat: true,
+            udp_timeout: '5m',
+          },
+        ],
+    outbounds,
+    route: {
+      ...(isAndroid ? {} : { auto_detect_interface: true }),
+      default_domain_resolver: 'dns-gaming',
+      final: isAndroid ? targetOutbound : 'direct',
+      rules: routeRules,
+    },
+    mode: 'per_game_wireguard',
+  };
+}

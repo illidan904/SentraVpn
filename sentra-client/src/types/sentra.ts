@@ -1,14 +1,20 @@
 export type NavTab = 'home' | 'profiles' | 'gaming' | 'donate' | 'settings' | 'logs';
 export type ConnectionStatus = 'disconnected' | 'connecting' | 'connected' | 'error';
 export type RoutingMode = 'tunnel' | 'system_proxy' | 'proxy';
-export type ConnectionModeId = 'web_browsing' | 'download' | 'gaming' | 'static_ip';
+export type ConnectionModeId =
+  | 'static_ip'
+  | 'gaming_dns'
+  | 'gaming_wireguard'
+  | 'gaming'
+  | 'web_browsing'
+  | 'download';
 export type ThemeMode = 'dark' | 'light';
 
 export interface PersistedSession {
   auth_token: string;
   subscription_token: string;
   connect_code?: string | null;
-  plan_tier?: 'free' | 'pro' | 'flow_plus' | string;
+  plan_tier?: 'free' | 'sentra_unified' | 'pro' | 'flow_plus' | string;
   username: string;
   tier: string;
   expires_at: string | null;
@@ -16,6 +22,10 @@ export interface PersistedSession {
   traffic_limit_bytes?: number;
   used_gb?: number;
   total_gb?: number;
+  used_static_bytes?: number;
+  quota_static_bytes?: number;
+  used_gaming_bytes?: number;
+  quota_gaming_bytes?: number;
 }
 
 export interface BootstrapUser {
@@ -28,10 +38,21 @@ export interface BootstrapUser {
   status: string;
 }
 
+export interface DualQuotaBucket {
+  used_bytes: number;
+  quota_bytes: number;
+  remaining_bytes: number;
+  used_gb: number;
+  quota_gb: number;
+  percent_used: number;
+  depleted: boolean;
+}
+
 export interface BootstrapSubscription {
   tier: string;
-  plan_tier?: 'free' | 'pro' | 'flow_plus' | string;
-  plan_type?: 'free' | 'gaming_dns' | 'pro' | 'flow_plus' | string;
+  plan_tier?: 'free' | 'sentra_unified' | 'pro' | 'flow_plus' | string;
+  plan_type?: 'free' | 'sentra_unified' | 'gaming_dns' | 'pro' | 'flow_plus' | string;
+  plan_display_name?: string;
   gaming_trial_started_at?: number | null;
   gaming_dns_expires_at?: number | null;
   connect_code?: string | null;
@@ -47,6 +68,12 @@ export interface BootstrapSubscription {
   remaining_bytes: number;
   used_gb?: number;
   total_gb?: number;
+  used_static_bytes?: number;
+  quota_static_bytes?: number;
+  used_gaming_bytes?: number;
+  quota_gaming_bytes?: number;
+  static_ip_quota?: DualQuotaBucket;
+  gaming_wireguard_quota?: DualQuotaBucket;
   web_used_bytes?: number;
   download_used_bytes?: number;
   special_quota_bytes?: number;
@@ -132,6 +159,10 @@ export interface HeartbeatVerdictResponse {
   message?: string;
   remaining_bytes?: number;
   used_bytes?: number;
+  used_static_bytes?: number;
+  quota_static_bytes?: number;
+  used_gaming_bytes?: number;
+  quota_gaming_bytes?: number;
   tier?: string;
   web_browsing_used_mb?: number;
   download_used_mb?: number;
@@ -239,14 +270,16 @@ export interface ActiveGamingDnsState {
 export interface GamingAccessInfo {
   allowed: boolean;
   access_source:
+    | 'sentra_unified'
     | 'pro'
     | 'flow_plus'
     | 'gaming_dns'
     | 'free_trial_active'
     | 'free_trial_unstarted'
-    | 'trial_expired';
-  plan_type: 'free' | 'gaming_dns' | 'pro' | 'flow_plus';
-  plan_tier: 'free' | 'pro' | 'flow_plus';
+    | 'trial_expired'
+    | string;
+  plan_type: 'free' | 'sentra_unified' | 'gaming_dns' | 'pro' | 'flow_plus' | string;
+  plan_tier: 'free' | 'sentra_unified' | 'pro' | 'flow_plus' | string;
   gaming_trial_started_at: number | null;
   gaming_trial_expires_at: number | null;
   trial_remaining_seconds: number;

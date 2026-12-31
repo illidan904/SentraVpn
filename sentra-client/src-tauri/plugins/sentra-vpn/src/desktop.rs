@@ -89,6 +89,34 @@ impl<R: Runtime> SentraVpn<R> {
         _tun2socks_loglevel: String,
         _clash_api_port: u16,
     ) -> Result<ConnectResponse, String> {
+        self.connect_with_runtime_params_and_apps(
+            _config_json,
+            _split_tunnel_ir,
+            _mode,
+            _server_name,
+            _auto_reconnect,
+            _mixed_port,
+            _mtu,
+            _tun2socks_loglevel,
+            _clash_api_port,
+            Vec::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_with_runtime_params_and_apps(
+        &self,
+        _config_json: String,
+        _split_tunnel_ir: bool,
+        _mode: String,
+        _server_name: String,
+        _auto_reconnect: bool,
+        _mixed_port: u16,
+        _mtu: u16,
+        _tun2socks_loglevel: String,
+        _clash_api_port: u16,
+        _allowed_packages: Vec<String>,
+    ) -> Result<ConnectResponse, String> {
         Ok(ConnectResponse {
             success: true,
             status: "Connected".to_string(),

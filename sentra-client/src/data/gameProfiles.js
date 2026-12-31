@@ -1300,3 +1300,115 @@ export function getGameProfileById(id, fallbackPlatform) {
   }
   return GAME_PROFILES[0];
 }
+
+/**
+ * Curated 22-Game Catalog (12 Windows + 10 Android) paired with bundled local SVG icons
+ * under `sentra-client/public/game-icons/<id>.svg`.
+ */
+export const CURATED_WINDOWS_GAME_IDS = [
+  'valorant',
+  'cs2',
+  'dota2',
+  'lol',
+  'apex',
+  'warzone',
+  'fortnite',
+  'eafc',
+  'poe2',
+  'robrun',
+  'gtaonline',
+  'minecraft',
+];
+
+export const CURATED_ANDROID_GAME_IDS = [
+  'pubg_mobile',
+  'cod_mobile',
+  'brawl_stars',
+  'clash_royale',
+  'clash_of_clans',
+  'mlbb',
+  'free_fire',
+  'genshin_mobile',
+  'eafc_mobile',
+  'roblox_mobile',
+];
+
+export const CURATED_GAME_IDS = [
+  ...CURATED_WINDOWS_GAME_IDS,
+  ...CURATED_ANDROID_GAME_IDS,
+];
+
+const CURATED_GAME_SET = new Set(CURATED_GAME_IDS);
+
+/**
+ * Clean, concise Persian titles for spacious Gaming Hub cards (zero truncation).
+ */
+const CLEAN_PERSIAN_GAME_TITLES = {
+  valorant: 'ولورانت',
+  cs2: 'کانتر استرایک ۲',
+  dota2: 'دوتا ۲',
+  lol: 'لیگ آو لجندز',
+  apex: 'اپکس لجندز',
+  warzone: 'کال آو دیوتی وارزون',
+  fortnite: 'فورتنایت',
+  eafc: 'EA Sports FC',
+  poe2: 'پث آو اگزایل ۲',
+  robrun: 'رابران',
+  gtaonline: 'جی‌تی‌ای آنلاین',
+  minecraft: 'ماینکرفت',
+  pubg_mobile: 'پابجی موبایل',
+  cod_mobile: 'کالاف دیوتی موبایل',
+  brawl_stars: 'براول استارز',
+  clash_royale: 'کلش رویال',
+  clash_of_clans: 'کلش آف کلنز',
+  mlbb: 'موبایل لجندز',
+  free_fire: 'فری فایر',
+  genshin_mobile: 'گنشین ایمپکت موبایل',
+  eafc_mobile: 'اف‌سی موبایل',
+  roblox_mobile: 'روبلاکس موبایل',
+};
+
+/**
+ * Returns the bundled local SVG icon path for a game profile.
+ * @param {string} gameId
+ * @returns {string}
+ */
+export function getGameIconPath(gameId) {
+  const clean = String(gameId || '').trim().toLowerCase();
+  if (CURATED_GAME_SET.has(clean)) {
+    return `./game-icons/${clean}.svg`;
+  }
+  return './game-icons/valorant.svg';
+}
+
+/**
+ * Returns the curated 22-game list filtered by `'all' | 'windows' | 'android'`,
+ * enriched with `iconPath`, `displayTitleFa`, `displayTitleEn`, `platformGroup`, and `authDomains`.
+ *
+ * @param {'all' | 'windows' | 'desktop' | 'android'} [platformFilter='all']
+ */
+export function getCuratedGamingCatalog(platformFilter = 'all') {
+  const normalized = String(platformFilter || 'all').toLowerCase();
+  const ids =
+    normalized === 'windows' || normalized === 'desktop'
+      ? CURATED_WINDOWS_GAME_IDS
+      : normalized === 'android'
+      ? CURATED_ANDROID_GAME_IDS
+      : CURATED_GAME_IDS;
+
+  return ids
+    .map((id) => {
+      const profile = GAME_PROFILES.find((p) => p.id === id);
+      if (!profile) return null;
+      const isAndroid = CURATED_ANDROID_GAME_IDS.includes(id);
+      return {
+        ...profile,
+        iconPath: getGameIconPath(id),
+        platformGroup: isAndroid ? 'android' : 'windows',
+        displayTitleFa: CLEAN_PERSIAN_GAME_TITLES[id] || profile.name.fa,
+        displayTitleEn: profile.name.en,
+        authDomains: Array.isArray(profile.testDomains) ? profile.testDomains : [],
+      };
+    })
+    .filter(Boolean);
+}

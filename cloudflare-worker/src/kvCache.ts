@@ -146,6 +146,7 @@ function createEmptyL1Store(): L1KvStore {
       free: null,
       pro: null,
       flow_plus: null,
+      sentra_unified: null,
     },
   };
 }
@@ -478,10 +479,10 @@ export async function invalidateActiveNodesKvCache(
   if (db) {
     const l1 = getL1Store(db);
     l1.activeNodes = null;
-    l1.compiledPlanConfigs = { free: null, pro: null, flow_plus: null };
+    l1.compiledPlanConfigs = { free: null, pro: null, flow_plus: null, sentra_unified: null };
   }
   globalL1Store.activeNodes = null;
-  globalL1Store.compiledPlanConfigs = { free: null, pro: null, flow_plus: null };
+  globalL1Store.compiledPlanConfigs = { free: null, pro: null, flow_plus: null, sentra_unified: null };
 
   if (kv) {
     await Promise.all([

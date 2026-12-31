@@ -81,22 +81,22 @@ export const IR_SPLIT_TUNNEL_KEYWORDS = ['bank', 'shaparak'] as const;
 export function resolvePlanTier(sub: Pick<SubscriptionRow, 'tier' | 'plan_tier'>): 'free' | 'pro' | 'flow_plus' {
   const explicit = (sub.plan_tier || '').trim().toLowerCase();
   if (explicit === 'flow_plus') return 'flow_plus';
-  if (explicit === 'pro') return 'pro';
+  if (explicit === 'pro' || explicit === 'sentra_unified') return 'pro';
   if (explicit === 'free') {
     const legacy = (sub.tier || '').trim().toLowerCase();
     if (legacy.includes('flow')) return 'flow_plus';
-    if (legacy.includes('pro') || legacy.includes('static')) return 'pro';
+    if (legacy.includes('pro') || legacy.includes('static') || legacy.includes('unified') || legacy.includes('جامع')) return 'pro';
     return 'free';
   }
   const legacy = (sub.tier || '').trim().toLowerCase();
   if (legacy.includes('flow')) return 'flow_plus';
-  if (legacy.includes('pro') || legacy.includes('static') || legacy.includes('gaming')) return 'pro';
+  if (legacy.includes('pro') || legacy.includes('static') || legacy.includes('gaming') || legacy.includes('unified') || legacy.includes('جامع')) return 'pro';
   return 'free';
 }
 
 export function tierHasStaticIp(tier: string, planTier?: string | null): boolean {
   const normalizedPlan = (planTier || '').trim().toLowerCase();
-  if (normalizedPlan === 'pro' || normalizedPlan === 'flow_plus') return true;
+  if (normalizedPlan === 'pro' || normalizedPlan === 'flow_plus' || normalizedPlan === 'sentra_unified') return true;
 
   const lower = tier.trim().toLowerCase();
   if (!lower || lower === 'sentra lite' || lower === 'lite' || lower === 'free') {

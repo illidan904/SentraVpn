@@ -22,6 +22,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import type {
+  BootstrapSubscription,
   ConnectionModeId,
   LiveOutboundNode,
   RoutingMode,
@@ -34,6 +35,7 @@ import {
 } from '../services/api';
 import { type Language, type TranslationKey, t } from '../i18n/translations';
 import type { BatteryOptimizationStatus } from '../utils/reconnectPolicy';
+import { formatGbCompact, resolveDualQuotaSummary } from '../utils/dualQuota';
 import { NetworkSpeedTestCard } from './NetworkSpeedTestCard';
 import { VolunteerBridgePanel } from './VolunteerBridgePanel';
 import { normalizeTelegramBotUsername } from '../constants';
@@ -59,6 +61,8 @@ interface SettingsViewProps {
   maxDevices: number;
   botUsername: string;
   username: string;
+  subscription?: BootstrapSubscription | null;
+  connectCode?: string | null;
   onLogout: () => void;
   onChangeRoutingMode: (mode: RoutingMode) => void;
   onToggleSplitTunneling: (enabled: boolean) => void;
@@ -108,6 +112,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   maxDevices,
   botUsername,
   username,
+  subscription = null,
+  connectCode = null,
   onLogout,
   onChangeRoutingMode,
   onToggleSplitTunneling,
@@ -132,13 +138,39 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [linkLoading, setLinkLoading] = useState(false);
   const [linkError, setLinkError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [copiedConnectCode, setCopiedConnectCode] = useState(false);
   const [doctorRunning, setDoctorRunning] = useState(false);
   const [doctorReport, setDoctorReport] = useState<ConnectionDoctorReport | null>(null);
 
   const isStaticIp = selectedMode === 'static_ip';
-  const isGaming = selectedMode === 'gaming';
+  const isGaming =
+    selectedMode === 'gaming' ||
+    selectedMode === 'gaming_dns' ||
+    selectedMode === 'gaming_wireguard';
   const isWarpDisabled = isStaticIp || isGaming;
   const cleanBot = normalizeTelegramBotUsername(botUsername);
+  const dualQuota = resolveDualQuotaSummary(subscription);
+  const effectiveConnectCode = subscription?.connect_code ?? connectCode ?? null;
+  const formattedConnectCode =
+    effectiveConnectCode && /^\d{8}$/.test(effectiveConnectCode.trim())
+      ? `${effectiveConnectCode.trim().slice(0, 4)} ${effectiveConnectCode.trim().slice(4)}`
+      : effectiveConnectCode || '—';
+  const expiryDateShort = subscription?.expires_at ? String(subscription.expires_at).slice(0, 10) : null;
+
+  const handleCopyAccountConnectCode = async () => {
+    if (!effectiveConnectCode) return;
+    try {
+      await navigator.clipboard.writeText(effectiveConnectCode.trim());
+      setCopiedConnectCode(true);
+      onShowToast?.(
+        'success',
+        lang === 'fa' ? 'کد اتصال ۸ رقمی کپی شد.' : '8-digit Connect Code copied.'
+      );
+      window.setTimeout(() => setCopiedConnectCode(false), 1800);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
 
   const handleGenerateLinkCode = async () => {
     setLinkError(null);
@@ -182,8 +214,124 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   return (
     <div className="animate-sentra-view flex-1 overflow-y-auto px-4 md:px-8 py-6 pb-24 md:pb-10">
       <div className="mx-auto max-w-4xl space-y-5">
+        {/* Account, Subscription & 8-Digit Connect Code (Moved from Home) */}
+        <section
+          data-testid="settings-account-card"
+          className="rounded-2xl border border-slate-200/80 dark:border-white/[0.07] bg-white dark:bg-[#121419] p-5 space-y-4"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0">
+              <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                {lang === 'fa' ? 'حساب کاربری و اشتراک' : 'Account & Subscription'}
+              </h2>
+              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                <span className="font-semibold text-slate-800 dark:text-slate-200" dir="ltr">
+                  {username || 'Sentra User'}
+                </span>
+                <span aria-hidden="true"> · </span>
+                <span>{lang === 'fa' ? dualQuota.planLabelFa : dualQuota.planLabelEn}</span>
+                <span aria-hidden="true"> · </span>
+                <span>
+                  {lang === 'fa'
+                    ? `${dualQuota.remainingDays} روز باقی‌مانده`
+                    : `${dualQuota.remainingDays} days left`}
+                </span>
+                {expiryDateShort && (
+                  <>
+                    <span aria-hidden="true"> · </span>
+                    <span dir="ltr">{expiryDateShort}</span>
+                  </>
+                )}
+              </p>
+            </div>
+
+            <button
+              type="button"
+              onClick={onLogout}
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-rose-500/30 bg-rose-500/[0.08] hover:bg-rose-500/15 px-3.5 py-2 text-xs font-semibold text-rose-600 dark:text-rose-400 transition-colors"
+            >
+              <LogOut size={14} />
+              <span>{t(lang, 'signOut')}</span>
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
+            {/* 8-Digit Connect Code & Password Recovery */}
+            <div className="sm:col-span-6 flex items-center justify-between gap-3 rounded-xl border border-slate-200/80 dark:border-white/[0.07] bg-slate-50/80 dark:bg-[#181B22] px-4 py-3">
+              <div className="min-w-0">
+                <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                  {lang === 'fa' ? 'کد اتصال ۸ رقمی' : '8-Digit Connect Code'}
+                </div>
+                <div
+                  dir="ltr"
+                  data-testid="account-connect-code"
+                  className="mt-0.5 font-mono text-base font-bold tracking-widest text-slate-900 dark:text-slate-100 tabular-nums"
+                >
+                  {formattedConnectCode}
+                </div>
+                <div className="mt-0.5 text-[10px] text-slate-500 dark:text-slate-400">
+                  {lang === 'fa'
+                    ? 'برای بازیابی رمز عبور و اتصال سریع روی سایر دستگاه‌ها'
+                    : 'Used for password recovery and fast login on other devices'}
+                </div>
+              </div>
+
+              {effectiveConnectCode && (
+                <button
+                  type="button"
+                  data-testid="copy-connect-code-btn"
+                  onClick={() => void handleCopyAccountConnectCode()}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-200/80 dark:border-white/[0.1] bg-white dark:bg-[#121419] px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:border-emerald-500/50 transition-colors"
+                >
+                  {copiedConnectCode ? (
+                    <>
+                      <Check size={13} className="text-emerald-500" />
+                      <span>{t(lang, 'accountCodeCopied')}</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy size={13} />
+                      <span>{t(lang, 'accountCopyCode')}</span>
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
+
+            {/* Dual Fair-Usage Summary */}
+            <div className="sm:col-span-6 flex flex-col justify-center gap-2 rounded-xl border border-slate-200/80 dark:border-white/[0.07] bg-slate-50/80 dark:bg-[#181B22] px-4 py-3 text-xs tabular-nums">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-600 dark:text-slate-400">
+                  {lang === 'fa' ? 'سهمیه آی‌پی ثابت' : 'Static IP Fair-Usage'}
+                </span>
+                <span className="font-semibold text-slate-900 dark:text-slate-100" dir="ltr">
+                  {formatGbCompact(dualQuota.staticUsedBytes)} / 50 GB
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-600 dark:text-slate-400">
+                  {lang === 'fa' ? 'سهمیه وایرگارد گیمینگ' : 'Gaming WireGuard'}
+                </span>
+                <span className="font-semibold text-slate-900 dark:text-slate-100" dir="ltr">
+                  {formatGbCompact(dualQuota.gamingUsedBytes)} / 20 GB
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-600 dark:text-slate-400">
+                  {lang === 'fa' ? 'سقف دستگاه هم‌زمان' : 'Concurrent Device Limit'}
+                </span>
+                <span className="font-semibold text-slate-900 dark:text-slate-100">
+                  {lang === 'fa'
+                    ? `${devices.length} از ${maxDevices || 3} دستگاه`
+                    : `${devices.length} / ${maxDevices || 3} devices`}
+                </span>
+              </div>
+            </div>
+          </div>
+        </section>
+
         {/* Language Selector (English default LTR / فارسی RTL) */}
-        <section className="rounded-2xl border border-slate-200/90 dark:border-[#262A34] bg-white dark:bg-[#14161B] p-5">
+        <section className="rounded-2xl border border-slate-200/80 dark:border-white/[0.07] bg-white dark:bg-[#121419] p-5">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="flex items-center gap-3">
               <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">

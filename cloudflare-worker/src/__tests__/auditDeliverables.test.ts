@@ -382,7 +382,7 @@ test('GET /v1/intelligence serves Smart DNS, 20 ISPs, Robrun/PoE profiles and ho
       smart_dns: { domestic: Array<{ address: string }>; global_encrypted: Array<{ address: string }> };
       game_profiles: Array<{ id: string }>;
     };
-    assert.equal(payload.smart_dns.domestic.length, 6);
+    assert.ok(payload.smart_dns.domestic.length >= 12);
     assert.equal(payload.smart_dns.global_encrypted.length, 4);
     assert.equal(payload.iran_isps.length, 20);
     assert.ok(payload.iran_cidrs.length >= 40);

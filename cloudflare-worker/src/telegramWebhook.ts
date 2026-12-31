@@ -75,6 +75,19 @@ import {
   resolveOpenVpnFileContent,
 } from './paidAccess.ts';
 import {
+  GAMING_WG_QUOTA_BYTES,
+  STATIC_IP_QUOTA_BYTES,
+  STRICT_MAX_DEVICES,
+  UNIFIED_1M_DURATION_DAYS,
+  UNIFIED_1M_PRICE_TOMAN,
+  UNIFIED_3M_DURATION_DAYS,
+  UNIFIED_3M_PRICE_TOMAN,
+  UNIFIED_PLAN_DISPLAY_FA,
+  resolveDualQuotaSnapshot,
+  resolveStrictMaxDevices,
+  resolveUnifiedBillingDurationDays,
+} from './unifiedPlan.ts';
+import {
   ADMIN_PERMISSION_LABELS,
   ADMIN_PERMISSIONS,
   applyDiscountToman,
@@ -3498,7 +3511,10 @@ function buildUserMenuHomeView(
         [{ text: '👤 حساب کاربری', callback_data: 'user_account' }],
         [
           { text: '🆓 اتصال رایگان', callback_data: 'free_connect_guide' },
-          { text: '💎 ارتقای اشتراک', callback_data: 'user_upgrade' },
+          {
+            text: isActivePaidSubscription(sub) ? '🔄 تمدید اشتراک جامع' : '💎 خرید اشتراک جامع',
+            callback_data: 'user_upgrade',
+          },
         ],
         [
           { text: '🤝 اهدای اوتباند / سابلینک', callback_data: 'user_donate_outbound' },
@@ -3593,55 +3609,34 @@ async function buildUserAccountView(
   );
   const explicitQuotaBytes = Math.max(0, Number(sub.quota_bytes || 0));
 
-  if (planTier === 'free') {
-    quotaSection =
-      `📊 <b>حجم:</b> نامحدود ♾️\n` +
-      `🌐 <b>وبگردی:</b> ♾️ نامحدود\n` +
-      `📥 <b>دانلود:</b> ♾️ نامحدود`;
+  const isPaidActive = isActivePaidSubscription(sub);
+  const dualQuotas = resolveDualQuotaSnapshot(sub);
+  const strictMaxDevices = resolveStrictMaxDevices(sub.max_concurrent_devices);
 
-    if (specialQuotaBytes > 0) {
-      const trialRem = Math.max(0, specialQuotaBytes - specialUsedBytes);
-      quotaSection +=
-        `\n\n🎁 <b>تست ۱ گیگابایتی بخش ویژه (آیپی ثابت + گیمینگ):</b>\n` +
-        `   • مصرف: <b>${formatGb(specialUsedBytes)} GB</b> از <b>${formatGb(specialQuotaBytes)} GB</b> (باقیمانده: <b>${formatGb(trialRem)} GB</b>)\n` +
-        `   • <code>${buildProgressBar(specialUsedBytes, specialQuotaBytes)}</code>`;
-    }
-  } else if (planTier === 'pro') {
-    planHeader = '🚀 <b>پلن فعلی:</b> Sentra Pro';
-    const totalSpecial = specialQuotaBytes > 0 ? specialQuotaBytes : PRO_SPECIAL_QUOTA_BYTES;
-    const remSpecial = Math.max(0, totalSpecial - specialUsedBytes);
-    const totalQuotaLine =
-      explicitQuotaBytes > 0
-        ? `📊 <b>مصرف زنده اشتراک:</b> <b>${formatUsageMbGb(liveUsedBytes)}</b> از <b>${formatGb(explicitQuotaBytes)} GB</b> (باقیمانده: <b>${formatUsageMbGb(Math.max(0, explicitQuotaBytes - liveUsedBytes))}</b>)\n   • <code>${buildProgressBar(liveUsedBytes, explicitQuotaBytes)}</code>\n`
-        : `📊 <b>مصرف زنده ثبت‌شده:</b> <b>${formatUsageMbGb(liveUsedBytes)}</b>\n`;
+  if (!isPaidActive) {
     quotaSection =
-      `${totalQuotaLine}` +
-      `🌐 <b>وبگردی:</b> ♾️ نامحدود\n` +
-      `📥 <b>دانلود:</b> ♾️ نامحدود\n\n` +
-      `🛡 <b>بخش ویژه (آیپی ثابت):</b>\n` +
-      `   • کل حجم: <b>${formatGb(totalSpecial)} GB</b>\n` +
-      `   • مصرف‌شده: <b>${formatGb(specialUsedBytes)} GB</b> | باقیمانده: <b>${formatGb(remSpecial)} GB</b>\n` +
-      `   • <code>${buildProgressBar(specialUsedBytes, totalSpecial)}</code>`;
+      `📊 <b>حجم:</b> نامحدود ♾️ (فقط در Hiddify / sing-box)\n` +
+      `💡 <i>برای استفاده از اپلیکیشن رسمی، آی‌پی ثابت (۵۰ گیگ) و وایرگارد گیمینگ (۲۰ گیگ) اشتراک جامع تهیه کنید.</i>`;
   } else {
-    planHeader = '🔥 <b>پلن فعلی:</b> Sentra Flow+';
-    const totalSpecial = specialQuotaBytes > 0 ? specialQuotaBytes : FLOW_PLUS_SPECIAL_QUOTA_BYTES;
-    const remSpecial = Math.max(0, totalSpecial - specialUsedBytes);
-    const totalQuotaLine =
-      explicitQuotaBytes > 0
-        ? `📊 <b>مصرف زنده اشتراک:</b> <b>${formatUsageMbGb(liveUsedBytes)}</b> از <b>${formatGb(explicitQuotaBytes)} GB</b> (باقیمانده: <b>${formatUsageMbGb(Math.max(0, explicitQuotaBytes - liveUsedBytes))}</b>)\n   • <code>${buildProgressBar(liveUsedBytes, explicitQuotaBytes)}</code>\n`
-        : `📊 <b>مصرف زنده ثبت‌شده:</b> <b>${formatUsageMbGb(liveUsedBytes)}</b>\n`;
+    planHeader = `💎 <b>پلن فعلی:</b> ${UNIFIED_PLAN_DISPLAY_FA}`;
+    const staticUsedGb = formatGb(dualQuotas.used_static_bytes);
+    const staticTotalGb = formatGb(dualQuotas.quota_static_bytes);
+    const staticRemGb = formatGb(dualQuotas.static_ip.remaining_bytes);
+    const gamingUsedGb = formatGb(dualQuotas.used_gaming_bytes);
+    const gamingTotalGb = formatGb(dualQuotas.quota_gaming_bytes);
+    const gamingRemGb = formatGb(dualQuotas.gaming_wireguard.remaining_bytes);
     quotaSection =
-      `${totalQuotaLine}` +
-      `🌐 <b>وبگردی:</b> ♾️ نامحدود\n` +
-      `📥 <b>دانلود:</b> ♾️ نامحدود\n\n` +
-      `🛡 <b>بخش ویژه (آیپی ثابت + 🎮 گیمینگ):</b>\n` +
-      `   • کل حجم: <b>${formatGb(totalSpecial)} GB</b>\n` +
-      `   • مصرف‌شده: <b>${formatGb(specialUsedBytes)} GB</b> | باقیمانده: <b>${formatGb(remSpecial)} GB</b>\n` +
-      `   • <code>${buildProgressBar(specialUsedBytes, totalSpecial)}</code>`;
+      `🛡 <b>سهمیه آی‌پی ثابت (Static IP):</b>\n` +
+      `   • مصرف: <b>${staticUsedGb} GB</b> از <b>${staticTotalGb} GB</b> (باقیمانده: <b>${staticRemGb} GB</b>)\n` +
+      `   • <code>${buildProgressBar(dualQuotas.used_static_bytes, dualQuotas.quota_static_bytes)}</code>\n\n` +
+      `🎮 <b>سهمیه وایرگارد گیمینگ (Gaming WireGuard):</b> 🟢 فعال\n` +
+      `   • مصرف: <b>${gamingUsedGb} GB</b> از <b>${gamingTotalGb} GB</b> (باقیمانده: <b>${gamingRemGb} GB</b>)\n` +
+      `   • <code>${buildProgressBar(dualQuotas.used_gaming_bytes, dualQuotas.quota_gaming_bytes)}</code>\n` +
+      `🎯 <b>DNS هوشمند گیمینگ:</b> 🟢 فعال (بدون مصرف حجم VPN)`;
   }
 
   const inlineRows: Array<Array<{ text: string; callback_data: string }>> = [];
-  if (isActivePaidSubscription(sub)) {
+  if (isPaidActive) {
     inlineRows.push([
       {
         text: '🔐 تنظیم / تغییر نام کاربری و رمز عبور',
@@ -3667,7 +3662,7 @@ async function buildUserAccountView(
     { text: '🔄 بازنشانی دستگاه‌ها', callback_data: 'user_reset_devices' },
   ]);
   inlineRows.push([
-    { text: '💎 ارتقای اشتراک', callback_data: 'user_upgrade' },
+    { text: isPaidActive ? '🔄 تمدید اشتراک جامع' : '💎 خرید اشتراک جامع', callback_data: 'user_upgrade' },
     { text: '📥 دانلود اپلیکیشن', callback_data: 'user_download_app' },
   ]);
   inlineRows.push([
@@ -3676,10 +3671,10 @@ async function buildUserAccountView(
   ]);
   inlineRows.push([{ text: '🔙 منوی اصلی', callback_data: 'user_menu_home' }]);
 
-  const activeDevices = await listSubscriptionDevices(env.DB, sub.id).catch(() => []);
+  const activeDevices = await listSubscriptionDevices(env.DB, sub.id, strictMaxDevices).catch(() => []);
   const devicesBlock = buildDevicesListSectionHtml(
     activeDevices,
-    Number(sub.max_concurrent_devices || 3)
+    strictMaxDevices
   );
 
   const botUsername = (env.BOT_USERNAME || 'sentraconnect_bot').replace(/^@/, '').trim();
@@ -3761,40 +3756,53 @@ function buildUserUpgradeView(
   appliedPromo?: PromoCodeRow | null
 ): { text: string; replyMarkup: Record<string, unknown> } {
   const isPaidActive = isActivePaidSubscription(sub);
-  const currentLabel = isPaidActive ? UNIFIED_PRO_LABEL_FA : 'رایگان (فقط در ربات تلگرام)';
+  const currentLabel = isPaidActive ? UNIFIED_PLAN_DISPLAY_FA : 'رایگان (فقط در ربات تلگرام)';
 
-  const unifiedPrice = appliedPromo
-    ? applyDiscountToman(UNIFIED_PRO_PLAN_PRICE_TOMAN, appliedPromo.discount_percent)
-    : UNIFIED_PRO_PLAN_PRICE_TOMAN;
+  const price1m = appliedPromo
+    ? applyDiscountToman(UNIFIED_1M_PRICE_TOMAN, appliedPromo.discount_percent)
+    : UNIFIED_1M_PRICE_TOMAN;
+  const price3m = appliedPromo
+    ? applyDiscountToman(UNIFIED_3M_PRICE_TOMAN, appliedPromo.discount_percent)
+    : UNIFIED_3M_PRICE_TOMAN;
 
   const promoSuffix = appliedPromo ? `:${appliedPromo.id}` : '';
   const promoBanner = appliedPromo
     ? `🏷 <b>کد تخفیف فعال:</b> <code>${escapeHtml(appliedPromo.code)}</code> (<b>${appliedPromo.discount_percent}% تخفیف</b>)\n\n`
     : '';
 
-  const priceDisplay = appliedPromo
-    ? `${unifiedPrice.toLocaleString('en-US')} تومان (ماهانه) <s>${UNIFIED_PRO_PLAN_PRICE_TOMAN.toLocaleString('en-US')}</s>`
-    : `${UNIFIED_PRO_PLAN_PRICE_TOMAN.toLocaleString('en-US')} تومان (ماهانه)`;
+  const price1mDisplay = appliedPromo
+    ? `${price1m.toLocaleString('en-US')} تومان <s>${UNIFIED_1M_PRICE_TOMAN.toLocaleString('en-US')}</s>`
+    : `${UNIFIED_1M_PRICE_TOMAN.toLocaleString('en-US')} تومان`;
+  const price3mDisplay = appliedPromo
+    ? `${price3m.toLocaleString('en-US')} تومان <s>${UNIFIED_3M_PRICE_TOMAN.toLocaleString('en-US')}</s>`
+    : `${UNIFIED_3M_PRICE_TOMAN.toLocaleString('en-US')} تومان`;
 
   return {
     text:
-      `💎 <b>${UNIFIED_PRO_LABEL_FA}</b>\n\n` +
+      `💎 <b>${UNIFIED_PLAN_DISPLAY_FA}</b>\n\n` +
       `وضعیت فعلی شما: <b>${escapeHtml(currentLabel)}</b>\n` +
       `${promoBanner}` +
-      `SentraVPN یک اشتراک جامع و یکپارچه دارد که تمام امکانات را یک‌جا فعال می‌کند:\n\n` +
-      `• 📱 دسترسی کامل به اپلیکیشن رسمی <b>اندروید و ویندوز</b> (با نام کاربری و رمز عبور)\n` +
-      `• 🌐 دسترسی به <b>تمام سرورها و پروتکل‌ها</b> با مسیریابی هوشمند\n` +
-      `• 🎮 دسترسی کامل به <b>DNS گیمینگ</b> و <b>WireGuard گیمینگ</b> (در صورت فعال بودن)\n` +
-      `• 🍎 لینک اشتراک اختصاصی آیفون (<b>V2Ray</b>) + فایل‌های <b>WireGuard .conf</b> و <b>OpenVPN .ovpn</b> (در صورت وجود)\n` +
-      `• 🛡 آی‌پی ثابت و مصرف پایه بدون محدودیت‌های نسخه رایگان\n\n` +
-      `💰 <b>هزینه اشتراک ماهانه (۳۰ روز):</b> <b>${priceDisplay}</b>\n\n` +
+      `تمام امکانات SentraVPN در یک اشتراک یکپارچه و بدون قفل در اختیار شماست:\n\n` +
+      `• 🛡 <b>۵۰ گیگابایت سهمیه آی‌پی ثابت (Static IP)</b> مخصوص ترید، هوش مصنوعی و حساب‌های بین‌المللی\n` +
+      `• 🎮 <b>۲۰ گیگابایت سهمیه وایرگارد گیمینگ (Gaming WireGuard)</b> با تونل اختصاصی هر بازی\n` +
+      `• 🎯 <b>DNS هوشمند گیمینگ و رفع تحریم</b> فعال و نامحدود (بدون سربار VPN)\n` +
+      `• 📱 اتصال هم‌زمان تا <b>حداکثر ${STRICT_MAX_DEVICES} دستگاه</b> (ویندوز، اندروید و آیفون)\n\n` +
+      `📦 <b>دوره‌های اشتراک جامع:</b>\n` +
+      `• <b>۱ ماهه (۳۰ روز):</b> <b>${price1mDisplay}</b>\n` +
+      `• <b>۳ ماهه (۹۰ روز):</b> <b>${price3mDisplay}</b>\n\n` +
       `💡 برای استفاده رایگان، از بخش «🆓 اتصال رایگان» (Hiddify / sing-box) استفاده کنید:`,
     replyMarkup: {
       inline_keyboard: [
         [
           {
-            text: `💎 خرید / تمدید ${UNIFIED_PRO_LABEL_FA} (${unifiedPrice.toLocaleString('en-US')} تومان)`,
-            callback_data: `user_submit_receipt_pro${promoSuffix}`,
+            text: `💎 اشتراک ۱ ماهه (۳۰ روز · ${price1m.toLocaleString('en-US')} تومان)`,
+            callback_data: `user_submit_receipt_1m${promoSuffix}`,
+          },
+        ],
+        [
+          {
+            text: `🔥 اشتراک ۳ ماهه (۹۰ روز · ${price3m.toLocaleString('en-US')} تومان)`,
+            callback_data: `user_submit_receipt_3m${promoSuffix}`,
           },
         ],
         [
@@ -5316,26 +5324,31 @@ async function handleCallbackQuery(
     }
 
     if (
+      data === 'user_submit_receipt_1m' ||
+      data === 'user_submit_receipt_3m' ||
       data === 'user_submit_receipt_pro' ||
       data === 'user_submit_receipt_flow' ||
       data === 'user_submit_receipt_gaming_dns' ||
+      data.startsWith('user_submit_receipt_1m:') ||
+      data.startsWith('user_submit_receipt_3m:') ||
       data.startsWith('user_submit_receipt_pro:') ||
       data.startsWith('user_submit_receipt_flow:') ||
       data.startsWith('user_submit_receipt_gaming_dns:')
     ) {
       await ensureTelegramUserAndSubscription(env.DB, q.from, isEnvAdmin(env, telegramId));
       const isGamingDns = data.startsWith('user_submit_receipt_gaming_dns');
-      const isFlow = data.startsWith('user_submit_receipt_flow');
+      const isThreeMonth =
+        data.startsWith('user_submit_receipt_3m') || data.startsWith('user_submit_receipt_flow');
       const plan = isGamingDns
         ? 'اشتراک DNS گیمینگ'
-        : isFlow
-          ? 'Sentra Flow+'
-          : 'Sentra Pro';
+        : isThreeMonth
+          ? `${UNIFIED_PLAN_DISPLAY_FA} (۳ ماهه - ۹۰ روز)`
+          : `${UNIFIED_PLAN_DISPLAY_FA} (۱ ماهه - ۳۰ روز)`;
       const baseAmount = isGamingDns
         ? GAMING_DNS_PLAN_PRICE_TOMAN
-        : isFlow
-          ? FLOW_PLUS_PLAN_PRICE_TOMAN
-          : PRO_PLAN_PRICE_TOMAN;
+        : isThreeMonth
+          ? UNIFIED_3M_PRICE_TOMAN
+          : UNIFIED_1M_PRICE_TOMAN;
       let amount = baseAmount;
       let promoNote = '';
       let appliedPromoCode: string | null = null;
@@ -5359,9 +5372,10 @@ async function handleCallbackQuery(
         }
       }
 
+      // Store 'pro' (1m/30d) or 'flow_plus' (3m/90d) so live D1 CHECK constraints remain 100% compatible
       const planCode: 'pro' | 'flow_plus' | 'gaming_dns' = isGamingDns
         ? 'gaming_dns'
-        : isFlow
+        : isThreeMonth
           ? 'flow_plus'
           : 'pro';
       await setBotState(env.DB, telegramId, 'awaiting_donation_receipt', {
@@ -5572,17 +5586,18 @@ async function handleCallbackQuery(
         }
 
         const isGamingDns = payRow.plan === 'gaming_dns';
-        const isFlow = payRow.plan === 'flow_plus';
-        const targetTier = isGamingDns
+        const durationDays = isGamingDns
+          ? GAMING_DNS_PLAN_DURATION_DAYS
+          : resolveUnifiedBillingDurationDays(payRow.plan);
+        const isThreeMonth = durationDays === UNIFIED_3M_DURATION_DAYS;
+        const targetTierDisplay = isGamingDns
           ? '🎮 اشتراک DNS گیمینگ'
-          : isFlow
-            ? 'Sentra Flow+'
-            : 'Sentra Pro';
-        const targetPlanTier: 'pro' | 'flow_plus' = isFlow ? 'flow_plus' : 'pro';
-        const targetSpecialQuota = isFlow
-          ? FLOW_PLUS_SPECIAL_QUOTA_BYTES
-          : PRO_SPECIAL_QUOTA_BYTES;
-        const targetLimit = isFlow ? 500 * GIB_BYTES : 200 * GIB_BYTES;
+          : `${UNIFIED_PLAN_DISPLAY_FA} (${isThreeMonth ? '۳ ماهه' : '۱ ماهه'})`;
+        // Persist DB-safe tier/plan_tier ('Sentra Pro'/'pro' or 'Sentra Flow+'/'flow_plus') so existing D1 CHECK constraints never fail
+        const dbTier = isThreeMonth ? 'Sentra Flow+' : 'Sentra Pro';
+        const dbPlanTier: 'pro' | 'flow_plus' = isThreeMonth ? 'flow_plus' : 'pro';
+        const targetSpecialQuota = STATIC_IP_QUOTA_BYTES;
+        const targetLimit = STATIC_IP_QUOTA_BYTES + GAMING_WG_QUOTA_BYTES;
 
         if (isApprove) {
           const userSub = await env.DB.prepare(
@@ -5597,12 +5612,10 @@ async function handleCallbackQuery(
             }>();
 
           const approveBatch: D1PreparedStatement[] = [];
-          let nextExpiresIso = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+          let nextExpiresIso = new Date(Date.now() + durationDays * 24 * 60 * 60 * 1000).toISOString();
 
           if (userSub) {
             if (isGamingDns) {
-              // Standalone 80,000 Toman Gaming DNS plan: extend ONLY gaming_dns_expires_at by 30 days
-              // without unlocking full VPN Pro/Flow+ nodes.
               const nowSec = Math.floor(Date.now() / 1000);
               const existingGamingExp = Number(userSub.gaming_dns_expires_at || 0);
               const baseSec = Math.max(nowSec, Number.isFinite(existingGamingExp) ? existingGamingExp : 0);
@@ -5618,30 +5631,38 @@ async function handleCallbackQuery(
                   `UPDATE subscriptions
                    SET gaming_dns_expires_at = ?,
                        plan_type = ?,
+                       max_concurrent_devices = ?,
                        account_rev = COALESCE(account_rev, 1) + 1,
                        updated_at = CURRENT_TIMESTAMP
                    WHERE id = ?`
-                ).bind(nextGamingExpSec, nextPlanType, userSub.id)
+                ).bind(nextGamingExpSec, nextPlanType, STRICT_MAX_DEVICES, userSub.id)
               );
             } else {
               const baseMs = Math.max(Date.now(), Date.parse(userSub.expires_at) || Date.now());
-              nextExpiresIso = new Date(baseMs + 30 * 24 * 60 * 60 * 1000).toISOString();
+              nextExpiresIso = new Date(baseMs + durationDays * 24 * 60 * 60 * 1000).toISOString();
               approveBatch.push(
                 env.DB.prepare(
                   `UPDATE subscriptions
-                   SET tier = ?, plan_tier = ?, plan_type = ?, traffic_limit_bytes = ?, quota_bytes = 0,
+                   SET tier = ?, plan_tier = ?, plan_type = ?, traffic_limit_bytes = ?, quota_bytes = ?,
+                       used_static_bytes = 0, quota_static_bytes = ?,
+                       used_gaming_bytes = 0, quota_gaming_bytes = ?,
                        special_quota_bytes = ?, special_used_bytes = 0,
+                       max_concurrent_devices = ?,
                        quota_warned_at = NULL, quota_exceeded_warned_at = NULL,
                        status = 'active', expires_at = ?,
                        account_rev = COALESCE(account_rev, 1) + 1,
                        updated_at = CURRENT_TIMESTAMP
                    WHERE id = ?`
                 ).bind(
-                  targetTier,
-                  targetPlanTier,
-                  targetPlanTier,
+                  dbTier,
+                  dbPlanTier,
+                  dbPlanTier,
                   targetLimit,
+                  STATIC_IP_QUOTA_BYTES,
+                  STATIC_IP_QUOTA_BYTES,
+                  GAMING_WG_QUOTA_BYTES,
                   targetSpecialQuota,
+                  STRICT_MAX_DEVICES,
                   nextExpiresIso,
                   userSub.id
                 )
@@ -5674,10 +5695,8 @@ async function handleCallbackQuery(
 
           if (payRow.telegram_id) {
             const quotaLine = isGamingDns
-              ? '🎮 دسترسی نامحدود ۳۰ روزه به بهینه‌ساز هوشمند DNS گیمینگ'
-              : isFlow
-                ? '♾️ حجم پایه نامحدود + ۵۰ گیگابایت سرور ویژه'
-                : '♾️ حجم پایه نامحدود + ۲۰ گیگابایت سرور ویژه';
+              ? '🎮 دسترسی ۳۰ روزه به DNS هوشمند گیمینگ'
+              : `🛡 ۵۰ گیگ آی‌پی ثابت + 🎮 ۲۰ گیگ وایرگارد گیمینگ + 🎯 DNS هوشمند (حداکثر ${STRICT_MAX_DEVICES} دستگاه)`;
             const expiresDateShort = nextExpiresIso.slice(0, 10);
             const needsAppCreds = !payRow.username || !payRow.password_hash;
             if (needsAppCreds) {
@@ -5687,9 +5706,9 @@ async function handleCallbackQuery(
               env,
               payRow.telegram_id,
               `✅ <b>پرداخت شما (#PAY-${payRow.id}) تایید و اشتراک فعال شد!</b>\n\n` +
-                `💎 پلن فعال‌شده: <b>${escapeHtml(targetTier)}</b>\n` +
+                `💎 پلن فعال‌شده: <b>${escapeHtml(targetTierDisplay)}</b>\n` +
                 `📊 سهمیه: <b>${quotaLine}</b>\n` +
-                `📅 اعتبار تا: <code>${escapeHtml(expiresDateShort)}</code> (۳۰ روز)\n\n` +
+                `📅 اعتبار تا: <code>${escapeHtml(expiresDateShort)}</code> (${durationDays} روز)\n\n` +
                 (needsAppCreds
                   ? `🔐 <b>مرحله ۱ از ۳ — تنظیم نام کاربری اپلیکیشن:</b>\nبرای ورود به اپلیکیشن SentraVPN، لطفاً همین حالا <b>نام کاربری</b> دلخواه خود را ارسال کنید (۳ تا ۲۴ کاراکتر انگلیسی، عدد یا <code>_</code>):`
                   : `از بخش «👤 حساب کاربری» یا اپلیکیشن SentraVPN با نام کاربری و رمز عبور خود می‌توانید متصل شوید.`),
@@ -5708,9 +5727,9 @@ async function handleCallbackQuery(
           if (payRow.telegram_id) {
             const retryCallback = isGamingDns
               ? 'user_submit_receipt_gaming_dns'
-              : isFlow
-                ? 'user_submit_receipt_flow'
-                : 'user_submit_receipt_pro';
+              : isThreeMonth
+                ? 'user_submit_receipt_3m'
+                : 'user_submit_receipt_1m';
             await tgSendMessage(
               env,
               payRow.telegram_id,
@@ -5732,7 +5751,7 @@ async function handleCallbackQuery(
           : `\n\n❌ <b>رسید رد شد</b> (توسط ادمین <code>${telegramId}</code>)`;
         const updatedBody = originalBody
           ? `${escapeHtml(originalBody)}${statusStamp}`
-          : `💳 رسید <code>#PAY-${payRow.id}</code> — ${escapeHtml(targetTier)}${statusStamp}`;
+          : `💳 رسید <code>#PAY-${payRow.id}</code> — ${escapeHtml(targetTierDisplay)}${statusStamp}`;
 
         const hasMediaMessage = Boolean(q.message?.photo?.length || q.message?.document);
         if (messageId) {

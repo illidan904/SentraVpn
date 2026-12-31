@@ -403,7 +403,7 @@ test('explicit legacy cleanup helper and internal endpoint prune stale legacy du
        VALUES
          (3, 'sentra-pc-old-1', 'Windows PC', 'windows', '1.0.15', '1.0.15', 1, '2026-01-01 10:00:00'),
          (3, 'sentra-pc-old-2', 'Windows PC', 'windows', '1.0.15', '1.0.15', 1, '2026-01-02 10:00:00'),
-         (3, 'win-abcdef0123456789abcdef0123456789', 'OFFICE-PC', 'windows', '1.0.16', '1.0.16', 1, '2026-01-03 10:00:00')`
+         (3, 'win-abcdef0123456789abcdef0123456789', 'OFFICE-PC', 'windows', '1.0.16', '1.0.16', 1, CURRENT_TIMESTAMP)`
     )
     .run();
 

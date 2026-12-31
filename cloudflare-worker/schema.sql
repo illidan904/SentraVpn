@@ -48,11 +48,11 @@ CREATE TABLE IF NOT EXISTS subscriptions (
     id                      INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id                 INTEGER NOT NULL,
     tier                    TEXT NOT NULL DEFAULT 'Sentra Lite'
-                            CHECK(tier IN ('Sentra Lite', 'Sentra Gaming', 'Sentra Static IP', 'Sentra Pro', 'Sentra Flow+')),
+                            CHECK(tier IN ('Sentra Lite', 'Sentra Gaming', 'Sentra Static IP', 'Sentra Pro', 'Sentra Flow+', 'Sentra Unified', 'اشتراک جامع سنترا')),
     plan_tier               TEXT NOT NULL DEFAULT 'free'
-                            CHECK(plan_tier IN ('free', 'pro', 'flow_plus')),
+                            CHECK(plan_tier IN ('free', 'pro', 'flow_plus', 'sentra_unified')),
     plan_type               TEXT NOT NULL DEFAULT 'free'
-                            CHECK(plan_type IN ('free', 'gaming_dns', 'pro', 'flow_plus')),
+                            CHECK(plan_type IN ('free', 'gaming_dns', 'pro', 'flow_plus', 'sentra_unified')),
     gaming_trial_started_at INTEGER DEFAULT NULL,
     gaming_dns_expires_at   INTEGER DEFAULT NULL,
     connect_code            TEXT UNIQUE,
@@ -63,7 +63,11 @@ CREATE TABLE IF NOT EXISTS subscriptions (
     download_bytes          INTEGER NOT NULL DEFAULT 0,
     used_bytes              INTEGER NOT NULL DEFAULT 0,
     quota_bytes             INTEGER NOT NULL DEFAULT 0,
-    traffic_limit_bytes     INTEGER NOT NULL DEFAULT 10737418240,
+    used_static_bytes       INTEGER NOT NULL DEFAULT 0,
+    quota_static_bytes      INTEGER NOT NULL DEFAULT 53687091200,
+    used_gaming_bytes       INTEGER NOT NULL DEFAULT 0,
+    quota_gaming_bytes      INTEGER NOT NULL DEFAULT 21474836480,
+    traffic_limit_bytes     INTEGER NOT NULL DEFAULT 53687091200,
     speed_limit_bps         INTEGER NOT NULL DEFAULT 0,
     max_concurrent_devices  INTEGER NOT NULL DEFAULT 3,
     web_browsing_used_mb    INTEGER NOT NULL DEFAULT 0,
@@ -398,7 +402,7 @@ CREATE TABLE IF NOT EXISTS system_settings (
 INSERT OR IGNORE INTO system_settings (key, value) VALUES ('free_web_quota_gb', '2');
 INSERT OR IGNORE INTO system_settings (key, value) VALUES ('free_download_quota_gb', '3');
 INSERT OR IGNORE INTO system_settings (key, value) VALUES ('external_sub_policy', 'all');
-INSERT OR IGNORE INTO system_settings (key, value) VALUES ('wg_gaming_enabled', '0');
+INSERT OR IGNORE INTO system_settings (key, value) VALUES ('wg_gaming_enabled', '1');
 
 -- 11. APP_RELEASE_FILES (Automated GitHub Release + Telegram file_id Sync)
 CREATE TABLE IF NOT EXISTS app_release_files (
@@ -492,7 +496,7 @@ CREATE INDEX IF NOT EXISTS idx_usage_sync_receipts_created ON usage_sync_receipt
 CREATE TABLE IF NOT EXISTS payments (
     id                      INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id                 INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    plan                    TEXT NOT NULL CHECK(plan IN ('pro', 'flow_plus', 'gaming_dns')),
+    plan                    TEXT NOT NULL CHECK(plan IN ('pro', 'flow_plus', 'gaming_dns', 'sentra_unified_1m', 'sentra_unified_3m')),
     amount                  INTEGER NOT NULL,
     receipt_file_id         TEXT NOT NULL,
     file_unique_id          TEXT,

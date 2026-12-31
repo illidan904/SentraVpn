@@ -12,6 +12,8 @@ pub struct ConnectRequest {
     pub mtu: u16,
     pub tun2socks_loglevel: String,
     pub clash_api_port: u16,
+    #[serde(default)]
+    pub allowed_packages: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -235,7 +235,10 @@ test('GET /api/gaming/wg-nodes is strictly locked by default (0 configs exposed)
     });
     assert.equal(added.ok, true);
 
-    // 1. Default flag must be false -> 403 WG_GAMING_LOCKED & zero nodes leaked
+    // 1. Default flag is now true (unlocked by default under unified paid plan),
+    //    and explicitly locking it by admin must still return 403 WG_GAMING_LOCKED with zero nodes leaked
+    assert.equal(await isWgGamingEnabled(db), true);
+    await setWgGamingEnabled(db, false);
     assert.equal(await isWgGamingEnabled(db), false);
     const lockedResp = await routeRequest(
       attachCf(
@@ -349,8 +352,8 @@ test('Telegram admin_toggle_wg_gaming toggles flag and approve_pay for gaming_dn
       )
       .run();
 
-    // 1. Admin taps `admin_toggle_wg_gaming` -> unlocks global flag
-    assert.equal(await isWgGamingEnabled(db), false);
+    // 1. Admin taps `admin_toggle_wg_gaming` -> toggles global flag (unlocked by default -> locked)
+    assert.equal(await isWgGamingEnabled(db), true);
     const toggleRes = await handleTelegramWebhook(
       new Request('https://api.sentra.test/telegram/webhook', {
         method: 'POST',
@@ -367,7 +370,7 @@ test('Telegram admin_toggle_wg_gaming toggles flag and approve_pay for gaming_dn
       env
     );
     assert.equal(toggleRes.status, 200);
-    assert.equal(await isWgGamingEnabled(db), true);
+    assert.equal(await isWgGamingEnabled(db), false);
 
     // 2. Admin approves payment #77 (gaming_dns)
     const approveRes = await handleTelegramWebhook(

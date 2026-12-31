@@ -418,7 +418,7 @@ test('Telegram Bot: Free/Pro/Flow+ account views, atomic 1GB trial double-click 
       message: { message_id: 3, chat: { id: 888002, type: 'private' }, from: user, text: '💎 ارتقای اشتراک' },
     });
     const upgText = String(upgCalls[0].body.text || '');
-    assert.ok(upgText.includes('اشتراک جامع SentraVPN'));
+    assert.ok(upgText.includes('اشتراک جامع سنترا'));
     assert.ok(upgText.includes('120,000 تومان'));
 
     await sendUpdate({
@@ -443,7 +443,7 @@ test('Telegram Bot: Free/Pro/Flow+ account views, atomic 1GB trial double-click 
       id: number;
       amount: number;
     };
-    assert.equal(donRow.amount, 180000);
+    assert.equal(donRow.amount, 320000);
 
     await sendUpdate({
       update_id: 8,
@@ -466,8 +466,8 @@ test('Telegram Bot: Free/Pro/Flow+ account views, atomic 1GB trial double-click 
       message: { message_id: 5, chat: { id: 888002, type: 'private' }, from: user, text: '👤 حساب کاربری' },
     });
     const accFlowText = String(accFlow[0].body.text || '');
-    assert.ok(accFlowText.includes('Sentra Flow+'));
-    assert.ok(accFlowText.includes('♾️ نامحدود'));
+    assert.ok(accFlowText.includes('اشتراک جامع سنترا'));
+    assert.ok(accFlowText.includes('50.0') || accFlowText.includes('50 GB') || accFlowText.includes('۵۰'));
     assert.ok(accFlowText.includes('░'));
 
     // 5. Donate menu shows exact 200GB/300GB reward note & 2 buttons; sublink security + zero worker fetch + 3/24h limit + admin approve

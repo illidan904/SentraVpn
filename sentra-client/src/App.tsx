@@ -29,6 +29,10 @@ import {
   selectFastestHealthyServer,
 } from './utils/proxyParser';
 import {
+  isUnifiedPaidTier,
+  normalizePaidConnectionMode,
+} from './utils/dualQuota';
+import {
   type TrafficPoint,
   appendTrafficSample,
   pruneTrafficHistory,
@@ -290,7 +294,7 @@ export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<NavTab>('home');
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('disconnected');
   const [connectionError, setConnectionError] = useState<string | null>(null);
-  const [selectedMode, setSelectedMode] = useState<ConnectionModeId>('web_browsing');
+  const [selectedMode, setSelectedMode] = useState<ConnectionModeId>('static_ip');
 
   const [routingMode, setRoutingMode] = useState<RoutingMode>('tunnel');
   const [splitTunneling, setSplitTunneling] = useState(true);
@@ -455,13 +459,9 @@ export const App: React.FC = () => {
     }
   }, [theme]);
 
-  // Dynamic Gaming Theme: switch `data-theme="gaming"` on Gaming Hub and restore `"classic"` elsewhere
+  // Maintain consistent minimalist classic surface theme across all tabs
   useEffect(() => {
-    const root = document.documentElement;
-    root.dataset.theme = session && activeTab === 'gaming' ? 'gaming' : 'classic';
-    return () => {
-      root.dataset.theme = 'classic';
-    };
+    document.documentElement.dataset.theme = 'classic';
   }, [activeTab, session]);
 
   // Apply Lite Mode / Reduce Motion class to <html> and persist
@@ -623,7 +623,7 @@ export const App: React.FC = () => {
           ? Date.parse(String(data.subscription.expires_at))
           : NaN;
         const isExpired = Number.isFinite(subExpiresMs) && subExpiresMs < Date.now();
-        const isPaid = subPlanTier === 'pro' || subPlanTier === 'flow_plus';
+        const isPaid = isUnifiedPaidTier(subPlanTier);
         if (subStatus !== 'active' || !isPaid || isExpired) {
           setSubscriptionRequired(true);
         } else {
@@ -679,12 +679,8 @@ export const App: React.FC = () => {
             void savePersonalConfigs(mergedConfigs);
 
             const p = remoteState.preferences;
-            const gamingModeInfo = data.modes.find((m) => m.id === 'gaming');
             if (p.selected_mode) {
-              const safeMode: ConnectionModeId =
-                p.selected_mode === 'gaming' && gamingModeInfo?.status === 'coming_soon'
-                  ? 'web_browsing'
-                  : p.selected_mode;
+              const safeMode = normalizePaidConnectionMode(p.selected_mode);
               setSelectedMode(safeMode);
               void setConnectionModeNative(safeMode).catch(() => {});
             }
@@ -959,12 +955,8 @@ export const App: React.FC = () => {
             personalConfigsRef.current = merged;
             setPersonalConfigs(merged);
             const p = cachedRemoteState.preferences;
-            const cachedGamingInfo = data.modes.find((m) => m.id === 'gaming');
             if (p.selected_mode) {
-              const safeMode: ConnectionModeId =
-                p.selected_mode === 'gaming' && cachedGamingInfo?.status === 'coming_soon'
-                  ? 'web_browsing'
-                  : p.selected_mode;
+              const safeMode = normalizePaidConnectionMode(p.selected_mode);
               setSelectedMode(safeMode);
             }
             if (p.routing_mode) setRoutingMode(p.routing_mode);
@@ -1665,24 +1657,23 @@ export const App: React.FC = () => {
   };
 
   const handleSelectMode = async (mode: ConnectionModeId) => {
-    const modeMeta = bootstrap?.modes?.find((m) => m.id === mode);
-    if (modeMeta?.status === 'coming_soon' || (!modeMeta && mode === 'gaming')) {
-      showToast('info', t(lang, 'gamingComingSoonToast'));
-      return;
-    }
-
-    setSelectedMode(mode);
-    if (mode === 'static_ip') {
+    const normalizedMode = normalizePaidConnectionMode(mode);
+    setSelectedMode(normalizedMode);
+    if (normalizedMode === 'static_ip') {
       setRoutingMode('tunnel');
       setKillSwitch(true);
       setUseWarp(false);
-    } else if (mode === 'gaming') {
+    } else if (
+      normalizedMode === 'gaming' ||
+      normalizedMode === 'gaming_dns' ||
+      normalizedMode === 'gaming_wireguard'
+    ) {
       setRoutingMode('tunnel');
       setUseWarp(false);
     }
     try {
-      await setConnectionModeNative(mode);
-      pushLog('INFO', `Connection mode switched to ${mode}.`);
+      await setConnectionModeNative(normalizedMode);
+      pushLog('INFO', `Connection mode switched to ${normalizedMode}.`);
     } catch (err) {
       showToast('error', err instanceof Error ? err.message : t(lang, 'modeChangeFailed'));
     }
@@ -2583,6 +2574,11 @@ export const App: React.FC = () => {
                   showToast('error', e instanceof Error ? e.message : String(e))
                 );
               }}
+              splitTunneling={splitTunneling}
+              onToggleSplitTunneling={(v) => {
+                setSplitTunneling(v);
+                void setSplitTunnelingNative(v);
+              }}
               killSwitch={killSwitch}
               onToggleKillSwitch={(v) => {
                 setKillSwitch(v);
@@ -2590,7 +2586,9 @@ export const App: React.FC = () => {
               }}
               onOpenOfflineBridge={openOfflineBridgeModal}
               onShowToast={showToast}
-              wgGamingEnabled={Boolean(bootstrap?.wg_gaming_enabled)}
+              wgGamingEnabled={
+                bootstrap?.wg_gaming_enabled ?? isUnifiedPaidTier(effectiveSubscription.plan_tier)
+              }
               activeGamingDns={activeGamingDns}
               onPingActiveServer={() => {
                 if (activeServer) {
@@ -2642,31 +2640,10 @@ export const App: React.FC = () => {
             <GamingView
               lang={lang}
               session={session}
-              subscription={bootstrap?.subscription || null}
-              gamingAccess={bootstrap?.gaming_access || null}
-              wgGamingEnabled={Boolean(bootstrap?.wg_gaming_enabled)}
-              botUsername={bootstrap?.bot_username || DEFAULT_TELEGRAM_BOT_USERNAME}
+              subscription={effectiveSubscription}
               outbounds={outbounds}
-              personalConfigs={personalConfigs}
               activeGamingDns={activeGamingDns}
-              bypassIranSites={splitTunneling}
               onChangeActiveGamingDns={setActiveGamingDns}
-              onGamingAccessUpdated={(nextAccess) => {
-                setBootstrap((prev) =>
-                  prev
-                    ? {
-                        ...prev,
-                        gaming_access: nextAccess,
-                        subscription: {
-                          ...prev.subscription,
-                          plan_type: nextAccess.plan_type,
-                          gaming_trial_started_at: nextAccess.gaming_trial_started_at,
-                          gaming_dns_expires_at: nextAccess.gaming_dns_expires_at,
-                        },
-                      }
-                    : prev
-                );
-              }}
               onShowToast={showToast}
               onPushLog={pushLog}
             />
@@ -2702,9 +2679,11 @@ export const App: React.FC = () => {
               devices={bootstrap?.devices || []}
               currentDeviceId={currentDeviceId}
               outbounds={outbounds}
-              maxDevices={bootstrap?.subscription.max_concurrent_devices || 0}
+              maxDevices={bootstrap?.subscription.max_concurrent_devices || 3}
               botUsername={bootstrap?.bot_username || DEFAULT_TELEGRAM_BOT_USERNAME}
               username={bootstrap?.user.username || session.username || ''}
+              subscription={effectiveSubscription}
+              connectCode={effectiveSubscription.connect_code ?? session.connect_code ?? null}
               onLogout={handleLogout}
               onChangeRoutingMode={(m) => {
                 setRoutingMode(m);

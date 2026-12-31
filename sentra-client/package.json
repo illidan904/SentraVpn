@@ -16,6 +16,7 @@
     "tauri": "npx --yes @tauri-apps/cli@2"
   },
   "dependencies": {
+    "@fontsource/vazirmatn": "^6.0.2",
     "@sentry/react": "^11.19.0",
     "@tauri-apps/api": "^2.13.0",
     "d3": "^7.9.2",

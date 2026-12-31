@@ -1,4 +1,10 @@
 import { resolvePlanTier } from './singboxCompiler.ts';
+import {
+  UNIFIED_1M_DURATION_DAYS,
+  UNIFIED_1M_PRICE_TOMAN,
+  UNIFIED_PLAN_DISPLAY_FA,
+  isActiveUnifiedPaidSubscription,
+} from './unifiedPlan.ts';
 import type { SubscriptionRow, WgGamingNodeRow } from './types.ts';
 
 export const SUBSCRIPTION_REQUIRED_CODE = 'SUBSCRIPTION_REQUIRED';
@@ -10,19 +16,23 @@ export const SUBSCRIPTION_REQUIRED_MESSAGE_FA =
 export const CODE_LOGIN_DISABLED_MESSAGE_FA =
   'ورود با کد اتصال ۸ رقمی غیرفعال شده است. ورود به اپلیکیشن فقط برای کاربران دارای اشتراک فعال و با نام کاربری و رمز عبور امکان‌پذیر است.';
 
-export const UNIFIED_PRO_PLAN_PRICE_TOMAN = 120000;
-export const UNIFIED_PRO_DURATION_DAYS = 30;
-export const UNIFIED_PRO_LABEL_FA = 'اشتراک جامع SentraVPN';
+export const UNIFIED_PRO_PLAN_PRICE_TOMAN = UNIFIED_1M_PRICE_TOMAN;
+export const UNIFIED_PRO_DURATION_DAYS = UNIFIED_1M_DURATION_DAYS;
+export const UNIFIED_PRO_LABEL_FA = UNIFIED_PLAN_DISPLAY_FA;
 
 /**
  * Checks whether a subscription represents an active unified paid plan.
- * Both `pro` and legacy `flow_plus` are treated as unified all-inclusive paid subscriptions.
+ * `sentra_unified`, `pro`, legacy `flow_plus`, and active `gaming_dns` are all unified paid subscriptions.
  */
 export function isActivePaidSubscription(
-  sub: Pick<SubscriptionRow, 'tier' | 'plan_tier' | 'status' | 'expires_at'> | null | undefined,
+  sub: Pick<
+    SubscriptionRow,
+    'tier' | 'plan_tier' | 'status' | 'expires_at' | 'plan_type' | 'gaming_dns_expires_at'
+  > | null | undefined,
   nowMs = Date.now()
 ): boolean {
   if (!sub) return false;
+  if (isActiveUnifiedPaidSubscription(sub, nowMs)) return true;
   if (sub.status !== 'active') return false;
   const planTier = resolvePlanTier(sub);
   if (planTier !== 'pro' && planTier !== 'flow_plus') return false;

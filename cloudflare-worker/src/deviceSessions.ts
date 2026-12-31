@@ -1,9 +1,15 @@
 import { ensureSchemaColumns } from './supportSessions.ts';
+import {
+  STALE_DEVICE_SESSION_MS,
+  STRICT_MAX_DEVICES,
+  resolveStrictMaxDevices,
+} from './unifiedPlan.ts';
 import type { SubscriptionRow } from './types.ts';
 
 export const DEVICE_RESET_COOLDOWN_HOURS = 24;
 export const DEVICE_RESET_COOLDOWN_SECONDS = DEVICE_RESET_COOLDOWN_HOURS * 3600;
 export const LEGACY_APP_VERSION_MAX = '1.0.15';
+export const MAX_ACTIVE_DEVICES_CAP = STRICT_MAX_DEVICES;
 
 const PERSISTENT_HARDWARE_ID_RE = /^(win|and|mac|lin)-[a-f0-9]{16,64}$/i;
 const LEGACY_DEVICE_PREFIX_RE = /^(sentra-pc-|sentra-win-|sentra-android-|sentra-web-|dev-)/i;
@@ -367,11 +373,55 @@ export async function isDeviceTrustedForSubscription(
   return Number(row.is_trusted || 0) === 1 && Number(row.is_active || 0) === 1 && !row.revoked_at;
 }
 
+function isDeviceSessionStale(row: Pick<RawDeviceSessionRow, 'last_seen_at'>, nowMs = Date.now()): boolean {
+  const seenMs = parseSqliteTimestampMs(row.last_seen_at);
+  if (!Number.isFinite(seenMs)) return false;
+  return nowMs - seenMs > STALE_DEVICE_SESSION_MS;
+}
+
+/**
+ * Marks device sessions inactive when they have been unseen for > 30 days.
+ * Keeps active device lists clean and prevents stale rows from causing inflated device counts.
+ */
+export async function pruneStaleDeviceSessions(
+  db: D1Database,
+  subscriptionId: number,
+  nowMs = Date.now()
+): Promise<number> {
+  await ensureSchemaColumns(db);
+  const res = await db
+    .prepare(
+      `SELECT id, last_seen_at
+       FROM device_sessions
+       WHERE subscription_id = ? AND is_active = 1 AND revoked_at IS NULL`
+    )
+    .bind(subscriptionId)
+    .all<{ id: number; last_seen_at: string }>();
+
+  const staleIds = (res.results || [])
+    .filter((row) => isDeviceSessionStale(row, nowMs))
+    .map((row) => Number(row.id));
+
+  for (const id of staleIds) {
+    await db
+      .prepare(
+        `UPDATE device_sessions
+         SET is_active = 0
+         WHERE id = ? AND subscription_id = ?`
+      )
+      .bind(id, subscriptionId)
+      .run();
+  }
+  return staleIds.length;
+}
+
 export async function listSubscriptionDevices(
   db: D1Database,
-  subscriptionId: number
+  subscriptionId: number,
+  maxLimit = STRICT_MAX_DEVICES
 ): Promise<DeviceSessionSummary[]> {
   await ensureSchemaColumns(db);
+  await pruneStaleDeviceSessions(db, subscriptionId);
   const res = await db
     .prepare(
       `SELECT id, subscription_id, device_identifier, device_name, os, client_version, app_version,
@@ -382,7 +432,27 @@ export async function listSubscriptionDevices(
     )
     .bind(subscriptionId)
     .all<RawDeviceSessionRow>();
-  return (res.results || []).map(mapDeviceRowToSummary);
+
+  const rows = (res.results || []).filter((r) => !isDeviceSessionStale(r));
+  const cap = resolveStrictMaxDevices(maxLimit);
+
+  // Self-heal historical over-cap active rows (e.g. legacy "20 of 3" overflow) by deactivating oldest excess rows
+  if (rows.length > cap) {
+    const excess = rows.slice(cap);
+    for (const extra of excess) {
+      await db
+        .prepare(
+          `UPDATE device_sessions
+           SET is_active = 0
+           WHERE id = ? AND subscription_id = ?`
+        )
+        .bind(extra.id, subscriptionId)
+        .run();
+    }
+    return rows.slice(0, cap).map(mapDeviceRowToSummary);
+  }
+
+  return rows.map(mapDeviceRowToSummary);
 }
 
 export async function registerOrUpdateDeviceSession(
@@ -398,7 +468,7 @@ export async function registerOrUpdateDeviceSession(
     subscriptionCode?: string | null;
   }
 ): Promise<RegisterDeviceResult> {
-  const maxDevices = Math.max(1, Number(sub.max_concurrent_devices || 3));
+  const maxDevices = resolveStrictMaxDevices(sub.max_concurrent_devices);
   const deviceId = sanitizeDeviceId(meta.deviceId);
   if (!deviceId || deviceId.length < 4) {
     return {
@@ -412,6 +482,7 @@ export async function registerOrUpdateDeviceSession(
   }
 
   await ensureSchemaColumns(db);
+  await pruneStaleDeviceSessions(db, sub.id);
 
   const effectiveSubCode =
     (options?.subscriptionCode ?? meta.subscriptionCode ?? sub.connect_code ?? null) || null;

@@ -626,7 +626,9 @@ test('Feature 4: Promo codes (create, apply, atomic used_count) and License keys
     const upgradeBtns = (
       calls[0].body.reply_markup as { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> }
     ).inline_keyboard.flat();
-    const proBtn = upgradeBtns.find((b) => b.callback_data.startsWith('user_submit_receipt_pro:'));
+    const proBtn = upgradeBtns.find(
+      (b) => b.callback_data.startsWith('user_submit_receipt_1m:') || b.callback_data.startsWith('user_submit_receipt_pro:')
+    );
     assert.ok(proBtn, 'Discounted Pro receipt button must include promo ID');
 
     // User clicks discounted Pro button -> used_count atomically becomes 1

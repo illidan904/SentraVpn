@@ -2560,6 +2560,261 @@ impl ConfigManager {
         Self::sanitize_singbox_config(&mut cfg);
         cfg
     }
+
+    /// Builds a Windows per-game process tunneling sing-box 1.14+ configuration (ExitLag/PacketRaft parity):
+    /// routes ONLY the selected game's `process_name` list (plus its launcher/auth domains) through
+    /// the dedicated gaming outbound (`endpoint_independent_nat: true`, `mtu: 1280`, `udp_timeout: "5m"`),
+    /// while setting `route.final = "direct"` so Windows Updates, browsers, and background downloads
+    /// never touch or congest the game tunnel.
+    pub fn build_per_game_wireguard_config(
+        gaming_outbound: Value,
+        process_names: &[String],
+        auth_domains: &[String],
+        anti_sanction_dns_ip: Option<&str>,
+        proxy_port: u16,
+        clash_port: u16,
+    ) -> Value {
+        let mut game_ob = gaming_outbound;
+        let game_tag = game_ob
+            .get("tag")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("sentra-gaming-wg")
+            .to_string();
+        if let Some(obj) = game_ob.as_object_mut() {
+            obj.insert("tag".to_string(), json!(game_tag));
+            if obj.get("type").and_then(|v| v.as_str()) == Some("wireguard") {
+                obj.insert("mtu".to_string(), json!(1280));
+            }
+        }
+
+        let clean_processes: Vec<String> = process_names
+            .iter()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect();
+        let clean_domains: Vec<String> = auth_domains
+            .iter()
+            .map(|d| d.trim().trim_start_matches('.').to_string())
+            .filter(|d| !d.is_empty())
+            .collect();
+        let dns_ip = anti_sanction_dns_ip
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("10.202.10.10");
+
+        let mut route_rules: Vec<Value> = vec![
+            json!({ "protocol": "dns", "action": "hijack-dns" }),
+            json!({ "ip_is_private": true, "outbound": "direct" }),
+        ];
+
+        if !clean_processes.is_empty() {
+            route_rules.push(json!({
+                "process_name": clean_processes,
+                "outbound": game_tag
+            }));
+        }
+        if !clean_domains.is_empty() {
+            route_rules.push(json!({
+                "domain_suffix": clean_domains,
+                "outbound": game_tag
+            }));
+        }
+
+        let mut dns_rules: Vec<Value> = Vec::new();
+        if !clean_domains.is_empty() {
+            dns_rules.push(json!({
+                "domain_suffix": clean_domains,
+                "server": "dns-gaming"
+            }));
+        }
+
+        let mut cfg = json!({
+            "log": { "level": "warn", "timestamp": true },
+            "dns": {
+                "servers": [
+                    {
+                        "type": "udp",
+                        "tag": "dns-gaming",
+                        "server": dns_ip,
+                        "server_port": 53
+                    },
+                    {
+                        "type": "local",
+                        "tag": "dns-direct"
+                    }
+                ],
+                "rules": dns_rules,
+                "final": "dns-direct",
+                "strategy": "prefer_ipv4"
+            },
+            "inbounds": [
+                {
+                    "type": "tun",
+                    "tag": "tun-in",
+                    "interface_name": "sentra-game-tun",
+                    "address": ["172.19.0.1/30"],
+                    "mtu": 1280,
+                    "auto_route": true,
+                    "strict_route": true,
+                    "stack": "system",
+                    "endpoint_independent_nat": true,
+                    "udp_timeout": "5m"
+                },
+                {
+                    "type": "mixed",
+                    "tag": "mixed-in",
+                    "listen": "127.0.0.1",
+                    "listen_port": proxy_port,
+                    "set_system_proxy": false
+                }
+            ],
+            "outbounds": [
+                game_ob,
+                { "type": "direct", "tag": "direct" }
+            ],
+            "route": {
+                "auto_detect_interface": true,
+                "default_domain_resolver": "dns-direct",
+                "rules": route_rules,
+                "final": "direct"
+            },
+            "experimental": {
+                "clash_api": {
+                    "external_controller": format!("127.0.0.1:{}", clash_port)
+                }
+            }
+        });
+
+        #[cfg(target_os = "android")]
+        Self::strip_android_netlink_fields(&mut cfg);
+        Self::sanitize_singbox_config(&mut cfg);
+        cfg
+    }
+
+    /// Builds a Zero-Ping Auth-Only Anti-Sanction sing-box 1.14+ configuration:
+    /// resolves/routes ONLY sanction-blocked auth & lobby domains (`auth.riotgames.com`,
+    /// `epicgames.com`, `ea.com`, `pathofexile2.com`, etc.) via the winning anti-sanction DNS
+    /// (and optional lightweight auth proxy), while `route.final = "direct"` ensures 100% of
+    /// actual gameplay UDP packets go directly over the user's ISP with 0ms added VPN latency.
+    pub fn build_auth_only_anti_sanction_config(
+        auth_domains: &[String],
+        anti_sanction_dns_ip: &str,
+        optional_auth_outbound: Option<Value>,
+        proxy_port: u16,
+        clash_port: u16,
+    ) -> Value {
+        let clean_domains: Vec<String> = auth_domains
+            .iter()
+            .map(|d| d.trim().trim_start_matches('.').to_string())
+            .filter(|d| !d.is_empty())
+            .collect();
+        let dns_ip = if anti_sanction_dns_ip.trim().is_empty() {
+            "10.202.10.10"
+        } else {
+            anti_sanction_dns_ip.trim()
+        };
+
+        let mut outbounds: Vec<Value> = Vec::new();
+        let auth_outbound_tag = if let Some(mut ob) = optional_auth_outbound {
+            let tag = ob
+                .get("tag")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("sentra-auth-bypass")
+                .to_string();
+            if let Some(obj) = ob.as_object_mut() {
+                obj.insert("tag".to_string(), json!(tag));
+            }
+            outbounds.push(ob);
+            Some(tag)
+        } else {
+            None
+        };
+        outbounds.push(json!({ "type": "direct", "tag": "direct" }));
+
+        let mut route_rules: Vec<Value> = vec![
+            json!({ "protocol": "dns", "action": "hijack-dns" }),
+            json!({ "ip_is_private": true, "outbound": "direct" }),
+        ];
+
+        if !clean_domains.is_empty() {
+            if let Some(ref tag) = auth_outbound_tag {
+                route_rules.push(json!({
+                    "domain_suffix": clean_domains,
+                    "network": "tcp",
+                    "outbound": tag
+                }));
+            }
+        }
+
+        let mut dns_rules: Vec<Value> = Vec::new();
+        if !clean_domains.is_empty() {
+            dns_rules.push(json!({
+                "domain_suffix": clean_domains,
+                "server": "dns-anti-sanction"
+            }));
+        }
+
+        let mut cfg = json!({
+            "log": { "level": "warn", "timestamp": true },
+            "dns": {
+                "servers": [
+                    {
+                        "type": "udp",
+                        "tag": "dns-anti-sanction",
+                        "server": dns_ip,
+                        "server_port": 53
+                    },
+                    {
+                        "type": "local",
+                        "tag": "dns-direct"
+                    }
+                ],
+                "rules": dns_rules,
+                "final": "dns-direct",
+                "strategy": "prefer_ipv4"
+            },
+            "inbounds": [
+                {
+                    "type": "tun",
+                    "tag": "tun-in",
+                    "interface_name": "sentra-dns-tun",
+                    "address": ["172.19.0.1/30"],
+                    "mtu": 1280,
+                    "auto_route": true,
+                    "strict_route": true,
+                    "stack": "system",
+                    "endpoint_independent_nat": true,
+                    "udp_timeout": "5m"
+                },
+                {
+                    "type": "mixed",
+                    "tag": "mixed-in",
+                    "listen": "127.0.0.1",
+                    "listen_port": proxy_port,
+                    "set_system_proxy": false
+                }
+            ],
+            "outbounds": outbounds,
+            "route": {
+                "auto_detect_interface": true,
+                "default_domain_resolver": "dns-direct",
+                "rules": route_rules,
+                "final": "direct"
+            },
+            "experimental": {
+                "clash_api": {
+                    "external_controller": format!("127.0.0.1:{}", clash_port)
+                }
+            }
+        });
+
+        #[cfg(target_os = "android")]
+        Self::strip_android_netlink_fields(&mut cfg);
+        Self::sanitize_singbox_config(&mut cfg);
+        cfg
+    }
 }
 
 #[cfg(test)]
@@ -3226,6 +3481,81 @@ mod tests {
         ConfigManager::sanitize_singbox_config(&mut cfg);
         assert!(ConfigManager::validate_singbox_structure(&cfg).is_ok());
         assert!(ConfigManager::validate_pre_connection_config(&cfg, false).is_ok());
+    }
+
+    #[test]
+    fn per_game_wireguard_config_routes_only_game_processes_with_direct_final_and_low_jitter_tun() {
+        let wg_outbound = json!({
+            "type": "wireguard",
+            "tag": "sentra-gaming-wg",
+            "server": "162.159.192.1",
+            "server_port": 2408,
+            "local_address": ["172.16.0.2/32"],
+            "private_key": "test-private-key",
+            "peer_public_key": "test-peer-pub-key"
+        });
+        let cfg = ConfigManager::build_per_game_wireguard_config(
+            wg_outbound,
+            &[
+                "VALORANT-Win64-Shipping.exe".to_string(),
+                "RiotClientServices.exe".to_string(),
+            ],
+            &["auth.riotgames.com".to_string()],
+            Some("78.157.42.100"),
+            2080,
+            9090,
+        );
+
+        assert_eq!(cfg["route"]["final"], json!("direct"));
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        let proc_rule = rules
+            .iter()
+            .find(|r| r.get("process_name").is_some())
+            .expect("must include per-game process_name route rule");
+        assert_eq!(proc_rule["outbound"], json!("sentra-gaming-wg"));
+        assert!(proc_rule["process_name"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("VALORANT-Win64-Shipping.exe")));
+
+        #[cfg(not(target_os = "android"))]
+        {
+            let tun = cfg["inbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|i| i["type"] == json!("tun"))
+                .expect("windows per-game tun inbound");
+            assert_eq!(tun["endpoint_independent_nat"], json!(true));
+            assert_eq!(tun["mtu"], json!(1280));
+            assert_eq!(tun["udp_timeout"], json!("5m"));
+        }
+    }
+
+    #[test]
+    fn auth_only_anti_sanction_config_keeps_gameplay_udp_100_percent_direct() {
+        let cfg = ConfigManager::build_auth_only_anti_sanction_config(
+            &[
+                "auth.riotgames.com".to_string(),
+                "epicgames.com".to_string(),
+            ],
+            "10.202.10.10",
+            None,
+            2080,
+            9090,
+        );
+
+        assert_eq!(cfg["route"]["final"], json!("direct"));
+        let dns_rules = cfg["dns"]["rules"].as_array().unwrap();
+        let auth_dns_rule = dns_rules
+            .iter()
+            .find(|r| r["server"] == json!("dns-anti-sanction"))
+            .expect("must route auth_domains to anti-sanction DNS");
+        assert!(auth_dns_rule["domain_suffix"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("auth.riotgames.com")));
+        assert_eq!(cfg["dns"]["final"], json!("dns-direct"));
     }
 }
 

@@ -337,9 +337,29 @@ impl VpnManager {
         &self,
         app_handle: AppHandle,
         app_state: AppState,
+        base_cfg: Value,
+        mode_label: &str,
+        server_label: &str,
+    ) -> Result<(), String> {
+        self.start_custom_singbox_config_with_apps(
+            app_handle,
+            app_state,
+            base_cfg,
+            mode_label,
+            server_label,
+            Vec::new(),
+        )
+        .await
+    }
+
+    pub async fn start_custom_singbox_config_with_apps(
+        &self,
+        app_handle: AppHandle,
+        app_state: AppState,
         mut base_cfg: Value,
         mode_label: &str,
         server_label: &str,
+        allowed_packages: Vec<String>,
     ) -> Result<(), String> {
         if self.is_running.load(Ordering::SeqCst) {
             self.is_running.store(false, Ordering::SeqCst);
@@ -433,16 +453,18 @@ impl VpnManager {
             let mut android_cfg = base_cfg.clone();
             crate::config_manager::ConfigManager::strip_android_netlink_fields(&mut android_cfg);
             let config_str = serde_json::to_string(&android_cfg).unwrap_or_default();
-            match app_handle.sentra_vpn().connect_with_runtime_params(
+            let tun_mtu = if mode_label.starts_with("gaming") { 1280 } else { 1500 };
+            match app_handle.sentra_vpn().connect_with_runtime_params_and_apps(
                 config_str,
                 split,
                 mode_label.to_string(),
                 server_label.to_string(),
                 auto_reconnect,
                 active_proxy_port,
-                1500,
+                tun_mtu,
                 "warn".to_string(),
                 active_clash_port,
+                allowed_packages,
             ) {
                 Ok(_) => {
                     let mut s = app_state.lock().await;
@@ -468,6 +490,7 @@ impl VpnManager {
 
         #[cfg(not(target_os = "android"))]
         {
+            let _ = allowed_packages;
             let _ = (split, auto_reconnect, server_label);
             let app_dir = crate::auth::AuthManager::app_data_dir();
             let _ = fs::create_dir_all(&app_dir);

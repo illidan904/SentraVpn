@@ -253,11 +253,7 @@ pub async fn get_connection_modes(
         }
         if let Ok(resp) = req.send().await {
             if resp.status().is_success() {
-                if let Ok(mut json) = resp.json::<serde_json::Value>().await {
-                    // Temporarily hide gaming mode from UI while keeping backend intact
-                    if let Some(modes) = json.get_mut("modes").and_then(|m| m.as_array_mut()) {
-                        modes.retain(|item| item.get("id").and_then(|v| v.as_str()) != Some("gaming"));
-                    }
+                if let Ok(json) = resp.json::<serde_json::Value>().await {
                     return Ok(json);
                 }
             }
@@ -272,17 +268,20 @@ pub async fn set_connection_mode(
     mode: String,
     state: State<'_, AppState>,
 ) -> Result<ClientState, String> {
-    if mode == "gaming" {
-        return Err("حالت گیمینگ موقتاً غیرفعال است.".to_string());
-    }
+    let normalized_mode = match mode.trim().to_ascii_lowercase().as_str() {
+        "browsing" | "web_browsing" | "download" | "static_ip" => "static_ip".to_string(),
+        "gaming_dns" => "gaming_dns".to_string(),
+        "gaming_wireguard" | "gaming" => "gaming_wireguard".to_string(),
+        other => other.to_string(),
+    };
     let mut app_state = state.lock().await;
-    app_state.selected_mode = mode.clone();
-    if mode == "static_ip" {
+    app_state.selected_mode = normalized_mode.clone();
+    if normalized_mode == "static_ip" {
         app_state.routing_mode = "tunnel".to_string();
         app_state.kill_switch = true;
         app_state.logs.push("[SECURITY] در حالت آی‌پی ثابت، برای امنیت حساب‌های مالی فقط حالت Tunnel (همراه با Kill-Switch) فعال است.".to_string());
     }
-    let msg = format!("[CONFIG] Connection mode switched to [{}]", mode);
+    let msg = format!("[CONFIG] Connection mode switched to [{}]", normalized_mode);
     app_state.logs.push(msg);
     Ok(app_state.clone())
 }
@@ -2332,6 +2331,103 @@ pub async fn get_volunteer_bridge_stats(
     vpn: State<'_, Arc<VpnManager>>,
 ) -> Result<crate::bridge::VolunteerBridgeStats, String> {
     Ok(vpn.get_volunteer_bridge_stats().await)
+}
+
+#[tauri::command]
+pub async fn race_gaming_dns(
+    game_id: String,
+    auth_domains: Vec<String>,
+    candidates: Option<Vec<crate::dns_racer::GamingDnsCandidate>>,
+    timeout_ms: Option<u64>,
+) -> Result<crate::dns_racer::GamingDnsRaceReport, String> {
+    Ok(
+        crate::dns_racer::race_gaming_dns_native(game_id, auth_domains, candidates, timeout_ms)
+            .await,
+    )
+}
+
+#[tauri::command]
+pub async fn analyze_game_routes(
+    game_id: String,
+    candidate_nodes: Vec<crate::gaming_routes::GameRouteCandidate>,
+    direct_targets: Option<Vec<crate::gaming_routes::GameRouteCandidate>>,
+    timeout_ms: Option<u64>,
+) -> Result<crate::gaming_routes::GameRouteAnalysisReport, String> {
+    Ok(crate::gaming_routes::analyze_game_routes_native(
+        game_id,
+        candidate_nodes,
+        direct_targets,
+        timeout_ms,
+    )
+    .await)
+}
+
+#[tauri::command]
+pub async fn build_per_game_gaming_config(
+    mode: String,
+    process_names: Vec<String>,
+    auth_domains: Vec<String>,
+    gaming_outbound: Option<serde_json::Value>,
+    anti_sanction_dns: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let (proxy_port, clash_port) = {
+        let s = state.lock().await;
+        (s.active_proxy_port, s.active_clash_port)
+    };
+    let normalized = mode.trim().to_ascii_lowercase();
+    if normalized == "auth_only" || normalized == "gaming_dns" {
+        let dns_ip = anti_sanction_dns.as_deref().unwrap_or("10.202.10.10");
+        return Ok(
+            crate::config_manager::ConfigManager::build_auth_only_anti_sanction_config(
+                &auth_domains,
+                dns_ip,
+                gaming_outbound,
+                proxy_port,
+                clash_port,
+            ),
+        );
+    }
+
+    let outbound = gaming_outbound
+        .ok_or_else(|| "ساختار نود گیمینگ (gaming_outbound) برای تونل اختصاصی بازی الزامی است.".to_string())?;
+    Ok(
+        crate::config_manager::ConfigManager::build_per_game_wireguard_config(
+            outbound,
+            &process_names,
+            &auth_domains,
+            anti_sanction_dns.as_deref(),
+            proxy_port,
+            clash_port,
+        ),
+    )
+}
+
+#[tauri::command]
+pub async fn start_per_game_tunnel(
+    config_json: String,
+    mode_label: Option<String>,
+    server_label: Option<String>,
+    allowed_packages: Option<Vec<String>>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+    vpn: State<'_, Arc<VpnManager>>,
+) -> Result<bool, String> {
+    let parsed: serde_json::Value = serde_json::from_str(&config_json)
+        .map_err(|e| format!("پیکربندی JSON تونل گیمینگ نامعتبر است: {}", e))?;
+    let mode = mode_label.unwrap_or_else(|| "gaming_wireguard".to_string());
+    let server = server_label.unwrap_or_else(|| "Sentra Gaming".to_string());
+    let pkgs = allowed_packages.unwrap_or_default();
+    vpn.start_custom_singbox_config_with_apps(
+        app,
+        state.inner().clone(),
+        parsed,
+        &mode,
+        &server,
+        pkgs,
+    )
+    .await?;
+    Ok(true)
 }
 
 #[cfg(test)]

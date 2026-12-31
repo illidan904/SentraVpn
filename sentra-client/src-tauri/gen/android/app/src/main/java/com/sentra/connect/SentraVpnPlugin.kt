@@ -37,6 +37,7 @@ class ConnectArgs {
     var mtu: Int = 1500
     var tun2socksLoglevel: String = "warn"
     var clashApiPort: Int = 9090
+    var allowedPackages: ArrayList<String>? = null
 }
 
 @InvokeArg
@@ -76,6 +77,7 @@ class SentraVpnPlugin(private val activity: Activity) : Plugin(activity) {
     private var pendingMtu: Int = 1500
     private var pendingTun2socksLoglevel: String = "warn"
     private var pendingClashApiPort: Int = 9090
+    private var pendingAllowedPackages: ArrayList<String> = arrayListOf()
 
     init {
         instance = this
@@ -231,6 +233,14 @@ class SentraVpnPlugin(private val activity: Activity) : Plugin(activity) {
             val mtuRaw = rawObj.optInt("mtu", 1500)
             val logLevelRaw = rawObj.optString("tun2socksLoglevel", rawObj.optString("tun2socks_loglevel", "warn"))
             val clashApiPortRaw = rawObj.optInt("clashApiPort", rawObj.optInt("clash_api_port", 9090))
+            val allowedList = arrayListOf<String>()
+            val rawAllowedArr = rawObj.optJSONArray("allowedPackages") ?: rawObj.optJSONArray("allowed_packages")
+            if (rawAllowedArr != null) {
+                for (i in 0 until rawAllowedArr.length()) {
+                    val pkg = rawAllowedArr.optString(i, "").trim()
+                    if (pkg.isNotEmpty()) allowedList.add(pkg)
+                }
+            }
             ConnectArgs().apply {
                 configJson = configRaw
                 splitTunnelIr = splitRaw
@@ -241,6 +251,7 @@ class SentraVpnPlugin(private val activity: Activity) : Plugin(activity) {
                 mtu = mtuRaw
                 tun2socksLoglevel = logLevelRaw
                 clashApiPort = clashApiPortRaw
+                allowedPackages = allowedList
             }
         }
 
@@ -250,6 +261,12 @@ class SentraVpnPlugin(private val activity: Activity) : Plugin(activity) {
         }
 
         val resolvedServer = args.serverName.ifBlank { args.mode.ifBlank { "Sentra Auto" } }
+        val resolvedAllowed = ArrayList(
+            (args.allowedPackages ?: arrayListOf())
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+        )
         pendingConfigJson = args.configJson
         pendingSplitTunnel = args.splitTunnelIr
         pendingMode = args.mode
@@ -259,6 +276,7 @@ class SentraVpnPlugin(private val activity: Activity) : Plugin(activity) {
         pendingMtu = args.mtu
         pendingTun2socksLoglevel = args.tun2socksLoglevel
         pendingClashApiPort = args.clashApiPort
+        pendingAllowedPackages = resolvedAllowed
 
         // Check Android system VPN permission via Tauri v2 Activity Result API
         val prepareIntent = VpnService.prepare(activity)
@@ -276,7 +294,8 @@ class SentraVpnPlugin(private val activity: Activity) : Plugin(activity) {
                 args.mixedPort,
                 args.mtu,
                 args.tun2socksLoglevel,
-                args.clashApiPort
+                args.clashApiPort,
+                resolvedAllowed
             )
             val res = JSObject().apply {
                 put("success", true)
@@ -305,7 +324,8 @@ class SentraVpnPlugin(private val activity: Activity) : Plugin(activity) {
                 pendingMixedPort,
                 pendingMtu,
                 pendingTun2socksLoglevel,
-                pendingClashApiPort
+                pendingClashApiPort,
+                pendingAllowedPackages
             )
 
             val res = JSObject().apply {
@@ -675,7 +695,8 @@ class SentraVpnPlugin(private val activity: Activity) : Plugin(activity) {
         mixedPort: Int = 20808,
         mtu: Int = 1500,
         tun2socksLoglevel: String = "warn",
-        clashApiPort: Int = 9090
+        clashApiPort: Int = 9090,
+        allowedPackages: ArrayList<String> = arrayListOf()
     ) {
         val intent = Intent(activity, SentraVpnService::class.java).apply {
             action = SentraVpnService.ACTION_START_VPN
@@ -688,6 +709,9 @@ class SentraVpnPlugin(private val activity: Activity) : Plugin(activity) {
             putExtra(SentraVpnService.EXTRA_MTU, mtu)
             putExtra(SentraVpnService.EXTRA_TUN2SOCKS_LOGLEVEL, tun2socksLoglevel)
             putExtra(SentraVpnService.EXTRA_CLASH_API_PORT, clashApiPort)
+            if (allowedPackages.isNotEmpty()) {
+                putStringArrayListExtra(SentraVpnService.EXTRA_ALLOWED_PACKAGES, allowedPackages)
+            }
         }
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
             activity.startForegroundService(intent)

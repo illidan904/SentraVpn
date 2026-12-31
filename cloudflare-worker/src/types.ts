@@ -74,7 +74,7 @@ export interface ClientRuntimeParams {
 export interface PaymentRow {
   id: number;
   user_id: number;
-  plan: 'pro' | 'flow_plus' | 'gaming_dns';
+  plan: 'pro' | 'flow_plus' | 'gaming_dns' | 'sentra_unified_1m' | 'sentra_unified_3m';
   amount: number;
   receipt_file_id: string;
   file_unique_id?: string | null;
@@ -87,8 +87,8 @@ export interface PaymentRow {
 }
 
 export type ConnectionMode = 'web_browsing' | 'download' | 'gaming' | 'static_ip';
-export type PlanTier = 'free' | 'pro' | 'flow_plus';
-export type PlanType = 'free' | 'gaming_dns' | 'pro' | 'flow_plus';
+export type PlanTier = 'free' | 'pro' | 'flow_plus' | 'sentra_unified';
+export type PlanType = 'free' | 'gaming_dns' | 'pro' | 'flow_plus' | 'sentra_unified';
 
 export interface WgGamingNodeRow {
   id: number;
@@ -164,6 +164,10 @@ export interface SubscriptionRow {
   download_bytes: number;
   used_bytes?: number;
   quota_bytes?: number;
+  used_static_bytes?: number;
+  quota_static_bytes?: number;
+  used_gaming_bytes?: number;
+  quota_gaming_bytes?: number;
   traffic_limit_bytes: number;
   speed_limit_bps: number;
   max_concurrent_devices: number;

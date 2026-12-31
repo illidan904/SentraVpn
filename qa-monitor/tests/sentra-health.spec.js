@@ -465,8 +465,10 @@ test.describe('Sentra Web Synthetic QA Health', () => {
     // Clicking a game card triggers silent optimization & updates active session bar
     await gamesGrid.getByTestId('gaming-game-card').first().click();
 
-    // WireGuard Gaming remains locked by default
-    await expect(page.getByTestId('gaming-wg-locked')).toBeVisible();
+    // WireGuard Gaming tab is unlocked for unified paid subscribers
+    await page.getByTestId('gaming-tab-wireguard').click();
+    await expect(page.getByTestId('gaming-wg-panel')).toBeVisible();
+    await expect(page.getByTestId('gaming-route-analyzer')).toBeVisible();
 
     expect(diag.pageErrors).toEqual([]);
     expect(diag.serverErrors5xx).toEqual([]);
@@ -512,10 +514,10 @@ test.describe('Sentra Web Synthetic QA Health', () => {
     await expect(iranBypassSwitch).toBeVisible({ timeout: 15000 });
     await expect(iranBypassSwitch).toHaveAttribute('aria-checked', 'true');
 
-    // Confirm Home Gaming Slide navigates cleanly to Gaming Hub
-    await sidebarNav.locator('button', { hasText: /Home/i }).click();
-    await expect(page.getByTestId('home-gaming-slide')).toBeVisible({ timeout: 10000 });
-    await page.getByTestId('home-gaming-open-btn').click();
+    // Confirm Sidebar Gaming tab navigates cleanly to Gaming Hub from Home
+    await sidebarNav.locator('button', { hasText: /Home|خانه/i }).click();
+    await expect(page.getByTestId('dual-quota-meters')).toBeVisible({ timeout: 10000 });
+    await page.getByTestId('nav-tab-gaming').click();
     await expect(page.getByTestId('gaming-view')).toBeVisible({ timeout: 15000 });
 
     expect(diag.pageErrors).toEqual([]);

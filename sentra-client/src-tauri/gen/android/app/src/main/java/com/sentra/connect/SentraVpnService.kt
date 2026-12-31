@@ -75,6 +75,7 @@ class SentraVpnService : VpnService() {
     private var configuredMtu: Int = DEFAULT_MTU
     private var configuredTun2socksLogLevel: String = DEFAULT_TUN2SOCKS_LOGLEVEL
     private var configuredClashApiPort: Int = DEFAULT_CLASH_API_PORT
+    private var activeAllowedPackages: List<String> = emptyList()
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var wakeReceiver: BroadcastReceiver? = null
@@ -103,6 +104,7 @@ class SentraVpnService : VpnService() {
         const val EXTRA_MTU = "EXTRA_MTU"
         const val EXTRA_TUN2SOCKS_LOGLEVEL = "EXTRA_TUN2SOCKS_LOGLEVEL"
         const val EXTRA_CLASH_API_PORT = "EXTRA_CLASH_API_PORT"
+        const val EXTRA_ALLOWED_PACKAGES = "EXTRA_ALLOWED_PACKAGES"
 
         private const val DEFAULT_MIXED_PORT = 20808
         private const val DEFAULT_MTU = 1500
@@ -211,6 +213,10 @@ class SentraVpnService : VpnService() {
                 configuredTun2socksLogLevel =
                     if (rawLogLevel in VALID_TUN2SOCKS_LOGLEVELS) rawLogLevel else DEFAULT_TUN2SOCKS_LOGLEVEL
                 configuredClashApiPort = if (rawClashPort in 1024..65535) rawClashPort else DEFAULT_CLASH_API_PORT
+                activeAllowedPackages = (intent.getStringArrayListExtra(EXTRA_ALLOWED_PACKAGES) ?: arrayListOf())
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() && it != packageName }
+                    .distinct()
                 userDisconnected.set(false)
                 startVpnTunnel(configJson, mode, serverName, split)
             }
@@ -420,18 +426,44 @@ class SentraVpnService : VpnService() {
                     .addRoute("0.0.0.0", 0)
             }
 
-            try {
-                builder.addDisallowedApplication(packageName)
-            } catch (e: Exception) {
-                Log.w(TAG, "Could not disallow own package: ${e.message}")
+            // Per-Game Android App Tunneling (ExitLag/PacketRaft parity):
+            // VpnService.Builder forbids mixing addAllowedApplication() and addDisallowedApplication().
+            // When specific game package IDs are supplied, tunnel ONLY those installed packages (never packageName)
+            // so background updates, WhatsApp, and browsers bypass the game tunnel completely.
+            var appliedPerAppAllowlist = false
+            if (activeAllowedPackages.isNotEmpty()) {
+                var addedCount = 0
+                for (pkg in activeAllowedPackages) {
+                    if (pkg == packageName) continue
+                    try {
+                        builder.addAllowedApplication(pkg)
+                        addedCount++
+                    } catch (_: Exception) {
+                        // Game package variant not installed on this device
+                    }
+                }
+                if (addedCount > 0) {
+                    appliedPerAppAllowlist = true
+                    Log.i(TAG, "Per-game Android TUN allowlist active for $addedCount package(s): $activeAllowedPackages")
+                } else {
+                    Log.w(TAG, "None of requested game packages installed ($activeAllowedPackages); falling back to disallow mode")
+                }
             }
 
-            if (splitTunnelIr) {
-                for (pkg in IRANIAN_APPS_SPLIT) {
-                    try {
-                        builder.addDisallowedApplication(pkg)
-                    } catch (_: Exception) {
-                        // Package not installed on this device
+            if (!appliedPerAppAllowlist) {
+                try {
+                    builder.addDisallowedApplication(packageName)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Could not disallow own package: ${e.message}")
+                }
+
+                if (splitTunnelIr) {
+                    for (pkg in IRANIAN_APPS_SPLIT) {
+                        try {
+                            builder.addDisallowedApplication(pkg)
+                        } catch (_: Exception) {
+                            // Package not installed on this device
+                        }
                     }
                 }
             }

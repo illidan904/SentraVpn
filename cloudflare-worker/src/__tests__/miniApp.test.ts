@@ -488,6 +488,10 @@ test('Telegram Bot omits removed Mini App graphic panel button from main menu an
       new URL('../../../sentra-client/src/components/HomeView.tsx', import.meta.url),
       'utf-8'
     );
+    const clientSettings = fs.readFileSync(
+      new URL('../../../sentra-client/src/components/SettingsView.tsx', import.meta.url),
+      'utf-8'
+    );
     const clientUpgradeModal = fs.readFileSync(
       new URL('../../../sentra-client/src/components/UpgradeModal.tsx', import.meta.url),
       'utf-8'
@@ -496,8 +500,9 @@ test('Telegram Bot omits removed Mini App graphic panel button from main menu an
       new URL('../../../sentra-client/src/i18n/translations.ts', import.meta.url),
       'utf-8'
     );
-    assert.ok(clientHome.includes('data-testid="account-hero-card"'), 'Client HomeView must render Account Hero Card');
-    assert.ok(clientHome.includes('data-testid="open-upgrade-btn"'), 'Client HomeView must include Upgrade button');
+    assert.ok(clientHome.includes('data-testid="dual-quota-meters"'), 'Client HomeView must render dual Static/Gaming quota meters');
+    assert.ok(clientSettings.includes('data-testid="settings-account-card"'), 'Client SettingsView must render Account Settings card');
+    assert.ok(clientSettings.includes('data-testid="account-connect-code"'), 'Client SettingsView must house the 8-digit Connect Code');
     assert.ok(clientUpgradeModal.includes('data-testid="upgrade-license-input"'), 'Client UpgradeModal must contain license input');
     assert.ok(clientTranslations.includes('اهدای اوتباند / سابلینک'), 'Client translations must use اهدای اوتباند / سابلینک');
     assert.equal(clientTranslations.includes('اهدای نود'), false, 'Client translations must not say اهدای نود');

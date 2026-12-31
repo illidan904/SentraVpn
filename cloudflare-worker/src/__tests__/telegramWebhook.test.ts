@@ -1482,9 +1482,9 @@ test('redesigned /start welcome, exact main menu inline row order, 8-digit code 
       rows[1].map((b) => [b.text, b.callback_data]),
       [
         ['🆓 اتصال رایگان', 'free_connect_guide'],
-        ['💎 ارتقای اشتراک', 'user_upgrade'],
+        ['💎 خرید اشتراک جامع', 'user_upgrade'],
       ],
-      'Row 2 must pair 🆓 اتصال رایگان with 💎 ارتقای اشتراک'
+      'Row 2 must pair 🆓 اتصال رایگان with 💎 خرید اشتراک جامع'
     );
     assert.deepEqual(
       rows[2].map((b) => [b.text, b.callback_data]),

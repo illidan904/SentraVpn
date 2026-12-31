@@ -259,6 +259,30 @@ export async function ensureSchemaColumns(db: D1Database): Promise<void> {
             `ALTER TABLE subscriptions ADD COLUMN core_sub_url TEXT DEFAULT NULL`
           );
         }
+        if (!subCols.has('used_static_bytes')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE subscriptions ADD COLUMN used_static_bytes INTEGER NOT NULL DEFAULT 0`
+          );
+        }
+        if (!subCols.has('quota_static_bytes')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE subscriptions ADD COLUMN quota_static_bytes INTEGER NOT NULL DEFAULT 53687091200`
+          );
+        }
+        if (!subCols.has('used_gaming_bytes')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE subscriptions ADD COLUMN used_gaming_bytes INTEGER NOT NULL DEFAULT 0`
+          );
+        }
+        if (!subCols.has('quota_gaming_bytes')) {
+          await runIdempotentSchemaStatement(
+            db,
+            `ALTER TABLE subscriptions ADD COLUMN quota_gaming_bytes INTEGER NOT NULL DEFAULT 21474836480`
+          );
+        }
       }
       const devInfo = await db
         .prepare(`SELECT name FROM pragma_table_info('device_sessions')`)

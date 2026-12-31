@@ -190,7 +190,7 @@ export function evaluateGamingDnsAccess(
 
 /**
  * Reads the global `wg_gaming_enabled` feature flag from `system_settings`.
- * Strictly defaults to `false` (locked) unless explicitly set to `'1'` by an admin.
+ * Unlocked (`true`) by default under the unified paid plan unless explicitly disabled (`'0'`/`'false'`/`'off'`).
  */
 export async function isWgGamingEnabled(
   db: D1Database,
@@ -198,11 +198,14 @@ export async function isWgGamingEnabled(
 ): Promise<boolean> {
   try {
     const raw = await getSystemSetting(db, WG_GAMING_SETTING_KEY, kv);
-    if (!raw) return false;
+    if (!raw) return true;
     const normalized = raw.trim().toLowerCase();
-    return normalized === '1' || normalized === 'true' || normalized === 'on';
+    if (normalized === '0' || normalized === 'false' || normalized === 'off') {
+      return false;
+    }
+    return true;
   } catch {
-    return false;
+    return true;
   }
 }
 

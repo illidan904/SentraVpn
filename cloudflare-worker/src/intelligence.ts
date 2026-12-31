@@ -1,5 +1,7 @@
 import {
   buildDefaultIntelligenceSnapshot,
+  CURATED_GAMING_AUTH_REGISTRY,
+  GAMING_ANTI_SANCTION_DNS_REGISTRY,
   INTELLIGENCE_SCHEMA_VERSION,
   type IntelligenceSnapshot,
 } from '../../shared/intelligenceCatalog.js';
@@ -51,11 +53,17 @@ function normalizeIntelligencePayload(obj: unknown): IntelligenceSnapshot | null
       global_encrypted: Array.isArray(dnsCandidate.global_encrypted)
         ? (dnsCandidate.global_encrypted as IntelligenceSnapshot['dns']['global_encrypted'])
         : [],
+      anti_sanction_registry: Array.isArray(dnsCandidate.anti_sanction_registry) && dnsCandidate.anti_sanction_registry.length > 0
+        ? (dnsCandidate.anti_sanction_registry as IntelligenceSnapshot['dns']['anti_sanction_registry'])
+        : GAMING_ANTI_SANCTION_DNS_REGISTRY,
       race_interval_sec: Number(dnsCandidate.race_interval_sec) || 900,
       probe_timeout_ms: Number(dnsCandidate.probe_timeout_ms) || 1200,
     },
     isps: ispsCandidate as IntelligenceSnapshot['isps'],
     games: gamesCandidate as IntelligenceSnapshot['games'],
+    game_auth_registry: Array.isArray(rec.game_auth_registry) && rec.game_auth_registry.length > 0
+      ? (rec.game_auth_registry as IntelligenceSnapshot['game_auth_registry'])
+      : CURATED_GAMING_AUTH_REGISTRY,
     iran_cidrs: iranCidrsCandidate as string[],
   };
 }

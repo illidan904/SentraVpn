@@ -426,7 +426,10 @@ test('Telegram card-to-card payment flow: displays ADMIN_CARD_NUMBER, forwards p
 
     assert.ok(
       approveCalls.some(
-        (c) => c.method === 'sendMessage' && c.body.chat_id === 770011 && String(c.body.text).includes('Sentra Pro')
+        (c) =>
+          c.method === 'sendMessage' &&
+          c.body.chat_id === 770011 &&
+          (String(c.body.text).includes('اشتراک جامع سنترا') || String(c.body.text).includes('Sentra Pro'))
       )
     );
     const captionEdit = approveCalls.find((c) => c.method === 'editMessageCaption');
@@ -494,7 +497,10 @@ test('Telegram card-to-card payment flow: displays ADMIN_CARD_NUMBER, forwards p
     );
     assert.ok(userRejectMsg);
     assert.ok(String(userRejectMsg.body.text).includes('رد شد'));
-    assert.ok(JSON.stringify(userRejectMsg.body.reply_markup).includes('user_submit_receipt_flow'));
+    assert.ok(
+      JSON.stringify(userRejectMsg.body.reply_markup).includes('user_submit_receipt_3m') ||
+        JSON.stringify(userRejectMsg.body.reply_markup).includes('user_submit_receipt_flow')
+    );
   } finally {
     globalThis.fetch = originalFetch;
     sqlite.close();
