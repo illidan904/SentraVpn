@@ -39,12 +39,14 @@ pub struct EndpointsManifest {
     #[serde(default)]
     pub fallback_apis: Vec<String>,
     #[serde(default)]
+    pub backup_api_urls: Vec<String>,
+    #[serde(default)]
     pub min_supported_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ControlPlaneStatus {
-    pub source: String, // "primary" | "fallback_mirror" | "jsdelivr_mirror" | "local_cache" | "sentra_bridge"
+    pub source: String, // "primary" | "fallback_mirror" | "jsdelivr_mirror" | "local_cache" | "sentra_bridge" | "supabase_aws"
     pub active_url: String,
     pub is_fallback: bool,
 }
@@ -57,6 +59,8 @@ struct CachedEndpointsState {
     primary_api: Option<String>,
     #[serde(default)]
     fallback_apis: Vec<String>,
+    #[serde(default)]
+    backup_api_urls: Vec<String>,
     #[serde(default)]
     fetched_at_secs: u64,
     #[serde(default)]
@@ -79,9 +83,10 @@ impl ApiEndpointResolver {
         crate::auth::AuthManager::app_data_dir().join("endpoints_cache.json")
     }
 
-    /// Returns true if an HTTP status warrants immediate domain failover (HTTP 429 or any 5xx).
+    /// Returns true if an HTTP status warrants immediate domain failover (HTTP 429, 1027 quota, or any 5xx).
     pub fn should_failover_status(status: reqwest::StatusCode) -> bool {
-        status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+        let code = status.as_u16();
+        status == reqwest::StatusCode::TOO_MANY_REQUESTS || code == 1027 || status.is_server_error()
     }
 
     /// Computes exponential backoff (base 250ms, capped at 4000ms) with +/-20% randomized jitter.
@@ -198,6 +203,54 @@ impl ApiEndpointResolver {
         Some(origin)
     }
 
+    /// Validates a backup API base URL (e.g. Supabase Edge Function URL with path prefix
+    /// such as `https://<ref>.supabase.co/functions/v1/sentra-backup`). Enforces HTTPS,
+    /// no embedded credentials, no query/fragment, and public non-private host while
+    /// preserving the normalized pathname.
+    pub fn validate_safe_backup_api_base_url(raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.len() > 512 {
+            return None;
+        }
+        let lower_trimmed = trimmed.to_ascii_lowercase();
+        if trimmed.contains("..")
+            || trimmed.contains('\\')
+            || lower_trimmed.contains("%2e")
+            || lower_trimmed.contains("%5c")
+        {
+            return None;
+        }
+        let parsed = reqwest::Url::parse(trimmed).ok()?;
+        if parsed.scheme() != "https" {
+            return None;
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return None;
+        }
+        if parsed.query().is_some() || parsed.fragment().is_some() {
+            return None;
+        }
+        let host = parsed.host_str()?;
+        if Self::is_blocked_api_host(host) {
+            return None;
+        }
+        let path = parsed.path();
+        if path.contains("..") || path.contains('\\') || path.contains("//") {
+            return None;
+        }
+        let normalized_path = path.trim_end_matches('/');
+        let base = match parsed.port() {
+            Some(port) => format!("https://{}:{}{}", host.to_ascii_lowercase(), port, normalized_path),
+            None => format!("https://{}{}", host.to_ascii_lowercase(), normalized_path),
+        };
+        Some(base)
+    }
+
+    pub fn is_supabase_backup_url(url: &str) -> bool {
+        let lower = url.trim().to_ascii_lowercase();
+        lower.contains(".supabase.co") || lower.contains("/sentra-backup")
+    }
+
     fn state_lock() -> &'static RwLock<CachedEndpointsState> {
         RESOLVER_STATE.get_or_init(|| {
             let path = Self::cache_file_path();
@@ -217,6 +270,12 @@ impl ApiEndpointResolver {
                         .fallback_apis
                         .iter()
                         .filter_map(|u| Self::validate_safe_api_origin(u))
+                        .take(MAX_FALLBACK_APIS)
+                        .collect();
+                    st.backup_api_urls = st
+                        .backup_api_urls
+                        .iter()
+                        .filter_map(|u| Self::validate_safe_backup_api_base_url(u))
                         .take(MAX_FALLBACK_APIS)
                         .collect();
                     st
@@ -281,6 +340,13 @@ impl ApiEndpointResolver {
         if !urls.iter().any(|u| u == DEFAULT_SECONDARY_API_BASE) {
             urls.push(DEFAULT_SECONDARY_API_BASE.to_string());
         }
+        if let Ok(guard) = Self::state_lock().read() {
+            for backup in &guard.backup_api_urls {
+                if !urls.iter().any(|u| u == backup) {
+                    urls.push(backup.clone());
+                }
+            }
+        }
         urls
     }
 
@@ -289,6 +355,8 @@ impl ApiEndpointResolver {
         let lower = url.trim().to_ascii_lowercase();
         if lower.starts_with("sentra-bridge://") || lower.contains("dns_txt") {
             "sentra_bridge".to_string()
+        } else if Self::is_supabase_backup_url(&lower) {
+            "supabase_aws".to_string()
         } else if lower.contains("cdn.jsdelivr.net") {
             "jsdelivr_mirror".to_string()
         } else if lower == "local_cache" {
@@ -324,7 +392,14 @@ impl ApiEndpointResolver {
     }
 
     /// Persists a verified healthy domain as `active_api_base`.
+    /// For AWS/Supabase backup URLs, records `supabase_aws` without pinning over Cloudflare primary.
     pub fn mark_working(base_url: &str) {
+        if Self::is_supabase_backup_url(base_url) {
+            if Self::validate_safe_backup_api_base_url(base_url).is_some() {
+                Self::record_control_plane_source("supabase_aws");
+            }
+            return;
+        }
         let Some(safe) = Self::validate_safe_api_origin(base_url) else {
             return;
         };
@@ -396,6 +471,7 @@ impl ApiEndpointResolver {
 
         let mut fetched_primary: Option<String> = None;
         let mut fetched_fallbacks: Vec<String> = Vec::new();
+        let mut fetched_backups: Vec<String> = Vec::new();
 
         for &manifest_url in ENDPOINTS_MANIFEST_URLS {
             let req_url = if force {
@@ -456,9 +532,22 @@ impl ApiEndpointResolver {
                 }
             });
 
+            let mut backups: Vec<String> = Vec::new();
+            for bk in &manifest.backup_api_urls {
+                if backups.len() >= MAX_FALLBACK_APIS {
+                    break;
+                }
+                if let Some(safe) = Self::validate_safe_backup_api_base_url(bk) {
+                    if !backups.contains(&safe) {
+                        backups.push(safe);
+                    }
+                }
+            }
+
             if let Some(primary) = effective_primary {
                 fetched_primary = Some(primary);
                 fetched_fallbacks = fallbacks;
+                fetched_backups = backups;
                 info!("Fetched endpoints.json manifest from {}", manifest_url);
                 break;
             }
@@ -496,6 +585,7 @@ impl ApiEndpointResolver {
                 });
                 guard.primary_api = Some(primary);
                 guard.fallback_apis = fetched_fallbacks;
+                guard.backup_api_urls = fetched_backups;
                 guard.active_api_base = next_active;
                 guard.fetched_at_secs = now;
                 Self::persist(&guard);
@@ -779,6 +869,46 @@ mod tests {
         assert_eq!(
             ApiEndpointResolver::classify_control_plane_source("sentra-bridge://v1/abc"),
             "sentra_bridge"
+        );
+        assert_eq!(
+            ApiEndpointResolver::classify_control_plane_source(
+                "https://abc123.supabase.co/functions/v1/sentra-backup"
+            ),
+            "supabase_aws"
+        );
+    }
+
+    #[test]
+    fn backup_api_url_preserves_path_and_blocks_unsafe_inputs() {
+        assert_eq!(
+            ApiEndpointResolver::validate_safe_backup_api_base_url(
+                "https://abc123.supabase.co/functions/v1/sentra-backup/"
+            ),
+            Some("https://abc123.supabase.co/functions/v1/sentra-backup".to_string())
+        );
+        assert_eq!(
+            ApiEndpointResolver::validate_safe_backup_api_base_url(
+                "http://abc123.supabase.co/functions/v1/sentra-backup"
+            ),
+            None
+        );
+        assert_eq!(
+            ApiEndpointResolver::validate_safe_backup_api_base_url(
+                "https://127.0.0.1/functions/v1/sentra-backup"
+            ),
+            None
+        );
+        assert_eq!(
+            ApiEndpointResolver::validate_safe_backup_api_base_url(
+                "https://abc123.supabase.co/functions/v1/sentra-backup?foo=bar"
+            ),
+            None
+        );
+        assert_eq!(
+            ApiEndpointResolver::validate_safe_backup_api_base_url(
+                "https://user:pass@abc123.supabase.co/functions/v1/sentra-backup"
+            ),
+            None
         );
     }
 }

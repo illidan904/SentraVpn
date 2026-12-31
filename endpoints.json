@@ -6,6 +6,7 @@
     "https://edge-8911a1.cyberservice.sbs",
     "https://edge-e7d62c.cyberservice.sbs"
   ],
+  "backup_api_urls": [],
   "min_supported_version": "0.0.40",
   "latest_version": "0.0.40"
 }

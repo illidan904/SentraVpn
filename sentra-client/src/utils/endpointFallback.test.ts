@@ -4,7 +4,11 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
+  classifyControlPlaneSource,
+  getBackupApiUrls,
+  getLastControlPlaneSource,
   getOrderedBackendUrls,
+  getOrderedNodeFailoverUrls,
   getStaticEdgeBaseUrl,
   isTrustedApiHost,
   markBackendUrlWorking,
@@ -13,9 +17,12 @@ import {
   refreshEndpointsFromGitHub,
   resetEndpointsCacheForTests,
   resolveActiveApiBaseUrl,
+  shouldFailoverHttpStatus,
   validateSafeApiOrigin,
+  validateSafeBackupApiBaseUrl,
 } from './endpointFallback';
 import { fetchIntelligenceSnapshot } from '../services/api';
+import { formatControlPlaneSourceBadge } from '../services/gamingEngineApi';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -225,5 +232,69 @@ test('static_edge_url is validated in endpoints manifest and fetchIntelligenceSn
 
   resetEndpointsCacheForTests();
 });
+
+test('backup_api_urls preserves Supabase path prefix, triggers failover on 1027, and formats AWS backup badge', async () => {
+  resetEndpointsCacheForTests();
+
+  const backupUrl = 'https://xyzref.supabase.co/functions/v1/sentra-backup';
+  assert.equal(validateSafeBackupApiBaseUrl(`${backupUrl}/`), backupUrl);
+  assert.equal(validateSafeBackupApiBaseUrl('http://xyzref.supabase.co/functions/v1/sentra-backup'), null);
+  assert.equal(validateSafeBackupApiBaseUrl('https://127.0.0.1/functions/v1/sentra-backup'), null);
+  assert.equal(validateSafeBackupApiBaseUrl(`${backupUrl}?foo=bar`), null);
+  assert.equal(validateSafeBackupApiBaseUrl('https://user:pass@xyzref.supabase.co/functions/v1/sentra-backup'), null);
+  assert.equal(validateSafeBackupApiBaseUrl(`${backupUrl}/../evil`), null);
+
+  assert.equal(shouldFailoverHttpStatus(429), true);
+  assert.equal(shouldFailoverHttpStatus(1027), true);
+  assert.equal(shouldFailoverHttpStatus(503), true);
+  assert.equal(shouldFailoverHttpStatus(401), false);
+
+  await refreshEndpointsFromGitHub({
+    force: true,
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          schema_version: 1,
+          updated_at: '2026-12-31T12:00:00Z',
+          primary_api: 'https://api-b56021.cyberservice.sbs',
+          fallback_apis: ['https://edge-8911a1.cyberservice.sbs'],
+          backup_api_urls: [
+            'http://insecure.supabase.co/functions/v1/sentra-backup',
+            `${backupUrl}/`,
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      ),
+  });
+
+  assert.deepEqual(getBackupApiUrls(), [backupUrl]);
+  const failoverOrder = getOrderedNodeFailoverUrls();
+  assert.equal(failoverOrder[0], 'https://api-b56021.cyberservice.sbs');
+  assert.equal(failoverOrder[failoverOrder.length - 1], backupUrl);
+
+  // Marking Supabase backup URL working records supabase_aws without pinning over Cloudflare primary
+  markBackendUrlWorking(backupUrl);
+  assert.equal(getLastControlPlaneSource(), 'supabase_aws');
+  assert.equal(resolveActiveApiBaseUrl(), 'https://api-b56021.cyberservice.sbs');
+
+  assert.equal(classifyControlPlaneSource(backupUrl), 'supabase_aws');
+  assert.equal(
+    formatControlPlaneSourceBadge(
+      { source: 'supabase_aws', active_url: backupUrl, is_fallback: true },
+      'fa'
+    ),
+    'پشتیبان AWS (Supabase)'
+  );
+  assert.equal(
+    formatControlPlaneSourceBadge(
+      { source: 'supabase_aws', active_url: backupUrl, is_fallback: true },
+      'en'
+    ),
+    'AWS Backup (Supabase)'
+  );
+
+  resetEndpointsCacheForTests();
+});
+
 
 

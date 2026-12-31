@@ -1072,7 +1072,14 @@ export interface GamingFallbackSnapshot {
 }
 
 export interface ControlPlaneStatus {
-  source: 'primary' | 'fallback_mirror' | 'jsdelivr_mirror' | 'local_cache' | 'sentra_bridge' | string;
+  source:
+    | 'primary'
+    | 'fallback_mirror'
+    | 'jsdelivr_mirror'
+    | 'local_cache'
+    | 'sentra_bridge'
+    | 'supabase_aws'
+    | string;
   active_url: string;
   is_fallback: boolean;
 }
@@ -1209,6 +1216,9 @@ export function formatControlPlaneSourceBadge(
 ): string | null {
   if (!status || !status.is_fallback || status.source === 'primary') {
     return null;
+  }
+  if (status.source === 'supabase_aws') {
+    return lang === 'fa' ? 'پشتیبان AWS (Supabase)' : 'AWS Backup (Supabase)';
   }
   if (status.source === 'sentra_bridge') {
     return lang === 'fa' ? 'مسیر اضطراری پل آفلاین (Sentra Bridge)' : 'Offline Relay (Sentra Bridge)';

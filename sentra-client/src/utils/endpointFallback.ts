@@ -15,6 +15,7 @@ export interface EndpointsManifest {
   updated_at: string;
   primary_api: string;
   fallback_apis: string[];
+  backup_api_urls?: string[];
   static_edge_url?: string;
   min_supported_version?: string;
 }
@@ -31,6 +32,7 @@ const MAX_FALLBACK_APIS = 8;
 
 let memoryCache: PersistedEndpointsCache | null = null;
 let inFlightRefresh: Promise<string[]> | null = null;
+let lastControlPlaneSource: string | null = null;
 
 function isPrivateOrBlockedHostname(rawHost: string): boolean {
   const host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
@@ -92,6 +94,74 @@ export function validateSafeApiOrigin(rawUrl: unknown): string | null {
 }
 
 /**
+ * Validates a backup API base URL (e.g. Supabase Edge Function URL with a path prefix such as
+ * `https://<ref>.supabase.co/functions/v1/sentra-backup`). Enforces HTTPS, no embedded
+ * credentials, public non-private hostname, and no query/hash while preserving the pathname.
+ */
+export function validateSafeBackupApiBaseUrl(rawUrl: unknown): string | null {
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 512) return null;
+  const lowerTrimmed = trimmed.toLowerCase();
+  if (
+    trimmed.includes('..') ||
+    trimmed.includes('\\') ||
+    lowerTrimmed.includes('%2e') ||
+    lowerTrimmed.includes('%5c')
+  ) {
+    return null;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+
+  if (parsed.protocol !== 'https:') return null;
+  if (parsed.username || parsed.password) return null;
+  if (parsed.search || parsed.hash) return null;
+  if (isPrivateOrBlockedHostname(parsed.hostname)) return null;
+
+  const rawPath = parsed.pathname || '';
+  if (rawPath.includes('..') || rawPath.includes('\\') || rawPath.includes('//')) {
+    return null;
+  }
+  const normalizedPath = rawPath.replace(/\/+$/, '');
+  return `${parsed.origin}${normalizedPath}`;
+}
+
+export function isSupabaseBackupUrl(rawUrl: string): boolean {
+  const lower = rawUrl.trim().toLowerCase();
+  return lower.includes('.supabase.co') || lower.includes('/sentra-backup');
+}
+
+export function classifyControlPlaneSource(rawUrl: string): string {
+  const lower = rawUrl.trim().toLowerCase();
+  if (lower.startsWith('sentra-bridge://') || lower.includes('dns_txt')) {
+    return 'sentra_bridge';
+  }
+  if (isSupabaseBackupUrl(lower)) {
+    return 'supabase_aws';
+  }
+  if (lower.includes('cdn.jsdelivr.net')) {
+    return 'jsdelivr_mirror';
+  }
+  if (lower === 'local_cache') {
+    return 'local_cache';
+  }
+  if (lower.replace(/\/+$/, '') === DEFAULT_API_BASE_URL.toLowerCase().replace(/\/+$/, '')) {
+    return 'primary';
+  }
+  return 'fallback_mirror';
+}
+
+export function getLastControlPlaneSource(): string | null {
+  return lastControlPlaneSource;
+}
+
+/**
  * Parses and strictly validates an `endpoints.json` payload fetched from GitHub Raw.
  */
 export function parseEndpointsManifest(raw: unknown): EndpointsManifest | null {
@@ -128,11 +198,22 @@ export function parseEndpointsManifest(raw: unknown): EndpointsManifest | null {
 
   const staticEdgeUrl = validateSafeApiOrigin(obj.static_edge_url) || undefined;
 
+  const rawBackups = Array.isArray(obj.backup_api_urls) ? obj.backup_api_urls : [];
+  const backupApiUrls: string[] = [];
+  for (const item of rawBackups) {
+    if (backupApiUrls.length >= MAX_FALLBACK_APIS) break;
+    const safe = validateSafeBackupApiBaseUrl(item);
+    if (safe && !backupApiUrls.includes(safe)) {
+      backupApiUrls.push(safe);
+    }
+  }
+
   return {
     schema_version: schemaVersion,
     updated_at: updatedAt,
     primary_api: effectivePrimary,
     fallback_apis: fallbackApis.filter((u) => u !== effectivePrimary),
+    backup_api_urls: backupApiUrls,
     static_edge_url: staticEdgeUrl,
     min_supported_version: minSupportedVersion,
   };
@@ -177,6 +258,7 @@ function persistCache(cache: PersistedEndpointsCache): void {
 export function resetEndpointsCacheForTests(): void {
   memoryCache = null;
   inFlightRefresh = null;
+  lastControlPlaneSource = null;
   try {
     if (typeof localStorage !== 'undefined') {
       localStorage.removeItem(ENDPOINTS_CACHE_STORAGE_KEY);
@@ -246,7 +328,24 @@ export function getStaticEdgeBaseUrl(): string | null {
 }
 
 /**
- * Returns deduplicated ordered backend URLs followed by secondary Worker origins.
+ * Returns validated independent backup API base URLs (e.g. Supabase Edge Function on AWS)
+ * with path prefixes preserved.
+ */
+export function getBackupApiUrls(): string[] {
+  const cached = loadPersistedCache();
+  const out: string[] = [];
+  for (const item of cached?.manifest.backup_api_urls || []) {
+    const safe = validateSafeBackupApiBaseUrl(item);
+    if (safe && !out.includes(safe)) {
+      out.push(safe);
+    }
+  }
+  return out;
+}
+
+/**
+ * Returns deduplicated ordered backend URLs followed by secondary Worker origins
+ * and finally independent backup API URLs (AWS/Supabase).
  */
 export function getOrderedNodeFailoverUrls(): string[] {
   const ordered = [...getOrderedBackendUrls()];
@@ -255,14 +354,19 @@ export function getOrderedNodeFailoverUrls(): string[] {
       ordered.push(secondary);
     }
   }
+  for (const backup of getBackupApiUrls()) {
+    if (!ordered.includes(backup)) {
+      ordered.push(backup);
+    }
+  }
   return ordered;
 }
 
 /**
- * HTTP status codes that trigger automatic endpoint failover (rate limit / edge saturation / 5xx).
+ * HTTP status codes that trigger automatic endpoint failover (rate limit / Cloudflare 1027 quota / 5xx).
  */
 export function shouldFailoverHttpStatus(status: number): boolean {
-  return status === 429 || (status >= 500 && status <= 599);
+  return status === 429 || status === 1027 || (status >= 500 && status <= 599);
 }
 
 /**
@@ -341,8 +445,16 @@ export function isTrustedApiHost(hostname: string): boolean {
  * Marks a backend base URL as working so subsequent requests prioritize it immediately.
  */
 export function markBackendUrlWorking(baseUrl: string): void {
+  if (isSupabaseBackupUrl(baseUrl)) {
+    // Record AWS backup usage without pinning it over Cloudflare primary domains.
+    if (validateSafeBackupApiBaseUrl(baseUrl)) {
+      lastControlPlaneSource = 'supabase_aws';
+    }
+    return;
+  }
   const safe = validateSafeApiOrigin(baseUrl);
   if (!safe) return;
+  lastControlPlaneSource = classifyControlPlaneSource(safe);
   const cached = loadPersistedCache();
   if (cached) {
     if (cached.working_api === safe) return;

@@ -297,7 +297,7 @@ impl AuthManager {
                 info!("Retrying login via GitHub fallback endpoint: {}", url);
                 match client.post(&url).json(&request_payload).send().await {
                     Ok(resp) => {
-                        if resp.status().is_server_error() {
+                        if ApiEndpointResolver::should_failover_status(resp.status()) {
                             resp_opt = Some(resp);
                             continue;
                         }

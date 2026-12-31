@@ -122,6 +122,7 @@ import {
 import {
   buildClientCompatibilityHeaders,
   computeExponentialBackoffWithJitterMs,
+  getBackupApiUrls,
   getOrderedBackendUrls,
   getOrderedNodeFailoverUrls,
   getSecondaryFallbackUrls,
@@ -669,7 +670,8 @@ async function fetchBackendJson<T>(
   if (firstAttempt.shouldRecover) {
     const refreshed = await refreshDynamicEndpoints(true);
     const secondary = getSecondaryFallbackUrls();
-    const newlyDiscovered = [...refreshed, ...secondary].filter(
+    const backups = getBackupApiUrls();
+    const newlyDiscovered = [...refreshed, ...secondary, ...backups].filter(
       (u, pos, arr) => !initialUrls.includes(u) && arr.indexOf(u) === pos
     );
     if (newlyDiscovered.length > 0) {
@@ -831,7 +833,8 @@ async function fetchBackendConfigWithEtag(
   if (firstAttempt.shouldRecover) {
     const refreshed = await refreshDynamicEndpoints(true);
     const secondary = getSecondaryFallbackUrls();
-    const newlyDiscovered = [...refreshed, ...secondary].filter(
+    const backups = getBackupApiUrls();
+    const newlyDiscovered = [...refreshed, ...secondary, ...backups].filter(
       (u, pos, arr) => !initialUrls.includes(u) && arr.indexOf(u) === pos
     );
     if (newlyDiscovered.length > 0) {
