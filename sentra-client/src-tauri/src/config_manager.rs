@@ -1921,7 +1921,7 @@ impl ConfigManager {
 
     /// Local embedded fallback Sing-box v1.14+ template (Zero-VPS compatible)
     fn get_local_fallback_template() -> Value {
-        let mut cfg = json!({
+        let cfg = json!({
             "log": {
                 "level": "info",
                 "timestamp": true
@@ -2000,8 +2000,15 @@ impl ConfigManager {
             }
         });
         #[cfg(target_os = "android")]
-        Self::strip_android_netlink_fields(&mut cfg);
-        cfg
+        {
+            let mut cfg = cfg;
+            Self::strip_android_netlink_fields(&mut cfg);
+            cfg
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            cfg
+        }
     }
 
     /// Converts an offline bridge entry (`BridgeOutboundEntry` JSON or raw sing-box outbound)

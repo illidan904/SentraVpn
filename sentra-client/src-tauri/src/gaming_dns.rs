@@ -711,12 +711,12 @@ impl GamingDnsManager {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .hide_console_window();
-            return tokio::time::timeout(Duration::from_secs(3), cmd.status())
+            tokio::time::timeout(Duration::from_secs(3), cmd.status())
                 .await
                 .ok()
                 .and_then(|r| r.ok())
                 .map(|s| s.success())
-                .unwrap_or(false);
+                .unwrap_or(false)
         }
         #[cfg(target_os = "macos")]
         {
@@ -724,12 +724,12 @@ impl GamingDnsManager {
             cmd.arg("-flushcache")
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
-            return tokio::time::timeout(Duration::from_secs(3), cmd.status())
+            tokio::time::timeout(Duration::from_secs(3), cmd.status())
                 .await
                 .ok()
                 .and_then(|r| r.ok())
                 .map(|s| s.success())
-                .unwrap_or(false);
+                .unwrap_or(false)
         }
         #[cfg(target_os = "linux")]
         {
@@ -737,12 +737,12 @@ impl GamingDnsManager {
             cmd.arg("flush-caches")
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
-            return tokio::time::timeout(Duration::from_secs(3), cmd.status())
+            tokio::time::timeout(Duration::from_secs(3), cmd.status())
                 .await
                 .ok()
                 .and_then(|r| r.ok())
                 .map(|s| s.success())
-                .unwrap_or(false);
+                .unwrap_or(false)
         }
     }
 
@@ -756,10 +756,7 @@ impl GamingDnsManager {
         app_state: &AppState,
     ) -> Result<(), String> {
         #[cfg(not(target_os = "android"))]
-        let mut flushed = false;
-
-        #[cfg(not(target_os = "android"))]
-        {
+        let flushed = {
             let _ = app_handle;
             let mut guard = self.child_process.lock().await;
             if let Some(mut child) = guard.take() {
@@ -771,8 +768,8 @@ impl GamingDnsManager {
             if cfg_path.exists() {
                 let _ = std::fs::remove_file(&cfg_path);
             }
-            flushed = Self::flush_os_dns_cache().await;
-        }
+            Self::flush_os_dns_cache().await
+        };
 
         #[cfg(target_os = "android")]
         {

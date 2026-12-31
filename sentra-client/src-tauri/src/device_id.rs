@@ -1,9 +1,13 @@
+#[cfg(target_os = "windows")]
 use crate::process_util::NoWindowCommandExt;
+#[cfg(any(target_os = "windows", target_os = "android", target_os = "macos"))]
 use std::process::Command;
 use std::sync::RwLock;
 
 const HARDWARE_SALT_WINDOWS: &str = "sentra-hw-v1:windows:";
+#[cfg(target_os = "android")]
 const HARDWARE_SALT_ANDROID: &str = "sentra-hw-v1:android:";
+#[cfg(not(any(target_os = "windows", target_os = "android")))]
 const HARDWARE_SALT_UNIX: &str = "sentra-hw-v1:unix:";
 
 static NATIVE_DEVICE_ID: RwLock<Option<String>> = RwLock::new(None);
@@ -31,7 +35,7 @@ pub fn sha256_hex(input: &[u8]) -> String {
     ];
 
     let bit_len = (input.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity(((input.len() + 9 + 63) / 64) * 64);
+    let mut padded = Vec::with_capacity((input.len() + 9).div_ceil(64) * 64);
     padded.extend_from_slice(input);
     padded.push(0x80);
     while (padded.len() % 64) != 56 {
@@ -41,12 +45,12 @@ pub fn sha256_hex(input: &[u8]) -> String {
 
     for chunk in padded.chunks_exact(64) {
         let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                chunk[i * 4],
-                chunk[i * 4 + 1],
-                chunk[i * 4 + 2],
-                chunk[i * 4 + 3],
+        for (slot, word_bytes) in w.iter_mut().take(16).zip(chunk.chunks_exact(4)) {
+            *slot = u32::from_be_bytes([
+                word_bytes[0],
+                word_bytes[1],
+                word_bytes[2],
+                word_bytes[3],
             ]);
         }
         for i in 16..64 {
@@ -59,14 +63,14 @@ pub fn sha256_hex(input: &[u8]) -> String {
         }
 
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
+        for (&k_i, &w_i) in K.iter().zip(w.iter()) {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
             let temp1 = hh
                 .wrapping_add(s1)
                 .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
+                .wrapping_add(k_i)
+                .wrapping_add(w_i);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let temp2 = s0.wrapping_add(maj);
@@ -91,9 +95,10 @@ pub fn sha256_hex(input: &[u8]) -> String {
         h[7] = h[7].wrapping_add(hh);
     }
 
+    use std::fmt::Write as _;
     let mut hex = String::with_capacity(64);
     for word in h {
-        hex.push_str(&format!("{:08x}", word));
+        let _ = write!(&mut hex, "{:08x}", word);
     }
     hex
 }

@@ -133,7 +133,6 @@ impl SidecarManager {
 }
 
 fn which_singbox() -> Option<PathBuf> {
-    use crate::process_util::NoWindowCommandExt;
 
     if let Ok(p) = std::env::var("SING_BOX_PATH") {
         let path = PathBuf::from(p);

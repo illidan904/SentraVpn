@@ -9,14 +9,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{broadcast, mpsc, Mutex};
-use tracing::{info, warn};
+use tracing::info;
 
 pub const SENTRA_BRIDGE_PREFIX: &str = "sentra-bridge://v1/";
 pub const SENTRA_LAN_PREFIX: &str = "sentra-lan://v1/";
@@ -741,12 +741,12 @@ fn sha1_digest(data: &[u8]) -> [u8; 20] {
 
     for chunk in msg.chunks_exact(64) {
         let mut w = [0u32; 80];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                chunk[i * 4],
-                chunk[i * 4 + 1],
-                chunk[i * 4 + 2],
-                chunk[i * 4 + 3],
+        for (slot, word_bytes) in w.iter_mut().take(16).zip(chunk.chunks_exact(4)) {
+            *slot = u32::from_be_bytes([
+                word_bytes[0],
+                word_bytes[1],
+                word_bytes[2],
+                word_bytes[3],
             ]);
         }
         for i in 16..80 {

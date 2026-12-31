@@ -15,7 +15,7 @@
 //!   `score = avg_ping_ms + (jitter_ms * 2.0) + (packet_loss_pct * 20.0)`.
 
 use base64::Engine;
-use blake2::{Blake2s256, Blake2sMac, Digest};
+use blake2::{Blake2s256, Blake2sMac};
 use rand::seq::SliceRandom;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -108,11 +108,11 @@ pub fn normalize_reserved_bytes(reserved: Option<&[u8]>) -> [u8; 3] {
 }
 
 fn blake2s_256(parts: &[&[u8]]) -> [u8; 32] {
-    let mut hasher = Blake2s256::new();
+    let mut hasher = <Blake2s256 as blake2::Digest>::new();
     for part in parts {
-        hasher.update(part);
+        <Blake2s256 as blake2::Digest>::update(&mut hasher, part);
     }
-    let digest = hasher.finalize();
+    let digest = <Blake2s256 as blake2::Digest>::finalize(hasher);
     let mut out = [0u8; 32];
     out.copy_from_slice(&digest);
     out
@@ -130,9 +130,9 @@ fn hmac_blake2s(key: &[u8], data: &[u8]) -> [u8; 32] {
 
     let mut ipad = [0x36u8; 64];
     let mut opad = [0x5cu8; 64];
-    for i in 0..64 {
-        ipad[i] ^= key_block[i];
-        opad[i] ^= key_block[i];
+    for ((i_byte, o_byte), &k_byte) in ipad.iter_mut().zip(opad.iter_mut()).zip(key_block.iter()) {
+        *i_byte ^= k_byte;
+        *o_byte ^= k_byte;
     }
 
     let inner = blake2s_256(&[&ipad, data]);
@@ -159,26 +159,29 @@ fn aead_chacha20poly1305_zero_nonce(
     plaintext: &[u8],
     aad: &[u8],
 ) -> Result<Vec<u8>, String> {
-    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+    use chacha20poly1305::aead::Payload;
     use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 
-    let cipher = ChaCha20Poly1305::new_from_slice(key)
+    let cipher = <ChaCha20Poly1305 as chacha20poly1305::aead::KeyInit>::new_from_slice(key)
         .map_err(|_| "Invalid ChaCha20-Poly1305 key".to_string())?;
     let nonce = Nonce::from_slice(&[0u8; 12]);
-    cipher
-        .encrypt(nonce, Payload { msg: plaintext, aad })
-        .map_err(|_| "WireGuard handshake AEAD encryption failed".to_string())
+    <ChaCha20Poly1305 as chacha20poly1305::aead::Aead>::encrypt(
+        &cipher,
+        nonce,
+        Payload { msg: plaintext, aad },
+    )
+    .map_err(|_| "WireGuard handshake AEAD encryption failed".to_string())
 }
 
 /// Computes WireGuard MAC1: keyed BLAKE2s-128(key = BLAKE2s-256("mac1----" || peer_pub), msg = packet[0..116]).
 pub fn compute_wireguard_mac1(peer_public_key: &[u8; 32], msg_prefix: &[u8]) -> [u8; 16] {
-    use blake2::digest::{consts::U16, KeyInit, Mac};
+    use blake2::digest::consts::U16;
 
     let mac1_key = blake2s_256(&[WG_LABEL_MAC1, peer_public_key]);
-    let mut mac = Blake2sMac::<U16>::new_from_slice(&mac1_key)
+    let mut mac = <Blake2sMac<U16> as blake2::digest::KeyInit>::new_from_slice(&mac1_key)
         .expect("32-byte key is valid for Blake2sMac");
-    mac.update(msg_prefix);
-    let result = mac.finalize().into_bytes();
+    <Blake2sMac<U16> as blake2::digest::Mac>::update(&mut mac, msg_prefix);
+    let result = <Blake2sMac<U16> as blake2::digest::Mac>::finalize(mac).into_bytes();
     let mut out = [0u8; 16];
     out.copy_from_slice(&result);
     out
@@ -706,5 +709,26 @@ mod tests {
         assert_eq!(pool.len(), 12);
         assert_eq!(pool[0].to_string(), "162.159.192.7:2408");
         assert!(pool.iter().all(|a| is_public_ip(a.ip())));
+    }
+
+    #[test]
+    fn blake2s_and_mac1_disambiguated_calls_match_rfc7693_and_vary_with_key() {
+        // RFC 7693 BLAKE2s-256("abc") known test vector
+        let digest = blake2s_256(&[b"abc"]);
+        let expected_abc: [u8; 32] = [
+            0x50, 0x8c, 0x5e, 0x8c, 0x32, 0x7c, 0x14, 0xe2, 0xe1, 0xa7, 0x2b, 0xa3, 0x4e, 0xeb,
+            0x45, 0x2f, 0x37, 0x45, 0x8b, 0x20, 0x9e, 0xd6, 0x3a, 0x29, 0x4d, 0x99, 0x9b, 0x4c,
+            0x86, 0x67, 0x59, 0x82,
+        ];
+        assert_eq!(digest, expected_abc);
+
+        let peer_a = [0x42u8; 32];
+        let peer_b = [0x43u8; 32];
+        let mac_a1 = compute_wireguard_mac1(&peer_a, b"wireguard-prefix");
+        let mac_a2 = compute_wireguard_mac1(&peer_a, b"wireguard-prefix");
+        let mac_b = compute_wireguard_mac1(&peer_b, b"wireguard-prefix");
+        assert_eq!(mac_a1, mac_a2);
+        assert_ne!(mac_a1, mac_b);
+        assert_ne!(mac_a1, [0u8; 16]);
     }
 }

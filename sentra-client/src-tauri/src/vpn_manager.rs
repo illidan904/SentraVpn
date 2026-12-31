@@ -800,6 +800,7 @@ impl VpnManager {
     }
 
     #[cfg(not(target_os = "android"))]
+    #[allow(clippy::too_many_arguments)]
     async fn try_spawn_sysproxy_fallback(
         bin_path: &std::path::Path,
         app_dir: &std::path::Path,
@@ -2498,14 +2499,14 @@ impl VpnManager {
                                     }
 
                                     // 5 seconds elapsed cleanly with core still running -> promote candidate -> last_known_good_config.json
-                                    if running_arc.load(Ordering::SeqCst) {
-                                        if let Ok(_) = crate::config_manager::ConfigManager::promote_candidate_to_last_known_good(&app_dir_clone) {
-                                            TelemetryService::emit_log(
-                                                &handle_clone,
-                                                "INFO",
-                                                "[Core] Candidate sing-box config passed 5s stability check and promoted to last_known_good_config.json.",
-                                            );
-                                        }
+                                    if running_arc.load(Ordering::SeqCst)
+                                        && crate::config_manager::ConfigManager::promote_candidate_to_last_known_good(&app_dir_clone).is_ok()
+                                    {
+                                        TelemetryService::emit_log(
+                                            &handle_clone,
+                                            "INFO",
+                                            "[Core] Candidate sing-box config passed 5s stability check and promoted to last_known_good_config.json.",
+                                        );
                                     }
                                 });
                             }
@@ -3560,10 +3561,12 @@ mod tests {
 
         // Even with severe_filtering & mux_padding=true, multiplex must still NEVER be force-injected,
         // while explicit tls_fragment emits strictly boolean `fragment: true`
-        let mut explicit_dpi = crate::state::AntiDpiSettings::default();
-        explicit_dpi.preset = "severe_filtering".to_string();
-        explicit_dpi.tls_fragment = true;
-        explicit_dpi.mux_padding = true;
+        let explicit_dpi = crate::state::AntiDpiSettings {
+            preset: "severe_filtering".to_string(),
+            tls_fragment: true,
+            mux_padding: true,
+            ..Default::default()
+        };
         VpnManager::apply_anti_dpi_settings(&mut cfg, &explicit_dpi);
         crate::config_manager::ConfigManager::sanitize_singbox_config(&mut cfg);
 
