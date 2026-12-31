@@ -167,8 +167,9 @@ func main() {
 	probeOpts.AllowFallback = *allowFallback
 
 	topNodes, metrics := ProbeCandidates(ctx, resolvedSingbox, candidates, probeOpts)
-	fmt.Printf("[sentra-harvester-go] Probe complete: sing-box=%d, fallback=%d (triggered=%v), sanctioned=%d, ranked=%d.\n",
-		metrics.SingboxPassed, metrics.FallbackPassed, metrics.FallbackTriggered, metrics.SanctionedBlocked, len(topNodes))
+	topNodes, metrics.GamingUDPQualified = QualifyGamingUDPNodes(ctx, resolvedSingbox, topNodes, probeOpts)
+	fmt.Printf("[sentra-harvester-go] Probe complete: sing-box=%d, fallback=%d (triggered=%v), sanctioned=%d, ranked=%d, gaming_udp=%d.\n",
+		metrics.SingboxPassed, metrics.FallbackPassed, metrics.FallbackTriggered, metrics.SanctionedBlocked, len(topNodes), metrics.GamingUDPQualified)
 
 	checkedAt := time.Now().UTC().Format(time.RFC3339)
 	summary := PipelineSummary{

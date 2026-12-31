@@ -1057,6 +1057,8 @@ impl VpnManager {
         use_warp: bool,
         selected_outbound_id: Option<&str>,
         personal_uri: Option<&str>,
+        preferred_warp_endpoint: Option<&str>,
+        gaming_node_id: Option<&str>,
     ) -> Result<Value, String> {
         let client = crate::api_endpoint_resolver::ApiEndpointResolver::build_control_plane_client(6, 12)
             .map_err(|e| format!("خطا در ساخت کلاینت HTTP: {}", e))?;
@@ -1105,11 +1107,23 @@ impl VpnManager {
                 request_body["personal_uri"] = json!(uri.trim());
             }
         }
+        if let Some(warp_ep) = preferred_warp_endpoint {
+            if !warp_ep.trim().is_empty() {
+                request_body["preferred_warp_endpoint"] = json!(warp_ep.trim());
+            }
+        }
+        if let Some(g_node) = gaming_node_id {
+            if !g_node.trim().is_empty() {
+                request_body["gaming_node_id"] = json!(g_node.trim());
+            }
+        }
 
         let cache_key = format!(
-            "{}:{}",
+            "{}:{}:{}:{}",
             selected_mode,
-            selected_location.unwrap_or("auto")
+            selected_location.unwrap_or("auto"),
+            preferred_warp_endpoint.unwrap_or(""),
+            gaming_node_id.unwrap_or("")
         );
         let cache_path =
             crate::auth::AuthManager::app_data_dir().join("last_healthy_singbox_cache.json");
@@ -1739,6 +1753,8 @@ impl VpnManager {
             routing_mode,
             selected_outbound_id,
             selected_personal_uri,
+            preferred_warp_endpoint,
+            gaming_node_id,
             auto_reconnect,
             relay_mode,
             imported_relays,
@@ -1759,6 +1775,8 @@ impl VpnManager {
                 s.routing_mode.clone(),
                 s.selected_outbound_id.clone(),
                 s.selected_personal_uri.clone(),
+                s.preferred_warp_endpoint.clone(),
+                s.gaming_node_id.clone(),
                 s.auto_reconnect,
                 s.relay_mode,
                 s.imported_bridge_relays.clone(),
@@ -1883,6 +1901,8 @@ impl VpnManager {
             use_warp,
             selected_outbound_id.as_deref(),
             selected_personal_uri.as_deref(),
+            preferred_warp_endpoint.as_deref(),
+            gaming_node_id.as_deref(),
         ).await {
             Ok(cfg) => cfg,
             Err(e) => {

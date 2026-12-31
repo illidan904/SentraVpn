@@ -58,13 +58,25 @@ export interface RankedWazeTarget {
 
 export interface GamingWazeRecommendationResponse {
   success: true;
+  ok: true;
+  isp: string;
   isp_key: string;
   isp_name_fa: string;
+  game: string;
   game_id: string;
+  mode?: GamingTelemetryMode | 'all';
   window_minutes: number;
   storage: 'upstash' | 'memory' | 'static_default';
+  source: 'live_telemetry' | 'static_fallback';
   recommended_dns: RankedWazeTarget | null;
   recommended_wireguard: RankedWazeTarget | null;
+  recommended: Array<
+    RankedWazeTarget & {
+      id: string;
+      dns_id: string;
+      samples: number;
+    }
+  >;
   dns_rankings: RankedWazeTarget[];
   wireguard_rankings: RankedWazeTarget[];
 }
@@ -287,19 +299,25 @@ export function validateGamingTelemetryBody(
   }
   const obj = raw as Record<string, unknown>;
   const modeRaw = String(obj.mode || '').trim().toLowerCase();
-  if (modeRaw !== 'dns' && modeRaw !== 'wireguard') {
+  const normalizedMode: GamingTelemetryMode | null =
+    modeRaw === 'dns' || modeRaw === 'smart_dns' || modeRaw === 'auth_only'
+      ? 'dns'
+      : modeRaw === 'wireguard' || modeRaw === 'gaming_wireguard' || modeRaw === 'warp'
+        ? 'wireguard'
+        : null;
+  if (!normalizedMode) {
     return { ok: false, error: 'mode must be "dns" or "wireguard".' };
   }
-  const ispKey = sanitizeTelemetryKey(obj.isp_key, '');
-  const gameId = sanitizeTelemetryKey(obj.game_id, '');
-  const targetId = sanitizeTelemetryKey(obj.target_id, '');
+  const ispKey = sanitizeTelemetryKey(obj.isp_key ?? obj.isp, '');
+  const gameId = sanitizeTelemetryKey(obj.game_id ?? obj.game, '');
+  const targetId = sanitizeTelemetryKey(obj.target_id ?? obj.dns_id ?? obj.node_id, '');
   if (!ispKey || !gameId || !targetId) {
     return { ok: false, error: 'isp_key, game_id, and target_id are required.' };
   }
 
-  const avgPing = Number(obj.avg_ping_ms);
-  const jitter = Number(obj.jitter_ms);
-  const loss = Number(obj.packet_loss_pct);
+  const avgPing = Number(obj.avg_ping_ms ?? obj.ping_ms);
+  const jitter = Number(obj.jitter_ms ?? 0);
+  const loss = Number(obj.packet_loss_pct ?? obj.loss_pct ?? 0);
   if (
     !Number.isFinite(avgPing) ||
     avgPing < 0 ||
@@ -319,12 +337,12 @@ export function validateGamingTelemetryBody(
     value: {
       isp_key: ispKey,
       game_id: gameId,
-      mode: modeRaw,
+      mode: normalizedMode,
       target_id: targetId,
       avg_ping_ms: Math.round(avgPing * 10) / 10,
       jitter_ms: Math.round(jitter * 10) / 10,
       packet_loss_pct: Math.round(loss * 10) / 10,
-      success: Boolean(obj.success),
+      success: obj.success !== false,
     },
   };
 }
@@ -373,7 +391,8 @@ export async function getGamingWazeRecommendations(
   env: Env,
   ispKeyRaw: string,
   gameIdRaw: string,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  requestedMode: GamingTelemetryMode | 'all' = 'all'
 ): Promise<GamingWazeRecommendationResponse> {
   const ispKey = sanitizeTelemetryKey(ispKeyRaw, 'adaptive_unknown');
   const gameId = sanitizeTelemetryKey(gameIdRaw, 'all');
@@ -398,15 +417,30 @@ export async function getGamingWazeRecommendations(
         ? 'memory'
         : 'static_default';
 
+  const primaryList = requestedMode === 'wireguard' ? wgRankings : dnsRankings;
+  const hasLivePrimary =
+    requestedMode === 'wireguard' ? liveWg.length > 0 : liveDns.length > 0;
+
   return {
     success: true,
+    ok: true,
+    isp: ispKey,
     isp_key: ispKey,
     isp_name_fa: ispNameFa,
+    game: gameId,
     game_id: gameId,
+    mode: requestedMode,
     window_minutes: Math.round(GAMING_WAZE_WINDOW_TTL_SEC / 60),
     storage,
+    source: hasLivePrimary ? 'live_telemetry' : 'static_fallback',
     recommended_dns: dnsRankings[0] || null,
     recommended_wireguard: wgRankings[0] || null,
+    recommended: primaryList.map((entry) => ({
+      ...entry,
+      id: entry.target_id,
+      dns_id: entry.target_id,
+      samples: entry.sample_count,
+    })),
     dns_rankings: dnsRankings,
     wireguard_rankings: wgRankings,
   };
@@ -479,6 +513,13 @@ export async function handleGetGamingRecommendations(
 ): Promise<Response> {
   const isp = url.searchParams.get('isp') || url.searchParams.get('isp_key') || 'adaptive_unknown';
   const game = url.searchParams.get('game') || url.searchParams.get('game_id') || 'all';
-  const report = await getGamingWazeRecommendations(env, isp, game);
+  const rawMode = (url.searchParams.get('mode') || '').trim().toLowerCase();
+  const mode: GamingTelemetryMode | 'all' =
+    rawMode === 'wireguard' || rawMode === 'gaming_wireguard'
+      ? 'wireguard'
+      : rawMode === 'dns' || rawMode === 'smart_dns'
+        ? 'dns'
+        : 'all';
+  const report = await getGamingWazeRecommendations(env, isp, game, Date.now(), mode);
   return telemetryJson(report, 200, { 'Cache-Control': 'public, max-age=30' });
 }

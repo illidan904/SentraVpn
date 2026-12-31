@@ -37,6 +37,9 @@ export interface TursoHarvestedNodeUpsert {
   quality_score: number;
   health_score: number;
   verified_at: string;
+  is_gaming_udp?: boolean;
+  packet_loss_pct?: number;
+  gaming_region?: string | null;
 }
 
 export interface TursoTelegramSourceRow {
@@ -1053,7 +1056,7 @@ export async function syncHarvestedNodesToTurso(
             ?, ?, ?, ?, ?,
             ?, ?,
             'active', 1, 0,
-            1, 1, 0, 0,
+            1, 1, ?, 0,
             ?, ?, ?
           )`
         )
@@ -1083,6 +1086,7 @@ export async function syncHarvestedNodesToTurso(
           node.speed_score,
           node.quality_score,
           node.health_score,
+          node.is_gaming_udp ? 1 : 0,
           node.verified_at,
           node.verified_at,
           meta.checkedAtIso
@@ -1116,6 +1120,7 @@ export async function syncHarvestedNodesToTurso(
                 speed_score = excluded.speed_score,
                 quality_score = excluded.quality_score,
                 health_score = excluded.health_score,
+                allow_gaming = excluded.allow_gaming,
                 status = 'active',
                 consecutive_passes = harvested_nodes.consecutive_passes + 1,
                 consecutive_failures = 0,

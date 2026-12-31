@@ -373,15 +373,23 @@ export async function isDeviceTrustedForSubscription(
   return Number(row.is_trusted || 0) === 1 && Number(row.is_active || 0) === 1 && !row.revoked_at;
 }
 
-function isDeviceSessionStale(row: Pick<RawDeviceSessionRow, 'last_seen_at'>, nowMs = Date.now()): boolean {
+function isDeviceRowRevoked(row: Pick<RawDeviceSessionRow, 'revoked_at'>): boolean {
+  return Boolean(row.revoked_at && String(row.revoked_at).trim().length > 0);
+}
+
+function isDeviceSessionStale(
+  row: { last_seen_at?: string | null; created_at?: string | null },
+  nowMs = Date.now()
+): boolean {
   const seenMs = parseSqliteTimestampMs(row.last_seen_at);
-  if (!Number.isFinite(seenMs)) return false;
-  return nowMs - seenMs > STALE_DEVICE_SESSION_MS;
+  const referenceMs = Number.isFinite(seenMs) ? seenMs : parseSqliteTimestampMs(row.created_at);
+  if (!Number.isFinite(referenceMs)) return false;
+  return nowMs - referenceMs > STALE_DEVICE_SESSION_MS;
 }
 
 /**
- * Marks device sessions inactive when they have been unseen for > 30 days.
- * Keeps active device lists clean and prevents stale rows from causing inflated device counts.
+ * Marks device sessions inactive when they have been revoked or unseen for > 30 days.
+ * Keeps active device lists clean and prevents ghost/stale rows from locking out valid logins.
  */
 export async function pruneStaleDeviceSessions(
   db: D1Database,
@@ -391,15 +399,15 @@ export async function pruneStaleDeviceSessions(
   await ensureSchemaColumns(db);
   const res = await db
     .prepare(
-      `SELECT id, last_seen_at
+      `SELECT id, last_seen_at, created_at, revoked_at
        FROM device_sessions
-       WHERE subscription_id = ? AND is_active = 1 AND revoked_at IS NULL`
+       WHERE subscription_id = ? AND is_active = 1`
     )
     .bind(subscriptionId)
-    .all<{ id: number; last_seen_at: string }>();
+    .all<{ id: number; last_seen_at: string | null; created_at: string | null; revoked_at: string | null }>();
 
   const staleIds = (res.results || [])
-    .filter((row) => isDeviceSessionStale(row, nowMs))
+    .filter((row) => isDeviceRowRevoked(row) || isDeviceSessionStale(row, nowMs))
     .map((row) => Number(row.id));
 
   for (const id of staleIds) {
@@ -415,6 +423,72 @@ export async function pruneStaleDeviceSessions(
   return staleIds.length;
 }
 
+async function freeDeviceSlotsIfNeeded(
+  db: D1Database,
+  subscriptionId: number,
+  activeRows: RawDeviceSessionRow[],
+  maxDevices: number,
+  metaOs: string,
+  evictOldestWhenFull: boolean
+): Promise<{ remainingRows: RawDeviceSessionRow[]; prunedLegacyCount: number }> {
+  let rows = activeRows;
+  let prunedLegacyCount = 0;
+
+  if (rows.length >= maxDevices) {
+    // 1. Identify stale legacy rows (excluding explicitly trusted web/app devices), preferring same-OS oldest rows first
+    const legacyCandidates = rows
+      .filter(
+        (row) =>
+          Number(row.is_trusted || 0) !== 1 &&
+          isLegacyVersionOrDeviceId(row.app_version || row.client_version, row.device_identifier)
+      )
+      .sort((a, b) => {
+        const aSameOs = a.os === metaOs ? 0 : 1;
+        const bSameOs = b.os === metaOs ? 0 : 1;
+        if (aSameOs !== bSameOs) return aSameOs - bSameOs;
+        return parseSqliteTimestampMs(a.last_seen_at) - parseSqliteTimestampMs(b.last_seen_at);
+      });
+
+    const slotsToFree = rows.length - maxDevices + 1;
+    const toDelete = legacyCandidates.slice(0, slotsToFree);
+
+    for (const stale of toDelete) {
+      await db
+        .prepare(`DELETE FROM device_sessions WHERE id = ? AND subscription_id = ?`)
+        .bind(stale.id, subscriptionId)
+        .run();
+      prunedLegacyCount += 1;
+    }
+
+    if (prunedLegacyCount > 0) {
+      const deletedIds = new Set(toDelete.map((r) => r.id));
+      rows = rows.filter((r) => !deletedIds.has(r.id));
+    }
+  }
+
+  // 2. Authorized synthetic QA bypass: evict oldest slot(s) so the deterministic QA device stays <= maxDevices
+  if (evictOldestWhenFull && rows.length >= maxDevices) {
+    const slotsToEvict = rows.length - maxDevices + 1;
+    const toEvict = [...rows]
+      .sort((a, b) => parseSqliteTimestampMs(a.last_seen_at) - parseSqliteTimestampMs(b.last_seen_at))
+      .slice(0, slotsToEvict);
+    for (const oldRow of toEvict) {
+      await db
+        .prepare(
+          `UPDATE device_sessions
+           SET is_active = 0
+           WHERE id = ? AND subscription_id = ?`
+        )
+        .bind(oldRow.id, subscriptionId)
+        .run();
+    }
+    const evictedIds = new Set(toEvict.map((r) => r.id));
+    rows = rows.filter((r) => !evictedIds.has(r.id));
+  }
+
+  return { remainingRows: rows, prunedLegacyCount };
+}
+
 export async function listSubscriptionDevices(
   db: D1Database,
   subscriptionId: number,
@@ -427,13 +501,13 @@ export async function listSubscriptionDevices(
       `SELECT id, subscription_id, device_identifier, device_name, os, client_version, app_version,
               is_active, is_trusted, subscription_code, platform, user_agent, session_token, revoked_at, last_seen_at, created_at
        FROM device_sessions
-       WHERE subscription_id = ? AND is_active = 1 AND revoked_at IS NULL
+       WHERE subscription_id = ? AND is_active = 1 AND (revoked_at IS NULL OR TRIM(revoked_at) = '')
        ORDER BY last_seen_at DESC, id DESC`
     )
     .bind(subscriptionId)
     .all<RawDeviceSessionRow>();
 
-  const rows = (res.results || []).filter((r) => !isDeviceSessionStale(r));
+  const rows = (res.results || []).filter((r) => !isDeviceRowRevoked(r) && !isDeviceSessionStale(r));
   const cap = resolveStrictMaxDevices(maxLimit);
 
   // Self-heal historical over-cap active rows (e.g. legacy "20 of 3" overflow) by deactivating oldest excess rows
@@ -466,6 +540,7 @@ export async function registerOrUpdateDeviceSession(
     clearRevoked?: boolean;
     isTrusted?: boolean;
     subscriptionCode?: string | null;
+    evictOldestWhenFull?: boolean;
   }
 ): Promise<RegisterDeviceResult> {
   const maxDevices = resolveStrictMaxDevices(sub.max_concurrent_devices);
@@ -488,6 +563,8 @@ export async function registerOrUpdateDeviceSession(
     (options?.subscriptionCode ?? meta.subscriptionCode ?? sub.connect_code ?? null) || null;
   const effectivePlatform = (meta.platform || meta.os || 'desktop').slice(0, 32);
   const effectiveUa = meta.userAgent ? meta.userAgent.slice(0, 256) : null;
+  const enforceLimit = options?.enforceLimit !== false;
+  const evictOldestWhenFull = options?.evictOldestWhenFull === true;
 
   const existing = await db
     .prepare(
@@ -501,7 +578,8 @@ export async function registerOrUpdateDeviceSession(
     .first<RawDeviceSessionRow>();
 
   if (existing) {
-    if (existing.revoked_at && !options?.clearRevoked) {
+    const existingRevoked = isDeviceRowRevoked(existing);
+    if (existingRevoked && !options?.clearRevoked) {
       return {
         allowed: false,
         action: 'rejected',
@@ -510,6 +588,47 @@ export async function registerOrUpdateDeviceSession(
         maxDevices,
         prunedLegacyCount: 0,
       };
+    }
+
+    const isExistingAlreadyActive = Number(existing.is_active || 0) === 1 && !existingRevoked;
+    let prunedLegacyCount = 0;
+
+    // If this row was previously logged out, revoked, or pruned as stale, reactivating it consumes a slot:
+    // enforce the 3-device limit against OTHER active devices so inactive rows cannot bypass the cap.
+    if (!isExistingAlreadyActive && enforceLimit) {
+      const otherActiveRes = await db
+        .prepare(
+          `SELECT id, subscription_id, device_identifier, device_name, os, client_version, app_version,
+                  is_active, is_trusted, session_token, revoked_at, last_seen_at, created_at
+           FROM device_sessions
+           WHERE subscription_id = ? AND is_active = 1 AND (revoked_at IS NULL OR TRIM(revoked_at) = '') AND id != ?
+           ORDER BY last_seen_at ASC, id ASC`
+        )
+        .bind(sub.id, existing.id)
+        .all<RawDeviceSessionRow>();
+      const rawOtherActive = (otherActiveRes.results || []).filter(
+        (r) => !isDeviceRowRevoked(r) && !isDeviceSessionStale(r)
+      );
+      const freed = await freeDeviceSlotsIfNeeded(
+        db,
+        sub.id,
+        rawOtherActive,
+        maxDevices,
+        meta.os,
+        evictOldestWhenFull
+      );
+      prunedLegacyCount = freed.prunedLegacyCount;
+      if (freed.remainingRows.length >= maxDevices) {
+        return {
+          allowed: false,
+          action: 'rejected',
+          code: 'MAX_DEVICES_REACHED',
+          activeCount: freed.remainingRows.length,
+          maxDevices,
+          prunedLegacyCount,
+          activeDevices: [...freed.remainingRows].reverse().map(mapDeviceRowToSummary),
+        };
+      }
     }
 
     const nextSessionToken = options?.issueSessionToken
@@ -521,7 +640,7 @@ export async function registerOrUpdateDeviceSession(
         ? 1
         : options?.isTrusted === false
         ? 0
-        : options?.clearRevoked && existing.revoked_at
+        : options?.clearRevoked && existingRevoked
         ? 0
         : prevTrusted
         ? 1
@@ -529,7 +648,7 @@ export async function registerOrUpdateDeviceSession(
     const prevVersion = existing.app_version || existing.client_version || '1.0.0';
     const metadataChanged =
       Boolean(options?.issueSessionToken) ||
-      Boolean(options?.clearRevoked && existing.revoked_at) ||
+      Boolean(options?.clearRevoked && existingRevoked) ||
       (options?.isTrusted !== undefined && nextTrustedInt !== Number(existing.is_trusted || 0)) ||
       existing.is_active !== 1 ||
       existing.device_name !== meta.deviceName ||
@@ -581,7 +700,9 @@ export async function registerOrUpdateDeviceSession(
 
     const activeRow = await db
       .prepare(
-        `SELECT COUNT(*) AS cnt FROM device_sessions WHERE subscription_id = ? AND is_active = 1 AND revoked_at IS NULL`
+        `SELECT COUNT(*) AS cnt
+         FROM device_sessions
+         WHERE subscription_id = ? AND is_active = 1 AND (revoked_at IS NULL OR TRIM(revoked_at) = '')`
       )
       .bind(sub.id)
       .first<{ cnt: number }>();
@@ -591,58 +712,34 @@ export async function registerOrUpdateDeviceSession(
       action: 'updated',
       activeCount: Number(activeRow?.cnt ?? 1),
       maxDevices,
-      prunedLegacyCount: 0,
+      prunedLegacyCount,
       sessionRowId: Number(existing.id),
       sessionToken: nextSessionToken,
     };
   }
 
-  // New device_id for this subscription: check slot limit and auto-prune stale legacy slots if needed
+  // New device_id for this subscription: check active non-revoked, non-stale slots and prune legacy slots if needed
   const activeRes = await db
     .prepare(
       `SELECT id, subscription_id, device_identifier, device_name, os, client_version, app_version, is_active, is_trusted, session_token, revoked_at, last_seen_at, created_at
        FROM device_sessions
-       WHERE subscription_id = ? AND is_active = 1 AND revoked_at IS NULL
+       WHERE subscription_id = ? AND is_active = 1 AND (revoked_at IS NULL OR TRIM(revoked_at) = '')
        ORDER BY last_seen_at ASC, id ASC`
     )
     .bind(sub.id)
     .all<RawDeviceSessionRow>();
-  let activeRows = activeRes.results || [];
-  let prunedLegacyCount = 0;
+  const rawActiveRows = (activeRes.results || []).filter(
+    (r) => !isDeviceRowRevoked(r) && !isDeviceSessionStale(r)
+  );
+  const { remainingRows: activeRows, prunedLegacyCount } = await freeDeviceSlotsIfNeeded(
+    db,
+    sub.id,
+    rawActiveRows,
+    maxDevices,
+    meta.os,
+    evictOldestWhenFull
+  );
 
-  if (activeRows.length >= maxDevices) {
-    // Identify stale legacy rows (excluding explicitly trusted web/app devices), preferring same-OS oldest rows first
-    const legacyCandidates = activeRows
-      .filter(
-        (row) =>
-          Number(row.is_trusted || 0) !== 1 &&
-          isLegacyVersionOrDeviceId(row.app_version || row.client_version, row.device_identifier)
-      )
-      .sort((a, b) => {
-        const aSameOs = a.os === meta.os ? 0 : 1;
-        const bSameOs = b.os === meta.os ? 0 : 1;
-        if (aSameOs !== bSameOs) return aSameOs - bSameOs;
-        return parseSqliteTimestampMs(a.last_seen_at) - parseSqliteTimestampMs(b.last_seen_at);
-      });
-
-    const slotsToFree = activeRows.length - maxDevices + 1;
-    const toDelete = legacyCandidates.slice(0, slotsToFree);
-
-    for (const stale of toDelete) {
-      await db
-        .prepare(`DELETE FROM device_sessions WHERE id = ? AND subscription_id = ?`)
-        .bind(stale.id, sub.id)
-        .run();
-      prunedLegacyCount += 1;
-    }
-
-    if (prunedLegacyCount > 0) {
-      const deletedIds = new Set(toDelete.map((r) => r.id));
-      activeRows = activeRows.filter((r) => !deletedIds.has(r.id));
-    }
-  }
-
-  const enforceLimit = options?.enforceLimit !== false;
   if (enforceLimit && activeRows.length >= maxDevices) {
     return {
       allowed: false,

@@ -2430,6 +2430,38 @@ pub async fn start_per_game_tunnel(
     Ok(true)
 }
 
+#[tauri::command]
+pub async fn scan_gaming_warp_endpoints(
+    warp_private_key: String,
+    warp_peer_public_key: String,
+    reserved_bytes: Option<Vec<u8>>,
+    candidate_endpoints: Option<Vec<String>>,
+) -> Result<crate::warp_scanner::WarpEndpointScanReport, String> {
+    crate::warp_scanner::scan_gaming_warp_endpoints_native(
+        warp_private_key,
+        warp_peer_public_key,
+        reserved_bytes,
+        candidate_endpoints,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn set_preferred_gaming_route(
+    preferred_warp_endpoint: Option<String>,
+    gaming_node_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    let mut s = state.lock().await;
+    s.preferred_warp_endpoint = preferred_warp_endpoint
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    s.gaming_node_id = gaming_node_id
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    Ok(true)
+}
+
 #[cfg(test)]
 mod site_ping_tests {
     use super::*;

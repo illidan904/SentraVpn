@@ -9,6 +9,7 @@ import {
   GAMING_WG_QUOTA_BYTES,
   STATIC_IP_QUOTA_BYTES,
   STRICT_MAX_DEVICES,
+  isActiveUnifiedPaidSubscription,
   normalizePaidAppMode,
   resolveDualQuotaSnapshot,
   resolveStrictMaxDevices,
@@ -282,3 +283,187 @@ test('Heartbeat tracks Static IP (50GB) and Gaming WireGuard (20GB) buckets inde
     sqlite.close();
   }
 });
+
+test('Re-login with existing active device_id on 3/3 account succeeds (200), prunes stale/revoked rows, and rejects 4th device (403)', async () => {
+  const { sqlite, env } = createTestEnv();
+  try {
+    const pwHash = await hashPassword('SentraPass123!');
+    const futureIso = new Date(Date.now() + 30 * 86400 * 1000).toISOString();
+    const qaDeviceId = '5e7a0000-0000-4000-8000-000000000001';
+
+    sqlite
+      .prepare(
+        `INSERT INTO users (id, user_uuid, username, password_hash, first_name, role, status)
+         VALUES (30, 'u-reuse-30', 'reuse_user', ?, 'Reuse', 'user', 'active')`
+      )
+      .run(pwHash);
+    sqlite
+      .prepare(
+        `INSERT INTO subscriptions
+         (id, user_id, tier, plan_tier, plan_type, connect_code, token, status, max_concurrent_devices, starts_at, expires_at)
+         VALUES (30, 30, 'اشتراک جامع سنترا', 'sentra_unified', 'sentra_unified', '11223344', 'sentra_reuse_tok_30', 'active', 3, CURRENT_TIMESTAMP, ?)`
+      )
+      .run(futureIso);
+
+    // Seed 3 active trusted devices (full 3/3) + 1 revoked + 1 stale (>30d) + 1 logged-out row
+    sqlite
+      .prepare(
+        `INSERT INTO device_sessions
+         (subscription_id, device_identifier, device_name, os, app_version, is_active, is_trusted, revoked_at, last_seen_at)
+         VALUES
+           (30, ?, 'QA Chromium', 'web', '0.0.40', 1, 1, NULL, datetime('now', '-3 minutes')),
+           (30, 'win-aaaaaaaaaaaaaaaaaaaa', 'Desktop PC', 'windows', '0.0.40', 1, 1, NULL, datetime('now', '-2 minutes')),
+           (30, 'and-bbbbbbbbbbbbbbbbbbbb', 'Android Phone', 'android', '0.0.40', 1, 1, NULL, datetime('now', '-1 minutes')),
+           (30, 'win-cccccccccccccccccccc', 'Revoked Ghost', 'windows', '0.0.40', 1, 1, datetime('now', '-1 day'), datetime('now', '-1 day')),
+           (30, 'win-dddddddddddddddddddd', 'Stale 45d PC', 'windows', '0.0.40', 1, 1, NULL, datetime('now', '-45 days')),
+           (30, 'win-eeeeeeeeeeeeeeeeeeee', 'Logged Out PC', 'windows', '0.0.40', 0, 1, NULL, datetime('now', '-5 minutes'))`
+      )
+      .run(qaDeviceId);
+
+    const doLogin = (deviceId: string, ip: string, extraHeaders: Record<string, string> = {}) =>
+      routeRequest(
+        new Request('https://api.sentra.test/api/v1/auth/login', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'CF-Connecting-IP': ip,
+            'X-Device-Id': deviceId,
+            ...extraHeaders,
+          },
+          body: JSON.stringify({
+            username: 'reuse_user',
+            password: 'SentraPass123!',
+            device_id: deviceId,
+            platform: 'web',
+            app_version: '0.0.40',
+          }),
+        }),
+        { ...env, QA_BYPASS_SECRET: 'qa-test-secret-xyz' }
+      );
+
+    // 1. Re-logging in with already-active device_id on a 3/3 account MUST succeed (200) and stay at 3/3
+    const reuseRes = await doLogin(qaDeviceId, '198.51.100.11');
+    assert.equal(reuseRes.status, 200);
+    const reuseJson = (await reuseRes.json()) as any;
+    assert.equal(reuseJson.success, true);
+    assert.equal(reuseJson.subscription.active_devices_count, 3);
+    assert.equal(reuseJson.subscription.max_concurrent_devices, 3);
+
+    // 2. Previously logged-out (is_active=0) device on a full 3/3 account MUST NOT bypass the 3-device limit
+    const loggedOutRes = await doLogin('win-eeeeeeeeeeeeeeeeeeee', '198.51.100.12');
+    assert.equal(loggedOutRes.status, 403);
+    const loggedOutJson = (await loggedOutRes.json()) as any;
+    assert.equal(loggedOutJson.code, 'MAX_DEVICES_REACHED');
+
+    // 3. Genuinely new 4th device_id MUST be rejected with 403 MAX_DEVICES_REACHED
+    const fourthRes = await doLogin('5e7a0000-0000-4000-8000-000000000099', '198.51.100.13');
+    assert.equal(fourthRes.status, 403);
+    const fourthJson = (await fourthRes.json()) as any;
+    assert.equal(fourthJson.code, 'MAX_DEVICES_REACHED');
+
+    // 4. Valid X-QA-Bypass-Secret evicts oldest slot while staying strictly <= 3 active devices
+    const qaBypassRes = await doLogin('5e7a0000-0000-4000-8000-000000000077', '198.51.100.14', {
+      'X-QA-Bypass-Secret': 'qa-test-secret-xyz',
+    });
+    assert.equal(qaBypassRes.status, 200);
+    const qaBypassJson = (await qaBypassRes.json()) as any;
+    assert.equal(qaBypassJson.subscription.active_devices_count, 3);
+    assert.equal(qaBypassJson.subscription.max_concurrent_devices, 3);
+
+    // 5. Aging one active device past 30 days frees its slot automatically for a new valid device
+    sqlite
+      .prepare(
+        `UPDATE device_sessions
+         SET last_seen_at = datetime('now', '-40 days')
+         WHERE subscription_id = 30 AND device_identifier = 'and-bbbbbbbbbbbbbbbbbbbb'`
+      )
+      .run();
+    const afterStaleRes = await doLogin('5e7a0000-0000-4000-8000-000000000088', '198.51.100.15');
+    assert.equal(afterStaleRes.status, 200);
+    const afterStaleJson = (await afterStaleRes.json()) as any;
+    assert.equal(afterStaleJson.subscription.active_devices_count, 3);
+  } finally {
+    sqlite.close();
+  }
+});
+
+test('All legacy paid tiers (pro, flow_plus, gaming_dns, sentra_unified) pass POST /api/v1/auth/login seamlessly', async () => {
+  const { sqlite, env } = createTestEnv();
+  try {
+    const pwHash = await hashPassword('SentraPass123!');
+    // SQLite space-separated timestamp format (without 'T' or 'Z')
+    const futureSqlite = new Date(Date.now() + 20 * 86400 * 1000)
+      .toISOString()
+      .replace('T', ' ')
+      .slice(0, 19);
+
+    const legacyCases: Array<{
+      id: number;
+      username: string;
+      tier: string;
+      planTier: string;
+      planType: string;
+      code: string;
+    }> = [
+      { id: 41, username: 'legacy_pro', tier: 'Sentra Pro', planTier: 'pro', planType: 'pro', code: '41001122' },
+      { id: 42, username: 'legacy_flow', tier: 'Sentra Flow+', planTier: 'flow_plus', planType: 'flow_plus', code: '42001122' },
+      { id: 43, username: 'legacy_gaming', tier: 'Sentra Gaming', planTier: 'free', planType: 'gaming_dns', code: '43001122' },
+      { id: 44, username: 'unified_paid', tier: 'اشتراک جامع سنترا', planTier: 'sentra_unified', planType: 'sentra_unified', code: '44001122' },
+    ];
+
+    // Also confirm direct paid-tier evaluation accepts literal plan_tier='gaming_dns'
+    assert.equal(
+      isActiveUnifiedPaidSubscription({
+        tier: 'Sentra Lite',
+        plan_tier: 'gaming_dns',
+        plan_type: 'gaming_dns',
+        status: 'active',
+        expires_at: futureSqlite,
+        gaming_dns_expires_at: null,
+      }),
+      true
+    );
+
+    for (const c of legacyCases) {
+      sqlite
+        .prepare(
+          `INSERT INTO users (id, user_uuid, username, password_hash, first_name, role, status)
+           VALUES (?, ?, ?, ?, ?, 'user', 'active')`
+        )
+        .run(c.id, `u-legacy-${c.id}`, c.username, pwHash, c.username);
+      sqlite
+        .prepare(
+          `INSERT INTO subscriptions
+           (id, user_id, tier, plan_tier, plan_type, connect_code, token, status, max_concurrent_devices, starts_at, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'active', 3, CURRENT_TIMESTAMP, ?)`
+        )
+        .run(c.id, c.id, c.tier, c.planTier, c.planType, c.code, `tok_${c.username}`, futureSqlite);
+
+      const res = await routeRequest(
+        new Request('https://api.sentra.test/api/v1/auth/login', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'CF-Connecting-IP': `198.51.100.${c.id}`,
+          },
+          body: JSON.stringify({
+            username: c.username,
+            password: 'SentraPass123!',
+            device_id: `5e7a0000-0000-4000-8000-0000000000${c.id}`,
+            platform: 'web',
+            app_version: '0.0.40',
+          }),
+        }),
+        env
+      );
+      assert.equal(res.status, 200, `Expected 200 for legacy tier ${c.planTier}`);
+      const json = (await res.json()) as any;
+      assert.equal(json.success, true);
+      assert.equal(json.unified_tier, 'sentra_unified');
+      assert.equal(json.wg_gaming_enabled, true);
+    }
+  } finally {
+    sqlite.close();
+  }
+});
+

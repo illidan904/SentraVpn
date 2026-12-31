@@ -4,6 +4,7 @@ import {
   UNIFIED_1M_PRICE_TOMAN,
   UNIFIED_PLAN_DISPLAY_FA,
   isActiveUnifiedPaidSubscription,
+  parseSubscriptionTimestampMs,
 } from './unifiedPlan.ts';
 import type { SubscriptionRow, WgGamingNodeRow } from './types.ts';
 
@@ -36,7 +37,7 @@ export function isActivePaidSubscription(
   if (sub.status !== 'active') return false;
   const planTier = resolvePlanTier(sub);
   if (planTier !== 'pro' && planTier !== 'flow_plus') return false;
-  const expiresMs = Date.parse(sub.expires_at || '');
+  const expiresMs = parseSubscriptionTimestampMs(sub.expires_at);
   if (Number.isFinite(expiresMs) && expiresMs <= nowMs) return false;
   return true;
 }

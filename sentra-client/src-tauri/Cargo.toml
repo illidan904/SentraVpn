@@ -25,6 +25,9 @@ anyhow = "1.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ed25519-dalek = { version = "2.1", features = ["std"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+chacha20poly1305 = "0.10"
+blake2 = "0.10"
 flate2 = "1.0"
 base64 = "0.22"
 tauri-plugin-sentra-vpn = { path = "plugins/sentra-vpn" }

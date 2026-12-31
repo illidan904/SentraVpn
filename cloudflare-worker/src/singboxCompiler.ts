@@ -81,7 +81,7 @@ export const IR_SPLIT_TUNNEL_KEYWORDS = ['bank', 'shaparak'] as const;
 export function resolvePlanTier(sub: Pick<SubscriptionRow, 'tier' | 'plan_tier'>): 'free' | 'pro' | 'flow_plus' {
   const explicit = (sub.plan_tier || '').trim().toLowerCase();
   if (explicit === 'flow_plus') return 'flow_plus';
-  if (explicit === 'pro' || explicit === 'sentra_unified') return 'pro';
+  if (explicit === 'pro' || explicit === 'sentra_unified' || explicit === 'gaming_dns') return 'pro';
   if (explicit === 'free') {
     const legacy = (sub.tier || '').trim().toLowerCase();
     if (legacy.includes('flow')) return 'flow_plus';
@@ -357,7 +357,7 @@ export interface CompileClientOptions {
   onError?: (source: string, errorDetails: string) => void;
 }
 
-function resolveValidatedOutboundFromRow(
+export function resolveValidatedOutboundFromRow(
   dob: DonatedOutboundRow,
   sourceLabel: string,
   onError?: (source: string, errorDetails: string) => void

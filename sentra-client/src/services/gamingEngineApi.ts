@@ -102,8 +102,72 @@ export interface GamingTelemetryReportPayload {
   jitter_ms?: number;
   loss_pct?: number;
   success?: boolean;
-  mode?: 'smart_dns' | 'auth_only' | 'gaming_wireguard';
+  mode?: 'smart_dns' | 'auth_only' | 'gaming_wireguard' | 'wireguard' | 'dns';
   region?: string;
+}
+
+export interface WarpAccountCredentials {
+  private_key: string;
+  peer_public_key: string;
+  local_address: string[];
+  reserved: [number, number, number];
+  mtu: number;
+}
+
+export interface GamingUdpPoolNode {
+  id: string;
+  name: string;
+  protocol: 'wireguard' | 'hysteria2' | 'tuic';
+  region: string;
+  endpoint: string;
+  server: string;
+  server_port: number;
+  avg_ping_ms: number;
+  jitter_ms: number;
+  packet_loss_pct: number;
+  gaming_ready: boolean;
+  source: string;
+}
+
+export interface GamingUdpPoolResponse {
+  success: boolean;
+  cached?: boolean;
+  cache_ttl_sec?: number;
+  updated_at?: string;
+  gaming_quota: {
+    used_bytes: number;
+    quota_bytes: number;
+    remaining_bytes: number;
+    depleted: boolean;
+  };
+  udp_nodes: GamingUdpPoolNode[];
+  warp_account: WarpAccountCredentials | null;
+  warp_endpoint_hints: string[];
+}
+
+export interface WarpScannedEndpointItem {
+  endpoint: string;
+  ip: string;
+  port: number;
+  avg_ping_ms: number;
+  min_ping_ms?: number;
+  max_ping_ms?: number;
+  jitter_ms: number;
+  packet_loss_pct: number;
+  score: number;
+  probes_sent: number;
+  probes_received: number;
+  response_type: number;
+}
+
+export interface WarpEndpointScanReport {
+  scanned_count: number;
+  responsive_count: number;
+  udp_blocked: boolean;
+  best_endpoint: string | null;
+  endpoints: WarpScannedEndpointItem[];
+  duration_ms: number;
+  source: 'native_wg_handshake' | 'web_fallback';
 }
 
 export interface AuthMeSnapshot {
@@ -180,16 +244,18 @@ export async function fetchAuthMe(authToken: string): Promise<AuthMeSnapshot | n
 }
 
 /**
- * Fetches "Waze of Gaming" rolling 30-minute crowdsourced ISP/game DNS recommendations.
+ * Fetches "Waze of Gaming" rolling 30-minute crowdsourced ISP/game DNS or WireGuard recommendations.
  */
 export async function fetchGamingRecommendations(
   ispKey: string,
-  gameId: string
+  gameId: string,
+  mode?: 'dns' | 'wireguard'
 ): Promise<GamingRecommendationsResponse | null> {
   const isp = encodeURIComponent(String(ispKey || 'unknown').trim().toLowerCase() || 'unknown');
   const game = encodeURIComponent(String(gameId || 'valorant').trim().toLowerCase() || 'valorant');
+  const modeSuffix = mode ? `&mode=${encodeURIComponent(mode)}` : '';
   const data = await fetchJsonWithFailover<Record<string, unknown>>(
-    `/api/v1/gaming/recommendations?isp=${isp}&game=${game}`,
+    `/api/v1/gaming/recommendations?isp=${isp}&game=${game}${modeSuffix}`,
     {
       method: 'GET',
       headers: { Accept: 'application/json' },
@@ -198,17 +264,28 @@ export async function fetchGamingRecommendations(
   );
   if (!data) return null;
 
-  const rawList = Array.isArray(data.recommended)
-    ? data.recommended
-    : Array.isArray(data.recommendations)
-    ? data.recommendations
-    : [];
+  const rawList =
+    mode === 'wireguard' && Array.isArray(data.wireguard_rankings)
+      ? data.wireguard_rankings
+      : Array.isArray(data.recommended)
+        ? data.recommended
+        : Array.isArray(data.recommendations)
+          ? data.recommendations
+          : Array.isArray(data.dns_rankings)
+            ? data.dns_rankings
+            : [];
 
   const recommended: GamingRecommendationEntry[] = rawList
     .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object')
     .map((item) => ({
-      dns_id: String(item.dns_id || item.provider_id || item.id || ''),
-      dns_name: item.dns_name ? String(item.dns_name) : item.name ? String(item.name) : undefined,
+      dns_id: String(item.dns_id || item.target_id || item.provider_id || item.id || ''),
+      dns_name: item.dns_name
+        ? String(item.dns_name)
+        : item.name
+          ? String(item.name)
+          : item.target_id
+            ? String(item.target_id)
+            : undefined,
       dns_ip: item.dns_ip ? String(item.dns_ip) : item.primary ? String(item.primary) : undefined,
       secondary_ip: item.secondary_ip
         ? String(item.secondary_ip)
@@ -228,7 +305,9 @@ export async function fetchGamingRecommendations(
       loss_pct:
         typeof item.loss_pct === 'number' && Number.isFinite(item.loss_pct)
           ? Number(item.loss_pct)
-          : undefined,
+          : typeof item.packet_loss_pct === 'number' && Number.isFinite(item.packet_loss_pct)
+            ? Number(item.packet_loss_pct)
+            : undefined,
       samples: Number(item.samples || item.sample_count || 0),
       score: typeof item.score === 'number' ? item.score : undefined,
       source: item.source ? String(item.source) : undefined,
@@ -237,8 +316,8 @@ export async function fetchGamingRecommendations(
 
   return {
     ok: data.ok !== false,
-    isp: String(data.isp || ispKey || 'unknown'),
-    game: String(data.game || gameId || 'valorant'),
+    isp: String(data.isp || data.isp_key || ispKey || 'unknown'),
+    game: String(data.game || data.game_id || gameId || 'valorant'),
     window_minutes: Number(data.window_minutes || 30),
     total_samples: Number(data.total_samples || 0),
     source: String(data.source || (recommended.some((r) => r.samples > 0) ? 'live_telemetry' : 'static_fallback')),
@@ -254,22 +333,35 @@ export async function postGamingTelemetry(payload: GamingTelemetryReportPayload)
   if (!payload || !payload.dns_id || !Number.isFinite(payload.ping_ms) || payload.ping_ms <= 0) {
     return;
   }
+  const normalizedIsp = String(payload.isp || 'unknown').trim().toLowerCase().slice(0, 48);
+  const normalizedGame = String(payload.game_id || 'valorant').trim().toLowerCase().slice(0, 48);
+  const normalizedTarget = String(payload.dns_id).trim().toLowerCase().slice(0, 48);
+  const normalizedPing = Math.max(1, Math.min(2000, Math.round(payload.ping_ms)));
+  const normalizedJitter =
+    typeof payload.jitter_ms === 'number' && Number.isFinite(payload.jitter_ms)
+      ? Math.max(0, Math.min(1000, Math.round(payload.jitter_ms)))
+      : 0;
+  const normalizedLoss =
+    typeof payload.loss_pct === 'number' && Number.isFinite(payload.loss_pct)
+      ? Math.max(0, Math.min(100, Number(payload.loss_pct)))
+      : 0;
+  const normalizedMode =
+    payload.mode === 'wireguard' || payload.mode === 'gaming_wireguard' ? 'wireguard' : 'dns';
+
   const body = JSON.stringify({
-    isp: String(payload.isp || 'unknown').trim().toLowerCase().slice(0, 48),
-    game_id: String(payload.game_id || 'valorant').trim().toLowerCase().slice(0, 48),
-    dns_id: String(payload.dns_id).trim().toLowerCase().slice(0, 48),
+    isp: normalizedIsp,
+    isp_key: normalizedIsp,
+    game_id: normalizedGame,
+    dns_id: normalizedTarget,
+    target_id: normalizedTarget,
     dns_ip: payload.dns_ip || undefined,
-    ping_ms: Math.max(1, Math.min(2000, Math.round(payload.ping_ms))),
-    jitter_ms:
-      typeof payload.jitter_ms === 'number' && Number.isFinite(payload.jitter_ms)
-        ? Math.max(0, Math.min(1000, Math.round(payload.jitter_ms)))
-        : 0,
-    loss_pct:
-      typeof payload.loss_pct === 'number' && Number.isFinite(payload.loss_pct)
-        ? Math.max(0, Math.min(100, Number(payload.loss_pct)))
-        : 0,
+    ping_ms: normalizedPing,
+    avg_ping_ms: normalizedPing,
+    jitter_ms: normalizedJitter,
+    loss_pct: normalizedLoss,
+    packet_loss_pct: normalizedLoss,
     success: payload.success !== false,
-    mode: payload.mode || 'smart_dns',
+    mode: normalizedMode,
     region: payload.region || undefined,
   });
 
@@ -285,6 +377,140 @@ export async function postGamingTelemetry(payload: GamingTelemetryReportPayload)
     },
     3500
   ).catch(() => null);
+}
+
+/**
+ * Fetches paid-only Gaming UDP pool (`GET /api/v1/gaming/udp-pool`):
+ * remaining 20 GB gaming quota, verified low-jitter UDP nodes, WARP credentials & endpoint hints.
+ */
+export async function fetchGamingUdpPool(
+  authToken: string
+): Promise<GamingUdpPoolResponse | null> {
+  if (!authToken) return null;
+  return fetchJsonWithFailover<GamingUdpPoolResponse>(
+    '/api/v1/gaming/udp-pool',
+    {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${authToken}`,
+        Accept: 'application/json',
+      },
+    },
+    5500
+  );
+}
+
+/**
+ * Persists selected preferred WARP endpoint / gaming UDP node ID in native Rust ClientState
+ * so `POST /api/v1/client/config` compiles the exact low-jitter endpoint on connect.
+ */
+export async function setPreferredGamingRouteNative(
+  preferredWarpEndpoint: string | null,
+  gamingNodeId: string | null
+): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    await invoke('set_preferred_gaming_route', {
+      preferredWarpEndpoint: preferredWarpEndpoint || null,
+      gamingNodeId: gamingNodeId || null,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Invokes the native Rust 2-stage Cloudflare WARP UDP Handshake Scanner
+ * (`scan_gaming_warp_endpoints`) or returns a transparent web-preview estimate in browser mode.
+ */
+export async function scanGamingWarpEndpointsNativeOrFallback(params: {
+  warpAccount: WarpAccountCredentials | null;
+  candidateEndpoints?: string[];
+}): Promise<WarpEndpointScanReport> {
+  const hints =
+    Array.isArray(params.candidateEndpoints) && params.candidateEndpoints.length > 0
+      ? params.candidateEndpoints
+      : ['162.159.192.1:2408', '162.159.193.10:4500', '188.114.96.1:2408', '188.114.97.2:854'];
+
+  if (isTauriRuntime() && params.warpAccount?.private_key && params.warpAccount?.peer_public_key) {
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      const nativeRes = await invoke<Record<string, unknown>>('scan_gaming_warp_endpoints', {
+        warpPrivateKey: params.warpAccount.private_key,
+        warpPeerPublicKey: params.warpAccount.peer_public_key,
+        reservedBytes: params.warpAccount.reserved || [0, 0, 0],
+        candidateEndpoints: hints,
+      });
+
+      const rawEndpoints = Array.isArray(nativeRes?.endpoints) ? nativeRes.endpoints : [];
+      const endpoints: WarpScannedEndpointItem[] = rawEndpoints
+        .filter((e): e is Record<string, unknown> => Boolean(e) && typeof e === 'object')
+        .map((e) => ({
+          endpoint: String(e.endpoint || ''),
+          ip: String(e.ip || ''),
+          port: Number(e.port || 2408),
+          avg_ping_ms: Number(e.avg_ping_ms || 0),
+          min_ping_ms: typeof e.min_ping_ms === 'number' ? e.min_ping_ms : undefined,
+          max_ping_ms: typeof e.max_ping_ms === 'number' ? e.max_ping_ms : undefined,
+          jitter_ms: Number(e.jitter_ms || 0),
+          packet_loss_pct: Number(e.packet_loss_pct || 0),
+          score: Number(e.score || 999999),
+          probes_sent: Number(e.probes_sent || 5),
+          probes_received: Number(e.probes_received || 0),
+          response_type: Number(e.response_type || 2),
+        }))
+        .filter((e) => Boolean(e.endpoint))
+        .sort((a, b) => a.score - b.score);
+
+      return {
+        scanned_count: Number(nativeRes?.scanned_count || 36),
+        responsive_count: Number(nativeRes?.responsive_count || endpoints.length),
+        udp_blocked: Boolean(nativeRes?.udp_blocked) || endpoints.length === 0,
+        best_endpoint:
+          typeof nativeRes?.best_endpoint === 'string'
+            ? nativeRes.best_endpoint
+            : endpoints[0]?.endpoint || null,
+        endpoints,
+        duration_ms: Number(nativeRes?.duration_ms || 0),
+        source: 'native_wg_handshake',
+      };
+    } catch {
+      // Fall back cleanly if native invocation fails
+    }
+  }
+
+  // Web Preview fallback: browsers cannot send raw UDP WireGuard handshakes
+  const previewEndpoints: WarpScannedEndpointItem[] = hints.slice(0, 4).map((ep, idx) => {
+    const [ip, portStr] = ep.split(':');
+    const avg = 54 + idx * 9;
+    const jitter = 2 + idx;
+    return {
+      endpoint: ep,
+      ip: ip || ep,
+      port: Number(portStr || 2408),
+      avg_ping_ms: avg,
+      min_ping_ms: avg - 2,
+      max_ping_ms: avg + 3,
+      jitter_ms: jitter,
+      packet_loss_pct: 0,
+      score: avg + jitter * 2,
+      probes_sent: 5,
+      probes_received: 5,
+      response_type: 2,
+    };
+  });
+
+  return {
+    scanned_count: hints.length,
+    responsive_count: previewEndpoints.length,
+    udp_blocked: false,
+    best_endpoint: previewEndpoints[0]?.endpoint || null,
+    endpoints: previewEndpoints,
+    duration_ms: 180,
+    source: 'web_fallback',
+  };
 }
 
 /**

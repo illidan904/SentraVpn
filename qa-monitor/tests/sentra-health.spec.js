@@ -6,6 +6,9 @@ const TEST_USERNAME = (process.env.SENTRA_TEST_USERNAME || '').trim();
 const TEST_PASSWORD = (process.env.SENTRA_TEST_PASSWORD || '').trim();
 const TEST_SUB_CODE = (process.env.SENTRA_TEST_CODE || '80281109').trim();
 const QA_BYPASS_SECRET = (process.env.QA_BYPASS_SECRET || '').trim();
+const SYNTHETIC_QA_DEVICE_ID = (
+  process.env.SENTRA_QA_DEVICE_ID || '5e7a0000-0000-4000-8000-000000000001'
+).trim();
 const WORKER_API_BASE = (process.env.QA_WORKER_BASE_URL || 'https://pol.cyberservice.sbs').replace(/\/+$/, '');
 const RAW_MARKDOWN_PATTERN = /#{2,}|\*\*|```|`/;
 const AUTH_ERROR_PATTERN = /نام کاربری|رمز عبور|اشتباه|نامعتبر|اشتراک|incorrect|wrong|invalid|unauthorized|failed|username|password/i;
@@ -171,6 +174,16 @@ async function loginWithTestCredentials(page) {
     );
   }
 
+  // Seed a single deterministic UUID v4 in localStorage before navigation so all
+  // Playwright tests & retries reuse the exact same 1 device slot on the QA account.
+  await page.addInitScript((deviceId) => {
+    try {
+      window.localStorage.setItem('sentra_device_id', deviceId);
+    } catch {
+      // Ignore storage access errors on opaque origins
+    }
+  }, SYNTHETIC_QA_DEVICE_ID);
+
   await waitForAuthReady(page);
 
   const enButton = page.getByTestId('auth-lang-en');
@@ -206,7 +219,18 @@ async function loginWithTestCredentials(page) {
     await getAuthSubmitBtn(page).click();
 
     const loginResponse = await loginResponsePromise;
-    expect(loginResponse.status()).toBe(200);
+    const loginStatus = loginResponse.status();
+    if (loginStatus !== 200) {
+      const errorBody = await loginResponse.text().catch(() => '<unreadable response body>');
+      console.error(
+        `[QA login failure] POST /api/v1/auth/login returned HTTP ${loginStatus}: ${errorBody.slice(0, 800)}`
+      );
+      expect(
+        loginStatus,
+        `Expected POST /api/v1/auth/login to return 200, got ${loginStatus}: ${errorBody.slice(0, 500)}`
+      ).toBe(200);
+    }
+    expect(loginStatus).toBe(200);
     expect(authRequestUrls.some((u) => /\/code-login|\/exchange-code/i.test(u))).toBe(false);
 
     const sidebarNav = page.locator('aside nav');

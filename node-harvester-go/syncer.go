@@ -69,6 +69,8 @@ func BuildSyncPayload(nodes []TestedNode) SyncPayload {
 			OutboundJSON:      sanitized,
 			RawLink:           rawLink,
 			VerifiedAt:        verifiedAt,
+			IsGamingUDP:       n.IsGamingUDP,
+			GamingRegion:      n.GamingRegion,
 		})
 	}
 
@@ -494,7 +496,12 @@ func BuildTursoBatchPipelineRequest(nodes []TestedNode, checkedAt, staleCutoffIS
 				speedScore = 50
 			}
 
-			placeholders = append(placeholders, `(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 1, 0, 1, 1, 0, 0, ?, ?, ?)`)
+			allowGaming := 0
+			if n.IsGamingUDP {
+				allowGaming = 1
+			}
+
+			placeholders = append(placeholders, `(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 1, 0, 1, 1, ?, 0, ?, ?, ?)`)
 			rowVals := []any{
 				n.Fingerprint,
 				tag,
@@ -518,6 +525,7 @@ func BuildTursoBatchPipelineRequest(nodes []TestedNode, checkedAt, staleCutoffIS
 				speedScore,
 				qualityInt,
 				qualityInt,
+				allowGaming,
 				verifiedAt,
 				verifiedAt,
 				checkedAt,
@@ -554,6 +562,7 @@ func BuildTursoBatchPipelineRequest(nodes []TestedNode, checkedAt, staleCutoffIS
 			speed_score = excluded.speed_score,
 			quality_score = excluded.quality_score,
 			health_score = excluded.health_score,
+			allow_gaming = excluded.allow_gaming,
 			status = 'active',
 			consecutive_passes = harvested_nodes.consecutive_passes + 1,
 			consecutive_failures = 0,

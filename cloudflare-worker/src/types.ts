@@ -43,6 +43,10 @@ export interface Env {
   BRIDGE_SIGNING_PUBLIC_KEY?: string;
   BRIDGE_FALLBACK_DNS_HOST?: string;
   NODE_STALE_MINUTES?: string;
+  WARP_PRIVATE_KEY?: string;
+  WARP_PEER_PUBLIC_KEY?: string;
+  WARP_LOCAL_ADDRESS?: string;
+  WARP_RESERVED_BYTES?: string;
 }
 
 export interface DomesticRelayRow {

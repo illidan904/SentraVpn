@@ -186,6 +186,9 @@ interface IncomingHarvestedNode {
   avg_latency_ms?: number;
   latency_ms?: number;
   jitter_ms?: number;
+  packet_loss_pct?: number;
+  is_gaming_udp?: boolean;
+  gaming_region?: string | null;
   speed_mbps?: number;
   quality_score?: number;
   health_score?: number;
@@ -377,6 +380,14 @@ export async function handleSyncHarvestedNodes(
         : null;
     const rawOutboundStr = JSON.stringify(outboundRaw);
 
+    const packetLossPct = Math.max(0, Math.min(100, Number(rawNode.packet_loss_pct || 0)));
+    const isGamingUdpProto =
+      canonical.type === 'wireguard' || canonical.type === 'hysteria2' || canonical.type === 'tuic';
+    const isGamingUdp =
+      Boolean(rawNode.is_gaming_udp) && isGamingUdpProto && jitterMs <= 20 && packetLossPct === 0;
+    const rawGamingRegion = String(rawNode.gaming_region || countryCode).trim().toUpperCase();
+    const gamingRegion = /^[A-Z]{2}$/.test(rawGamingRegion) ? rawGamingRegion : countryCode;
+
     syncedTags.push(displayTag);
     validatedNodes.push({
       fingerprint_sha256: fingerprint,
@@ -402,6 +413,9 @@ export async function handleSyncHarvestedNodes(
       quality_score: qualityScore,
       health_score: clampedHealth,
       verified_at: verifiedAt,
+      is_gaming_udp: isGamingUdp,
+      packet_loss_pct: packetLossPct,
+      gaming_region: isGamingUdp ? gamingRegion : null,
     });
   }
 
@@ -520,6 +534,7 @@ export async function handleSyncHarvestedNodes(
                speed_score = ?,
                quality_score = ?,
                health_score = ?,
+               allow_gaming = ?,
                is_harvested = 1,
                consecutive_passes = ?,
                last_verified_at = ?,
@@ -551,6 +566,7 @@ export async function handleSyncHarvestedNodes(
           node.speed_score,
           node.quality_score,
           node.health_score,
+          node.is_gaming_udp ? 1 : 0,
           nextPasses,
           node.verified_at,
           node.verified_at,
@@ -581,7 +597,7 @@ export async function handleSyncHarvestedNodes(
              ?, ?,
              'web_browsing', 'active', 0, 0, 0,
              1, 1, ?,
-             1, 1, 0, 0,
+             1, 1, ?, 0,
              'auto', ?, ?
            )`
         ).bind(
@@ -605,6 +621,7 @@ export async function handleSyncHarvestedNodes(
           node.quality_score,
           node.health_score,
           node.verified_at,
+          node.is_gaming_udp ? 1 : 0,
           node.verified_at,
           nowIso
         )

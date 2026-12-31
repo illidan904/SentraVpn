@@ -83,6 +83,9 @@ type TestedNode struct {
 	CountryCode   string  `json:"country_code"`
 	VerifiedAt    string  `json:"verified_at"`
 	Passed        bool    `json:"passed"`
+	IsGamingUDP   bool    `json:"is_gaming_udp,omitempty"`
+	GamingReady   bool    `json:"gaming_ready,omitempty"`
+	GamingRegion  string  `json:"gaming_region,omitempty"`
 }
 
 // SyncNodePayload matches cloudflare-worker/src/harvestedNodesSync.ts.
@@ -105,6 +108,8 @@ type SyncNodePayload struct {
 	OutboundJSON      map[string]any `json:"outbound_json"`
 	RawLink           string         `json:"raw_link"`
 	VerifiedAt        string         `json:"verified_at"`
+	IsGamingUDP       bool           `json:"is_gaming_udp,omitempty"`
+	GamingRegion      string         `json:"gaming_region,omitempty"`
 }
 
 type SyncPayload struct {
@@ -139,8 +144,9 @@ type ProbeMetrics struct {
 	SingboxPassed     int `json:"singbox_passed"`
 	FallbackTriggered bool `json:"fallback_triggered"`
 	FallbackPassed    int `json:"fallback_passed"`
-	SanctionedBlocked int `json:"sanctioned_blocked"`
-	RankedCount       int `json:"ranked_count"`
+	SanctionedBlocked  int  `json:"sanctioned_blocked"`
+	RankedCount        int  `json:"ranked_count"`
+	GamingUDPQualified int  `json:"gaming_udp_qualified"`
 }
 
 type PipelineSummary struct {

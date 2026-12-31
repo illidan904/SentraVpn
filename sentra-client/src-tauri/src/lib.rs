@@ -21,6 +21,7 @@ pub mod state;
 pub mod sysproxy;
 pub mod telemetry;
 pub mod vpn_manager;
+pub mod warp_scanner;
 pub mod watchdog;
 
 use auth::AuthManager;
@@ -372,7 +373,9 @@ pub fn run() {
             commands::race_gaming_dns,
             commands::analyze_game_routes,
             commands::build_per_game_gaming_config,
-            commands::start_per_game_tunnel
+            commands::start_per_game_tunnel,
+            commands::scan_gaming_warp_endpoints,
+            commands::set_preferred_gaming_route
         ])
         .on_window_event(move |window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {

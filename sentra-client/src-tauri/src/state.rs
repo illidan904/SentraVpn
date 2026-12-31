@@ -119,6 +119,10 @@ pub struct ClientState {
     pub selected_location: String,
     pub selected_outbound_id: Option<String>,
     pub selected_personal_uri: Option<String>,
+    #[serde(default)]
+    pub preferred_warp_endpoint: Option<String>,
+    #[serde(default)]
+    pub gaming_node_id: Option<String>,
     pub routing_mode: String, // "tunnel" | "system_proxy" | "proxy"
     pub local_socks5_port: u16,
     pub local_http_port: u16,
@@ -168,6 +172,8 @@ impl Default for ClientState {
             selected_location: "auto".to_string(),
             selected_outbound_id: None,
             selected_personal_uri: None,
+            preferred_warp_endpoint: None,
+            gaming_node_id: None,
             routing_mode: if cfg!(target_os = "windows") {
                 "system_proxy".to_string()
             } else {

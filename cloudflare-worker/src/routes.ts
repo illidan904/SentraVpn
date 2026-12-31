@@ -61,6 +61,14 @@ import {
   isActivePaidSubscription,
 } from './paidAccess.ts';
 import {
+  applyLowJitterGamingOutboundToConfig,
+  buildLowJitterGamingOutbound,
+  getVerifiedGamingUdpPoolCached,
+  handleGetGamingUdpPool,
+  resolveActiveWarpAccount,
+  validatePreferredWarpEndpoint,
+} from './gamingUdpPool.ts';
+import {
   GAMING_WG_QUOTA_BYTES,
   STATIC_IP_QUOTA_BYTES,
   SUPPORTED_PAID_APP_MODES,
@@ -1346,6 +1354,13 @@ export async function routeRequest(
       env,
       auth.ok ? auth.found.sub : null
     );
+  }
+  if (
+    method === 'GET' &&
+    (path === '/api/v1/gaming/udp-pool' || path === '/api/gaming/udp-pool')
+  ) {
+    const auth = await resolveClientDeviceSubscription(request, url, env.DB);
+    return await handleGetGamingUdpPool(env, auth.ok ? auth.found.sub : null);
   }
 
   // 1. Health Check (with D1 connectivity probe)
@@ -3685,6 +3700,28 @@ export async function routeRequest(
     const runtimeParams = buildClientRuntimeParams(clientPlatform, mode);
 
     const preferFirst = Boolean(body.selected_outbound_id);
+    const rawPreferredWarpEndpoint =
+      (typeof body.preferred_warp_endpoint === 'string' && body.preferred_warp_endpoint.trim()) ||
+      (url.searchParams.get('preferred_warp_endpoint') || '').trim() ||
+      '';
+    const rawGamingNodeId =
+      (typeof body.gaming_node_id === 'string' && body.gaming_node_id.trim()) ||
+      (url.searchParams.get('gaming_node_id') || '').trim() ||
+      '';
+
+    let validatedWarpEndpoint: { host: string; port: number; canonical: string } | null = null;
+    if (mode === 'gaming' && rawPreferredWarpEndpoint) {
+      const epCheck = validatePreferredWarpEndpoint(rawPreferredWarpEndpoint);
+      if (!epCheck.ok) {
+        return errorResponse(400, epCheck.error, 'INVALID_WARP_ENDPOINT');
+      }
+      validatedWarpEndpoint = {
+        host: epCheck.host,
+        port: epCheck.port,
+        canonical: epCheck.canonical,
+      };
+    }
+
     const normalizedLocation = (locationCode || 'auto').trim().toLowerCase() || 'auto';
     const rawIspOverride =
       (typeof body.isp_id === 'string' && body.isp_id.trim()) ||
@@ -3712,6 +3749,8 @@ export async function routeRequest(
       mode,
       normalizedLocation.toUpperCase(),
       preferFirst ? 1 : 0,
+      validatedWarpEndpoint?.canonical || '',
+      rawGamingNodeId || '',
       planTier,
       found.sub.tier,
       found.sub.status,
@@ -3768,7 +3807,10 @@ export async function routeRequest(
     }
 
     let finalConfigJson = precompiledConfigJson;
-    if (ispDetection.profile || caps.isRestricted) {
+    const needsGamingUdpOverride =
+      mode === 'gaming' && (Boolean(validatedWarpEndpoint) || Boolean(rawGamingNodeId));
+
+    if (ispDetection.profile || caps.isRestricted || needsGamingUdpOverride) {
       try {
         let parsedConfig = JSON.parse(precompiledConfigJson) as Record<string, unknown>;
         if (ispDetection.profile) {
@@ -3777,6 +3819,23 @@ export async function routeRequest(
         if (caps.isRestricted) {
           parsedConfig =
             filterSingboxConfigByProtocols(parsedConfig, caps.allowedProtocols) || parsedConfig;
+        }
+        if (needsGamingUdpOverride) {
+          const udpPool = await getVerifiedGamingUdpPoolCached(env);
+          const warpAccount = validatedWarpEndpoint
+            ? await resolveActiveWarpAccount(env, udpPool.wgRows)
+            : null;
+          const selectedUdpNode = rawGamingNodeId
+            ? udpPool.nodes.find((n) => n.id === rawGamingNodeId) || null
+            : null;
+          const gamingOutbound = buildLowJitterGamingOutbound({
+            preferredWarpEndpoint: validatedWarpEndpoint,
+            warpAccount,
+            selectedUdpNode,
+          });
+          if (gamingOutbound) {
+            parsedConfig = applyLowJitterGamingOutboundToConfig(parsedConfig, gamingOutbound);
+          }
         }
         finalConfigJson = JSON.stringify(parsedConfig);
       } catch {
@@ -4710,13 +4769,19 @@ export async function routeRequest(
 
     clearAuthFailures(clientIp);
 
-    let sub = await env.DB.prepare(
-      `SELECT ${SUB_SELECT_COLS} FROM subscriptions WHERE user_id = ? ORDER BY id DESC LIMIT 1`
+    const subCandidates = await env.DB.prepare(
+      `SELECT ${SUB_SELECT_COLS}
+       FROM subscriptions
+       WHERE user_id = ?
+       ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, id DESC
+       LIMIT 5`
     )
       .bind(user.id)
-      .first<SubscriptionRow>();
+      .all<SubscriptionRow>();
+    const candidateRows = subCandidates.results || [];
+    let sub: SubscriptionRow | null =
+      candidateRows.find((row) => isActivePaidSubscription(row)) || candidateRows[0] || null;
 
-    const freeQuotas = await getFreeQuotaSettings(env.DB);
     if (!sub || !isActivePaidSubscription(sub)) {
       return errorResponse(403, SUBSCRIPTION_REQUIRED_MESSAGE_FA, SUBSCRIPTION_REQUIRED_CODE);
     }
@@ -4735,6 +4800,13 @@ export async function routeRequest(
       };
     }
 
+    const loginQaSecretHeader = (request.headers.get('X-QA-Bypass-Secret') || '').trim();
+    const configuredLoginQaSecret = (env.QA_BYPASS_SECRET || '').trim();
+    const hasValidLoginQaBypass =
+      configuredLoginQaSecret.length > 0 &&
+      loginQaSecretHeader.length > 0 &&
+      (await constantTimeEquals(loginQaSecretHeader, configuredLoginQaSecret));
+
     const loginDeviceMeta = extractDeviceMetadataFromRequest(request, body);
     const strictMaxDevices = resolveStrictMaxDevices(sub.max_concurrent_devices);
     let loginSessionRowId: number | undefined;
@@ -4750,6 +4822,7 @@ export async function routeRequest(
           clearRevoked: true,
           isTrusted: true,
           subscriptionCode: sub.connect_code,
+          evictOldestWhenFull: hasValidLoginQaBypass,
         }
       );
       if (!regRes.allowed) {

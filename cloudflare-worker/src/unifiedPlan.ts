@@ -47,6 +47,13 @@ export interface DualQuotaSnapshot {
   total_quota_bytes: number;
 }
 
+export function parseSubscriptionTimestampMs(raw: string | null | undefined): number {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return Number.NaN;
+  const iso = trimmed.includes('T') ? trimmed : `${trimmed.replace(' ', 'T')}Z`;
+  return Date.parse(iso);
+}
+
 /**
  * Checks if a raw tier/plan_tier/plan_type value belongs to the unified paid plan
  * (including legacy `pro`, `flow_plus`, or active `gaming_dns` paid subscriptions).
@@ -59,10 +66,14 @@ export function isPaidTierString(raw: string | null | undefined): boolean {
     v === 'pro' ||
     v === 'flow_plus' ||
     v === 'gaming_dns' ||
+    v === 'paid' ||
+    v === 'vip' ||
+    v === 'ultra' ||
     v.includes('unified') ||
     v.includes('pro') ||
     v.includes('flow') ||
-    v.includes('static')
+    v.includes('static') ||
+    v.includes('gaming')
   );
 }
 
@@ -88,7 +99,7 @@ export function isActiveUnifiedPaidSubscription(
     isPaidTierString(sub.tier);
   if (!paid) return false;
 
-  const expiresMs = Date.parse(sub.expires_at || '');
+  const expiresMs = parseSubscriptionTimestampMs(sub.expires_at);
   if (Number.isFinite(expiresMs) && expiresMs <= nowMs) return false;
   return true;
 }

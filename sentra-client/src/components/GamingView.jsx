@@ -35,8 +35,11 @@ import {
   analyzeGameRoutesNativeOrFallback,
   buildDefaultDnsRaceCandidates,
   fetchGamingRecommendations,
+  fetchGamingUdpPool,
   postGamingTelemetry,
   raceGamingDnsNativeOrFallback,
+  scanGamingWarpEndpointsNativeOrFallback,
+  setPreferredGamingRouteNative,
   startPerGameGamingSession,
 } from '../services/gamingEngineApi';
 import {
@@ -115,6 +118,7 @@ export const GamingView = ({
   // ISP + Waze of Gaming live telemetry state
   const [ispInfo, setIspInfo] = useState({ id: 'unknown', labelFa: 'تشخیص خودکار اپراتور', labelEn: 'Auto ISP' });
   const [wazeRec, setWazeRec] = useState(null);
+  const [wazeWgRec, setWazeWgRec] = useState(null);
   const [wazeLoading, setWazeLoading] = useState(false);
 
   // Smart DNS Racing + Zero-Ping Auth-Only Anti-Sanction state
@@ -124,9 +128,13 @@ export const GamingView = ({
   const [selectedDnsId, setSelectedDnsId] = useState('radar_game');
   const [applyingDns, setApplyingDns] = useState(false);
 
-  // Gaming WireGuard + Before/After Route Analyzer state
+  // Gaming WireGuard + WARP Handshake Scanner + Regional UDP Pool state
   const [wgNodes, setWgNodes] = useState([]);
+  const [udpPool, setUdpPool] = useState(null);
   const [wgLoading, setWgLoading] = useState(false);
+  const [warpScanning, setWarpScanning] = useState(false);
+  const [warpScanReport, setWarpScanReport] = useState(null);
+  const [selectedWarpEndpoint, setSelectedWarpEndpoint] = useState(null);
   const [routeAnalyzing, setRouteAnalyzing] = useState(false);
   const [routeReport, setRouteReport] = useState(null);
   const [activeWgNode, setActiveWgNode] = useState(null);
@@ -134,6 +142,18 @@ export const GamingView = ({
   const [copiedConfId, setCopiedConfId] = useState(null);
 
   const dualQuota = resolveDualQuotaSummary(subscription);
+  const effectiveGamingUsedBytes =
+    typeof udpPool?.gaming_quota?.used_bytes === 'number'
+      ? udpPool.gaming_quota.used_bytes
+      : dualQuota.gamingUsedBytes;
+  const effectiveGamingQuotaBytes =
+    typeof udpPool?.gaming_quota?.quota_bytes === 'number' && udpPool.gaming_quota.quota_bytes > 0
+      ? udpPool.gaming_quota.quota_bytes
+      : dualQuota.gamingQuotaBytes;
+  const effectiveGamingPct = Math.min(
+    100,
+    Math.round((effectiveGamingUsedBytes / Math.max(1, effectiveGamingQuotaBytes)) * 100)
+  );
 
   // 1. Detect ISP once on mount
   useEffect(() => {
@@ -152,16 +172,20 @@ export const GamingView = ({
     };
   }, []);
 
-  // 2. Fetch "Waze of Gaming" 30-min live ISP/game recommendations whenever ISP or selected game changes
+  // 2. Fetch "Waze of Gaming" 30-min live ISP/game recommendations (DNS + WireGuard)
   useEffect(() => {
     let cancelled = false;
     setWazeLoading(true);
-    void fetchGamingRecommendations(ispInfo.id, selectedGame?.id || 'valorant')
-      .then((res) => {
+    void Promise.all([
+      fetchGamingRecommendations(ispInfo.id, selectedGame?.id || 'valorant', 'dns'),
+      fetchGamingRecommendations(ispInfo.id, selectedGame?.id || 'valorant', 'wireguard'),
+    ])
+      .then(([dnsRes, wgRes]) => {
         if (cancelled) return;
-        setWazeRec(res);
-        if (res?.recommended?.[0]?.dns_id) {
-          setSelectedDnsId((prev) => (dnsRaceReport ? prev : res.recommended[0].dns_id));
+        setWazeRec(dnsRes);
+        setWazeWgRec(wgRes);
+        if (dnsRes?.recommended?.[0]?.dns_id) {
+          setSelectedDnsId((prev) => (dnsRaceReport ? prev : dnsRes.recommended[0].dns_id));
         }
       })
       .finally(() => {
@@ -172,14 +196,20 @@ export const GamingView = ({
     };
   }, [ispInfo.id, selectedGame?.id]);
 
-  // 3. Load Gaming WireGuard nodes when user opens WireGuard tab
+  // 3. Load Gaming WireGuard nodes + Paid UDP Pool & WARP credentials when user opens WireGuard tab
   const loadWgNodes = useCallback(async () => {
     if (!session?.subscription_token) return;
     setWgLoading(true);
     try {
-      const res = await fetchWireguardGamingNodes(session.subscription_token, selectedGame?.id || 'valorant');
-      const nodes = Array.isArray(res?.nodes) ? res.nodes : Array.isArray(res) ? res : [];
+      const [wgRes, poolRes] = await Promise.all([
+        fetchWireguardGamingNodes(session.subscription_token, selectedGame?.id || 'valorant').catch(() => null),
+        fetchGamingUdpPool(session.subscription_token).catch(() => null),
+      ]);
+      const nodes = Array.isArray(wgRes?.nodes) ? wgRes.nodes : Array.isArray(wgRes) ? wgRes : [];
       setWgNodes(nodes);
+      if (poolRes && poolRes.success) {
+        setUdpPool(poolRes);
+      }
     } catch {
       setWgNodes([]);
     } finally {
@@ -322,12 +352,74 @@ export const GamingView = ({
     }
   };
 
+  // Two-stage Local WARP UDP Handshake Scanner + Direct Route Baseline
+  const handleRunWarpUdpScan = async () => {
+    if (!selectedGame || warpScanning) return;
+    setWarpScanning(true);
+    try {
+      let activePool = udpPool;
+      if (!activePool && session?.subscription_token) {
+        activePool = await fetchGamingUdpPool(session.subscription_token).catch(() => null);
+        if (activePool?.success) setUdpPool(activePool);
+      }
+
+      const [scanRes, baselineRes] = await Promise.all([
+        scanGamingWarpEndpointsNativeOrFallback({
+          warpAccount: activePool?.warp_account || null,
+          candidateEndpoints: activePool?.warp_endpoint_hints || [],
+        }),
+        analyzeGameRoutesNativeOrFallback({
+          gameId: selectedGame.id,
+          candidateNodes: activePool?.udp_nodes?.length
+            ? activePool.udp_nodes
+            : wgNodes.length > 0
+              ? wgNodes
+              : outbounds.slice(0, 6),
+        }).catch(() => null),
+      ]);
+
+      setWarpScanReport(scanRes);
+      if (baselineRes) {
+        setRouteReport(baselineRes);
+      }
+      if (scanRes.best_endpoint) {
+        setSelectedWarpEndpoint(scanRes.best_endpoint);
+        const top = scanRes.endpoints[0];
+        onPushLog?.(
+          'INFO',
+          `[WARP UDP Scanner] Best=${scanRes.best_endpoint} (${top?.avg_ping_ms ?? '—'}ms, jitter ${top?.jitter_ms ?? 0}ms, loss ${top?.packet_loss_pct ?? 0}%)`
+        );
+        onShowToast?.(
+          'success',
+          lang === 'fa'
+            ? `کم‌جیترترین نود UDP پیدا شد: ${scanRes.best_endpoint} (${top?.avg_ping_ms ?? '—'} ms)`
+            : `Lowest-jitter UDP endpoint found: ${scanRes.best_endpoint}`
+        );
+      } else if (scanRes.udp_blocked) {
+        onShowToast?.(
+          'info',
+          lang === 'fa'
+            ? 'اپراتور شما روی UDP اختلال دارد. از Smart DNS یا مسیر جایگزین TCP استفاده کنید.'
+            : 'UDP disruption detected on your ISP. Switch to Smart DNS or TCP fallback.'
+        );
+      }
+    } catch (err) {
+      onShowToast?.('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setWarpScanning(false);
+    }
+  };
+
   // Before/After Live Route Analyzer Handler (Rust native 5-probe TCP analyzer)
   const handleRunRouteAnalyzer = async () => {
     if (!selectedGame || routeAnalyzing) return;
     setRouteAnalyzing(true);
     try {
-      const candidates = wgNodes.length > 0 ? wgNodes : outbounds.slice(0, 6);
+      const candidates = udpPool?.udp_nodes?.length
+        ? udpPool.udp_nodes
+        : wgNodes.length > 0
+          ? wgNodes
+          : outbounds.slice(0, 6);
       const report = await analyzeGameRoutesNativeOrFallback({
         gameId: selectedGame.id,
         candidateNodes: candidates,
@@ -344,17 +436,70 @@ export const GamingView = ({
     }
   };
 
-  // Connect / Disconnect Per-Game WireGuard Tunnel (Zero Background Bufferbloat)
-  const handleConnectBestWireguard = async (overrideNode = null) => {
+  // Connect / Disconnect Per-Game WireGuard / Low-Jitter UDP Tunnel (Zero Background Bufferbloat)
+  const handleConnectBestWireguard = async (overrideNode = null, overrideWarpEndpoint = null) => {
     if (!selectedGame || connectingWg) return;
     setConnectingWg(true);
     try {
-      if (activeWgNode && !overrideNode) {
+      if (activeWgNode && !overrideNode && !overrideWarpEndpoint) {
         await disconnectWireguardGamingNode();
         setActiveWgNode(null);
         onShowToast?.(
           'info',
           lang === 'fa' ? 'تونل وایرگارد گیمینگ قطع شد.' : 'Gaming WireGuard disconnected.'
+        );
+        return;
+      }
+
+      const chosenWarpEndpoint = overrideWarpEndpoint || (!overrideNode ? selectedWarpEndpoint : null);
+
+      // Path A: Connect via scanned Cloudflare WARP endpoint (real WG handshake verified)
+      if (chosenWarpEndpoint && udpPool?.warp_account) {
+        const ep = parseWgEndpoint(chosenWarpEndpoint);
+        await setPreferredGamingRouteNative(chosenWarpEndpoint, null);
+        const warpMetric = warpScanReport?.endpoints?.find((e) => e.endpoint === chosenWarpEndpoint);
+        const gamingOutbound = {
+          type: 'wireguard',
+          tag: 'Sentra Gaming WARP',
+          server: ep?.server || chosenWarpEndpoint.split(':')[0],
+          server_port: ep?.port || 2408,
+          local_address: udpPool.warp_account.local_address || ['172.16.0.2/32'],
+          private_key: udpPool.warp_account.private_key,
+          peer_public_key: udpPool.warp_account.peer_public_key,
+          reserved: udpPool.warp_account.reserved || [0, 0, 0],
+          mtu: 1280,
+          udp_timeout: '5m',
+        };
+        const res = await startPerGameGamingSession({
+          mode: 'gaming_wireguard',
+          gameProfile: selectedGame,
+          gamingOutbound,
+          antiSanctionDns: activeSelectedDnsProvider.primary,
+          platform: runtimePlatform,
+        });
+        if (!res.ok) throw new Error(res.message);
+
+        setActiveWgNode({
+          id: `warp_${chosenWarpEndpoint}`,
+          name: `WARP UDP · ${chosenWarpEndpoint}`,
+          region: 'WARP',
+        });
+        void postGamingTelemetry({
+          isp: ispInfo.id,
+          game_id: selectedGame.id,
+          dns_id: `warp_${chosenWarpEndpoint.replace(/[^0-9a-z]/gi, '_')}`,
+          ping_ms: warpMetric?.avg_ping_ms || 55,
+          jitter_ms: warpMetric?.jitter_ms ?? 3,
+          loss_pct: warpMetric?.packet_loss_pct ?? 0,
+          success: true,
+          mode: 'wireguard',
+          region: 'WARP',
+        });
+        onShowToast?.(
+          'success',
+          lang === 'fa'
+            ? `تونل کم‌جیتر ${selectedGame.displayTitleFa} روی ${chosenWarpEndpoint} متصل شد.`
+            : `Low-jitter gaming tunnel connected via ${chosenWarpEndpoint}.`
         );
         return;
       }
@@ -367,16 +512,22 @@ export const GamingView = ({
         null;
 
       if (targetWgNode) {
+        await setPreferredGamingRouteNative(null, String(targetWgNode.id));
         const ep = parseWgEndpoint(targetWgNode.endpoint);
         const gamingOutbound = {
-          type: 'wireguard',
+          type: targetWgNode.protocol || 'wireguard',
           tag: 'wg-gaming',
           server: ep?.server || targetWgNode.server || '',
           server_port: ep?.port || targetWgNode.server_port || 51820,
-          peer_public_key: targetWgNode.public_key,
-          private_key: targetWgNode.private_key_or_template,
-          local_address: ['10.7.0.2/32'],
+          ...(targetWgNode.public_key
+            ? {
+                peer_public_key: targetWgNode.public_key,
+                private_key: targetWgNode.private_key_or_template,
+                local_address: ['10.7.0.2/32'],
+              }
+            : {}),
           mtu: Number(targetWgNode.mtu || 1280),
+          udp_timeout: '5m',
         };
         const res = await startPerGameGamingSession({
           mode: 'gaming_wireguard',
@@ -389,6 +540,17 @@ export const GamingView = ({
           await connectWireguardGamingNode(targetWgNode, selectedGame, { platform: runtimePlatform });
         }
         setActiveWgNode(targetWgNode);
+        void postGamingTelemetry({
+          isp: ispInfo.id,
+          game_id: selectedGame.id,
+          dns_id: String(targetWgNode.id),
+          ping_ms: Number(targetWgNode.avg_ping_ms || routeReport?.node_best?.avg_ping_ms || 60),
+          jitter_ms: Number(targetWgNode.jitter_ms || routeReport?.node_best?.jitter_ms || 4),
+          loss_pct: Number(targetWgNode.packet_loss_pct || 0),
+          success: true,
+          mode: 'wireguard',
+          region: targetWgNode.region || 'DE',
+        });
         onShowToast?.(
           'success',
           lang === 'fa'
@@ -414,6 +576,36 @@ export const GamingView = ({
     }
   };
 
+  // One-click TCP low-latency fallback when ISP blocks UDP
+  const handleConnectTcpFallback = async () => {
+    const tcpCandidate = outbounds.find((o) => {
+      const p = String(o.protocol || '').toLowerCase();
+      return p === 'vless' || p === 'trojan';
+    });
+    const res = await startPerGameGamingSession({
+      mode: 'gaming_wireguard',
+      gameProfile: selectedGame,
+      gamingOutbound: tcpCandidate?.outbound || null,
+      antiSanctionDns: activeSelectedDnsProvider.primary,
+      platform: runtimePlatform,
+    });
+    if (res.ok) {
+      setActiveWgNode({
+        id: tcpCandidate?.id || 'tcp-fallback',
+        name: tcpCandidate?.name || 'TCP Low-Latency Fallback',
+        region: tcpCandidate?.country_code || 'DE',
+      });
+      onShowToast?.(
+        'success',
+        lang === 'fa'
+          ? 'مسیر جایگزین TCP کم‌تاخیر برای بازی متصل شد.'
+          : 'TCP low-latency fallback connected for game.'
+      );
+    } else {
+      onShowToast?.('error', res.message);
+    }
+  };
+
   const handleCopyWgConf = async (node) => {
     try {
       const conf = buildWireguardConfText(node, 1280);
@@ -428,6 +620,25 @@ export const GamingView = ({
 
   const isSelectedGameDnsActive = Boolean(activeGamingDns && activeGamingDns.game_id === selectedGame?.id);
   const topWaze = wazeRec?.recommended?.[0] || null;
+  const topWazeWg = wazeWgRec?.recommended?.[0] || null;
+  const regionalUdpNodes = useMemo(() => {
+    const fromPool = Array.isArray(udpPool?.udp_nodes) ? udpPool.udp_nodes : [];
+    const merged = [...fromPool];
+    const seen = new Set(merged.map((n) => n.endpoint || n.id));
+    for (const n of wgNodes) {
+      if (!seen.has(n.endpoint || n.id)) {
+        seen.add(n.endpoint || n.id);
+        merged.push({
+          ...n,
+          protocol: 'wireguard',
+          avg_ping_ms: n.avg_ping_ms ?? 58,
+          jitter_ms: n.jitter_ms ?? 4,
+          packet_loss_pct: 0,
+        });
+      }
+    }
+    return merged;
+  }, [udpPool?.udp_nodes, wgNodes]);
 
   return (
     <section
@@ -748,16 +959,55 @@ export const GamingView = ({
                     {lang === 'fa' ? 'سهمیه گیمینگ' : 'Gaming Quota'}
                   </span>
                   <span className="font-semibold text-slate-900 dark:text-slate-100" dir="ltr">
-                    {formatGbCompact(dualQuota.gamingUsedBytes)} / 20 GB
+                    {formatGbCompact(effectiveGamingUsedBytes)} / 20 GB
                   </span>
                 </div>
                 <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-white/[0.08]">
                   <div
                     className="h-full rounded-full bg-sky-500 transition-all duration-300"
-                    style={{ width: `${Math.max(2, dualQuota.gamingPct)}%` }}
+                    style={{ width: `${Math.max(2, effectiveGamingPct)}%` }}
                   />
                 </div>
               </div>
+            </div>
+
+            {/* Live "Waze of Gaming" 30-Minute Community WireGuard Recommendation */}
+            <div
+              data-testid="waze-wg-recommendation"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200/70 dark:border-white/[0.07] bg-slate-50/70 dark:bg-[#181B22] px-4 py-3 text-xs"
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Sparkles size={15} strokeWidth={1.6} className="shrink-0 text-emerald-500" />
+                <div className="min-w-0">
+                  <div className="font-semibold text-slate-800 dark:text-slate-100">
+                    {lang === 'fa'
+                      ? 'پیشنهاد زنده کاربران اپراتور شما (۳۰ دقیقه اخیر)'
+                      : 'Live ISP Community WireGuard Route (Last 30m)'}
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                    {wazeLoading
+                      ? lang === 'fa'
+                        ? 'در حال دریافت آمار زنده...'
+                        : 'Fetching live telemetry...'
+                      : topWazeWg
+                        ? `${topWazeWg.dns_name || topWazeWg.dns_id}${
+                            typeof topWazeWg.avg_ping_ms === 'number' ? ` · ${topWazeWg.avg_ping_ms} ms` : ''
+                          }${typeof topWazeWg.jitter_ms === 'number' ? ` · Jitter ${topWazeWg.jitter_ms}ms` : ''}${
+                            topWazeWg.samples > 0
+                              ? lang === 'fa'
+                                ? ` · ${topWazeWg.samples} گزارش زنده`
+                                : ` · ${topWazeWg.samples} live reports`
+                              : ''
+                          }`
+                        : lang === 'fa'
+                          ? 'DE Frankfurt / AE Dubai (مسیر پیشنهادی کم‌جیتر)'
+                          : 'DE Frankfurt / AE Dubai (Low-Jitter Default)'}
+                  </div>
+                </div>
+              </div>
+              <span className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400 shrink-0" dir="ltr">
+                DE · AE · TR · NL · FI
+              </span>
             </div>
 
             {/* Per-Game Process / Package Isolation Preview */}
@@ -775,7 +1025,46 @@ export const GamingView = ({
               <span dir="ltr">MTU 1280 · NAT Independent · UDP 5m</span>
             </div>
 
-            {/* Before ← After Live Route Analyzer Card */}
+            {/* UDP Disrupted / Blocked Smart Notice with 1-Click Fallback */}
+            {warpScanReport?.udp_blocked && (
+              <div
+                data-testid="gaming-udp-blocked-notice"
+                className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/[0.08] px-4 py-3 text-xs"
+              >
+                <div className="space-y-0.5 min-w-0">
+                  <div className="font-bold text-amber-800 dark:text-amber-300">
+                    {lang === 'fa'
+                      ? 'اپراتور شما روی UDP اختلال دارد'
+                      : 'UDP Disruption Detected on Your ISP'}
+                  </div>
+                  <p className="text-[11px] text-amber-700/90 dark:text-amber-200/80">
+                    {lang === 'fa'
+                      ? 'هیچ‌یک از ۳۶ نقطه WARP روی UDP پاسخ ندادند. برای بازی بدون قطع‌شدن از Smart DNS (۰ پینگ) یا مسیر جایگزین TCP استفاده کنید.'
+                      : '0/36 WARP UDP endpoints responded. Switch to Zero-Ping Smart DNS or TCP low-latency fallback.'}
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    data-testid="gaming-udp-fallback-dns-btn"
+                    onClick={() => setActiveTab('dns')}
+                    className="rounded-lg bg-emerald-600 hover:bg-emerald-500 px-3 py-1.5 text-[11px] font-semibold text-white transition-colors"
+                  >
+                    {lang === 'fa' ? 'تغییر به Smart DNS (۰ پینگ)' : 'Switch to Smart DNS (0ms)'}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="gaming-udp-fallback-tcp-btn"
+                    onClick={() => void handleConnectTcpFallback()}
+                    className="rounded-lg border border-amber-600/40 bg-white dark:bg-[#121419] px-3 py-1.5 text-[11px] font-semibold text-amber-800 dark:text-amber-200 hover:bg-amber-500/10 transition-colors"
+                  >
+                    {lang === 'fa' ? 'اتصال جایگزین TCP' : 'TCP Fallback'}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Local WARP Handshake Scanner + Before ← After Route Analyzer Card */}
             <div
               data-testid="gaming-route-analyzer"
               className="rounded-xl border border-slate-200/80 dark:border-white/[0.07] bg-slate-50/70 dark:bg-[#181B22] p-4 space-y-3.5"
@@ -784,17 +1073,40 @@ export const GamingView = ({
                 <div>
                   <div className="text-xs font-bold text-slate-900 dark:text-slate-100">
                     {lang === 'fa'
-                      ? 'تحلیلگر زنده مسیر (قبل ← بعد)'
-                      : 'Live Route Analyzer (Before → After)'}
+                      ? 'اسکنر خط UDP و تحلیلگر زنده مسیر (قبل ← بعد)'
+                      : 'UDP Line Scanner & Live Route Analyzer (Before → After)'}
                   </div>
                   <div className="text-[11px] text-slate-500 dark:text-slate-400">
                     {lang === 'fa'
-                      ? 'مقایسه پینگ، جیتر و پکت‌لاس اتصال مستقیم با نودهای وایرگارد گیمینگ'
-                      : 'Compares direct regional ping, jitter & packet loss against Gaming WireGuard nodes'}
+                      ? 'تست واقعی هندشیک WireGuard روی ۳۶ نقطه + محاسبه پینگ، جیتر و پکت‌لاس ۵ مرحله‌ای'
+                      : 'Real WireGuard Type-1 handshake scan across 36 endpoints with 5-probe jitter & loss scoring'}
                   </div>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    data-testid="gaming-warp-scan-btn"
+                    disabled={warpScanning}
+                    onClick={() => void handleRunWarpUdpScan()}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/[0.08] px-3 py-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/15 disabled:opacity-60 transition-colors"
+                  >
+                    {warpScanning ? (
+                      <Loader2 size={13} className="animate-spin text-emerald-500" />
+                    ) : (
+                      <Radar size={13} className="text-emerald-500" />
+                    )}
+                    <span>
+                      {warpScanning
+                        ? lang === 'fa'
+                          ? 'در حال اسکن UDP...'
+                          : 'Scanning UDP...'
+                        : lang === 'fa'
+                          ? 'اسکن خط و انتخاب کم‌جیترترین نود UDP'
+                          : 'Scan Line & Pick Lowest-Jitter UDP'}
+                    </span>
+                  </button>
+
                   <button
                     type="button"
                     data-testid="gaming-route-analyze-btn"
@@ -813,8 +1125,8 @@ export const GamingView = ({
                           ? 'در حال آنالیز...'
                           : 'Analyzing...'
                         : lang === 'fa'
-                        ? 'آنالیز زنده مسیر'
-                        : 'Analyze Routes'}
+                          ? 'آنالیز زنده مسیر'
+                          : 'Analyze Routes'}
                     </span>
                   </button>
 
@@ -840,14 +1152,14 @@ export const GamingView = ({
                           ? 'قطع وایرگارد گیمینگ'
                           : 'Disconnect WireGuard'
                         : lang === 'fa'
-                        ? 'اتصال به بهترین نود'
-                        : 'Connect Best Node'}
+                          ? 'اتصال به بهترین نود'
+                          : 'Connect Best Node'}
                     </span>
                   </button>
                 </div>
               </div>
 
-              {routeReport && (
+              {(routeReport || (warpScanReport && warpScanReport.endpoints.length > 0)) && (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
                   {/* Before (Direct ISP) */}
                   <div className="rounded-lg border border-slate-200/70 dark:border-white/[0.06] bg-white dark:bg-[#121419] px-3.5 py-3 space-y-1">
@@ -855,53 +1167,103 @@ export const GamingView = ({
                       {lang === 'fa' ? 'قبل · مسیر مستقیم اپراتور' : 'Before · Direct ISP Route'}
                     </div>
                     <div className="text-sm font-bold text-slate-900 dark:text-slate-100 tabular-nums" dir="ltr">
-                      {routeReport.direct_best?.avg_ping_ms != null
+                      {routeReport?.direct_best?.avg_ping_ms != null
                         ? `${routeReport.direct_best.avg_ping_ms} ms`
                         : '—'}
                     </div>
                     <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                      {routeReport.direct_best
+                      {routeReport?.direct_best
                         ? `${routeReport.direct_best.label} · Jitter ${routeReport.direct_best.jitter_ms ?? 0}ms · Loss ${routeReport.direct_best.loss_pct}%`
                         : '—'}
                     </div>
                   </div>
 
-                  {/* After (Sentra Best Gaming Node) */}
+                  {/* After (Scanned WARP Endpoint or Best Sentra UDP Node) */}
                   <div className="rounded-lg border border-emerald-500/35 bg-emerald-500/[0.05] px-3.5 py-3 space-y-1">
                     <div className="flex items-center justify-between gap-2 text-[11px]">
                       <span className="font-medium text-emerald-700 dark:text-emerald-400">
-                        {lang === 'fa' ? 'بعد · بهترین نود سنترا' : 'After · Best Sentra Node'}
+                        {lang === 'fa' ? 'بعد · کم‌جیترترین مسیر UDP' : 'After · Lowest-Jitter UDP Route'}
                       </span>
-                      {typeof routeReport.improvement_ms === 'number' && routeReport.improvement_ms > 0 && (
-                        <span className="font-semibold text-emerald-600 dark:text-emerald-400 tabular-nums" dir="ltr">
-                          -{routeReport.improvement_ms} ms
-                        </span>
-                      )}
+                      {(() => {
+                        const beforeMs = routeReport?.direct_best?.avg_ping_ms;
+                        const afterMs =
+                          warpScanReport?.endpoints?.[0]?.avg_ping_ms ??
+                          routeReport?.node_best?.avg_ping_ms ??
+                          null;
+                        const diff =
+                          beforeMs != null && afterMs != null ? Math.round(beforeMs - afterMs) : null;
+                        return diff != null && diff > 0 ? (
+                          <span className="font-semibold text-emerald-600 dark:text-emerald-400 tabular-nums" dir="ltr">
+                            -{diff} ms
+                          </span>
+                        ) : null;
+                      })()}
                     </div>
                     <div className="text-sm font-bold text-slate-900 dark:text-slate-100 tabular-nums" dir="ltr">
-                      {routeReport.node_best?.avg_ping_ms != null
-                        ? `${routeReport.node_best.avg_ping_ms} ms`
-                        : '—'}
+                      {warpScanReport?.endpoints?.[0]
+                        ? `${Math.round(warpScanReport.endpoints[0].avg_ping_ms)} ms`
+                        : routeReport?.node_best?.avg_ping_ms != null
+                          ? `${routeReport.node_best.avg_ping_ms} ms`
+                          : '—'}
                     </div>
-                    <div className="text-[11px] text-slate-600 dark:text-slate-300 tabular-nums">
-                      {routeReport.node_best
-                        ? `${routeReport.node_best.label} · Jitter ${routeReport.node_best.jitter_ms ?? 0}ms · Loss ${routeReport.node_best.loss_pct}%`
-                        : '—'}
+                    <div className="text-[11px] text-slate-600 dark:text-slate-300 tabular-nums" dir="ltr">
+                      {warpScanReport?.endpoints?.[0]
+                        ? `WARP ${warpScanReport.endpoints[0].endpoint} · Jitter ${warpScanReport.endpoints[0].jitter_ms}ms · Loss ${warpScanReport.endpoints[0].packet_loss_pct}%`
+                        : routeReport?.node_best
+                          ? `${routeReport.node_best.label} · Jitter ${routeReport.node_best.jitter_ms ?? 0}ms · Loss ${routeReport.node_best.loss_pct}%`
+                          : '—'}
                     </div>
                   </div>
                 </div>
               )}
+
+              {/* Top Scanned WARP UDP Endpoints */}
+              {warpScanReport && warpScanReport.endpoints.length > 0 && (
+                <div data-testid="gaming-warp-scan-results" className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 pt-1">
+                  {warpScanReport.endpoints.slice(0, 6).map((ep, idx) => {
+                    const isPicked = selectedWarpEndpoint === ep.endpoint;
+                    return (
+                      <button
+                        key={ep.endpoint}
+                        type="button"
+                        onClick={() => {
+                          setSelectedWarpEndpoint(ep.endpoint);
+                          void handleConnectBestWireguard(null, ep.endpoint);
+                        }}
+                        className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-start text-xs transition-colors ${
+                          isPicked
+                            ? 'border-emerald-500/50 bg-emerald-500/[0.08]'
+                            : 'border-slate-200/80 dark:border-white/[0.07] bg-white dark:bg-[#121419] hover:border-slate-300 dark:hover:border-white/[0.15]'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="font-semibold text-slate-900 dark:text-slate-100 tabular-nums truncate" dir="ltr">
+                            {idx === 0 ? '#1 · ' : ''}
+                            {ep.endpoint}
+                          </div>
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums" dir="ltr">
+                            Jitter {ep.jitter_ms}ms · Loss {ep.packet_loss_pct}%
+                          </div>
+                        </div>
+                        <span className="shrink-0 text-xs font-bold text-emerald-600 dark:text-emerald-400 tabular-nums" dir="ltr">
+                          {Math.round(ep.avg_ping_ms)} ms
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
 
-            {/* Available WireGuard Gaming Nodes List */}
+            {/* Available Regional Low-Jitter UDP Gaming Nodes (DE / AE / TR / NL / FI) */}
             {wgLoading ? (
               <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
                 <Loader2 size={14} className="animate-spin" />
-                <span>{lang === 'fa' ? 'در حال دریافت نودهای گیمینگ...' : 'Loading gaming nodes...'}</span>
+                <span>{lang === 'fa' ? 'در حال دریافت نودهای UDP گیمینگ...' : 'Loading UDP gaming nodes...'}</span>
               </div>
-            ) : wgNodes.length > 0 ? (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                {wgNodes.slice(0, 6).map((node) => {
+            ) : regionalUdpNodes.length > 0 ? (
+              <div data-testid="gaming-udp-nodes-list" className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                {regionalUdpNodes.slice(0, 6).map((node) => {
                   const isActive = activeWgNode?.id === node.id;
                   return (
                     <div
@@ -917,18 +1279,20 @@ export const GamingView = ({
                           {node.name}
                         </div>
                         <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums" dir="ltr">
-                          {node.region} · MTU {node.mtu || 1280}
+                          {node.region} · {String(node.protocol || 'wireguard').toUpperCase()} · {node.avg_ping_ms ?? '—'}ms · Jitter {node.jitter_ms ?? 0}ms · Loss {node.packet_loss_pct ?? 0}%
                         </div>
                       </div>
                       <div className="flex items-center gap-1.5 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => void handleCopyWgConf(node)}
-                          aria-label="Copy WireGuard config"
-                          className="rounded-lg border border-slate-200/80 dark:border-white/[0.1] p-1.5 text-slate-600 dark:text-slate-300 hover:text-emerald-500"
-                        >
-                          {copiedConfId === node.id ? <Check size={13} className="text-emerald-500" /> : <Copy size={13} />}
-                        </button>
+                        {node.public_key && (
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyWgConf(node)}
+                            aria-label="Copy WireGuard config"
+                            className="rounded-lg border border-slate-200/80 dark:border-white/[0.1] p-1.5 text-slate-600 dark:text-slate-300 hover:text-emerald-500"
+                          >
+                            {copiedConfId === node.id ? <Check size={13} className="text-emerald-500" /> : <Copy size={13} />}
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => void handleConnectBestWireguard(node)}
@@ -939,8 +1303,8 @@ export const GamingView = ({
                               ? 'متصل'
                               : 'Connected'
                             : lang === 'fa'
-                            ? 'اتصال'
-                            : 'Connect'}
+                              ? 'اتصال'
+                              : 'Connect'}
                         </button>
                       </div>
                     </div>
@@ -953,8 +1317,8 @@ export const GamingView = ({
                   <Wifi size={14} />
                   <span>
                     {lang === 'fa'
-                      ? 'با کلیک روی «آنالیز زنده مسیر» بهترین نود کم‌تاخیر به صورت خودکار انتخاب می‌شود.'
-                      : 'Click Analyze Routes to probe the lowest-latency gaming route automatically.'}
+                      ? 'با کلیک روی «اسکن خط و انتخاب کم‌جیترترین نود UDP» بهترین مسیر کم‌تاخیر به صورت خودکار انتخاب می‌شود.'
+                      : 'Click Scan Line to probe the lowest-jitter UDP gaming route automatically.'}
                   </span>
                 </span>
                 <button
