@@ -614,12 +614,14 @@ export function buildProvisionedSubscriptionHeaders(params: {
   const expireMs = isUnlimited ? NaN : Date.parse(params.account.expire_at);
   const expireUnix = Number.isFinite(expireMs) && expireMs > 0 ? Math.floor(expireMs / 1000) : 0;
 
-  const title = `SentraVPN - ${params.tier.display_name}`;
+  const isFree = String(params.tier.slug || '').trim().toLowerCase() === 'free';
+  const title = isFree ? 'SentraVPN Free' : `SentraVPN - ${params.tier.display_name}`;
   const ext = params.isSingbox ? 'json' : 'txt';
   return {
     'Subscription-Userinfo': `upload=${up}; download=${down}; total=${total}; expire=${expireUnix}`,
     'Profile-Title': `base64:${encodeBase64Utf8(title)}`,
     'Profile-Update-Interval': '1',
+    ...(isFree ? { 'Profile-Web-Page-Url': 'https://t.me/sentraconnect_bot' } : {}),
     'Content-Disposition': `attachment; filename="SentraVPN-${params.tier.slug}.${ext}"`,
     'Cache-Control': 'no-store, no-cache, must-revalidate',
     Pragma: 'no-cache',

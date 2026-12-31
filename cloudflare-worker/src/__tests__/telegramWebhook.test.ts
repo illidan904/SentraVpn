@@ -1511,7 +1511,7 @@ test('redesigned /start welcome, exact main menu inline row order, 8-digit code 
       'Row 5 must pair 🎁 دعوت از دوستان with 🎫 پشتیبانی و تیکت'
     );
 
-    // 2. 🆓 اتصال رایگان must NOT expose raw /sub/ URL, worker domain, or 8-digit code
+    // 2. 🆓 اتصال رایگان now provides auto-updating sublink + one-tap /open/:app/:token buttons + offline JSON backup
     sentCalls.length = 0;
     await send({
       update_id: 1002,
@@ -1526,13 +1526,19 @@ test('redesigned /start welcome, exact main menu inline row order, 8-digit code 
     assert.ok(freeViewCall);
     const freeText = String(freeViewCall.body.text || '');
     const freeMarkupJson = JSON.stringify(freeViewCall.body.reply_markup || {});
-    assert.equal(freeText.includes('/sub/'), false, 'Free section text must NOT contain raw /sub/ URL');
-    assert.equal(freeMarkupJson.includes('/sub/'), false, 'Free section buttons must NOT contain raw /sub/ URL');
-    assert.equal(freeText.includes('cyberservice.sbs'), false, 'Free section must NOT leak worker domain');
-    assert.equal(freeMarkupJson.includes('cyberservice.sbs'), false, 'Free section buttons must NOT leak worker domain');
-    assert.equal(freeText.includes(subRow.connect_code), false, 'Free section must NOT display 8-digit code');
-    assert.equal(freeMarkupJson.includes(subRow.connect_code), false, 'Free section buttons must NOT embed 8-digit code');
-    assert.ok(freeMarkupJson.includes('ios_export_file:lite'), 'Free section must offer safe offline JSON export');
+    assert.ok(
+      freeText.includes(`/sub/${subRow.connect_code}`),
+      'Free section text must include copyable auto-updating /sub/:code URL'
+    );
+    assert.ok(
+      freeMarkupJson.includes(`/open/hiddify/${subRow.connect_code}`),
+      'Free section must include one-tap Hiddify bridge button'
+    );
+    assert.ok(
+      freeMarkupJson.includes(`/open/singbox/${subRow.connect_code}`),
+      'Free section must include one-tap sing-box bridge button'
+    );
+    assert.ok(freeMarkupJson.includes('ios_export_file:lite'), 'Free section must keep safe offline JSON export');
 
     // 3. 👤 حساب کاربری DOES display the 8-digit connect_code
     sqlite

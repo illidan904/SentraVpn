@@ -11,6 +11,14 @@ import {
   verifyPassword,
 } from './auth.ts';
 import {
+  FREE_SUB_PROFILE_TITLE,
+  FREE_SUB_WEB_PAGE_URL,
+  buildOpenBridgeLinks,
+  isValidOpenBridgeToken,
+  normalizeOpenBridgeApp,
+  renderOpenBridgeHtmlResponse,
+} from './openBridge.ts';
+import {
   constantTimeEquals,
   extractAuthToken,
   extractBearerOrHeaderSecret,
@@ -278,6 +286,8 @@ function buildIosSubscriptionHeaders(params: {
   expiresAt?: string | null;
   downloadFilename?: string | null;
   unlimited?: boolean;
+  updateIntervalHours?: number;
+  webPageUrl?: string | null;
 }): Record<string, string> {
   const isUnlimited =
     params.unlimited === true ||
@@ -287,21 +297,44 @@ function buildIosSubscriptionHeaders(params: {
   const expiresMs = !isUnlimited && params.expiresAt ? Date.parse(params.expiresAt) : NaN;
   const expireUnixSeconds =
     Number.isFinite(expiresMs) && expiresMs > 0 ? Math.floor(expiresMs / 1000) : 0;
+  const interval = Math.max(1, Math.floor(Number(params.updateIntervalHours) || 2));
 
   const headers: Record<string, string> = {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store, no-cache, must-revalidate',
     Pragma: 'no-cache',
-    'profile-title': `base64:${encodeUtf8Base64(params.titleLabel)}`,
-    'profile-update-interval': '2',
-    'subscription-userinfo': `upload=0; download=${safeUsed}; total=${safeTotal}; expire=${expireUnixSeconds}`,
+    'Profile-Title': `base64:${encodeUtf8Base64(params.titleLabel)}`,
+    'Profile-Update-Interval': String(interval),
+    'Subscription-Userinfo': `upload=0; download=${safeUsed}; total=${safeTotal}; expire=${expireUnixSeconds}`,
   };
+
+  if (params.webPageUrl) {
+    headers['Profile-Web-Page-Url'] = params.webPageUrl;
+  }
 
   if (params.downloadFilename) {
     headers['Content-Disposition'] = `attachment; filename="${params.downloadFilename}"`;
   }
 
   return headers;
+}
+
+function buildSubTierHeaderParams(params: {
+  isFreeTier: boolean;
+  tierLabel: string;
+  usedBytes: number;
+  quotaBytes: number;
+  expiresAt?: string | null;
+}): Parameters<typeof buildIosSubscriptionHeaders>[0] {
+  return {
+    titleLabel: params.isFreeTier ? FREE_SUB_PROFILE_TITLE : `SentraVPN - ${params.tierLabel}`,
+    usedBytes: params.usedBytes,
+    quotaBytes: params.quotaBytes,
+    expiresAt: params.expiresAt,
+    unlimited: params.isFreeTier,
+    updateIntervalHours: params.isFreeTier ? 1 : 2,
+    webPageUrl: params.isFreeTier ? FREE_SUB_WEB_PAGE_URL : undefined,
+  };
 }
 
 function resolvePublicWorkerOrigin(env: Env): string {
@@ -2777,6 +2810,41 @@ export async function routeRequest(
   //    Supports valid 8-digit connect codes across Base64 URIs (V2Box/V2Ray/v2rayN),
   //    raw URIs (`?format=raw`), Clash/Mihomo YAML (`?format=clash` or Clash UA),
   //    and Hiddify / sing-box JSON (`?format=singbox` or Hiddify/sing-box UA).
+  // 6a. HTTPS-to-DeepLink Bridge for Telegram inline buttons: GET /open/:app/:token
+  const openBridgeMatch = /^\/open\/([^/?#]+)\/([^/?#]+)\/?$/.exec(path);
+  if (openBridgeMatch) {
+    if (method !== 'GET' && method !== 'HEAD') {
+      return errorResponse(405, 'فقط متد GET پشتیبانی می‌شود.', 'METHOD_NOT_ALLOWED');
+    }
+    const app = normalizeOpenBridgeApp(decodeURIComponent(openBridgeMatch[1] || ''));
+    if (!app) {
+      return errorResponse(
+        400,
+        'برنامه انتخاب‌شده نامعتبر است. فقط hiddify یا singbox پشتیبانی می‌شود.',
+        'INVALID_APP'
+      );
+    }
+    const rawToken = decodeURIComponent(openBridgeMatch[2] || '').trim();
+    if (!isValidOpenBridgeToken(rawToken)) {
+      return errorResponse(400, 'توکن یا کد اشتراک نامعتبر است.', 'INVALID_TOKEN');
+    }
+    const bridgeOrigin =
+      url.protocol === 'https:' ? url.origin : resolvePublicWorkerOrigin(env);
+    const { subUrl, deepLink } = buildOpenBridgeLinks(bridgeOrigin, app, rawToken);
+    if (method === 'HEAD') {
+      return new Response(null, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+          'Referrer-Policy': 'no-referrer',
+        },
+      });
+    }
+    return renderOpenBridgeHtmlResponse({ app, subUrl, deepLink });
+  }
+
   //    Legacy non-8-digit public token routes remain disabled (403 PUBLIC_SUB_DISABLED).
   const subMatch = /^\/(?:api\/v1\/)?sub(?:\/([^/?#]+))?\/?$/.exec(path);
   if (subMatch) {
@@ -2961,19 +3029,20 @@ export async function routeRequest(
         totalSingboxNodes = optimized.concreteNodeCount;
       }
       const bodyJson = JSON.stringify(finalSingboxConfig, null, 2);
-      const baseHeaders = buildIosSubscriptionHeaders({
-        titleLabel: `SentraVPN - ${tierLabel}`,
-        usedBytes: quotaSnap.usedBytes,
-        quotaBytes: quotaSnap.quotaBytes,
-        expiresAt: found.sub.expires_at,
-        unlimited: isFreeTier,
-      });
+      const baseHeaders = buildIosSubscriptionHeaders(
+        buildSubTierHeaderParams({
+          isFreeTier,
+          tierLabel,
+          usedBytes: quotaSnap.usedBytes,
+          quotaBytes: quotaSnap.quotaBytes,
+          expiresAt: found.sub.expires_at,
+        })
+      );
       const headers: Record<string, string> = {
         ...baseHeaders,
         ...freeDiagHeaders,
         'Cache-Control': 'no-store, no-cache, must-revalidate',
         Pragma: 'no-cache',
-        'profile-update-interval': '2',
         'Content-Type': 'application/json; charset=utf-8',
         'X-Sentra-Sub-Format': 'singbox',
         'X-Sentra-Client-Profile': isIosClient ? 'ios-lean' : 'standard',
@@ -3079,13 +3148,15 @@ export async function routeRequest(
     if (negotiatedFormat === 'clash') {
       const yamlBody = compileClashYamlSubscription(effectiveValidatedNodes);
       const headers: Record<string, string> = {
-        ...buildIosSubscriptionHeaders({
-          titleLabel: `SentraVPN - ${tierLabel}`,
-          usedBytes: quotaSnap.usedBytes,
-          quotaBytes: quotaSnap.quotaBytes,
-          expiresAt: found.sub.expires_at,
-          unlimited: isFreeTier,
-        }),
+        ...buildIosSubscriptionHeaders(
+          buildSubTierHeaderParams({
+            isFreeTier,
+            tierLabel,
+            usedBytes: quotaSnap.usedBytes,
+            quotaBytes: quotaSnap.quotaBytes,
+            expiresAt: found.sub.expires_at,
+          })
+        ),
         ...freeDiagHeaders,
         'Content-Type': 'application/yaml; charset=utf-8',
         'Cache-Control': 'no-store, no-cache, must-revalidate',
@@ -3150,13 +3221,15 @@ export async function routeRequest(
     const count = v2boxBundle.entries.length || effectiveValidatedNodes.length;
 
     const headers: Record<string, string> = {
-      ...buildIosSubscriptionHeaders({
-        titleLabel: `SentraVPN - ${tierLabel}`,
-        usedBytes: quotaSnap.usedBytes,
-        quotaBytes: quotaSnap.quotaBytes,
-        expiresAt: found.sub.expires_at,
-        unlimited: isFreeTier,
-      }),
+      ...buildIosSubscriptionHeaders(
+        buildSubTierHeaderParams({
+          isFreeTier,
+          tierLabel,
+          usedBytes: quotaSnap.usedBytes,
+          quotaBytes: quotaSnap.quotaBytes,
+          expiresAt: found.sub.expires_at,
+        })
+      ),
       ...freeDiagHeaders,
       'Content-Type': 'text/plain; charset=utf-8',
       'Cache-Control': 'no-store, no-cache, must-revalidate',

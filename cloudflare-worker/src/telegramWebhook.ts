@@ -523,6 +523,33 @@ interface TelegramApiResponse {
   description?: string;
 }
 
+const NON_EDITABLE_MESSAGE_ERROR_RE =
+  /there is no text in the message to edit|message to edit not found|message can't be edited/i;
+
+function canEditCallbackMessageText(msg?: TelegramMessage | null): boolean {
+  if (!msg) return false;
+  if (
+    Boolean(msg.photo?.length) ||
+    Boolean(msg.document) ||
+    Boolean(msg.video) ||
+    Boolean(msg.animation) ||
+    Boolean(msg.audio) ||
+    Boolean(msg.voice) ||
+    Boolean(msg.sticker) ||
+    Boolean(msg.video_note)
+  ) {
+    return false;
+  }
+  if (typeof msg.text === 'string') {
+    return msg.text.length > 0;
+  }
+  if (typeof msg.caption === 'string') {
+    return false;
+  }
+  // Preserve editMessageText for minimal synthetic test fixtures ({ message_id, chat }) with no media or caption.
+  return true;
+}
+
 export async function tgApi(
   env: Env,
   method: string,
@@ -557,6 +584,32 @@ export async function tgApi(
         /message is not modified/i.test(desc)
       ) {
         return true;
+      }
+      if (
+        method === 'editMessageText' &&
+        (resp.status === 400 || parsed?.error_code === 400) &&
+        NON_EDITABLE_MESSAGE_ERROR_RE.test(desc) &&
+        safePayload.chat_id !== undefined &&
+        safePayload.text !== undefined
+      ) {
+        console.warn('[Telegram API Edit Fallback -> sendMessage]', {
+          http_status: resp.status,
+          description: desc,
+        });
+        const fallbackPayload: Record<string, unknown> = {
+          chat_id: safePayload.chat_id,
+          text: safePayload.text,
+        };
+        if (safePayload.parse_mode !== undefined) {
+          fallbackPayload.parse_mode = safePayload.parse_mode;
+        }
+        if (safePayload.disable_web_page_preview !== undefined) {
+          fallbackPayload.disable_web_page_preview = safePayload.disable_web_page_preview;
+        }
+        if (safePayload.reply_markup !== undefined) {
+          fallbackPayload.reply_markup = safePayload.reply_markup;
+        }
+        return await tgApi(env, 'sendMessage', fallbackPayload);
       }
       const isEntityParseError =
         (resp.status === 400 || parsed?.error_code === 400) &&
@@ -3902,25 +3955,49 @@ async function buildUserDownloadAppView(
   };
 }
 
-function buildFreeConnectGuideView(): { text: string; replyMarkup: Record<string, unknown> } {
+function buildFreeConnectGuideView(
+  env?: Env,
+  connectCode?: string | null
+): { text: string; replyMarkup: Record<string, unknown> } {
+  const apiBase = env ? resolveIosPublicOrigin(env) : DEFAULT_IOS_PUBLIC_ORIGIN;
+  const cleanCode = (connectCode || '').trim();
+  const encodedToken = cleanCode ? encodeURIComponent(cleanCode) : '';
+  const autoSubUrl = encodedToken ? `${apiBase}/sub/${encodedToken}` : '';
+  const hiddifyOpenUrl = encodedToken ? `${apiBase}/open/hiddify/${encodedToken}` : '';
+  const singboxOpenUrl = encodedToken ? `${apiBase}/open/singbox/${encodedToken}` : '';
+
+  const inlineKeyboard: Array<Array<{ text: string; url?: string; callback_data?: string }>> = [];
+  if (hiddifyOpenUrl && singboxOpenUrl) {
+    inlineKeyboard.push([
+      { text: '🚀 افزودن به Hiddify', url: hiddifyOpenUrl },
+      { text: '⚡ افزودن به sing-box', url: singboxOpenUrl },
+    ]);
+  }
+  inlineKeyboard.push([
+    { text: '📦 فایل آفلاین (.json)', callback_data: 'ios_export_file:lite' },
+  ]);
+  inlineKeyboard.push([
+    { text: '📥 نصب Hiddify', url: HIDDIFY_IOS_APP_STORE_URL },
+    { text: '📥 نصب sing-box', url: IOS_APP_STORE_URL },
+  ]);
+  inlineKeyboard.push([{ text: '💎 ارتقای اشتراک', callback_data: 'user_upgrade' }]);
+  inlineKeyboard.push([{ text: '🔙 منوی اصلی', callback_data: 'user_menu_home' }]);
+
+  const manualLinkSection = autoSubUrl
+    ? `\n\n🔗 <b>لینک اشتراک خودآپدیت (برای افزودن دستی):</b>\n<code>${escapeHtml(autoSubUrl)}</code>`
+    : '';
+
   return {
     text:
       `🆓 <b>اتصال رایگان SentraVPN</b>\n\n` +
       `حجم: <b>نامحدود ♾️</b> | اعتبار: <b>دائمی (بدون محدودیت زمانی)</b>\n\n` +
-      `نسخه رایگان فقط از طریق فایل اتصال آفلاین و برنامه‌های <b>Hiddify</b> یا <b>sing-box</b> ارائه می‌شود:\n\n` +
+      `نسخه رایگان با <b>لینک اشتراک خودآپدیت</b> (آپدیت خودکار سرورها) روی <b>Hiddify</b> و <b>sing-box</b> ارائه می‌شود:\n\n` +
       `۱️⃣ یکی از برنامه‌های <b>Hiddify</b> یا <b>sing-box</b> را نصب کنید.\n` +
-      `۲️⃣ دکمه «📦 دریافت فایل اتصال رایگان (.json)» را بزنید و فایل ارسال‌شده را مستقیم در برنامه Import کنید.\n\n` +
-      `💎 <i>برای دسترسی به اپلیکیشن رسمی اندروید و ویندوز، DNS گیمینگ و اتصال اختصاصی آیفون، اشتراک جامع SentraVPN را تهیه کنید.</i>`,
+      `۲️⃣ دکمه <b>«🚀 افزودن به Hiddify»</b> یا <b>«⚡ افزودن به sing-box»</b> را بزنید تا لینک خودآپدیت به‌صورت خودکار اضافه شود.` +
+      manualLinkSection +
+      `\n\n💎 <i>برای دسترسی به اپلیکیشن رسمی اندروید و ویندوز، DNS گیمینگ و اتصال اختصاصی آیفون، اشتراک جامع SentraVPN را تهیه کنید.</i>`,
     replyMarkup: {
-      inline_keyboard: [
-        [{ text: '📦 دریافت فایل اتصال رایگان (.json)', callback_data: 'ios_export_file:lite' }],
-        [
-          { text: '📥 نصب Hiddify', url: HIDDIFY_IOS_APP_STORE_URL },
-          { text: '📥 نصب sing-box', url: IOS_APP_STORE_URL },
-        ],
-        [{ text: '💎 ارتقای اشتراک', callback_data: 'user_upgrade' }],
-        [{ text: '🔙 منوی اصلی', callback_data: 'user_menu_home' }],
-      ],
+      inline_keyboard: inlineKeyboard,
     },
   };
 }
@@ -3999,7 +4076,7 @@ function buildIosConnectGuideView(
   userPlanTier: 'free' | 'pro' | 'flow_plus' = 'free'
 ): { text: string; replyMarkup: Record<string, unknown> } {
   if (userPlanTier === 'free') {
-    return buildFreeConnectGuideView();
+    return buildFreeConnectGuideView(env, connectCode);
   }
   const origin = resolveIosPublicOrigin(env);
   const encodedCode = encodeURIComponent(connectCode);
@@ -4290,6 +4367,7 @@ async function handleCallbackQuery(
 ): Promise<void> {
   const chatId = q.message?.chat.id || q.from.id;
   const messageId = q.message?.message_id;
+  const editableMessageId = canEditCallbackMessageText(q.message) ? messageId : undefined;
   const threadId =
     typeof q.message?.message_thread_id === 'number' ? q.message.message_thread_id : undefined;
   const telegramId = q.from.id;
@@ -4391,8 +4469,14 @@ async function handleCallbackQuery(
         tierStatusLabel: result.tierStatusLabel,
       });
 
-      if (messageId) {
-        await tgEditMessageText(env, chatId, messageId, updatedReport.text, updatedReport.replyMarkup);
+      if (editableMessageId) {
+        await tgEditMessageText(
+          env,
+          chatId,
+          editableMessageId,
+          updatedReport.text,
+          updatedReport.replyMarkup
+        );
       } else {
         await tgSendMessage(env, chatId, updatedReport.text, updatedReport.replyMarkup, {
           ...(threadId ? { message_thread_id: threadId } : {}),
@@ -4448,8 +4532,8 @@ async function handleCallbackQuery(
       if (!isAdmin) return;
       await clearBotState(env.DB, telegramId);
       const cancelMsg = '❌ حالت پاسخ به کاربر لغو شد.';
-      if (messageId) {
-        await tgEditMessageText(env, chatId, messageId, cancelMsg);
+      if (editableMessageId) {
+        await tgEditMessageText(env, chatId, editableMessageId, cancelMsg);
       } else {
         await tgSendMessage(env, chatId, cancelMsg, undefined, {
           ...(threadId ? { message_thread_id: threadId } : {}),
@@ -4538,8 +4622,8 @@ async function handleCallbackQuery(
 
       if (!row) {
         const missingMsg = '❌ درخواست ورود یافت نشد یا منقضی شده است.';
-        if (messageId) {
-          await tgEditMessageText(env, chatId, messageId, missingMsg);
+        if (editableMessageId) {
+          await tgEditMessageText(env, chatId, editableMessageId, missingMsg);
         } else {
           await tgSendMessage(env, chatId, missingMsg);
         }
@@ -4561,8 +4645,8 @@ async function handleCallbackQuery(
         const expiredMsg =
           `⌛ <b>مهلت تأیید این درخواست ورود به پایان رسیده است</b>\n\n` +
           `📱 دستگاه: <b>${escapeHtml(row.device_name)}</b> (${escapeHtml(row.device_os)})`;
-        if (messageId) {
-          await tgEditMessageText(env, chatId, messageId, expiredMsg);
+        if (editableMessageId) {
+          await tgEditMessageText(env, chatId, editableMessageId, expiredMsg);
         } else {
           await tgSendMessage(env, chatId, expiredMsg);
         }
@@ -4576,8 +4660,8 @@ async function handleCallbackQuery(
             : row.status === 'denied'
             ? '❌ این درخواست ورود قبلاً رد شده است.'
             : '⌛ این درخواست ورود منقضی شده است.';
-        if (messageId) {
-          await tgEditMessageText(env, chatId, messageId, alreadyLabel);
+        if (editableMessageId) {
+          await tgEditMessageText(env, chatId, editableMessageId, alreadyLabel);
         } else {
           await tgSendMessage(env, chatId, alreadyLabel);
         }
@@ -4629,8 +4713,8 @@ async function handleCallbackQuery(
           `📱 دستگاه: <b>${escapeHtml(row.device_name)}</b> (${escapeHtml(row.device_os)})\n` +
           `🌐 IP: <code>${escapeHtml(row.ip)}</code> (${escapeHtml(row.country)})\n` +
           `🔑 کد اشتراک: <code>${escapeHtml(row.subscription_code)}</code>`;
-        if (messageId) {
-          await tgEditMessageText(env, chatId, messageId, approvedMsg);
+        if (editableMessageId) {
+          await tgEditMessageText(env, chatId, editableMessageId, approvedMsg);
         } else {
           await tgSendMessage(env, chatId, approvedMsg);
         }
@@ -4649,8 +4733,8 @@ async function handleCallbackQuery(
           `📱 دستگاه: <b>${escapeHtml(row.device_name)}</b> (${escapeHtml(row.device_os)})\n` +
           `🌐 IP: <code>${escapeHtml(row.ip)}</code>\n` +
           `این دستگاه اجازه دسترسی به اشتراک شما را دریافت نکرد.`;
-        if (messageId) {
-          await tgEditMessageText(env, chatId, messageId, deniedMsg);
+        if (editableMessageId) {
+          await tgEditMessageText(env, chatId, editableMessageId, deniedMsg);
         } else {
           await tgSendMessage(env, chatId, deniedMsg);
         }
@@ -4708,8 +4792,8 @@ async function handleCallbackQuery(
           revokeRes.reason === 'ALREADY_REVOKED'
             ? `ℹ️ دستگاه <b>${escapeHtml(revokeRes.deviceName || 'نامشخص')}</b> قبلاً مسدود یا از حساب خارج شده است.`
             : 'ℹ️ این نشست دستگاه هم‌اکنون غیرفعال یا حذف شده است.';
-        if (messageId) {
-          await tgEditMessageText(env, chatId, messageId, msg);
+        if (editableMessageId) {
+          await tgEditMessageText(env, chatId, editableMessageId, msg);
         } else {
           await tgSendMessage(env, chatId, msg);
         }
@@ -4722,8 +4806,8 @@ async function handleCallbackQuery(
         `🔒 دسترسی این دستگاه به VPN و حساب شما بلافاصله قطع شد.\n` +
         `💡 در صورت نیاز، تغییر رمز عبور را نیز بررسی کنید.`;
 
-      if (messageId) {
-        await tgEditMessageText(env, chatId, messageId, revokedText);
+      if (editableMessageId) {
+        await tgEditMessageText(env, chatId, editableMessageId, revokedText);
       } else {
         await tgSendMessage(env, chatId, revokedText);
       }
@@ -4735,12 +4819,12 @@ async function handleCallbackQuery(
       const existingRecord = await getUserAndSubByTelegramId(env.DB, telegramId);
       if (existingRecord?.sub && isUnifiedRegisteredAccount(existingRecord.user)) {
         const view = await buildUserAccountView(env, existingRecord.user, existingRecord.sub);
-        await sendOrEditView(env, chatId, messageId, view);
+        await sendOrEditView(env, chatId, editableMessageId, view);
         return;
       }
 
       await setBotState(env.DB, telegramId, 'awaiting_register_username');
-      await sendOrEditView(env, chatId, messageId, {
+      await sendOrEditView(env, chatId, editableMessageId, {
         text:
           `📝 <b>ثبت‌نام حساب جدید SentraVPN (مرحله ۱ از ۳)</b>\n\n` +
           `لطفاً <b>نام کاربری (Username)</b> دلخواه خود را وارد کنید:\n` +
@@ -4752,7 +4836,7 @@ async function handleCallbackQuery(
 
     if (data === 'auth_login_app') {
       await setBotState(env.DB, telegramId, 'awaiting_login_username');
-      await sendOrEditView(env, chatId, messageId, {
+      await sendOrEditView(env, chatId, editableMessageId, {
         text:
           `🔑 <b>ورود به حساب موجود (اتصال به اپلیکیشن)</b>\n\n` +
           `لطفاً <b>نام کاربری (Username)</b> حساب خود در اپلیکیشن SentraVPN را ارسال کنید:`,
@@ -4769,7 +4853,7 @@ async function handleCallbackQuery(
       await sendOrEditView(
         env,
         chatId,
-        messageId,
+        editableMessageId,
         buildUserMenuHomeView(record?.user || null, record?.sub || null, effectiveIsAdmin, env)
       );
       return;
@@ -4783,7 +4867,7 @@ async function handleCallbackQuery(
       await sendOrEditView(
         env,
         chatId,
-        messageId,
+        editableMessageId,
         buildUserMenuHomeView(record?.user || null, record?.sub || null, effectiveIsAdmin, env)
       );
       return;
@@ -4793,11 +4877,11 @@ async function handleCallbackQuery(
     if (data === 'user_account') {
       const record = await getUserAndSubByTelegramId(env.DB, telegramId);
       if (!record || !record.sub || !isUnifiedRegisteredAccount(record.user)) {
-        await sendOrEditView(env, chatId, messageId, buildUnlinkedAccountAuthView());
+        await sendOrEditView(env, chatId, editableMessageId, buildUnlinkedAccountAuthView());
         return;
       }
       const view = await buildUserAccountView(env, record.user, record.sub);
-      await sendOrEditView(env, chatId, messageId, view);
+      await sendOrEditView(env, chatId, editableMessageId, view);
       return;
     }
 
@@ -4805,7 +4889,7 @@ async function handleCallbackQuery(
     if (data === 'user_referral_menu') {
       const ensured = await ensureTelegramUserAndSubscription(env.DB, q.from, isAdmin);
       const view = await buildUserReferralView(env, ensured.user);
-      await sendOrEditView(env, chatId, messageId, view);
+      await sendOrEditView(env, chatId, editableMessageId, view);
       return;
     }
 
@@ -4813,7 +4897,7 @@ async function handleCallbackQuery(
     if (data === 'user_reset_devices') {
       const record = await getUserAndSubByTelegramId(env.DB, telegramId);
       if (!record || !record.sub) {
-        await sendOrEditView(env, chatId, messageId, buildUnlinkedAccountAuthView());
+        await sendOrEditView(env, chatId, editableMessageId, buildUnlinkedAccountAuthView());
         return;
       }
       const adminAccess = await resolveAdminAccess(env, telegramId, record.user);
@@ -4837,7 +4921,7 @@ async function handleCallbackQuery(
       const refreshed = await getUserAndSubByTelegramId(env.DB, telegramId);
       if (refreshed?.sub) {
         const view = await buildUserAccountView(env, refreshed.user, refreshed.sub);
-        await sendOrEditView(env, chatId, messageId, view);
+        await sendOrEditView(env, chatId, editableMessageId, view);
       }
       return;
     }
@@ -4852,7 +4936,7 @@ async function handleCallbackQuery(
       const planTier = resolvePlanTier(sub);
       if (planTier !== 'free') {
         const view = await buildUserAccountView(env, user, sub);
-        await sendOrEditView(env, chatId, messageId, view);
+        await sendOrEditView(env, chatId, editableMessageId, view);
         return;
       }
 
@@ -4880,7 +4964,7 @@ async function handleCallbackQuery(
         );
         if (refreshed?.sub) {
           const view = await buildUserAccountView(env, refreshed.user, refreshed.sub);
-          await sendOrEditView(env, chatId, messageId, view);
+          await sendOrEditView(env, chatId, editableMessageId, view);
         }
         return;
       }
@@ -4923,18 +5007,23 @@ async function handleCallbackQuery(
 
       await tgSendMessage(env, chatId, notice);
       const view = await buildUserAccountView(env, user, sub);
-      await sendOrEditView(env, chatId, messageId, view);
+      await sendOrEditView(env, chatId, editableMessageId, view);
       return;
     }
 
     // --- Free Connection Guide (Hiddify & sing-box — open to all users) ---
     if (data === 'free_connect_guide') {
-      await ensureTelegramUserAndSubscription(
+      const { sub } = await ensureTelegramUserAndSubscription(
         env.DB,
         q.from,
         isEnvAdmin(env, telegramId)
       );
-      await sendOrEditView(env, chatId, messageId, buildFreeConnectGuideView());
+      await sendOrEditView(
+        env,
+        chatId,
+        editableMessageId,
+        buildFreeConnectGuideView(env, sub.connect_code)
+      );
       return;
     }
 
@@ -4978,7 +5067,7 @@ async function handleCallbackQuery(
         isEnvAdmin(env, telegramId)
       );
       if (!isActivePaidSubscription(sub)) {
-        await sendOrEditView(env, chatId, messageId, {
+        await sendOrEditView(env, chatId, editableMessageId, {
           text:
             `🔒 <b>اتصال آیفون (ویژه اشتراکی)</b>\n\n` +
             `این بخش (لینک اشتراک V2Ray، فایل WireGuard گیمینگ و OpenVPN) مخصوص کاربران دارای اشتراک فعال <b>${UNIFIED_PRO_LABEL_FA}</b> است.\n\n` +
@@ -4994,7 +5083,7 @@ async function handleCallbackQuery(
         return;
       }
       const view = await buildPaidIosConnectGuideView(env, sub);
-      await sendOrEditView(env, chatId, messageId, view);
+      await sendOrEditView(env, chatId, editableMessageId, view);
       return;
     }
 
@@ -5191,14 +5280,14 @@ async function handleCallbackQuery(
         isEnvAdmin(env, telegramId)
       );
       const view = await buildUserAccountView(env, user, sub);
-      await sendOrEditView(env, chatId, messageId, view);
+      await sendOrEditView(env, chatId, editableMessageId, view);
       return;
     }
 
     // --- User Upgrade & Payment Receipt ---
     if (data === 'user_upgrade' || data === 'user_quick_renew') {
       const record = await getUserAndSubByTelegramId(env.DB, telegramId);
-      await sendOrEditView(env, chatId, messageId, buildUserUpgradeView(record?.sub || null));
+      await sendOrEditView(env, chatId, editableMessageId, buildUserUpgradeView(record?.sub || null));
       return;
     }
 
@@ -5306,7 +5395,7 @@ async function handleCallbackQuery(
     // --- User Donate Outbound / Sublink ---
     if (data === 'user_donate_outbound') {
       await ensureTelegramUserAndSubscription(env.DB, q.from, isEnvAdmin(env, telegramId));
-      await sendOrEditView(env, chatId, messageId, buildUserDonateMenuView());
+      await sendOrEditView(env, chatId, editableMessageId, buildUserDonateMenuView());
       return;
     }
 
@@ -5339,22 +5428,22 @@ async function handleCallbackQuery(
 
     // --- User Connection Guide ---
     if (data === 'user_guide') {
-      await sendOrEditView(env, chatId, messageId, buildUserGuideView('overview'));
+      await sendOrEditView(env, chatId, editableMessageId, buildUserGuideView('overview'));
       return;
     }
     if (data === 'user_guide_android') {
-      await sendOrEditView(env, chatId, messageId, buildUserGuideView('android'));
+      await sendOrEditView(env, chatId, editableMessageId, buildUserGuideView('android'));
       return;
     }
     if (data === 'user_guide_windows') {
-      await sendOrEditView(env, chatId, messageId, buildUserGuideView('windows'));
+      await sendOrEditView(env, chatId, editableMessageId, buildUserGuideView('windows'));
       return;
     }
 
     // --- User Download App ---
     if (data === 'user_download_app') {
       const view = await buildUserDownloadAppView(env);
-      await sendOrEditView(env, chatId, messageId, view);
+      await sendOrEditView(env, chatId, editableMessageId, view);
       return;
     }
 
@@ -5372,7 +5461,7 @@ async function handleCallbackQuery(
         isEnvAdmin(env, telegramId)
       );
       const view = await buildUserSupportView(env, user);
-      await sendOrEditView(env, chatId, messageId, view);
+      await sendOrEditView(env, chatId, editableMessageId, view);
       return;
     }
 
@@ -5664,7 +5753,7 @@ async function handleCallbackQuery(
       if (data === 'adm_panel_home' || data === 'admin_panel_home') {
         await clearBotState(env.DB, telegramId);
         const panel = await buildAdminPanelHomeViewWithFlags(env, adminAccess);
-        await sendOrEditView(env, chatId, messageId, panel);
+        await sendOrEditView(env, chatId, editableMessageId, panel);
         return;
       }
 
@@ -5691,20 +5780,20 @@ async function handleCallbackQuery(
         if (data === 'admin_panels_menu') {
           await clearBotState(env.DB, telegramId);
           const view = await buildAdminPanelsMenuView(env);
-          await sendOrEditView(env, chatId, messageId, view);
+          await sendOrEditView(env, chatId, editableMessageId, view);
           return;
         }
 
         if (data === 'admin_add_panel_cancel') {
           await clearBotState(env.DB, telegramId);
           const view = await buildAdminPanelsMenuView(env, '❌ عملیات افزودن پنل لغو شد.');
-          await sendOrEditView(env, chatId, messageId, view);
+          await sendOrEditView(env, chatId, editableMessageId, view);
           return;
         }
 
         if (data === 'admin_add_panel_start') {
           await clearBotState(env.DB, telegramId);
-          await sendOrEditView(env, chatId, messageId, buildAdminAddPanelTypeView());
+          await sendOrEditView(env, chatId, editableMessageId, buildAdminAddPanelTypeView());
           return;
         }
 
@@ -5712,7 +5801,7 @@ async function handleCallbackQuery(
           const panelType = data.slice('admin_add_panel_type:'.length);
           if (!isCorePanelType(panelType)) return;
           await setBotState(env.DB, telegramId, 'awaiting_panel_name', { panelType });
-          await sendOrEditView(env, chatId, messageId, {
+          await sendOrEditView(env, chatId, editableMessageId, {
             text:
               `🏷 <b>انتخاب نوع: ${escapeHtml(CORE_PANEL_TYPE_LABELS[panelType])}</b>\n\n` +
               `📝 یک نام دلخواه برای این پنل وارد کنید (مثلاً: پاسارگارد آلمان):`,
@@ -5742,7 +5831,7 @@ async function handleCallbackQuery(
             baseUrl: draft.baseUrl,
             ...(typeof draft.inboundId === 'number' ? { inboundId: draft.inboundId } : {}),
           });
-          await sendOrEditView(env, chatId, messageId, {
+          await sendOrEditView(env, chatId, editableMessageId, {
             text: `👤 نام کاربری (Username) ادمین پنل را وارد کنید:`,
             replyMarkup: buildCorePanelCancelMarkup(),
           });
@@ -5766,7 +5855,7 @@ async function handleCallbackQuery(
             panelType: draft.panelType,
             name: draft.name,
           });
-          await sendOrEditView(env, chatId, messageId, {
+          await sendOrEditView(env, chatId, editableMessageId, {
             text:
               `🌐 <b>نام پنل:</b> <b>${escapeHtml(draft.name)}</b>\n\n` +
               `🔗 آدرس اصلی پنل را همراه با پورت ارسال کنید (مثلاً: <code>https://sub.domain.com:2053</code>)\n` +
@@ -5818,10 +5907,10 @@ async function handleCallbackQuery(
           const view = await buildAdminPanelDetailView(env, panelId);
           if (!view) {
             const listView = await buildAdminPanelsMenuView(env, '❌ پنل مورد نظر یافت نشد.');
-            await sendOrEditView(env, chatId, messageId, listView);
+            await sendOrEditView(env, chatId, editableMessageId, listView);
             return;
           }
-          await sendOrEditView(env, chatId, messageId, view);
+          await sendOrEditView(env, chatId, editableMessageId, view);
           return;
         }
 
@@ -5830,7 +5919,7 @@ async function handleCallbackQuery(
           const panel = await getCorePanelById(env.DB, panelId);
           if (!panel) {
             const listView = await buildAdminPanelsMenuView(env, '❌ پنل مورد نظر یافت نشد.');
-            await sendOrEditView(env, chatId, messageId, listView);
+            await sendOrEditView(env, chatId, editableMessageId, listView);
             return;
           }
           const testRes = await testCorePanelConnection(env, panel);
@@ -5842,7 +5931,7 @@ async function handleCallbackQuery(
             : `❌ <b>تست اتصال ناموفق بود:</b> <code>${escapeHtml(sanitizeTelegramText(testRes.error || 'Error', 280))}</code>`;
           const detailView = await buildAdminPanelDetailView(env, panel.id, notice);
           if (detailView) {
-            await sendOrEditView(env, chatId, messageId, detailView);
+            await sendOrEditView(env, chatId, editableMessageId, detailView);
           }
           return;
         }
@@ -5852,7 +5941,7 @@ async function handleCallbackQuery(
           const updated = await toggleCorePanelActive(env.DB, panelId);
           if (!updated) {
             const listView = await buildAdminPanelsMenuView(env, '❌ پنل مورد نظر یافت نشد.');
-            await sendOrEditView(env, chatId, messageId, listView);
+            await sendOrEditView(env, chatId, editableMessageId, listView);
             return;
           }
           await invalidateNodesCache(env.DB, env.SENTRA_KV, env.PUBLIC_BASE_URL || null, env);
@@ -5863,7 +5952,7 @@ async function handleCallbackQuery(
               : '🔴 پنل با موفقیت <b>غیرفعال</b> شد.';
           const detailView = await buildAdminPanelDetailView(env, updated.id, notice);
           if (detailView) {
-            await sendOrEditView(env, chatId, messageId, detailView);
+            await sendOrEditView(env, chatId, editableMessageId, detailView);
           }
           return;
         }
@@ -5874,7 +5963,7 @@ async function handleCallbackQuery(
           await invalidateNodesCache(env.DB, env.SENTRA_KV, env.PUBLIC_BASE_URL || null, env);
           await flushNodeAndSubCachesUpstash(env);
           const listView = await buildAdminPanelsMenuView(env, '🗑 پنل با موفقیت حذف شد.');
-          await sendOrEditView(env, chatId, messageId, listView);
+          await sendOrEditView(env, chatId, editableMessageId, listView);
           return;
         }
       }
@@ -5887,7 +5976,7 @@ async function handleCallbackQuery(
         await setWgGamingEnabled(env.DB, nextVal, env.SENTRA_KV, env);
         const ffEnabled = await getFirefoxEdgeSubEnabled(env);
         const panel = buildAdminPanelHomeView(adminAccess, nextVal, ffEnabled);
-        await sendOrEditView(env, chatId, messageId, panel);
+        await sendOrEditView(env, chatId, editableMessageId, panel);
         return;
       }
 
@@ -5911,7 +6000,7 @@ async function handleCallbackQuery(
         const healthLine = ffHealth.hasCachedToken
           ? `\n📊 کش توکن ProxyPass: فعال (<code>${ffHealth.serverCount}</code> سرور، انقضا تا <code>${Math.ceil(ffHealth.expiresInSec / 60)}m</code>)`
           : `\n📊 وضعیت اکانت فایرفاکس: ${ffHealth.configuredAccounts > 0 ? 'آماده دریافت توکن' : 'تنظیم نشده (FIREFOX_RELAY_CREDENTIALS)'}`;
-        await sendOrEditView(env, chatId, messageId, {
+        await sendOrEditView(env, chatId, editableMessageId, {
           text: `${panel.text}${healthLine}`,
           replyMarkup: panel.replyMarkup,
         });
@@ -5922,7 +6011,7 @@ async function handleCallbackQuery(
       if (data === 'adm_wg_nodes_menu') {
         await clearBotState(env.DB, telegramId);
         const view = await buildAdminWgNodesView(env, adminAccess);
-        await sendOrEditView(env, chatId, messageId, view);
+        await sendOrEditView(env, chatId, editableMessageId, view);
         return;
       }
 
@@ -5949,7 +6038,7 @@ async function handleCallbackQuery(
           await flushNodeAndSubCachesUpstash(env);
         }
         const view = await buildAdminWgNodesView(env, adminAccess);
-        await sendOrEditView(env, chatId, messageId, view);
+        await sendOrEditView(env, chatId, editableMessageId, view);
         return;
       }
 
@@ -5961,7 +6050,7 @@ async function handleCallbackQuery(
           await flushNodeAndSubCachesUpstash(env);
         }
         const view = await buildAdminWgNodesView(env, adminAccess);
-        await sendOrEditView(env, chatId, messageId, view);
+        await sendOrEditView(env, chatId, editableMessageId, view);
         return;
       }
 
@@ -5969,7 +6058,7 @@ async function handleCallbackQuery(
       if (data === 'adm_admins') {
         await clearBotState(env.DB, telegramId);
         const view = await buildAdminAdminsView(env);
-        await sendOrEditView(env, chatId, messageId, view);
+        await sendOrEditView(env, chatId, editableMessageId, view);
         return;
       }
 
@@ -5993,7 +6082,7 @@ async function handleCallbackQuery(
           await tgSendMessage(env, chatId, '❌ ادمین مورد نظر یافت نشد.');
           return;
         }
-        await sendOrEditView(env, chatId, messageId, view);
+        await sendOrEditView(env, chatId, editableMessageId, view);
         return;
       }
 
@@ -6005,7 +6094,7 @@ async function handleCallbackQuery(
         await toggleBotAdminPermission(env.DB, targetId, perm);
         const view = await buildAdminAdminDetailView(env, targetId);
         if (view) {
-          await sendOrEditView(env, chatId, messageId, view);
+          await sendOrEditView(env, chatId, editableMessageId, view);
         }
         return;
       }
@@ -6015,7 +6104,7 @@ async function handleCallbackQuery(
         if (!Number.isSafeInteger(targetId) || targetId <= 0) return;
         await removeBotAdmin(env.DB, targetId);
         const view = await buildAdminAdminsView(env);
-        await sendOrEditView(env, chatId, messageId, view);
+        await sendOrEditView(env, chatId, editableMessageId, view);
         return;
       }
 
@@ -6023,7 +6112,7 @@ async function handleCallbackQuery(
       if (data === 'adm_licenses_menu') {
         await clearBotState(env.DB, telegramId);
         const view = await buildAdminLicensesMenuView(env);
-        await sendOrEditView(env, chatId, messageId, view);
+        await sendOrEditView(env, chatId, editableMessageId, view);
         return;
       }
 
@@ -6043,7 +6132,7 @@ async function handleCallbackQuery(
 
       if (data === 'create_license') {
         await clearBotState(env.DB, telegramId);
-        await sendOrEditView(env, chatId, messageId, buildAdminCreateLicensePlanView());
+        await sendOrEditView(env, chatId, editableMessageId, buildAdminCreateLicensePlanView());
         return;
       }
 
@@ -6097,7 +6186,7 @@ async function handleCallbackQuery(
 
       if (data === 'admin_broadcast_cancel') {
         await clearBotState(env.DB, telegramId);
-        await sendOrEditView(env, chatId, messageId, buildAdminPanelHomeView(adminAccess));
+        await sendOrEditView(env, chatId, editableMessageId, buildAdminPanelHomeView(adminAccess));
         return;
       }
 
@@ -6195,7 +6284,7 @@ async function handleCallbackQuery(
         }>();
         const totalPins = Number(countRow?.cnt || 0);
         if (totalPins === 0) {
-          await sendOrEditView(env, chatId, messageId, {
+          await sendOrEditView(env, chatId, editableMessageId, {
             text: '🧹 <b>برداشتن پین همگانی‌ها</b>\n\nدر حال حاضر هیچ پیام همگانی پین‌شده‌ای در دیتابیس ثبت نشده است.',
             replyMarkup: {
               inline_keyboard: [[{ text: '🔙 بازگشت به پنل مدیریت', callback_data: 'adm_panel_home' }]],
@@ -6203,7 +6292,7 @@ async function handleCallbackQuery(
           });
           return;
         }
-        await sendOrEditView(env, chatId, messageId, {
+        await sendOrEditView(env, chatId, editableMessageId, {
           text:
             `🧹 <b>تأیید برداشتن پین پیام‌های همگانی</b>\n\n` +
             `تعداد <b>${totalPins}</b> پیام همگانی پین‌شده در چت کاربران ثبت شده است.\n` +
@@ -6239,12 +6328,12 @@ async function handleCallbackQuery(
       }
 
       if (data === 'adm_add_node') {
-        await sendOrEditView(env, chatId, messageId, buildAdminAddNodeView(false));
+        await sendOrEditView(env, chatId, editableMessageId, buildAdminAddNodeView(false));
         return;
       }
 
       if (data === 'adm_add_node_bypass') {
-        await sendOrEditView(env, chatId, messageId, buildAdminAddNodeView(true));
+        await sendOrEditView(env, chatId, editableMessageId, buildAdminAddNodeView(true));
         return;
       }
 
@@ -6253,7 +6342,7 @@ async function handleCallbackQuery(
           ? Math.max(0, Math.floor(Number(data.slice('adm_list_nodes:'.length)) || 0))
           : 0;
         const view = await buildAdminNodesView(env, requestedPage);
-        await sendOrEditView(env, chatId, messageId, view);
+        await sendOrEditView(env, chatId, editableMessageId, view);
         return;
       }
 
@@ -6267,10 +6356,10 @@ async function handleCallbackQuery(
             parsed.page,
             '⚠️ نود مورد نظر یافت نشد یا قبلاً حذف شده است.'
           );
-          await sendOrEditView(env, chatId, messageId, view);
+          await sendOrEditView(env, chatId, editableMessageId, view);
           return;
         }
-        await sendOrEditView(env, chatId, messageId, buildManagedNodeDetailView(node, parsed.page));
+        await sendOrEditView(env, chatId, editableMessageId, buildManagedNodeDetailView(node, parsed.page));
         return;
       }
 
@@ -6284,13 +6373,13 @@ async function handleCallbackQuery(
             parsed.page,
             '⚠️ نود مورد نظر یافت نشد یا قبلاً حذف شده است.'
           );
-          await sendOrEditView(env, chatId, messageId, view);
+          await sendOrEditView(env, chatId, editableMessageId, view);
           return;
         }
         await sendOrEditView(
           env,
           chatId,
-          messageId,
+          editableMessageId,
           buildManagedNodeDeleteConfirmView(node, parsed.page)
         );
         return;
@@ -6308,12 +6397,12 @@ async function handleCallbackQuery(
           ? `✅ نود <b>#${result.nodeId}</b> (<code>${escapeHtml(result.source)}</code>) با موفقیت حذف و کش‌های لبه پاک‌سازی شدند.`
           : `⚠️ نود <b>#${result.nodeId}</b> یافت نشد یا قبلاً حذف شده بود.`;
         const view = await buildAdminNodesView(env, parsed.page, noticeHtml);
-        await sendOrEditView(env, chatId, messageId, view);
+        await sendOrEditView(env, chatId, editableMessageId, view);
         return;
       }
 
       if (data === 'adm_nodes_prune') {
-        await sendOrEditView(env, chatId, messageId, buildAdminPruneNodesConfirmView());
+        await sendOrEditView(env, chatId, editableMessageId, buildAdminPruneNodesConfirmView());
         return;
       }
 
@@ -6325,7 +6414,7 @@ async function handleCallbackQuery(
               `(اوتباند: <b>${pruned.deletedDonated}</b> | وایرگارد: <b>${pruned.deletedWg}</b>) و کش‌های سیستم بروزرسانی شدند.`
             : `✅ هیچ نود آفلاین یا خرابی برای پاک‌سازی وجود نداشت (کش‌ها بروزرسانی شدند).`;
         const view = await buildAdminNodesView(env, 0, noticeHtml);
-        await sendOrEditView(env, chatId, messageId, view);
+        await sendOrEditView(env, chatId, editableMessageId, view);
         return;
       }
 
@@ -6333,13 +6422,13 @@ async function handleCallbackQuery(
       if (data === 'adm_sub_sources') {
         await clearBotState(env.DB, telegramId);
         const view = await buildAdminSubSourcesView(env);
-        await sendOrEditView(env, chatId, messageId, view);
+        await sendOrEditView(env, chatId, editableMessageId, view);
         return;
       }
 
       if (data === 'adm_subsrc_add' || data === 'adm_subsrc_bypass_add') {
         const isBypass = data === 'adm_subsrc_bypass_add';
-        await sendOrEditView(env, chatId, messageId, buildAdminAddSubSourceCategoryView(isBypass));
+        await sendOrEditView(env, chatId, editableMessageId, buildAdminAddSubSourceCategoryView(isBypass));
         return;
       }
 
@@ -6416,7 +6505,7 @@ async function handleCallbackQuery(
         }
 
         const view = await buildAdminSubSourcesView(env);
-        await sendOrEditView(env, chatId, messageId, view);
+        await sendOrEditView(env, chatId, editableMessageId, view);
         return;
       }
 
@@ -6428,14 +6517,14 @@ async function handleCallbackQuery(
         await flushNodeAndSubCachesUpstash(env);
         await rebuildNodesSnapshot(env, env.PUBLIC_BASE_URL || null);
         const view = await buildAdminSubSourcesView(env);
-        await sendOrEditView(env, chatId, messageId, view);
+        await sendOrEditView(env, chatId, editableMessageId, view);
         return;
       }
 
       // --- Pending Donated Outbounds Review (donated_outbounds status='pending') ---
       if (data === 'adm_pending_nodes') {
         const view = await buildAdminPendingNodesView(env);
-        await sendOrEditView(env, chatId, messageId, view);
+        await sendOrEditView(env, chatId, editableMessageId, view);
         return;
       }
 
@@ -6508,14 +6597,14 @@ async function handleCallbackQuery(
         }
 
         const view = await buildAdminPendingNodesView(env);
-        await sendOrEditView(env, chatId, messageId, view);
+        await sendOrEditView(env, chatId, editableMessageId, view);
         return;
       }
 
       // --- Pending Financial Receipts Review (donations status='pending') ---
       if (data === 'adm_pending_donations') {
         const view = await buildAdminPendingDonationsView(env);
-        await sendOrEditView(env, chatId, messageId, view);
+        await sendOrEditView(env, chatId, editableMessageId, view);
         return;
       }
 
@@ -6619,14 +6708,14 @@ async function handleCallbackQuery(
         }
 
         const view = await buildAdminPendingDonationsView(env);
-        await sendOrEditView(env, chatId, messageId, view);
+        await sendOrEditView(env, chatId, editableMessageId, view);
         return;
       }
 
       if (data === 'adm_manage_subs') {
         await clearBotState(env.DB, telegramId);
         const view = await buildAdminSubscriptionsView(env);
-        await sendOrEditView(env, chatId, messageId, view);
+        await sendOrEditView(env, chatId, editableMessageId, view);
         return;
       }
 
@@ -6649,7 +6738,7 @@ async function handleCallbackQuery(
           await tgSendMessage(env, chatId, '❌ اشتراک مورد نظر یافت نشد.');
           return;
         }
-        await sendOrEditView(env, chatId, messageId, view);
+        await sendOrEditView(env, chatId, editableMessageId, view);
         return;
       }
 
@@ -6704,7 +6793,7 @@ async function handleCallbackQuery(
         }
         const view = await buildAdminSubscriptionDetailView(env, subId);
         if (view) {
-          await sendOrEditView(env, chatId, messageId, view);
+          await sendOrEditView(env, chatId, editableMessageId, view);
         }
         return;
       }
@@ -6749,7 +6838,7 @@ async function handleCallbackQuery(
         );
         const view = await buildAdminSubscriptionDetailView(env, subId);
         if (view) {
-          await sendOrEditView(env, chatId, messageId, view);
+          await sendOrEditView(env, chatId, editableMessageId, view);
         }
         return;
       }
@@ -6775,7 +6864,7 @@ async function handleCallbackQuery(
         );
         const view = await buildAdminSubscriptionDetailView(env, subId);
         if (view) {
-          await sendOrEditView(env, chatId, messageId, view);
+          await sendOrEditView(env, chatId, editableMessageId, view);
         }
         return;
       }
@@ -6800,7 +6889,7 @@ async function handleCallbackQuery(
         );
         const view = await buildAdminSubscriptionDetailView(env, subId);
         if (view) {
-          await sendOrEditView(env, chatId, messageId, view);
+          await sendOrEditView(env, chatId, editableMessageId, view);
         }
         return;
       }
@@ -6842,7 +6931,7 @@ async function handleCallbackQuery(
         );
         const view = await buildAdminSubscriptionDetailView(env, subId);
         if (view) {
-          await sendOrEditView(env, chatId, messageId, view);
+          await sendOrEditView(env, chatId, editableMessageId, view);
         }
         return;
       }
@@ -6886,7 +6975,7 @@ async function handleCallbackQuery(
         }
         const view = await buildAdminSubscriptionDetailView(env, subId);
         if (view) {
-          await sendOrEditView(env, chatId, messageId, view);
+          await sendOrEditView(env, chatId, editableMessageId, view);
         }
         return;
       }
@@ -6914,7 +7003,7 @@ async function handleCallbackQuery(
         );
         const view = await buildAdminSubscriptionDetailView(env, subId);
         if (view) {
-          await sendOrEditView(env, chatId, messageId, view);
+          await sendOrEditView(env, chatId, editableMessageId, view);
         }
         return;
       }
@@ -6942,14 +7031,14 @@ async function handleCallbackQuery(
         }
         const view = await buildAdminSubscriptionDetailView(env, subId);
         if (view) {
-          await sendOrEditView(env, chatId, messageId, view);
+          await sendOrEditView(env, chatId, editableMessageId, view);
         }
         return;
       }
 
       if (data === 'adm_stats') {
         const view = await buildAdminStatsView(env);
-        await sendOrEditView(env, chatId, messageId, view);
+        await sendOrEditView(env, chatId, editableMessageId, view);
         return;
       }
 
@@ -6978,7 +7067,7 @@ async function handleCallbackQuery(
 
       if (data === 'adm_update_release_file') {
         await clearBotState(env.DB, telegramId);
-        await sendOrEditView(env, chatId, messageId, buildAdminUpdateReleaseFileView());
+        await sendOrEditView(env, chatId, editableMessageId, buildAdminUpdateReleaseFileView());
         return;
       }
 
@@ -9708,7 +9797,7 @@ async function handleTextMessage(
       case 'ios_menu': {
         const { sub } = await ensureTelegramUserAndSubscription(env.DB, from, envAdmin);
         if (!isActivePaidSubscription(sub)) {
-          const freeView = buildFreeConnectGuideView();
+          const freeView = buildFreeConnectGuideView(env, sub.connect_code);
           await tgSendMessage(
             env,
             chatId,
