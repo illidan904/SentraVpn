@@ -44,7 +44,7 @@ jobs:
 
       - name: Setup Supabase CLI
         if: steps.check.outputs.configured == 'true'
-        uses: supabase/setup-cli@v1
+        uses: supabase/setup-cli@1dedf2c06159c3a3b93ee1f67cb402b85e927581 # v1
         with:
           version: latest
 
