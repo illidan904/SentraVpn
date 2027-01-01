@@ -87,3 +87,39 @@ test('formatControlPlaneSourceBadge hides primary and formats blackout mirrors c
   );
   assert.ok(bridge && bridge.includes('Sentra Bridge'));
 });
+
+test('GamingView and HomeView expose required QA Playwright data-testid locators unconditionally', async () => {
+  const fs = await import('node:fs');
+  const React = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { GamingView } = await import('../components/GamingView.jsx');
+
+  const gamingHtml = renderToStaticMarkup(
+    React.createElement(GamingView, {
+      lang: 'en',
+      session: { subscription_token: 'qa-token', plan_tier: 'pro' } as never,
+      subscription: { plan_tier: 'pro' } as never,
+      outbounds: [],
+    })
+  );
+  assert.ok(gamingHtml.includes('data-testid="gaming-view"'));
+  assert.ok(gamingHtml.includes('data-testid="gaming-isp-badge"'));
+  assert.ok(gamingHtml.includes('data-testid="gaming-tab-wireguard"'));
+  assert.ok(gamingHtml.includes('data-testid="gaming-games-grid"'));
+  assert.ok((gamingHtml.match(/data-testid="gaming-game-card"/g) || []).length >= 20);
+
+  const gamingSource = fs.readFileSync(
+    new URL('../components/GamingView.jsx', import.meta.url),
+    'utf-8'
+  );
+  assert.ok(gamingSource.includes('data-testid="gaming-wg-panel"'));
+  assert.ok(gamingSource.includes('data-testid="gaming-route-analyzer"'));
+
+  const homeSource = fs.readFileSync(
+    new URL('../components/HomeView.tsx', import.meta.url),
+    'utf-8'
+  );
+  assert.ok(homeSource.includes('data-testid="dual-quota-meters"'));
+  assert.ok(homeSource.includes('resolveDualQuotaSummary(subscription)'));
+});
+

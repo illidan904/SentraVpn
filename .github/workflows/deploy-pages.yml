@@ -5,6 +5,8 @@ on:
     branches:
       - main
     paths:
+      - 'package.json'
+      - 'package-lock.json'
       - 'miniapp/**'
       - 'sentra-client/**'
       - '!sentra-client/src-tauri/**'
@@ -35,6 +37,7 @@ jobs:
           cache: 'npm'
           cache-dependency-path: |
             package.json
+            package-lock.json
             sentra-client/package.json
 
       - name: Install workspace & sentra-client dependencies
