@@ -359,8 +359,8 @@ test.describe('Sentra Web Synthetic QA Health', () => {
       timeout: 20000,
     });
 
-    // Verify compact Subscription & Network Strip, Smart Connect CTA, Advanced Settings drawer, and One-Click Troubleshooter modal
-    await expect(page.getByTestId('home-subscription-network-strip')).toBeVisible();
+    // Verify compact dual-quota strip, Smart Connect CTA, Advanced Settings drawer, and One-Click Troubleshooter modal
+    await expect(page.getByTestId('dual-quota-meters')).toBeVisible();
     await expect(page.getByTestId('smart-connect-cta-label')).toBeVisible();
 
     const openAdvancedBtn = page.getByTestId('open-advanced-drawer-btn');
