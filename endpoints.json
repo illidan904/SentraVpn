@@ -1,12 +1,10 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-31T10:29:30Z",
-  "primary_api": "https://api-b56021.cyberservice.sbs",
+  "updated_at": "2027-01-01T10:52:42Z",
+  "primary_api": "https://api-5b6208.cyberservice.sbs",
   "fallback_apis": [
-    "https://edge-8911a1.cyberservice.sbs",
-    "https://edge-e7d62c.cyberservice.sbs"
+    "https://api-b56021.cyberservice.sbs",
+    "https://edge-8911a1.cyberservice.sbs"
   ],
-  "backup_api_urls": [],
-  "min_supported_version": "0.0.40",
-  "latest_version": "0.0.40"
+  "min_supported_version": "0.0.40"
 }
