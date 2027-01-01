@@ -139,6 +139,26 @@ jobs:
             --content-type "application/json" \
             --cache-control "public, max-age=60, stale-while-revalidate=300"
 
+      - name: Ensure sentra-edge Cloudflare Pages project exists
+        if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && hashFiles('edge-dist/free/hiddify/s0.txt') != ''
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CLOUDFLARE_API_TOKEN:-}" ] || [ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]; then
+            echo "CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID not configured; skipping sentra-edge Pages project creation."
+            exit 0
+          fi
+          if output=$(npx --yes wrangler pages project create sentra-edge --production-branch main 2>&1); then
+            echo "$output"
+          elif echo "$output" | grep -qiE "already exists|8000002"; then
+            echo "Cloudflare Pages project 'sentra-edge' already exists; continuing to deploy."
+          else
+            echo "$output"
+            echo "Warning: unable to confirm sentra-edge creation; proceeding to deploy step."
+          fi
+
       - name: Deploy Static Edge Shards to Cloudflare Pages (when configured)
         if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && hashFiles('edge-dist/free/hiddify/s0.txt') != ''
         env:
