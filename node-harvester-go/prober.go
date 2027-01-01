@@ -261,39 +261,40 @@ func ProbeCandidates(ctx context.Context, singboxBin string, candidates []Candid
 	return ranked, metrics
 }
 
-func probeBatchWithSingbox(ctx context.Context, singboxBin string, batch []Candidate, opts ProbeOptions, sanctionedCount *atomic.Int64) []TestedNode {
-	basePort, err := reserveBasePort(len(batch))
+func startSingboxBatch(
+	ctx context.Context,
+	singboxBin string,
+	tmpPrefix string,
+	cfgName string,
+	inPrefix string,
+	outPrefix string,
+	rawOutbounds []map[string]any,
+) (int, context.Context, func(), bool) {
+	noop := func() {}
+	basePort, err := reserveBasePort(len(rawOutbounds))
 	if err != nil {
-		return nil
+		return 0, ctx, noop, false
+	}
+	tmpDir, err := os.MkdirTemp("", tmpPrefix)
+	if err != nil {
+		return 0, ctx, noop, false
 	}
 
-	tmpDir, err := os.MkdirTemp("", "sentra-harvester-go-*")
-	if err != nil {
-		return nil
-	}
-	defer os.RemoveAll(tmpDir)
-
-	// Filter out any individual malformed outbound before launching batch
-	inbounds := make([]map[string]any, 0, len(batch))
-	outbounds := make([]map[string]any, 0, len(batch)+1)
-	rules := make([]map[string]any, 0, len(batch))
-
-	for i, c := range batch {
-		inTag := fmt.Sprintf("in-%d", i)
-		outTag := fmt.Sprintf("node-%d", i)
-		port := basePort + i
-
+	inbounds := make([]map[string]any, 0, len(rawOutbounds))
+	outbounds := make([]map[string]any, 0, len(rawOutbounds)+1)
+	rules := make([]map[string]any, 0, len(rawOutbounds))
+	for i, rawOB := range rawOutbounds {
+		inTag := fmt.Sprintf("%s-%d", inPrefix, i)
+		outTag := fmt.Sprintf("%s-%d", outPrefix, i)
 		inbounds = append(inbounds, map[string]any{
 			"type":        "http",
 			"tag":         inTag,
 			"listen":      "127.0.0.1",
-			"listen_port": port,
+			"listen_port": basePort + i,
 		})
-
-		obCopy := cloneMap(c.Outbound)
+		obCopy := cloneMap(rawOB)
 		obCopy["tag"] = outTag
 		outbounds = append(outbounds, obCopy)
-
 		rules = append(rules, map[string]any{
 			"inbound":  []string{inTag},
 			"outbound": outTag,
@@ -302,47 +303,100 @@ func probeBatchWithSingbox(ctx context.Context, singboxBin string, batch []Candi
 	outbounds = append(outbounds, map[string]any{"type": "direct", "tag": "direct"})
 
 	cfg := map[string]any{
-		"log": map[string]any{"level": "error"},
-		"inbounds": inbounds,
+		"log":       map[string]any{"level": "error"},
+		"inbounds":  inbounds,
 		"outbounds": outbounds,
 		"route": map[string]any{
 			"rules": rules,
 			"final": "direct",
 		},
 	}
-
-	cfgPath := filepath.Join(tmpDir, "batch.json")
+	cfgPath := filepath.Join(tmpDir, cfgName)
 	cfgBytes, err := json.Marshal(cfg)
-	if err != nil {
-		return nil
+	if err != nil || os.WriteFile(cfgPath, cfgBytes, 0o600) != nil {
+		_ = os.RemoveAll(tmpDir)
+		return 0, ctx, noop, false
 	}
-	if err := os.WriteFile(cfgPath, cfgBytes, 0o600); err != nil {
-		return nil
-	}
-
-	checkCmd := exec.CommandContext(ctx, singboxBin, "check", "-c", cfgPath)
-	if err := checkCmd.Run(); err != nil {
-		return nil
+	if err := exec.CommandContext(ctx, singboxBin, "check", "-c", cfgPath).Run(); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return 0, ctx, noop, false
 	}
 
 	runCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
 	cmd := exec.CommandContext(runCtx, singboxBin, "run", "-c", cfgPath)
 	if err := cmd.Start(); err != nil {
-		return nil
+		cancel()
+		_ = os.RemoveAll(tmpDir)
+		return 0, ctx, noop, false
 	}
-	defer func() {
+	cleanup := func() {
 		cancel()
 		if cmd.Process != nil {
 			_ = cmd.Process.Kill()
 		}
 		_ = cmd.Wait()
-	}()
-
+		_ = os.RemoveAll(tmpDir)
+	}
 	if !waitForPortReady(fmt.Sprintf("127.0.0.1:%d", basePort), 3*time.Second) {
+		cleanup()
+		return 0, ctx, noop, false
+	}
+	return basePort, runCtx, cleanup, true
+}
+
+func newLocalProxyClient(port int, timeoutMs int) (*http.Client, *http.Transport) {
+	proxyURL, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", port))
+	dur := time.Duration(timeoutMs) * time.Millisecond
+	transport := &http.Transport{
+		Proxy:                 http.ProxyURL(proxyURL),
+		DisableKeepAlives:     true,
+		TLSHandshakeTimeout:   dur,
+		ResponseHeaderTimeout: dur,
+	}
+	client := &http.Client{Transport: transport, Timeout: dur}
+	return client, transport
+}
+
+func probeHTTPTargetOnce(ctx context.Context, client *http.Client, targetURL string) (int, bool) {
+	start := time.Now()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return 0, false
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, false
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 256))
+	_ = resp.Body.Close()
+	if resp.StatusCode == http.StatusNoContent || (resp.StatusCode >= 200 && resp.StatusCode < 400) {
+		elapsed := int(time.Since(start).Milliseconds())
+		if elapsed < 1 {
+			elapsed = 1
+		}
+		return elapsed, true
+	}
+	return 0, false
+}
+
+func probeBatchWithSingbox(ctx context.Context, singboxBin string, batch []Candidate, opts ProbeOptions, sanctionedCount *atomic.Int64) []TestedNode {
+	rawOutbounds := make([]map[string]any, len(batch))
+	for i, c := range batch {
+		rawOutbounds[i] = c.Outbound
+	}
+	basePort, runCtx, cleanup, ok := startSingboxBatch(
+		ctx,
+		singboxBin,
+		"sentra-harvester-go-*",
+		"batch.json",
+		"in",
+		"node",
+		rawOutbounds,
+	)
+	if !ok {
 		return nil
 	}
+	defer cleanup()
 
 	type job struct {
 		idx  int
@@ -378,33 +432,12 @@ func probeBatchWithSingbox(ctx context.Context, singboxBin string, batch []Candi
 				if runCtx.Err() != nil {
 					return
 				}
-				proxyURL, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", j.port))
-				transport := &http.Transport{
-					Proxy:                 http.ProxyURL(proxyURL),
-					DisableKeepAlives:     true,
-					TLSHandshakeTimeout:   time.Duration(opts.ProbeTimeoutMs) * time.Millisecond,
-					ResponseHeaderTimeout: time.Duration(opts.ProbeTimeoutMs) * time.Millisecond,
-				}
-				client := &http.Client{
-					Transport: transport,
-					Timeout:   time.Duration(opts.ProbeTimeoutMs) * time.Millisecond,
-				}
+				client, transport := newLocalProxyClient(j.port, opts.ProbeTimeoutMs)
 
 				var latencies []int
 				for _, target := range probeTargets {
-					start := time.Now()
-					req, err := http.NewRequestWithContext(runCtx, http.MethodGet, target, nil)
-					if err != nil {
-						continue
-					}
-					resp, err := client.Do(req)
-					if err != nil {
-						continue
-					}
-					_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 256))
-					_ = resp.Body.Close()
-					if resp.StatusCode == http.StatusNoContent || (resp.StatusCode >= 200 && resp.StatusCode < 400) {
-						latencies = append(latencies, int(time.Since(start).Milliseconds()))
+					if elapsed, passed := probeHTTPTargetOnce(runCtx, client, target); passed {
+						latencies = append(latencies, elapsed)
 					}
 				}
 

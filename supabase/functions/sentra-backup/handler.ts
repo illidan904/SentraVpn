@@ -30,9 +30,6 @@ const MAX_TARGETS_PER_BUCKET = 24;
 const TELEMETRY_RL_MAX = 30;
 const TELEMETRY_RL_WINDOW_MS = 60_000;
 
-const RELAY_ALLOWED_PREFIXES = ['/api/v1/auth/', '/api/v1/client/'] as const;
-const RELAY_ALLOWED_EXACT_PATHS = ['/api/v1/telemetry/usage'] as const;
-
 const RELAY_ALLOWED_FORWARD_HEADERS = new Set([
   'accept',
   'authorization',
@@ -117,6 +114,39 @@ let emergencyNodesCache: CachedPayload | null = null;
 const memoryTelemetryBuckets = new Map<string, { expiresAtMs: number; bucket: StoredWazeBucket }>();
 const telemetryRateLimitMap = new Map<string, { count: number; resetAtMs: number }>();
 
+function evictExpiredEntries<T extends { expiresAtMs?: number; resetAtMs?: number }>(
+  map: Map<string, T>,
+  maxSize: number,
+  nowMs: number
+): void {
+  if (map.size <= maxSize) return;
+  for (const [k, v] of map.entries()) {
+    const deadline = v.expiresAtMs ?? v.resetAtMs ?? 0;
+    if (deadline <= nowMs) map.delete(k);
+  }
+}
+
+function cachedPayloadResponse(
+  entry: CachedPayload,
+  cacheState: 'HIT' | 'MISS' | 'STALE',
+  maxAgeSec: number,
+  corsHeaders: Record<string, string>,
+  includeEtag = false
+): Response {
+  return new Response(entry.body, {
+    status: 200,
+    headers: {
+      'Content-Type': entry.contentType,
+      'Cache-Control': `public, max-age=${maxAgeSec}`,
+      'X-Content-Type-Options': 'nosniff',
+      'X-Sentra-Backup-Provider': 'supabase-edge',
+      'X-Sentra-Cache': cacheState,
+      ...(includeEtag && entry.etag ? { ETag: entry.etag } : {}),
+      ...corsHeaders,
+    },
+  });
+}
+
 export function resetSupabaseBackupCachesForTests(): void {
   intelligenceCache = null;
   emergencyNodesCache = null;
@@ -200,27 +230,48 @@ export function normalizeBackupRoutePath(rawPathname: string): string {
   return path.length > 1 ? path.replace(/\/+$/, '') : '/';
 }
 
+const RELAY_PATH_ALLOWLIST_RE =
+  /^\/(?:api\/v1\/(?:auth|client)\/[A-Za-z0-9._\-\/]+|api\/v1\/telemetry\/usage)$/;
+
 /**
  * Strict allowlist check for AWS relay pass-through.
- * Rejects path traversal attempts, encoded dots, backslashes, double slashes, and all admin/other routes.
+ * Rejects path traversal attempts, encoded dots, backslashes, double slashes, `@`, `:`, and all other routes.
  */
 export function isRelayPathAllowed(pathname: string): boolean {
-  if (!pathname || !pathname.startsWith('/') || pathname.length > 256) return false;
+  if (!pathname || pathname.length > 256 || !RELAY_PATH_ALLOWLIST_RE.test(pathname)) {
+    return false;
+  }
   const lower = pathname.toLowerCase();
   if (
     pathname.includes('..') ||
     pathname.includes('//') ||
     pathname.includes('\\') ||
+    pathname.includes('@') ||
+    pathname.includes(':') ||
     lower.includes('%2e') ||
     lower.includes('%2f') ||
-    lower.includes('%5c')
+    lower.includes('%5c') ||
+    lower.includes('%40')
   ) {
     return false;
   }
-  if ((RELAY_ALLOWED_EXACT_PATHS as readonly string[]).includes(pathname)) {
-    return true;
-  }
-  return RELAY_ALLOWED_PREFIXES.some((prefix) => pathname.startsWith(prefix));
+  return true;
+}
+
+function buildSanitizedRelaySearch(rawSearch: string): string {
+  if (!rawSearch || rawSearch === '?') return '';
+  const input = new URLSearchParams(rawSearch);
+  const safe = new URLSearchParams();
+  input.forEach((value, key) => {
+    const cleanKey = key.replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 64);
+    if (!cleanKey) return;
+    if (value.includes('://') || value.includes('@') || /[\u0000-\u001F\u007F]/.test(value)) {
+      return;
+    }
+    safe.append(cleanKey, value.slice(0, 256));
+  });
+  const encoded = safe.toString();
+  return encoded ? `?${encoded}` : '';
 }
 
 function sanitizeTelemetryKey(raw: unknown, fallback = 'unknown'): string {
@@ -240,78 +291,76 @@ export function buildWazeRedisKey(
   return `gaming:waze:${sanitizeTelemetryKey(ispKey)}:${sanitizeTelemetryKey(gameId, 'all')}:${mode}`;
 }
 
-function computeWazeQualityScore(params: {
-  successRate: number;
-  avgPingMs: number;
-  jitterMs: number;
-  packetLossPct: number;
-}): number {
-  const sr = Math.min(1, Math.max(0, Number(params.successRate) || 0));
-  const ping = Math.max(0, Number(params.avgPingMs) || 0);
-  const jitter = Math.max(0, Number(params.jitterMs) || 0);
-  const loss = Math.min(100, Math.max(0, Number(params.packetLossPct) || 0));
-  const raw = sr * 100 - ping * 0.4 - jitter * 1.5 - loss * 15;
-  return Math.round(raw * 100) / 100;
+function roundTo(val: number, decimals: number): number {
+  const factor = 10 ** decimals;
+  return Math.round(val * factor) / factor;
 }
 
-function computeMedian(values: number[]): number {
-  if (values.length === 0) return 0;
-  const sorted = [...values].sort((a, b) => a - b);
-  const mid = Math.floor(sorted.length / 2);
-  if (sorted.length % 2 === 1) return sorted[mid]!;
-  return Math.round(((sorted[mid - 1]! + sorted[mid]!) / 2) * 10) / 10;
+function isMetricInRange(val: number, max: number): boolean {
+  return Number.isFinite(val) && val >= 0 && val <= max;
+}
+
+function resolveTelemetryMode(raw: unknown): GamingTelemetryMode | null {
+  const token = String(raw || '').trim().toLowerCase();
+  if (token === 'dns' || token === 'smart_dns' || token === 'auth_only') return 'dns';
+  if (token === 'wireguard' || token === 'gaming_wireguard' || token === 'warp') return 'wireguard';
+  return null;
+}
+
+function summarizeSamples(targetId: string, samples: StoredTargetWindow['samples']): RankedWazeTarget {
+  const count = samples.length;
+  let ok = 0;
+  let pingSum = 0;
+  let jitterSum = 0;
+  let lossSum = 0;
+  const pings: number[] = new Array(count);
+  for (let i = 0; i < count; i++) {
+    const s = samples[i]!;
+    if (s.ok) ok += 1;
+    pingSum += s.ping;
+    jitterSum += s.jitter;
+    lossSum += s.loss;
+    pings[i] = s.ping;
+  }
+  pings.sort((a, b) => a - b);
+  const mid = count >> 1;
+  const medianPing = count % 2 === 1 ? pings[mid]! : roundTo((pings[mid - 1]! + pings[mid]!) / 2, 1);
+  const successRate = ok / count;
+  const avgPing = roundTo(pingSum / count, 1);
+  const avgJitter = roundTo(jitterSum / count, 1);
+  const avgLoss = roundTo(lossSum / count, 1);
+  const clampedSr = Math.min(1, Math.max(0, successRate));
+  const clampedLoss = Math.min(100, Math.max(0, avgLoss));
+  const score = roundTo(clampedSr * 100 - avgPing * 0.4 - avgJitter * 1.5 - clampedLoss * 15, 2);
+  return {
+    target_id: targetId,
+    sample_count: count,
+    success_rate: roundTo(successRate, 3),
+    median_ping_ms: medianPing,
+    avg_ping_ms: avgPing,
+    jitter_ms: avgJitter,
+    packet_loss_pct: avgLoss,
+    score,
+    source: 'live_waze',
+  };
 }
 
 function pruneBucketWindow(bucket: StoredWazeBucket, nowMs: number): StoredWazeBucket {
-  const cutoff = nowMs - GAMING_WAZE_WINDOW_TTL_SEC * 1000;
-  const nextTargets: Record<string, StoredTargetWindow> = {};
-  for (const [tid, entry] of Object.entries(bucket.targets || {})) {
-    const fresh = (entry.samples || [])
-      .filter((s) => s.ts >= cutoff)
-      .slice(-MAX_SAMPLES_PER_TARGET);
-    if (fresh.length > 0) {
-      nextTargets[tid] = { target_id: tid, samples: fresh };
-    }
+  const minTs = nowMs - GAMING_WAZE_WINDOW_TTL_SEC * 1000;
+  const targets: Record<string, StoredTargetWindow> = {};
+  for (const [id, entry] of Object.entries(bucket.targets || {})) {
+    const kept = (entry.samples || []).filter((s) => s.ts >= minTs).slice(-MAX_SAMPLES_PER_TARGET);
+    if (kept.length > 0) targets[id] = { target_id: id, samples: kept };
   }
-  return { updated_at: nowMs, targets: nextTargets };
+  return { updated_at: nowMs, targets };
 }
 
 function rankWazeBucket(bucket: StoredWazeBucket | null): RankedWazeTarget[] {
-  if (!bucket || !bucket.targets) return [];
-  const ranked: RankedWazeTarget[] = [];
-  for (const [targetId, entry] of Object.entries(bucket.targets)) {
-    const samples = entry.samples || [];
-    if (samples.length === 0) continue;
-    const okCount = samples.filter((s) => s.ok).length;
-    const successRate = okCount / samples.length;
-    const pings = samples.map((s) => s.ping);
-    const jitters = samples.map((s) => s.jitter);
-    const losses = samples.map((s) => s.loss);
-    const avgPing = Math.round((pings.reduce((a, b) => a + b, 0) / pings.length) * 10) / 10;
-    const medianPing = computeMedian(pings);
-    const avgJitter = Math.round((jitters.reduce((a, b) => a + b, 0) / jitters.length) * 10) / 10;
-    const avgLoss = Math.round((losses.reduce((a, b) => a + b, 0) / losses.length) * 10) / 10;
-    ranked.push({
-      target_id: targetId,
-      sample_count: samples.length,
-      success_rate: Math.round(successRate * 1000) / 1000,
-      median_ping_ms: medianPing,
-      avg_ping_ms: avgPing,
-      jitter_ms: avgJitter,
-      packet_loss_pct: avgLoss,
-      score: computeWazeQualityScore({
-        successRate,
-        avgPingMs: avgPing,
-        jitterMs: avgJitter,
-        packetLossPct: avgLoss,
-      }),
-      source: 'live_waze',
-    });
-  }
-  return ranked.sort((a, b) => {
-    if (b.score !== a.score) return b.score - a.score;
-    return a.median_ping_ms - b.median_ping_ms;
-  });
+  if (!bucket?.targets) return [];
+  return Object.entries(bucket.targets)
+    .filter(([, entry]) => (entry.samples?.length ?? 0) > 0)
+    .map(([id, entry]) => summarizeSamples(id, entry.samples))
+    .sort((a, b) => b.score - a.score || a.median_ping_ms - b.median_ping_ms);
 }
 
 function buildCorsHeaders(request: Request, isRelayRoute: boolean): Record<string, string> {
@@ -436,11 +485,7 @@ async function saveWazeBucket(
   if (res && !res[0]?.error) {
     return 'upstash';
   }
-  if (memoryTelemetryBuckets.size > 512) {
-    for (const [k, v] of memoryTelemetryBuckets.entries()) {
-      if (v.expiresAtMs <= nowMs) memoryTelemetryBuckets.delete(k);
-    }
-  }
+  evictExpiredEntries(memoryTelemetryBuckets, 512, nowMs);
   memoryTelemetryBuckets.set(redisKey, {
     expiresAtMs: nowMs + GAMING_WAZE_WINDOW_TTL_SEC * 1000,
     bucket,
@@ -452,11 +497,7 @@ function checkTelemetryRateLimit(clientIp: string, nowMs: number): boolean {
   const key = clientIp || 'unknown';
   const entry = telemetryRateLimitMap.get(key);
   if (!entry || entry.resetAtMs <= nowMs) {
-    if (telemetryRateLimitMap.size > 2048) {
-      for (const [k, v] of telemetryRateLimitMap.entries()) {
-        if (v.resetAtMs <= nowMs) telemetryRateLimitMap.delete(k);
-      }
-    }
+    evictExpiredEntries(telemetryRateLimitMap, 2048, nowMs);
     telemetryRateLimitMap.set(key, { count: 1, resetAtMs: nowMs + TELEMETRY_RL_WINDOW_MS });
     return true;
   }
@@ -503,18 +544,7 @@ async function handleGetIntelligence(
     intelligenceCache.url === mirrorUrl &&
     intelligenceCache.entry.expiresAtMs > nowMs
   ) {
-    return new Response(intelligenceCache.entry.body, {
-      status: 200,
-      headers: {
-        'Content-Type': intelligenceCache.entry.contentType,
-        'Cache-Control': 'public, max-age=600',
-        'X-Content-Type-Options': 'nosniff',
-        'X-Sentra-Backup-Provider': 'supabase-edge',
-        'X-Sentra-Cache': 'HIT',
-        ...(intelligenceCache.entry.etag ? { ETag: intelligenceCache.entry.etag } : {}),
-        ...corsHeaders,
-      },
-    });
+    return cachedPayloadResponse(intelligenceCache.entry, 'HIT', 600, corsHeaders, true);
   }
 
   try {
@@ -524,57 +554,23 @@ async function handleGetIntelligence(
       { method: 'GET', headers: { Accept: 'application/json' } },
       UPSTREAM_TIMEOUT_MS
     );
-    if (!resp.ok) {
-      throw new Error(`HTTP ${resp.status}`);
-    }
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const text = await resp.text();
-    // Validate JSON before caching
     const parsed = JSON.parse(text) as Record<string, unknown>;
-    if (!parsed || typeof parsed !== 'object') {
-      throw new Error('Invalid JSON payload');
-    }
-    const contentType = resp.headers.get('Content-Type') || 'application/json; charset=utf-8';
-    const etag = resp.headers.get('ETag');
-    intelligenceCache = {
-      url: mirrorUrl,
-      entry: {
-        body: text,
-        contentType,
-        etag,
-        expiresAtMs: nowMs + INTELLIGENCE_CACHE_TTL_MS,
-      },
+    if (!parsed || typeof parsed !== 'object') throw new Error('Invalid JSON payload');
+    const entry: CachedPayload = {
+      body: text,
+      contentType: resp.headers.get('Content-Type') || 'application/json; charset=utf-8',
+      etag: resp.headers.get('ETag'),
+      expiresAtMs: nowMs + INTELLIGENCE_CACHE_TTL_MS,
     };
-    return new Response(text, {
-      status: 200,
-      headers: {
-        'Content-Type': contentType,
-        'Cache-Control': 'public, max-age=600',
-        'X-Content-Type-Options': 'nosniff',
-        'X-Sentra-Backup-Provider': 'supabase-edge',
-        'X-Sentra-Cache': 'MISS',
-        ...(etag ? { ETag: etag } : {}),
-        ...corsHeaders,
-      },
-    });
+    intelligenceCache = { url: mirrorUrl, entry };
+    return cachedPayloadResponse(entry, 'MISS', 600, corsHeaders, true);
   } catch {
     if (intelligenceCache && intelligenceCache.url === mirrorUrl) {
-      return new Response(intelligenceCache.entry.body, {
-        status: 200,
-        headers: {
-          'Content-Type': intelligenceCache.entry.contentType,
-          'Cache-Control': 'public, max-age=120',
-          'X-Content-Type-Options': 'nosniff',
-          'X-Sentra-Backup-Provider': 'supabase-edge',
-          'X-Sentra-Cache': 'STALE',
-          ...corsHeaders,
-        },
-      });
+      return cachedPayloadResponse(intelligenceCache.entry, 'STALE', 120, corsHeaders);
     }
-    return jsonResponse(
-      { ok: false, error: 'Intelligence mirror unavailable.' },
-      502,
-      corsHeaders
-    );
+    return jsonResponse({ ok: false, error: 'Intelligence mirror unavailable.' }, 502, corsHeaders);
   }
 }
 
@@ -585,17 +581,7 @@ async function handleGetEmergencyNodes(
   corsHeaders: Record<string, string>
 ): Promise<Response> {
   if (emergencyNodesCache && emergencyNodesCache.expiresAtMs > nowMs) {
-    return new Response(emergencyNodesCache.body, {
-      status: 200,
-      headers: {
-        'Content-Type': emergencyNodesCache.contentType,
-        'Cache-Control': 'public, max-age=120',
-        'X-Content-Type-Options': 'nosniff',
-        'X-Sentra-Backup-Provider': 'supabase-edge',
-        'X-Sentra-Cache': 'HIT',
-        ...corsHeaders,
-      },
-    });
+    return cachedPayloadResponse(emergencyNodesCache, 'HIT', 120, corsHeaders);
   }
 
   const pipelineUrl = normalizeTursoHttpUrl(env.TURSO_DATABASE_URL);
@@ -721,37 +707,12 @@ async function handleGetEmergencyNodes(
       etag: null,
       expiresAtMs: nowMs + EMERGENCY_NODES_CACHE_TTL_MS,
     };
-
-    return new Response(payloadBody, {
-      status: 200,
-      headers: {
-        'Content-Type': 'application/json; charset=utf-8',
-        'Cache-Control': 'public, max-age=120',
-        'X-Content-Type-Options': 'nosniff',
-        'X-Sentra-Backup-Provider': 'supabase-edge',
-        'X-Sentra-Cache': 'MISS',
-        ...corsHeaders,
-      },
-    });
+    return cachedPayloadResponse(emergencyNodesCache, 'MISS', 120, corsHeaders);
   } catch {
     if (emergencyNodesCache) {
-      return new Response(emergencyNodesCache.body, {
-        status: 200,
-        headers: {
-          'Content-Type': emergencyNodesCache.contentType,
-          'Cache-Control': 'public, max-age=30',
-          'X-Content-Type-Options': 'nosniff',
-          'X-Sentra-Backup-Provider': 'supabase-edge',
-          'X-Sentra-Cache': 'STALE',
-          ...corsHeaders,
-        },
-      });
+      return cachedPayloadResponse(emergencyNodesCache, 'STALE', 30, corsHeaders);
     }
-    return jsonResponse(
-      { ok: false, error: 'Failed to load emergency nodes.' },
-      502,
-      corsHeaders
-    );
+    return jsonResponse({ ok: false, error: 'Failed to load emergency nodes.' }, 502, corsHeaders);
   }
 }
 
@@ -787,13 +748,7 @@ async function handlePostGamingTelemetry(
   }
 
   const obj = body as Record<string, unknown>;
-  const modeRaw = String(obj.mode || '').trim().toLowerCase();
-  const mode: GamingTelemetryMode | null =
-    modeRaw === 'dns' || modeRaw === 'smart_dns' || modeRaw === 'auth_only'
-      ? 'dns'
-      : modeRaw === 'wireguard' || modeRaw === 'gaming_wireguard' || modeRaw === 'warp'
-        ? 'wireguard'
-        : null;
+  const mode = resolveTelemetryMode(obj.mode);
   if (!mode) {
     return jsonResponse({ success: false, code: 'INVALID_MODE', error: 'mode must be "dns" or "wireguard".' }, 400, corsHeaders);
   }
@@ -812,17 +767,7 @@ async function handlePostGamingTelemetry(
   const avgPing = Number(obj.avg_ping_ms ?? obj.ping_ms);
   const jitter = Number(obj.jitter_ms ?? 0);
   const loss = Number(obj.packet_loss_pct ?? obj.loss_pct ?? 0);
-  if (
-    !Number.isFinite(avgPing) ||
-    avgPing < 0 ||
-    avgPing > 5000 ||
-    !Number.isFinite(jitter) ||
-    jitter < 0 ||
-    jitter > 2000 ||
-    !Number.isFinite(loss) ||
-    loss < 0 ||
-    loss > 100
-  ) {
+  if (!isMetricInRange(avgPing, 5000) || !isMetricInRange(jitter, 2000) || !isMetricInRange(loss, 100)) {
     return jsonResponse(
       { success: false, code: 'INVALID_RANGE', error: 'Invalid ping, jitter, or packet_loss_pct range.' },
       400,
@@ -836,9 +781,9 @@ async function handlePostGamingTelemetry(
   const existing = bucket.targets[targetId] || { target_id: targetId, samples: [] };
   existing.samples.push({
     ts: nowMs,
-    ping: Math.round(avgPing * 10) / 10,
-    jitter: Math.round(jitter * 10) / 10,
-    loss: Math.round(loss * 10) / 10,
+    ping: roundTo(avgPing, 1),
+    jitter: roundTo(jitter, 1),
+    loss: roundTo(loss, 1),
     ok: obj.success !== false,
   });
   existing.samples = existing.samples.slice(-MAX_SAMPLES_PER_TARGET);
@@ -887,13 +832,8 @@ async function handleGetGamingRecommendations(
     url.searchParams.get('game') || url.searchParams.get('game_id'),
     'all'
   );
-  const rawMode = (url.searchParams.get('mode') || '').trim().toLowerCase();
   const requestedMode: GamingTelemetryMode | 'all' =
-    rawMode === 'wireguard' || rawMode === 'gaming_wireguard'
-      ? 'wireguard'
-      : rawMode === 'dns' || rawMode === 'smart_dns'
-        ? 'dns'
-        : 'all';
+    resolveTelemetryMode(url.searchParams.get('mode')) ?? 'all';
 
   const [dnsLoaded, wgLoaded] = await Promise.all([
     loadWazeBucket(env, fetchImpl, buildWazeRedisKey(ispKey, gameId, 'dns'), nowMs),
@@ -949,9 +889,24 @@ async function handleAllowlistedRelay(
   fetchImpl: typeof fetch,
   corsHeaders: Record<string, string>
 ): Promise<Response> {
+  if (!isRelayPathAllowed(normalizedPath)) {
+    return jsonResponse(
+      { ok: false, code: 'NOT_FOUND', error: 'Endpoint not available on sentra-backup.' },
+      404,
+      corsHeaders
+    );
+  }
   const primaryOrigin =
     validateSafeHttpsOrigin(env.PRIMARY_WORKER_URL) || DEFAULT_PRIMARY_WORKER_URL;
-  const targetUrl = `${primaryOrigin}${normalizedPath}${search}`;
+  const upstreamUrl = new URL(normalizedPath, primaryOrigin);
+  upstreamUrl.search = buildSanitizedRelaySearch(search);
+  if (upstreamUrl.protocol !== 'https:' || upstreamUrl.origin !== primaryOrigin) {
+    return jsonResponse(
+      { ok: false, code: 'INVALID_RELAY_TARGET', error: 'Relay target rejected.' },
+      400,
+      corsHeaders
+    );
+  }
 
   const forwardHeaders = new Headers();
   request.headers.forEach((value, key) => {
@@ -971,7 +926,7 @@ async function handleAllowlistedRelay(
   try {
     const upstreamResp = await fetchWithTimeout(
       fetchImpl,
-      targetUrl,
+      upstreamUrl.toString(),
       {
         method,
         headers: forwardHeaders,

@@ -124,6 +124,8 @@ test('non-allowlisted and path-traversal routes return 404 without calling upstr
     '/api/v1/auth/../admin/users',
     '/api/v1/auth/%2e%2e/admin/users',
     '/api/v1/auth//double-slash',
+    '/api/v1/auth/@evil.example/login',
+    '/api/v1/auth/http:evil.example',
     '/api/v1/client/..\\secret',
     '/api/v1/telemetry/usage/extra',
     '/proxy?url=https://evil.example',
@@ -142,6 +144,24 @@ test('non-allowlisted and path-traversal routes return 404 without calling upstr
     assert.equal(resp.status, 404, `Expected 404 for ${path}`);
   }
   assert.equal(upstreamCalls, 0);
+
+  // Verify dangerous query values (:// or @) are stripped before forwarding
+  let forwardedUrl = '';
+  const queryResp = await handleSupabaseBackupRequest(
+    new Request(
+      'https://abc.supabase.co/functions/v1/sentra-backup/api/v1/client/bootstrap?v=1&next=https://evil.example&user=a@b.com',
+      { method: 'GET' }
+    ),
+    { PRIMARY_WORKER_URL: 'https://api-b56021.cyberservice.sbs' },
+    {
+      fetchImpl: async (input) => {
+        forwardedUrl = String(input);
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    }
+  );
+  assert.equal(queryResp.status, 200);
+  assert.equal(forwardedUrl, 'https://api-b56021.cyberservice.sbs/api/v1/client/bootstrap?v=1');
 });
 
 test('intelligence endpoint caches mirror response for 10 minutes and serves HIT', async () => {

@@ -3,7 +3,7 @@
 //! and computes an optimal WireGuard / TUN MTU without fragmentation loss.
 
 use serde::{Deserialize, Serialize};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::process::{Command, Stdio};
 
 #[cfg(target_os = "windows")]
@@ -80,6 +80,40 @@ pub fn validate_mtu_probe_target(raw: &str) -> Result<String, String> {
     Ok(lower)
 }
 
+fn is_public_ip(addr: &IpAddr) -> bool {
+    match addr {
+        IpAddr::V4(ip) => {
+            let [a, b, _, _] = ip.octets();
+            !(a == 0
+                || a == 10
+                || a == 127
+                || (a == 169 && b == 254)
+                || (a == 172 && (16..=31).contains(&b))
+                || (a == 192 && b == 168)
+                || (a == 100 && (64..=127).contains(&b))
+                || a >= 224)
+        }
+        IpAddr::V6(ip) => {
+            if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+                return false;
+            }
+            let first = ip.segments()[0];
+            // Reject ULA (fc00::/7) and link-local (fe80::/10)
+            !((first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80)
+        }
+    }
+}
+
+/// Strictly parses `target_host` as a public `IpAddr`, falling back to `1.1.1.1`
+/// so arbitrary strings or flags can never reach OS `ping`.
+pub fn resolve_safe_ping_ip(raw: &str) -> IpAddr {
+    raw.trim()
+        .parse::<IpAddr>()
+        .ok()
+        .filter(is_public_ip)
+        .unwrap_or(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)))
+}
+
 /// Generic 6-step binary search over IP MTU `[1280, 1500]`.
 /// Returns `(discovered_ip_mtu, steps_executed, any_probe_succeeded)`.
 pub fn binary_search_ip_mtu<F>(mut probe_ip_mtu: F) -> (u16, u8, bool)
@@ -117,10 +151,11 @@ where
 
 #[cfg(target_os = "windows")]
 fn run_df_ping_probe(target: &str, ip_mtu: u16) -> bool {
+    let safe_ip = resolve_safe_ping_ip(target).to_string();
     let payload_size = ip_mtu.saturating_sub(ICMP_IP_HEADER_BYTES);
     let payload_str = payload_size.to_string();
     let output = Command::new("ping.exe")
-        .args(["-n", "1", "-w", "450", "-f", "-l", &payload_str, target])
+        .args(["-n", "1", "-w", "450", "-f", "-l", &payload_str, &safe_ip])
         .hide_console_window()
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -139,10 +174,11 @@ fn run_df_ping_probe(target: &str, ip_mtu: u16) -> bool {
 
 #[cfg(not(target_os = "windows"))]
 fn run_df_ping_probe(target: &str, ip_mtu: u16) -> bool {
+    let safe_ip = resolve_safe_ping_ip(target).to_string();
     let payload_size = ip_mtu.saturating_sub(ICMP_IP_HEADER_BYTES);
     let payload_str = payload_size.to_string();
     let output = Command::new("ping")
-        .args(["-c", "1", "-W", "1", "-M", "do", "-s", &payload_str, target])
+        .args(["-c", "1", "-W", "1", "-M", "do", "-s", &payload_str, &safe_ip])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .output();
@@ -254,5 +290,15 @@ mod tests {
                 bad
             );
         }
+    }
+
+    #[test]
+    fn resolve_safe_ping_ip_falls_back_to_cloudflare_dns() {
+        assert_eq!(resolve_safe_ping_ip("8.8.8.8").to_string(), "8.8.8.8");
+        assert_eq!(resolve_safe_ping_ip("1.1.1.1").to_string(), "1.1.1.1");
+        assert_eq!(resolve_safe_ping_ip("one.one.one.one").to_string(), "1.1.1.1");
+        assert_eq!(resolve_safe_ping_ip("127.0.0.1").to_string(), "1.1.1.1");
+        assert_eq!(resolve_safe_ping_ip("1.1.1.1 & calc.exe").to_string(), "1.1.1.1");
+        assert_eq!(resolve_safe_ping_ip("-t").to_string(), "1.1.1.1");
     }
 }

@@ -1,3 +1,4 @@
+use crate::dns_racer::{calculate_mean_jitter_ms, compute_rtt_stats};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
@@ -56,45 +57,25 @@ pub struct GameRouteAnalysisReport {
     pub routes: Vec<GameRouteProbeResult>,
 }
 
+fn direct_target(id: &str, label: &str, host: &str, region_code: &str) -> GameRouteCandidate {
+    GameRouteCandidate {
+        id: id.to_string(),
+        label: label.to_string(),
+        host: host.to_string(),
+        port: 443,
+        region_code: region_code.to_string(),
+        protocol: "direct".to_string(),
+        is_warp: false,
+    }
+}
+
 /// Default regional game server targets used when measuring Direct baseline.
 pub fn default_regional_direct_targets() -> Vec<GameRouteCandidate> {
     vec![
-        GameRouteCandidate {
-            id: "direct_de".to_string(),
-            label: "مستقیم — فرانکفورت (EU Central)".to_string(),
-            host: "dynamodb.eu-central-1.amazonaws.com".to_string(),
-            port: 443,
-            region_code: "DE".to_string(),
-            protocol: "direct".to_string(),
-            is_warp: false,
-        },
-        GameRouteCandidate {
-            id: "direct_ae".to_string(),
-            label: "مستقیم — دبی / بحرین (ME)".to_string(),
-            host: "dynamodb.me-central-1.amazonaws.com".to_string(),
-            port: 443,
-            region_code: "AE".to_string(),
-            protocol: "direct".to_string(),
-            is_warp: false,
-        },
-        GameRouteCandidate {
-            id: "direct_se".to_string(),
-            label: "مستقیم — استکهلم (EU North)".to_string(),
-            host: "dynamodb.eu-north-1.amazonaws.com".to_string(),
-            port: 443,
-            region_code: "SE".to_string(),
-            protocol: "direct".to_string(),
-            is_warp: false,
-        },
-        GameRouteCandidate {
-            id: "direct_tr".to_string(),
-            label: "مستقیم — استانبول (TR)".to_string(),
-            host: "dynamodb.me-south-1.amazonaws.com".to_string(),
-            port: 443,
-            region_code: "TR".to_string(),
-            protocol: "direct".to_string(),
-            is_warp: false,
-        },
+        direct_target("direct_de", "مستقیم — فرانکفورت (EU Central)", "dynamodb.eu-central-1.amazonaws.com", "DE"),
+        direct_target("direct_ae", "مستقیم — دبی / بحرین (ME)", "dynamodb.me-central-1.amazonaws.com", "AE"),
+        direct_target("direct_se", "مستقیم — استکهلم (EU North)", "dynamodb.eu-north-1.amazonaws.com", "SE"),
+        direct_target("direct_tr", "مستقیم — استانبول (TR)", "dynamodb.me-south-1.amazonaws.com", "TR"),
     ]
 }
 
@@ -109,15 +90,9 @@ pub fn compute_route_composite_score(
     (score * 100.0).round() / 100.0
 }
 
+#[cfg(test)]
 fn calculate_jitter_ms(samples: &[f64]) -> f64 {
-    if samples.len() < 2 {
-        return 0.0;
-    }
-    let mut sum_diff = 0.0f64;
-    for pair in samples.windows(2) {
-        sum_diff += (pair[1] - pair[0]).abs();
-    }
-    ((sum_diff / ((samples.len() - 1) as f64)) * 10.0).round() / 10.0
+    calculate_mean_jitter_ms(samples)
 }
 
 async fn probe_endpoint_rapid(
@@ -145,24 +120,13 @@ async fn probe_endpoint_rapid(
         }
     }
 
-    let reachable = !samples.is_empty();
-    let packet_loss_pct = ((failures as f64) / (count as f64) * 100.0 * 10.0).round() / 10.0;
-    let avg_ping_ms = if reachable {
-        let sum: f64 = samples.iter().sum();
-        ((sum / (samples.len() as f64)) * 10.0).round() / 10.0
-    } else {
-        timeout_ms as f64
-    };
+    let (reachable, avg_ping_ms, jitter_ms, packet_loss_pct) =
+        compute_rtt_stats(&samples, count, failures, timeout_ms);
     let min_ping_ms = samples
         .iter()
         .copied()
-        .fold(f64::INFINITY, f64::min);
-    let min_ping_ms = if min_ping_ms.is_finite() {
-        min_ping_ms
-    } else {
-        timeout_ms as f64
-    };
-    let jitter_ms = calculate_jitter_ms(&samples);
+        .reduce(f64::min)
+        .unwrap_or(timeout_ms as f64);
     let composite_score = if reachable {
         compute_route_composite_score(avg_ping_ms, jitter_ms, packet_loss_pct)
     } else {
@@ -205,31 +169,10 @@ pub async fn analyze_game_routes_native(
         _ => default_regional_direct_targets(),
     };
 
-    let mut direct_handles = Vec::with_capacity(direct_pool.len());
-    for target in direct_pool {
-        direct_handles.push(tokio::spawn(async move {
-            probe_endpoint_rapid(target, true, ROUTE_PROBE_SAMPLES, effective_timeout).await
-        }));
-    }
-
-    let mut node_handles = Vec::with_capacity(candidate_nodes.len());
-    for node in candidate_nodes.into_iter().take(8) {
-        node_handles.push(tokio::spawn(async move {
-            probe_endpoint_rapid(node, false, ROUTE_PROBE_SAMPLES, effective_timeout).await
-        }));
-    }
-
-    let mut direct_results = Vec::new();
-    for h in direct_handles {
-        if let Ok(res) = h.await {
-            direct_results.push(res);
-        }
-    }
-    direct_results.sort_by(|a, b| {
-        a.composite_score
-            .partial_cmp(&b.composite_score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    let (direct_results, node_results) = tokio::join!(
+        run_route_probe_batch(direct_pool, true, effective_timeout),
+        run_route_probe_batch(candidate_nodes.into_iter().take(8).collect(), false, effective_timeout),
+    );
 
     let direct_baseline = direct_results
         .first()
@@ -251,18 +194,6 @@ pub async fn analyze_game_routes_native(
             composite_score: 999_999.0,
             samples_ms: vec![],
         });
-
-    let mut node_results = Vec::new();
-    for h in node_handles {
-        if let Ok(res) = h.await {
-            node_results.push(res);
-        }
-    }
-    node_results.sort_by(|a, b| {
-        a.composite_score
-            .partial_cmp(&b.composite_score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
 
     let best_route = node_results
         .iter()
@@ -293,6 +224,31 @@ pub async fn analyze_game_routes_native(
         loss_delta_pct,
         routes,
     }
+}
+
+async fn run_route_probe_batch(
+    candidates: Vec<GameRouteCandidate>,
+    is_direct: bool,
+    timeout_ms: u64,
+) -> Vec<GameRouteProbeResult> {
+    let mut handles = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        handles.push(tokio::spawn(async move {
+            probe_endpoint_rapid(candidate, is_direct, ROUTE_PROBE_SAMPLES, timeout_ms).await
+        }));
+    }
+    let mut results = Vec::with_capacity(handles.len());
+    for h in handles {
+        if let Ok(res) = h.await {
+            results.push(res);
+        }
+    }
+    results.sort_by(|a, b| {
+        a.composite_score
+            .partial_cmp(&b.composite_score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    results
 }
 
 #[cfg(test)]

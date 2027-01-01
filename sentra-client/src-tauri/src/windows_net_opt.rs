@@ -37,18 +37,35 @@ pub struct WindowsNetBoostStatus {
 /// to prevent path traversal or PowerShell/command injection.
 pub fn is_valid_windows_exe_name(raw: &str) -> bool {
     let trimmed = raw.trim();
-    if trimmed.len() < 5 || trimmed.len() > 64 {
+    if trimmed.len() < 5 || trimmed.len() > 64 || trimmed.contains("..") {
         return false;
     }
-    if trimmed.starts_with('-') || trimmed.starts_with('.') {
+    let Some(stem) = trimmed
+        .len()
+        .checked_sub(4)
+        .and_then(|end| trimmed.get(..end))
+    else {
+        return false;
+    };
+    if stem.is_empty() || !trimmed.to_ascii_lowercase().ends_with(".exe") {
         return false;
     }
-    if !trimmed.to_ascii_lowercase().ends_with(".exe") {
+    if !stem
+        .as_bytes()
+        .first()
+        .is_some_and(|b| b.is_ascii_alphanumeric())
+    {
         return false;
     }
-    trimmed
-        .bytes()
+    stem.bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+}
+
+pub fn is_valid_qos_policy_name(raw: &str) -> bool {
+    let Some(suffix) = raw.strip_prefix(QOS_POLICY_PREFIX) else {
+        return false;
+    };
+    !suffix.is_empty() && suffix.len() <= 6 && suffix.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Filters and deduplicates caller-provided `.exe` names into a bounded, safe list.
@@ -195,16 +212,20 @@ mod platform {
             .output();
     }
 
-    fn run_powershell(script: &str) -> Result<(), String> {
-        let out = Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                script,
-            ])
+    fn run_powershell_with_env(script: &'static str, envs: &[(&str, &str)]) -> Result<(), String> {
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            script,
+        ]);
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let out = cmd
             .hide_console_window()
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -214,6 +235,10 @@ mod platform {
             return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
         }
         Ok(())
+    }
+
+    fn run_powershell(script: &'static str) -> Result<(), String> {
+        run_powershell_with_env(script, &[])
     }
 
     pub fn get_status(app_data_dir: &Path) -> WindowsNetBoostStatus {
@@ -287,15 +312,19 @@ mod platform {
             "Get-NetQosPolicy -Name 'SentraVPN_GameQoS_*' -ErrorAction SilentlyContinue | Remove-NetQosPolicy -Confirm:$false -ErrorAction SilentlyContinue",
         );
 
+        const CREATE_QOS_SCRIPT: &str = "New-NetQosPolicy -Name $env:SENTRA_QOS_NAME -AppPathNameMatchCondition $env:SENTRA_QOS_APP -IPProtocolMatchCondition Both -DSCPAction 46 -NetworkProfile All -ErrorAction Stop | Out-Null";
         let mut created_policies: Vec<String> = Vec::new();
         for (idx, exe) in safe_exes.iter().enumerate() {
             let policy_name = format!("{}{}", QOS_POLICY_PREFIX, idx + 1);
-            // `exe` is strictly verified by `is_valid_windows_exe_name` (`[A-Za-z0-9._-]+\.exe`).
-            let script = format!(
-                "New-NetQosPolicy -Name '{}' -AppPathNameMatchCondition '{}' -IPProtocolMatchCondition Both -DSCPAction 46 -NetworkProfile All -ErrorAction Stop | Out-Null",
-                policy_name, exe
-            );
-            if run_powershell(&script).is_ok() {
+            if !is_valid_windows_exe_name(exe) || !is_valid_qos_policy_name(&policy_name) {
+                continue;
+            }
+            if run_powershell_with_env(
+                CREATE_QOS_SCRIPT,
+                &[("SENTRA_QOS_NAME", &policy_name), ("SENTRA_QOS_APP", exe)],
+            )
+            .is_ok()
+            {
                 created_policies.push(policy_name);
             }
         }
@@ -427,6 +456,8 @@ mod tests {
             "-flag.exe",
             "notanexe.bat",
             "$(whoami).exe",
+            "cs2..exe",
+            ".hidden.exe",
         ] {
             assert!(
                 !is_valid_windows_exe_name(malicious),
@@ -434,6 +465,9 @@ mod tests {
                 malicious
             );
         }
+        assert!(is_valid_qos_policy_name("SentraVPN_GameQoS_1"));
+        assert!(!is_valid_qos_policy_name("SentraVPN_GameQoS_1;calc"));
+        assert!(!is_valid_qos_policy_name("OtherPrefix_1"));
     }
 
     #[test]

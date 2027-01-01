@@ -281,3 +281,23 @@ test('Telegram free_connect_guide displays auto-updating sublink and exact one-t
     globalThis.fetch = originalFetch;
   }
 });
+
+test('edge-static/open.html enforces frozen exact ALLOWED_HOSTS, strict path regex, textContent-only DOM, and /open rejects malformed encoding', async () => {
+  const openHtmlPath = path.resolve(import.meta.dirname, '../../../edge-static/open.html');
+  const html = fs.readFileSync(openHtmlPath, 'utf8');
+  assert.ok(html.includes('Object.freeze(new Set(ALLOWED_HOST_LIST))'));
+  assert.ok(html.includes('ALLOWED_PATH_RE'));
+  assert.ok(html.includes("parsed.protocol !== 'https:'"));
+  assert.ok(html.includes("return 'https://' + canonicalHost + canonicalPath;"));
+  assert.equal(html.includes('innerHTML'), false);
+  assert.equal(html.includes('outerHTML'), false);
+  assert.equal(html.includes('document.write'), false);
+
+  const { env } = createSqliteTestEnv();
+  const malformed = await routeRequest(
+    new Request('https://api.example.com/open/hiddify/%E0%A4%A'),
+    env
+  );
+  assert.equal(malformed.status, 400);
+});
+

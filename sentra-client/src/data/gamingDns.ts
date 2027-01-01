@@ -1212,7 +1212,7 @@ export function addCustomGamingDns(input: {
       : 'global-fast';
 
   const provider: GamingDnsProvider = {
-    id: `custom_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    id: `custom_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`,
     name: cleanName,
     primary,
     secondary,

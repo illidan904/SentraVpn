@@ -218,7 +218,7 @@ function makeLogEntry(level: LogEntry['level'], message: string): LogEntry {
   const now = new Date();
   const timestamp = now.toTimeString().slice(0, 8);
   return {
-    id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    id: `${Date.now()}_${crypto.randomUUID().slice(0, 8)}`,
     timestamp,
     level,
     message,

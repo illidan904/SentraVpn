@@ -541,27 +541,34 @@ pub async fn probe_gaming_dns_impl(
     })
 }
 
+fn build_gaming_dns_servers(
+    primary_ip: Ipv4Addr,
+    secondary_ip: Option<IpAddr>,
+    include_port: bool,
+) -> Vec<Value> {
+    let make_entry = |tag: &str, ip_str: String| {
+        if include_port {
+            json!({ "type": "udp", "tag": tag, "server": ip_str, "server_port": 53 })
+        } else {
+            json!({ "type": "udp", "tag": tag, "server": ip_str })
+        }
+    };
+    let mut servers = vec![make_entry("dns-gaming-primary", primary_ip.to_string())];
+    if let Some(sec) = secondary_ip {
+        if sec != IpAddr::V4(primary_ip) {
+            servers.push(make_entry("dns-gaming-secondary", sec.to_string()));
+        }
+    }
+    servers
+}
+
 pub fn build_gaming_dns_singbox_config(
     primary_ip: Ipv4Addr,
     secondary_ip: Option<IpAddr>,
     tun_interface_name: &str,
     is_windows: bool,
 ) -> Value {
-    let mut servers = vec![json!({
-        "type": "udp",
-        "tag": "dns-gaming-primary",
-        "server": primary_ip.to_string()
-    })];
-    if let Some(sec) = secondary_ip {
-        if sec != IpAddr::V4(primary_ip) {
-            servers.push(json!({
-                "type": "udp",
-                "tag": "dns-gaming-secondary",
-                "server": sec.to_string()
-            }));
-        }
-    }
-
+    let servers = build_gaming_dns_servers(primary_ip, secondary_ip, false);
     let stack = if is_windows { "gvisor" } else { "mixed" };
 
     json!({
@@ -613,23 +620,7 @@ pub fn build_android_gaming_dns_singbox_config(
     secondary_ip: Option<IpAddr>,
     mixed_port: u16,
 ) -> Value {
-    let mut servers = vec![json!({
-        "type": "udp",
-        "tag": "dns-gaming-primary",
-        "server": primary_ip.to_string(),
-        "server_port": 53
-    })];
-    if let Some(sec) = secondary_ip {
-        if sec != IpAddr::V4(primary_ip) {
-            servers.push(json!({
-                "type": "udp",
-                "tag": "dns-gaming-secondary",
-                "server": sec.to_string(),
-                "server_port": 53
-            }));
-        }
-    }
-
+    let servers = build_gaming_dns_servers(primary_ip, secondary_ip, true);
     let safe_port = if mixed_port >= 1024 { mixed_port } else { 2080 };
 
     json!({
@@ -1045,6 +1036,38 @@ impl GamingDnsManager {
     }
 }
 
+fn make_race_entry(
+    ep: SmartDnsEndpoint,
+    latency_ms: Option<u32>,
+    reachable: bool,
+    poisoned: bool,
+) -> SmartDnsRaceEntry {
+    SmartDnsRaceEntry {
+        id: ep.id.to_string(),
+        name: ep.name.to_string(),
+        address: ep.address.to_string(),
+        protocol: ep.protocol.to_string(),
+        role: ep.role.to_string(),
+        latency_ms,
+        reachable,
+        poisoned,
+    }
+}
+
+async fn collect_and_rank_race_tasks(
+    mut tasks: tokio::task::JoinSet<SmartDnsRaceEntry>,
+    capacity: usize,
+) -> Vec<SmartDnsRaceEntry> {
+    let mut ranked = Vec::with_capacity(capacity);
+    while let Some(res) = tasks.join_next().await {
+        if let Ok(entry) = res {
+            ranked.push(entry);
+        }
+    }
+    ranked.sort_by_key(|e| (u8::from(!e.reachable), e.latency_ms.unwrap_or(9999)));
+    ranked
+}
+
 /// Races all 6 Iranian domestic direct DNS resolvers and 4 global encrypted resolvers in parallel,
 /// filtering out poisoned (`10.10.34.x` / loopback) responses, updates the active low-ping domestic
 /// DNS winner used by `ConfigManager`, and returns the full ranked report.
@@ -1060,43 +1083,16 @@ pub async fn race_smart_dns_resolvers(
         let ep = *entry;
         domestic_tasks.spawn(async move {
             let Ok(ip) = ep.address.parse::<Ipv4Addr>() else {
-                return SmartDnsRaceEntry {
-                    id: ep.id.to_string(),
-                    name: ep.name.to_string(),
-                    address: ep.address.to_string(),
-                    protocol: ep.protocol.to_string(),
-                    role: ep.role.to_string(),
-                    latency_ms: None,
-                    reachable: false,
-                    poisoned: false,
-                };
+                return make_race_entry(ep, None, false, false);
             };
             match query_single_domain_udp(ip, "www.google.com", clamped_timeout).await {
                 Ok((lat, rcode, ips)) => {
                     let poisoned = rcode != 0
                         || ips.is_empty()
                         || ips.iter().any(|addr| classify_poisoned_answer_ipv4(*addr).is_some());
-                    SmartDnsRaceEntry {
-                        id: ep.id.to_string(),
-                        name: ep.name.to_string(),
-                        address: ep.address.to_string(),
-                        protocol: ep.protocol.to_string(),
-                        role: ep.role.to_string(),
-                        latency_ms: Some(lat),
-                        reachable: !poisoned,
-                        poisoned,
-                    }
+                    make_race_entry(ep, Some(lat), !poisoned, poisoned)
                 }
-                Err(_) => SmartDnsRaceEntry {
-                    id: ep.id.to_string(),
-                    name: ep.name.to_string(),
-                    address: ep.address.to_string(),
-                    protocol: ep.protocol.to_string(),
-                    role: ep.role.to_string(),
-                    latency_ms: None,
-                    reachable: false,
-                    poisoned: false,
-                },
+                Err(_) => make_race_entry(ep, None, false, false),
             }
         });
     }
@@ -1107,26 +1103,15 @@ pub async fn race_smart_dns_resolvers(
         global_tasks.spawn(async move {
             if ep.protocol == "udp" {
                 if let Ok(ip) = ep.address.parse::<Ipv4Addr>() {
-                    match query_single_domain_udp(ip, "www.google.com", clamped_timeout).await {
-                        Ok((lat, rcode, ips)) => {
-                            let poisoned = rcode != 0
-                                || ips.iter().any(|addr| classify_poisoned_answer_ipv4(*addr).is_some());
-                            return SmartDnsRaceEntry {
-                                id: ep.id.to_string(),
-                                name: ep.name.to_string(),
-                                address: ep.address.to_string(),
-                                protocol: ep.protocol.to_string(),
-                                role: ep.role.to_string(),
-                                latency_ms: Some(lat),
-                                reachable: !poisoned && !ips.is_empty(),
-                                poisoned,
-                            };
-                        }
-                        Err(_) => {}
+                    if let Ok((lat, rcode, ips)) =
+                        query_single_domain_udp(ip, "www.google.com", clamped_timeout).await
+                    {
+                        let poisoned = rcode != 0
+                            || ips.iter().any(|addr| classify_poisoned_answer_ipv4(*addr).is_some());
+                        return make_race_entry(ep, Some(lat), !poisoned && !ips.is_empty(), poisoned);
                     }
                 }
             } else {
-                // HTTPS DoH TCP-443 handshake RTT probe
                 let host = ep
                     .address
                     .trim_start_matches("https://")
@@ -1142,59 +1127,16 @@ pub async fn race_smart_dns_resolvers(
                     .await
                     {
                         drop(stream);
-                        return SmartDnsRaceEntry {
-                            id: ep.id.to_string(),
-                            name: ep.name.to_string(),
-                            address: ep.address.to_string(),
-                            protocol: ep.protocol.to_string(),
-                            role: ep.role.to_string(),
-                            latency_ms: Some(started.elapsed().as_millis().max(1) as u32),
-                            reachable: true,
-                            poisoned: false,
-                        };
+                        return make_race_entry(ep, Some(started.elapsed().as_millis().max(1) as u32), true, false);
                     }
                 }
             }
-            SmartDnsRaceEntry {
-                id: ep.id.to_string(),
-                name: ep.name.to_string(),
-                address: ep.address.to_string(),
-                protocol: ep.protocol.to_string(),
-                role: ep.role.to_string(),
-                latency_ms: None,
-                reachable: false,
-                poisoned: false,
-            }
+            make_race_entry(ep, None, false, false)
         });
     }
 
-    let mut domestic_ranked = Vec::with_capacity(SMART_DNS_DOMESTIC_RESOLVERS.len());
-    while let Some(res) = domestic_tasks.join_next().await {
-        if let Ok(entry) = res {
-            domestic_ranked.push(entry);
-        }
-    }
-    domestic_ranked.sort_by_key(|e| {
-        if e.reachable {
-            (0u8, e.latency_ms.unwrap_or(9999))
-        } else {
-            (1u8, e.latency_ms.unwrap_or(9999))
-        }
-    });
-
-    let mut global_ranked = Vec::with_capacity(SMART_DNS_GLOBAL_ENCRYPTED_RESOLVERS.len());
-    while let Some(res) = global_tasks.join_next().await {
-        if let Ok(entry) = res {
-            global_ranked.push(entry);
-        }
-    }
-    global_ranked.sort_by_key(|e| {
-        if e.reachable {
-            (0u8, e.latency_ms.unwrap_or(9999))
-        } else {
-            (1u8, e.latency_ms.unwrap_or(9999))
-        }
-    });
+    let domestic_ranked = collect_and_rank_race_tasks(domestic_tasks, SMART_DNS_DOMESTIC_RESOLVERS.len()).await;
+    let global_ranked = collect_and_rank_race_tasks(global_tasks, SMART_DNS_GLOBAL_ENCRYPTED_RESOLVERS.len()).await;
 
     let best_domestic = domestic_ranked
         .iter()

@@ -696,7 +696,7 @@ test('sendErrorAlert, dispatchErrorAlert (waitUntil), Telegram API ok:false aler
     sqlite
       .prepare(
         `INSERT INTO subscriptions (user_id, tier, plan_tier, token, status, traffic_limit_bytes, max_concurrent_devices, expires_at)
-         VALUES (?, 'Sentra Pro', 'pro', 'tok_corrupt_check', 'active', 10737418240, 3, '2027-01-01T00:00:00.000Z')`
+         VALUES (?, 'Sentra Pro', 'pro', 'tok_corrupt_check', 'active', 10737418240, 3, '2030-01-01T00:00:00.000Z')`
       )
       .run(Number(insertedUser.lastInsertRowid));
     sqlite

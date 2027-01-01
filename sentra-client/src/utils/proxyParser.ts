@@ -292,7 +292,7 @@ export function parseProxyInput(rawInput: string, customName?: string): ParsedPr
 export function buildPersonalConfigItem(rawInput: string, customName?: string): PersonalConfigItem {
   const parsed = parseProxyInput(rawInput, customName);
   return {
-    id: `pc_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+    id: `pc_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`,
     name: parsed.name,
     uri: parsed.uri,
     protocol: parsed.protocol,

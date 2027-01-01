@@ -369,6 +369,12 @@ export function shouldFailoverHttpStatus(status: number): boolean {
   return status === 429 || status === 1027 || (status >= 500 && status <= 599);
 }
 
+function secureRandomUnit(): number {
+  const buf = new Uint32Array(1);
+  crypto.getRandomValues(buf);
+  return (buf[0] ?? 0) / 0x100000000;
+}
+
 /**
  * Computes exponential backoff with random jitter (in ms) before switching to a backup origin.
  */
@@ -376,7 +382,7 @@ export function computeExponentialBackoffWithJitterMs(
   attempt: number,
   baseMs = 250,
   maxMs = 4000,
-  randomValue = Math.random()
+  randomValue = secureRandomUnit()
 ): number {
   const safeAttempt = Math.max(0, Math.floor(attempt));
   const safeRandom = Math.min(1, Math.max(0, Number.isFinite(randomValue) ? randomValue : 0.5));
@@ -392,7 +398,7 @@ export function computeExponentialBackoffWithJitterMs(
 export function computeJitteredIntervalMs(
   baseMs: number,
   ratio = 0.2,
-  randomValue = Math.random()
+  randomValue = secureRandomUnit()
 ): number {
   const clampedRatio = Math.min(0.5, Math.max(0, ratio));
   const safeRandom = Math.min(1, Math.max(0, Number.isFinite(randomValue) ? randomValue : 0.5));

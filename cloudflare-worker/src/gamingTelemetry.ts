@@ -225,6 +225,40 @@ export function rankWazeBucket(bucket: StoredWazeBucket | null): RankedWazeTarge
   });
 }
 
+function round1(value: number): number {
+  return Math.round(value * 10) / 10;
+}
+
+function buildStaticRankedEntry(targetId: string, pingMs: number, jitterMs: number): RankedWazeTarget {
+  return {
+    target_id: targetId,
+    sample_count: 0,
+    success_rate: 1,
+    median_ping_ms: pingMs,
+    avg_ping_ms: pingMs,
+    jitter_ms: jitterMs,
+    packet_loss_pct: 0,
+    score: computeWazeQualityScore({
+      successRate: 1,
+      avgPingMs: pingMs,
+      jitterMs,
+      packetLossPct: 0,
+    }),
+    source: 'static_default',
+  };
+}
+
+function parseModeAlias(raw: unknown): GamingTelemetryMode | null {
+  const modeRaw = String(raw || '').trim().toLowerCase();
+  if (modeRaw === 'dns' || modeRaw === 'smart_dns' || modeRaw === 'auth_only') return 'dns';
+  if (modeRaw === 'wireguard' || modeRaw === 'gaming_wireguard' || modeRaw === 'warp') return 'wireguard';
+  return null;
+}
+
+function parseRecommendationMode(raw: string | null): GamingTelemetryMode | 'all' {
+  return parseModeAlias(raw) ?? 'all';
+}
+
 function buildStaticDnsFallback(ispKey: string): RankedWazeTarget[] {
   const isp = getIranIspById(ispKey);
   const normalizedIsp = (isp?.id || ispKey || '').toLowerCase();
@@ -243,52 +277,16 @@ function buildStaticDnsFallback(ispKey: string): RankedWazeTarget[] {
     ...GAMING_ANTI_SANCTION_DNS_REGISTRY.filter((d) => !matchedIds.has(d.id)),
   ].slice(0, 4);
 
-  return ordered.map((d, idx) => ({
-    target_id: d.id,
-    sample_count: 0,
-    success_rate: 1,
-    median_ping_ms: 28 + idx * 8,
-    avg_ping_ms: 28 + idx * 8,
-    jitter_ms: 3 + idx,
-    packet_loss_pct: 0,
-    score: computeWazeQualityScore({
-      successRate: 1,
-      avgPingMs: 28 + idx * 8,
-      jitterMs: 3 + idx,
-      packetLossPct: 0,
-    }),
-    source: 'static_default',
-  }));
+  return ordered.map((d, idx) => buildStaticRankedEntry(d.id, 28 + idx * 8, 3 + idx));
 }
 
 function buildStaticWireguardFallback(ispKey: string): RankedWazeTarget[] {
   const isp = getIranIspById(ispKey);
   const isMobile = isp?.type === 'mobile' || isp?.type === 'wireless';
-  const routes = isMobile
-    ? [
-        { id: 'wg-ae-dubai', ping: 54, jitter: 5 },
-        { id: 'wg-de-frankfurt', ping: 84, jitter: 6 },
-      ]
-    : [
-        { id: 'wg-de-frankfurt', ping: 68, jitter: 4 },
-        { id: 'wg-ae-dubai', ping: 58, jitter: 4 },
-      ];
-  return routes.map((r) => ({
-    target_id: r.id,
-    sample_count: 0,
-    success_rate: 1,
-    median_ping_ms: r.ping,
-    avg_ping_ms: r.ping,
-    jitter_ms: r.jitter,
-    packet_loss_pct: 0,
-    score: computeWazeQualityScore({
-      successRate: 1,
-      avgPingMs: r.ping,
-      jitterMs: r.jitter,
-      packetLossPct: 0,
-    }),
-    source: 'static_default',
-  }));
+  const routes: Array<[string, number, number]> = isMobile
+    ? [['wg-ae-dubai', 54, 5], ['wg-de-frankfurt', 84, 6]]
+    : [['wg-de-frankfurt', 68, 4], ['wg-ae-dubai', 58, 4]];
+  return routes.map(([id, ping, jitter]) => buildStaticRankedEntry(id, ping, jitter));
 }
 
 export function validateGamingTelemetryBody(
@@ -298,13 +296,7 @@ export function validateGamingTelemetryBody(
     return { ok: false, error: 'Invalid telemetry payload.' };
   }
   const obj = raw as Record<string, unknown>;
-  const modeRaw = String(obj.mode || '').trim().toLowerCase();
-  const normalizedMode: GamingTelemetryMode | null =
-    modeRaw === 'dns' || modeRaw === 'smart_dns' || modeRaw === 'auth_only'
-      ? 'dns'
-      : modeRaw === 'wireguard' || modeRaw === 'gaming_wireguard' || modeRaw === 'warp'
-        ? 'wireguard'
-        : null;
+  const normalizedMode = parseModeAlias(obj.mode);
   if (!normalizedMode) {
     return { ok: false, error: 'mode must be "dns" or "wireguard".' };
   }
@@ -318,17 +310,8 @@ export function validateGamingTelemetryBody(
   const avgPing = Number(obj.avg_ping_ms ?? obj.ping_ms);
   const jitter = Number(obj.jitter_ms ?? 0);
   const loss = Number(obj.packet_loss_pct ?? obj.loss_pct ?? 0);
-  if (
-    !Number.isFinite(avgPing) ||
-    avgPing < 0 ||
-    avgPing > 5000 ||
-    !Number.isFinite(jitter) ||
-    jitter < 0 ||
-    jitter > 2000 ||
-    !Number.isFinite(loss) ||
-    loss < 0 ||
-    loss > 100
-  ) {
+  const inRange = (val: number, max: number) => Number.isFinite(val) && val >= 0 && val <= max;
+  if (!inRange(avgPing, 5000) || !inRange(jitter, 2000) || !inRange(loss, 100)) {
     return { ok: false, error: 'Invalid ping, jitter, or packet_loss_pct range.' };
   }
 
@@ -339,9 +322,9 @@ export function validateGamingTelemetryBody(
       game_id: gameId,
       mode: normalizedMode,
       target_id: targetId,
-      avg_ping_ms: Math.round(avgPing * 10) / 10,
-      jitter_ms: Math.round(jitter * 10) / 10,
-      packet_loss_pct: Math.round(loss * 10) / 10,
+      avg_ping_ms: round1(avgPing),
+      jitter_ms: round1(jitter),
+      packet_loss_pct: round1(loss),
       success: obj.success !== false,
     },
   };
@@ -513,13 +496,7 @@ export async function handleGetGamingRecommendations(
 ): Promise<Response> {
   const isp = url.searchParams.get('isp') || url.searchParams.get('isp_key') || 'adaptive_unknown';
   const game = url.searchParams.get('game') || url.searchParams.get('game_id') || 'all';
-  const rawMode = (url.searchParams.get('mode') || '').trim().toLowerCase();
-  const mode: GamingTelemetryMode | 'all' =
-    rawMode === 'wireguard' || rawMode === 'gaming_wireguard'
-      ? 'wireguard'
-      : rawMode === 'dns' || rawMode === 'smart_dns'
-        ? 'dns'
-        : 'all';
+  const mode = parseRecommendationMode(url.searchParams.get('mode'));
   const report = await getGamingWazeRecommendations(env, isp, game, Date.now(), mode);
   return telemetryJson(report, 200, { 'Cache-Control': 'public, max-age=30' });
 }

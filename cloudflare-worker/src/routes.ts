@@ -2911,7 +2911,15 @@ export async function routeRequest(
     if (method !== 'GET' && method !== 'HEAD') {
       return errorResponse(405, 'فقط متد GET پشتیبانی می‌شود.', 'METHOD_NOT_ALLOWED');
     }
-    const app = normalizeOpenBridgeApp(decodeURIComponent(openBridgeMatch[1] || ''));
+    let decodedApp = '';
+    let decodedToken = '';
+    try {
+      decodedApp = decodeURIComponent(openBridgeMatch[1] || '');
+      decodedToken = decodeURIComponent(openBridgeMatch[2] || '').trim();
+    } catch {
+      return errorResponse(400, 'توکن یا کد اشتراک نامعتبر است.', 'INVALID_TOKEN');
+    }
+    const app = normalizeOpenBridgeApp(decodedApp);
     if (!app) {
       return errorResponse(
         400,
@@ -2919,13 +2927,17 @@ export async function routeRequest(
         'INVALID_APP'
       );
     }
-    const rawToken = decodeURIComponent(openBridgeMatch[2] || '').trim();
-    if (!isValidOpenBridgeToken(rawToken)) {
+    if (!isValidOpenBridgeToken(decodedToken)) {
       return errorResponse(400, 'توکن یا کد اشتراک نامعتبر است.', 'INVALID_TOKEN');
     }
     const bridgeOrigin =
       url.protocol === 'https:' ? url.origin : resolvePublicWorkerOrigin(env);
-    const { subUrl, deepLink } = buildOpenBridgeLinks(bridgeOrigin, app, rawToken);
+    let links: { subUrl: string; deepLink: string };
+    try {
+      links = buildOpenBridgeLinks(bridgeOrigin, app, decodedToken);
+    } catch {
+      return errorResponse(400, 'آدرس یا توکن اشتراک نامعتبر است.', 'INVALID_TOKEN');
+    }
     if (method === 'HEAD') {
       return new Response(null, {
         status: 200,
@@ -2937,7 +2949,7 @@ export async function routeRequest(
         },
       });
     }
-    return renderOpenBridgeHtmlResponse({ app, subUrl, deepLink });
+    return renderOpenBridgeHtmlResponse({ app, subUrl: links.subUrl, deepLink: links.deepLink });
   }
 
   //    Legacy non-8-digit public token routes remain disabled (403 PUBLIC_SUB_DISABLED).

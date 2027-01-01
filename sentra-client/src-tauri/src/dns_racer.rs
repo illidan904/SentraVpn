@@ -51,74 +51,62 @@ pub struct GamingDnsRaceReport {
     pub results: Vec<GamingDnsRaceResult>,
 }
 
+fn dns_cand(
+    id: &str,
+    name: &str,
+    primary: &str,
+    secondary: &str,
+    anti_sanction: bool,
+    is_iranian_proxy: bool,
+) -> GamingDnsCandidate {
+    GamingDnsCandidate {
+        id: id.to_string(),
+        name: name.to_string(),
+        primary: primary.to_string(),
+        secondary: Some(secondary.to_string()),
+        anti_sanction,
+        is_iranian_proxy,
+    }
+}
+
 /// Built-in fallback Iranian anti-sanction & low-latency DNS providers.
 pub fn default_gaming_dns_candidates() -> Vec<GamingDnsCandidate> {
     vec![
-        GamingDnsCandidate {
-            id: "electro".to_string(),
-            name: "Electro".to_string(),
-            primary: "78.157.42.100".to_string(),
-            secondary: Some("78.157.42.101".to_string()),
-            anti_sanction: true,
-            is_iranian_proxy: true,
-        },
-        GamingDnsCandidate {
-            id: "radar_game".to_string(),
-            name: "Radar Game".to_string(),
-            primary: "10.202.10.10".to_string(),
-            secondary: Some("10.202.10.11".to_string()),
-            anti_sanction: true,
-            is_iranian_proxy: true,
-        },
-        GamingDnsCandidate {
-            id: "403_online".to_string(),
-            name: "403.online".to_string(),
-            primary: "10.202.10.202".to_string(),
-            secondary: Some("10.202.10.102".to_string()),
-            anti_sanction: true,
-            is_iranian_proxy: true,
-        },
-        GamingDnsCandidate {
-            id: "shecan".to_string(),
-            name: "Shecan".to_string(),
-            primary: "178.22.122.100".to_string(),
-            secondary: Some("185.51.200.2".to_string()),
-            anti_sanction: true,
-            is_iranian_proxy: true,
-        },
-        GamingDnsCandidate {
-            id: "begzar".to_string(),
-            name: "Begzar".to_string(),
-            primary: "185.55.226.26".to_string(),
-            secondary: Some("185.55.225.25".to_string()),
-            anti_sanction: true,
-            is_iranian_proxy: true,
-        },
-        GamingDnsCandidate {
-            id: "shatel_local".to_string(),
-            name: "Shatel / Local".to_string(),
-            primary: "85.15.1.14".to_string(),
-            secondary: Some("85.15.1.15".to_string()),
-            anti_sanction: false,
-            is_iranian_proxy: false,
-        },
-        GamingDnsCandidate {
-            id: "cloudflare".to_string(),
-            name: "Cloudflare".to_string(),
-            primary: "1.1.1.1".to_string(),
-            secondary: Some("1.0.0.1".to_string()),
-            anti_sanction: false,
-            is_iranian_proxy: false,
-        },
-        GamingDnsCandidate {
-            id: "google".to_string(),
-            name: "Google".to_string(),
-            primary: "8.8.8.8".to_string(),
-            secondary: Some("8.8.4.4".to_string()),
-            anti_sanction: false,
-            is_iranian_proxy: false,
-        },
+        dns_cand("electro", "Electro", "78.157.42.100", "78.157.42.101", true, true),
+        dns_cand("radar_game", "Radar Game", "10.202.10.10", "10.202.10.11", true, true),
+        dns_cand("403_online", "403.online", "10.202.10.202", "10.202.10.102", true, true),
+        dns_cand("shecan", "Shecan", "178.22.122.100", "185.51.200.2", true, true),
+        dns_cand("begzar", "Begzar", "185.55.226.26", "185.55.225.25", true, true),
+        dns_cand("shatel_local", "Shatel / Local", "85.15.1.14", "85.15.1.15", false, false),
+        dns_cand("cloudflare", "Cloudflare", "1.1.1.1", "1.0.0.1", false, false),
+        dns_cand("google", "Google", "8.8.8.8", "8.8.4.4", false, false),
     ]
+}
+
+pub(crate) fn calculate_mean_jitter_ms(samples: &[f64]) -> f64 {
+    if samples.len() < 2 {
+        return 0.0;
+    }
+    let sum_diff: f64 = samples.windows(2).map(|w| (w[1] - w[0]).abs()).sum();
+    ((sum_diff / ((samples.len() - 1) as f64)) * 10.0).round() / 10.0
+}
+
+pub(crate) fn compute_rtt_stats(
+    samples: &[f64],
+    total_count: usize,
+    failures: usize,
+    timeout_ms: u64,
+) -> (bool, f64, f64, f64) {
+    let reachable = !samples.is_empty();
+    let loss_pct = ((failures as f64) / (total_count.max(1) as f64) * 100.0 * 10.0).round() / 10.0;
+    let avg_ms = if reachable {
+        let sum: f64 = samples.iter().sum();
+        ((sum / (samples.len() as f64)) * 10.0).round() / 10.0
+    } else {
+        timeout_ms as f64
+    };
+    let jitter_ms = calculate_mean_jitter_ms(samples);
+    (reachable, avg_ms, jitter_ms, loss_pct)
 }
 
 /// Checks if an IPv4 returned by DNS is a known Iranian censorship sinkhole / hijack IP
@@ -366,24 +354,8 @@ async fn evaluate_dns_candidate(
         }
     }
 
-    let reachable = !rtts.is_empty();
-    let packet_loss_pct = ((failures as f64) / (total_samples as f64) * 100.0 * 10.0).round() / 10.0;
-    let avg_latency_ms = if reachable {
-        let sum: f64 = rtts.iter().sum();
-        ((sum / (rtts.len() as f64)) * 10.0).round() / 10.0
-    } else {
-        timeout_ms as f64
-    };
-
-    let jitter_ms = if rtts.len() >= 2 {
-        let mut diffs = 0.0f64;
-        for w in rtts.windows(2) {
-            diffs += (w[1] - w[0]).abs();
-        }
-        ((diffs / ((rtts.len() - 1) as f64)) * 10.0).round() / 10.0
-    } else {
-        0.0
-    };
+    let (reachable, avg_latency_ms, jitter_ms, packet_loss_pct) =
+        compute_rtt_stats(&rtts, total_samples, failures, timeout_ms);
 
     let poisoned = reachable
         && (all_ips.is_empty()

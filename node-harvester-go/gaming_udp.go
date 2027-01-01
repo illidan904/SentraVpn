@@ -2,15 +2,8 @@ package main
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
-	"io"
 	"math"
-	"net/http"
-	"net/url"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -280,86 +273,23 @@ func probeGamingUDPSingboxBatch(
 	items []gamingBatchItem,
 	opts ProbeOptions,
 ) map[string][]int {
-	basePort, err := reserveBasePort(len(items))
-	if err != nil {
-		return nil
-	}
-
-	tmpDir, err := os.MkdirTemp("", "sentra-gaming-udp-*")
-	if err != nil {
-		return nil
-	}
-	defer os.RemoveAll(tmpDir)
-
-	inbounds := make([]map[string]any, 0, len(items))
-	outbounds := make([]map[string]any, 0, len(items)+1)
-	rules := make([]map[string]any, 0, len(items))
-
+	rawOutbounds := make([]map[string]any, len(items))
 	for i, item := range items {
-		node := nodes[item.nodeIdx]
-		inTag := fmt.Sprintf("g-in-%d", i)
-		outTag := fmt.Sprintf("g-out-%d", i)
-		port := basePort + i
-
-		inbounds = append(inbounds, map[string]any{
-			"type":        "http",
-			"tag":         inTag,
-			"listen":      "127.0.0.1",
-			"listen_port": port,
-		})
-
-		obCopy := cloneMap(node.Outbound)
-		obCopy["tag"] = outTag
-		outbounds = append(outbounds, obCopy)
-
-		rules = append(rules, map[string]any{
-			"inbound":  []string{inTag},
-			"outbound": outTag,
-		})
+		rawOutbounds[i] = nodes[item.nodeIdx].Outbound
 	}
-	outbounds = append(outbounds, map[string]any{"type": "direct", "tag": "direct"})
-
-	cfg := map[string]any{
-		"log":       map[string]any{"level": "error"},
-		"inbounds":  inbounds,
-		"outbounds": outbounds,
-		"route": map[string]any{
-			"rules": rules,
-			"final": "direct",
-		},
-	}
-
-	cfgPath := filepath.Join(tmpDir, "gaming-batch.json")
-	cfgBytes, err := json.Marshal(cfg)
-	if err != nil {
+	basePort, runCtx, cleanup, ok := startSingboxBatch(
+		ctx,
+		singboxBin,
+		"sentra-gaming-udp-*",
+		"gaming-batch.json",
+		"g-in",
+		"g-out",
+		rawOutbounds,
+	)
+	if !ok {
 		return nil
 	}
-	if err := os.WriteFile(cfgPath, cfgBytes, 0o600); err != nil {
-		return nil
-	}
-
-	if err := exec.CommandContext(ctx, singboxBin, "check", "-c", cfgPath).Run(); err != nil {
-		return nil
-	}
-
-	runCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	cmd := exec.CommandContext(runCtx, singboxBin, "run", "-c", cfgPath)
-	if err := cmd.Start(); err != nil {
-		return nil
-	}
-	defer func() {
-		cancel()
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
-		_ = cmd.Wait()
-	}()
-
-	if !waitForPortReady(fmt.Sprintf("127.0.0.1:%d", basePort), 3*time.Second) {
-		return nil
-	}
+	defer cleanup()
 
 	probeTimeoutMs := opts.ProbeTimeoutMs
 	if probeTimeoutMs <= 0 || probeTimeoutMs > 2500 {
@@ -389,7 +319,6 @@ func probeGamingUDPSingboxBatch(
 		wg      sync.WaitGroup
 		results = make(map[string][]int, len(items))
 	)
-
 	targetURL := probeTargets[0]
 
 	for w := 0; w < workers; w++ {
@@ -400,18 +329,7 @@ func probeGamingUDPSingboxBatch(
 				if runCtx.Err() != nil {
 					return
 				}
-				proxyURL, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", j.port))
-				transport := &http.Transport{
-					Proxy:                 http.ProxyURL(proxyURL),
-					DisableKeepAlives:     true,
-					TLSHandshakeTimeout:   time.Duration(probeTimeoutMs) * time.Millisecond,
-					ResponseHeaderTimeout: time.Duration(probeTimeoutMs) * time.Millisecond,
-				}
-				client := &http.Client{
-					Transport: transport,
-					Timeout:   time.Duration(probeTimeoutMs) * time.Millisecond,
-				}
-
+				client, transport := newLocalProxyClient(j.port, probeTimeoutMs)
 				samples := make([]int, 0, GamingProbeRounds)
 				for round := 0; round < GamingProbeRounds; round++ {
 					if runCtx.Err() != nil {
@@ -420,22 +338,7 @@ func probeGamingUDPSingboxBatch(
 					if round > 0 {
 						time.Sleep(time.Duration(GamingProbeSpacingMs) * time.Millisecond)
 					}
-					start := time.Now()
-					req, err := http.NewRequestWithContext(runCtx, http.MethodGet, targetURL, nil)
-					if err != nil {
-						continue
-					}
-					resp, err := client.Do(req)
-					if err != nil {
-						continue
-					}
-					_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 256))
-					_ = resp.Body.Close()
-					if resp.StatusCode == http.StatusNoContent || (resp.StatusCode >= 200 && resp.StatusCode < 400) {
-						elapsed := int(time.Since(start).Milliseconds())
-						if elapsed < 1 {
-							elapsed = 1
-						}
+					if elapsed, passed := probeHTTPTargetOnce(runCtx, client, targetURL); passed {
 						samples = append(samples, elapsed)
 					}
 				}

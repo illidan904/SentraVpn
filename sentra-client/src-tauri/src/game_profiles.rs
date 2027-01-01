@@ -25,249 +25,90 @@ struct StaticGameDef {
     dns_only_eligible: bool,
 }
 
+const fn win_game(
+    id: &'static str,
+    aliases: &'static [&'static str],
+    display_name: &'static str,
+    process_names: &'static [&'static str],
+    auth_domains: &'static [&'static str],
+    dns_only_eligible: bool,
+) -> StaticGameDef {
+    StaticGameDef {
+        id,
+        aliases,
+        display_name,
+        platform: "windows",
+        process_names,
+        android_packages: &[],
+        auth_domains,
+        dns_only_eligible,
+    }
+}
+
+const fn android_game(
+    id: &'static str,
+    aliases: &'static [&'static str],
+    display_name: &'static str,
+    android_packages: &'static [&'static str],
+    auth_domains: &'static [&'static str],
+) -> StaticGameDef {
+    StaticGameDef {
+        id,
+        aliases,
+        display_name,
+        platform: "android",
+        process_names: &[],
+        android_packages,
+        auth_domains,
+        dns_only_eligible: true,
+    }
+}
+
+const fn cross_game(
+    id: &'static str,
+    aliases: &'static [&'static str],
+    display_name: &'static str,
+    process_names: &'static [&'static str],
+    android_packages: &'static [&'static str],
+    auth_domains: &'static [&'static str],
+) -> StaticGameDef {
+    StaticGameDef {
+        id,
+        aliases,
+        display_name,
+        platform: "both",
+        process_names,
+        android_packages,
+        auth_domains,
+        dns_only_eligible: true,
+    }
+}
+
 const CURATED_GAME_DEFS: &[StaticGameDef] = &[
-    // =========================================================================
     // Windows PC Games (12 curated titles + aliases)
-    // =========================================================================
-    StaticGameDef {
-        id: "valorant",
-        aliases: &[],
-        display_name: "Valorant",
-        platform: "windows",
-        process_names: &[
-            "VALORANT-Win64-Shipping.exe",
-            "VALORANT.exe",
-            "RiotClientServices.exe",
-        ],
-        android_packages: &[],
-        auth_domains: &["auth.riotgames.com", "valorant.secure.dyn.riotcdn.net"],
-        dns_only_eligible: true,
-    },
-    StaticGameDef {
-        id: "cs2",
-        aliases: &["counter_strike_2"],
-        display_name: "Counter-Strike 2",
-        platform: "windows",
-        process_names: &["cs2.exe"],
-        android_packages: &[],
-        auth_domains: &["api.steampowered.com", "store.steampowered.com"],
-        dns_only_eligible: true,
-    },
-    StaticGameDef {
-        id: "dota2",
-        aliases: &["dota_2"],
-        display_name: "Dota 2",
-        platform: "windows",
-        process_names: &["dota2.exe"],
-        android_packages: &[],
-        auth_domains: &["api.steampowered.com", "steamcommunity.com"],
-        dns_only_eligible: true,
-    },
-    StaticGameDef {
-        id: "lol",
-        aliases: &["league_of_legends"],
-        display_name: "League of Legends",
-        platform: "windows",
-        process_names: &[
-            "League of Legends.exe",
-            "LeagueClientUx.exe",
-            "RiotClientServices.exe",
-        ],
-        android_packages: &[],
-        auth_domains: &["auth.riotgames.com", "leagueoflegends.com"],
-        dns_only_eligible: true,
-    },
-    StaticGameDef {
-        id: "apex",
-        aliases: &["apex_legends"],
-        display_name: "Apex Legends",
-        platform: "windows",
-        process_names: &["r5apex.exe", "r5apex_dx12.exe"],
-        android_packages: &[],
-        auth_domains: &["accounts.ea.com", "r5-pc.stryder.respawn.com"],
-        dns_only_eligible: true,
-    },
-    StaticGameDef {
-        id: "warzone",
-        aliases: &["cod_warzone"],
-        display_name: "Call of Duty: Warzone",
-        platform: "windows",
-        process_names: &["cod.exe", "ModernWarfare.exe", "BlackOps6.exe"],
-        android_packages: &[],
-        auth_domains: &["eu.actual.battle.net", "us.actual.battle.net"],
-        dns_only_eligible: true,
-    },
-    StaticGameDef {
-        id: "fortnite",
-        aliases: &[],
-        display_name: "Fortnite",
-        platform: "windows",
-        process_names: &["FortniteClient-Win64-Shipping.exe", "FortniteLauncher.exe"],
-        android_packages: &[],
-        auth_domains: &[
-            "account-public-service-prod.ol.epicgames.com",
-            "launcher-public-service-prod06.ol.epicgames.com",
-        ],
-        dns_only_eligible: true,
-    },
-    StaticGameDef {
-        id: "ea_fc",
-        aliases: &["eafc", "fifa"],
-        display_name: "EA Sports FC",
-        platform: "windows",
-        process_names: &["FC25.exe", "FC24.exe"],
-        android_packages: &[],
-        auth_domains: &["accounts.ea.com", "signin.ea.com"],
-        dns_only_eligible: true,
-    },
-    StaticGameDef {
-        id: "poe2",
-        aliases: &["poe1", "path_of_exile_2", "path_of_exile"],
-        display_name: "Path of Exile 2",
-        platform: "windows",
-        process_names: &[
-            "PathOfExileSteam.exe",
-            "PathOfExile.exe",
-            "PathOfExile2Steam.exe",
-            "PathOfExile2.exe",
-        ],
-        android_packages: &[],
-        auth_domains: &["pathofexile2.com", "pathofexile.com", "patch.poecdn.com"],
-        dns_only_eligible: false,
-    },
-    StaticGameDef {
-        id: "robrun",
-        aliases: &[],
-        display_name: "Robrun",
-        platform: "windows",
-        process_names: &["robrun.exe", "Robrun.exe", "RobrunLauncher.exe"],
-        android_packages: &[],
-        auth_domains: &["auth.robrun.com", "api.robrun.com", "matchmaking.robrun.com"],
-        dns_only_eligible: false,
-    },
-    StaticGameDef {
-        id: "gta_online",
-        aliases: &["gtaonline", "gtav"],
-        display_name: "GTA Online",
-        platform: "windows",
-        process_names: &["GTA5.exe", "GTA5_Enhanced.exe"],
-        android_packages: &[],
-        auth_domains: &["socialclub.rockstargames.com", "prod.ros.rockstargames.com"],
-        dns_only_eligible: true,
-    },
-    StaticGameDef {
-        id: "minecraft",
-        aliases: &[],
-        display_name: "Minecraft",
-        platform: "windows",
-        process_names: &["javaw.exe", "Minecraft.Windows.exe"],
-        android_packages: &[],
-        auth_domains: &["sessionserver.mojang.com", "api.minecraftservices.com"],
-        dns_only_eligible: true,
-    },
-    // =========================================================================
+    win_game("valorant", &[], "Valorant", &["VALORANT-Win64-Shipping.exe", "VALORANT.exe", "RiotClientServices.exe"], &["auth.riotgames.com", "valorant.secure.dyn.riotcdn.net"], true),
+    win_game("cs2", &["counter_strike_2"], "Counter-Strike 2", &["cs2.exe"], &["api.steampowered.com", "store.steampowered.com"], true),
+    win_game("dota2", &["dota_2"], "Dota 2", &["dota2.exe"], &["api.steampowered.com", "steamcommunity.com"], true),
+    win_game("lol", &["league_of_legends"], "League of Legends", &["League of Legends.exe", "LeagueClientUx.exe", "RiotClientServices.exe"], &["auth.riotgames.com", "leagueoflegends.com"], true),
+    win_game("apex", &["apex_legends"], "Apex Legends", &["r5apex.exe", "r5apex_dx12.exe"], &["accounts.ea.com", "r5-pc.stryder.respawn.com"], true),
+    win_game("warzone", &["cod_warzone"], "Call of Duty: Warzone", &["cod.exe", "ModernWarfare.exe", "BlackOps6.exe"], &["eu.actual.battle.net", "us.actual.battle.net"], true),
+    win_game("fortnite", &[], "Fortnite", &["FortniteClient-Win64-Shipping.exe", "FortniteLauncher.exe"], &["account-public-service-prod.ol.epicgames.com", "launcher-public-service-prod06.ol.epicgames.com"], true),
+    win_game("ea_fc", &["eafc", "fifa"], "EA Sports FC", &["FC25.exe", "FC24.exe"], &["accounts.ea.com", "signin.ea.com"], true),
+    win_game("poe2", &["poe1", "path_of_exile_2", "path_of_exile"], "Path of Exile 2", &["PathOfExileSteam.exe", "PathOfExile.exe", "PathOfExile2Steam.exe", "PathOfExile2.exe"], &["pathofexile2.com", "pathofexile.com", "patch.poecdn.com"], false),
+    win_game("robrun", &[], "Robrun", &["robrun.exe", "Robrun.exe", "RobrunLauncher.exe"], &["auth.robrun.com", "api.robrun.com", "matchmaking.robrun.com"], false),
+    win_game("gta_online", &["gtaonline", "gtav"], "GTA Online", &["GTA5.exe", "GTA5_Enhanced.exe"], &["socialclub.rockstargames.com", "prod.ros.rockstargames.com"], true),
+    win_game("minecraft", &[], "Minecraft", &["javaw.exe", "Minecraft.Windows.exe"], &["sessionserver.mojang.com", "api.minecraftservices.com"], true),
     // Android Mobile Games (10 curated titles + aliases)
-    // =========================================================================
-    StaticGameDef {
-        id: "pubg_mobile",
-        aliases: &["pubgm"],
-        display_name: "PUBG Mobile",
-        platform: "android",
-        process_names: &[],
-        android_packages: &["com.tencent.ig", "com.pubg.krmobile"],
-        auth_domains: &["www.pubgmobile.com", "ig-us-sdkapi.igamecj.com"],
-        dns_only_eligible: true,
-    },
-    StaticGameDef {
-        id: "cod_mobile",
-        aliases: &["codm"],
-        display_name: "Call of Duty: Mobile",
-        platform: "android",
-        process_names: &[],
-        android_packages: &["com.activision.callofduty.shooter"],
-        auth_domains: &["profile.callofduty.com", "s.activision.com"],
-        dns_only_eligible: true,
-    },
-    StaticGameDef {
-        id: "brawl_stars",
-        aliases: &[],
-        display_name: "Brawl Stars",
-        platform: "android",
-        process_names: &[],
-        android_packages: &["com.supercell.brawlstars"],
-        auth_domains: &["game.brawlstarsgame.com", "id.supercell.com"],
-        dns_only_eligible: true,
-    },
-    StaticGameDef {
-        id: "clash_royale",
-        aliases: &[],
-        display_name: "Clash Royale",
-        platform: "android",
-        process_names: &[],
-        android_packages: &["com.supercell.clashroyale"],
-        auth_domains: &["game.clashroyaleapp.com", "id.supercell.com"],
-        dns_only_eligible: true,
-    },
-    StaticGameDef {
-        id: "clash_of_clans",
-        aliases: &[],
-        display_name: "Clash of Clans",
-        platform: "android",
-        process_names: &[],
-        android_packages: &["com.supercell.clashofclans"],
-        auth_domains: &["gamea.clashofclans.com", "id.supercell.com"],
-        dns_only_eligible: true,
-    },
-    StaticGameDef {
-        id: "mlbb",
-        aliases: &["mobile_legends"],
-        display_name: "Mobile Legends: Bang Bang",
-        platform: "android",
-        process_names: &[],
-        android_packages: &["com.mobile.legends"],
-        auth_domains: &["m.mobilelegends.com", "api.mobilelegends.com"],
-        dns_only_eligible: true,
-    },
-    StaticGameDef {
-        id: "free_fire",
-        aliases: &[],
-        display_name: "Garena Free Fire",
-        platform: "android",
-        process_names: &[],
-        android_packages: &["com.dts.freefireth", "com.dts.freefiremax"],
-        auth_domains: &["ff.garena.com", "clientbp.ggblueshark.com"],
-        dns_only_eligible: true,
-    },
-    StaticGameDef {
-        id: "genshin",
-        aliases: &["genshin_mobile", "genshin_impact"],
-        display_name: "Genshin Impact",
-        platform: "both",
-        process_names: &["GenshinImpact.exe"],
-        android_packages: &["com.miHoYo.GenshinImpact"],
-        auth_domains: &["hk4e-sdk-os.hoyoverse.com", "genshin.hoyoverse.com"],
-        dns_only_eligible: true,
-    },
-    StaticGameDef {
-        id: "fc_mobile",
-        aliases: &["eafc_mobile"],
-        display_name: "EA Sports FC Mobile",
-        platform: "android",
-        process_names: &[],
-        android_packages: &["com.ea.gp.fifamobile"],
-        auth_domains: &["accounts.ea.com", "signin.ea.com"],
-        dns_only_eligible: true,
-    },
-    StaticGameDef {
-        id: "roblox",
-        aliases: &["roblox_mobile"],
-        display_name: "Roblox",
-        platform: "both",
-        process_names: &["RobloxPlayerBeta.exe"],
-        android_packages: &["com.roblox.client"],
-        auth_domains: &["www.roblox.com", "apis.roblox.com"],
-        dns_only_eligible: true,
-    },
+    android_game("pubg_mobile", &["pubgm"], "PUBG Mobile", &["com.tencent.ig", "com.pubg.krmobile"], &["www.pubgmobile.com", "ig-us-sdkapi.igamecj.com"]),
+    android_game("cod_mobile", &["codm"], "Call of Duty: Mobile", &["com.activision.callofduty.shooter"], &["profile.callofduty.com", "s.activision.com"]),
+    android_game("brawl_stars", &[], "Brawl Stars", &["com.supercell.brawlstars"], &["game.brawlstarsgame.com", "id.supercell.com"]),
+    android_game("clash_royale", &[], "Clash Royale", &["com.supercell.clashroyale"], &["game.clashroyaleapp.com", "id.supercell.com"]),
+    android_game("clash_of_clans", &[], "Clash of Clans", &["com.supercell.clashofclans"], &["gamea.clashofclans.com", "id.supercell.com"]),
+    android_game("mlbb", &["mobile_legends"], "Mobile Legends: Bang Bang", &["com.mobile.legends"], &["m.mobilelegends.com", "api.mobilelegends.com"]),
+    android_game("free_fire", &[], "Garena Free Fire", &["com.dts.freefireth", "com.dts.freefiremax"], &["ff.garena.com", "clientbp.ggblueshark.com"]),
+    cross_game("genshin", &["genshin_mobile", "genshin_impact"], "Genshin Impact", &["GenshinImpact.exe"], &["com.miHoYo.GenshinImpact"], &["hk4e-sdk-os.hoyoverse.com", "genshin.hoyoverse.com"]),
+    android_game("fc_mobile", &["eafc_mobile"], "EA Sports FC Mobile", &["com.ea.gp.fifamobile"], &["accounts.ea.com", "signin.ea.com"]),
+    cross_game("roblox", &["roblox_mobile"], "Roblox", &["RobloxPlayerBeta.exe"], &["com.roblox.client"], &["www.roblox.com", "apis.roblox.com"]),
 ];
 
 impl StaticGameDef {
@@ -307,26 +148,43 @@ pub fn find_game_profile(game_id: &str) -> Option<CuratedGameProfile> {
         .map(StaticGameDef::to_profile)
 }
 
+fn merge_unique_strings(
+    explicit: &[String],
+    defaults: Vec<String>,
+    case_insensitive: bool,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let contains = |list: &[String], item: &str| {
+        if case_insensitive {
+            list.iter().any(|x| x.eq_ignore_ascii_case(item))
+        } else {
+            list.iter().any(|x| x == item)
+        }
+    };
+    for raw in explicit {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !contains(&out, trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    for def in defaults {
+        if !contains(&out, &def) {
+            out.push(def);
+        }
+    }
+    out
+}
+
 /// Merges caller-supplied process names with curated profile defaults (deduplicated).
 pub fn resolve_effective_process_names(
     game_id: Option<&str>,
     explicit_processes: &[String],
 ) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for p in explicit_processes {
-        let trimmed = p.trim();
-        if !trimmed.is_empty() && !out.iter().any(|x| x.eq_ignore_ascii_case(trimmed)) {
-            out.push(trimmed.to_string());
-        }
-    }
-    if let Some(profile) = game_id.and_then(find_game_profile) {
-        for p in profile.process_names {
-            if !out.iter().any(|x| x.eq_ignore_ascii_case(&p)) {
-                out.push(p);
-            }
-        }
-    }
-    out
+    let defaults = game_id
+        .and_then(find_game_profile)
+        .map(|p| p.process_names)
+        .unwrap_or_default();
+    merge_unique_strings(explicit_processes, defaults, true)
 }
 
 /// Merges caller-supplied Android package names with curated profile defaults (deduplicated).
@@ -334,21 +192,11 @@ pub fn resolve_effective_android_packages(
     game_id: Option<&str>,
     explicit_packages: &[String],
 ) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for pkg in explicit_packages {
-        let trimmed = pkg.trim();
-        if !trimmed.is_empty() && !out.iter().any(|x| x == trimmed) {
-            out.push(trimmed.to_string());
-        }
-    }
-    if let Some(profile) = game_id.and_then(find_game_profile) {
-        for pkg in profile.android_packages {
-            if !out.contains(&pkg) {
-                out.push(pkg);
-            }
-        }
-    }
-    out
+    let defaults = game_id
+        .and_then(find_game_profile)
+        .map(|p| p.android_packages)
+        .unwrap_or_default();
+    merge_unique_strings(explicit_packages, defaults, false)
 }
 
 #[cfg(test)]
