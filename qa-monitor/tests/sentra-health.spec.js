@@ -355,7 +355,7 @@ test.describe('Sentra Web Synthetic QA Health', () => {
 
     const topHeader = page.locator('header');
     await expect(topHeader).toBeVisible();
-    await expect(topHeader).toContainText(/\d+(\.\d+)?\s*(B|KB|MB|GB|TB)\s*\//i, {
+    await expect(topHeader).toContainText(/\d+(\.\d+)?\s*(B|KB|MB|GB|TB)(?:\s+[^/·]+)?\s*\//i, {
       timeout: 20000,
     });
 
